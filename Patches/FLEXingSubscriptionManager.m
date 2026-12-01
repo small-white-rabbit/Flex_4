@@ -64,6 +64,9 @@
 @property (nonatomic, strong) NSLock *lock;
 @end
 
+// 默认定期刷新间隔：24小时
+static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
+
 @implementation FLEXingSubscriptionManager
 
 + (instancetype)sharedManager {
@@ -77,7 +80,43 @@
     self = [super init];
     _lock = [NSLock new];
     _subscriptions = [self _loadSubscriptions];
+    // App 进入前台时检查是否需要刷新（避免常驻后台定时器）
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(_appDidBecomeActive:)
+               name:UIApplicationDidBecomeActiveNotification
+             object:nil];
     return self;
+}
+
+- (void)_appDidBecomeActive:(NSNotification *)note {
+    [self refreshIfStaleWithInterval:kFLEXingSubscriptionRefreshInterval];
+}
+
+/// 检查所有启用的订阅源，若距上次拉取已超过 interval 秒则重新拉取
+- (void)refreshIfStaleWithInterval:(NSTimeInterval)interval {
+    NSArray<FLEXingSubscription *> *subs = [self allSubscriptions];
+    NSDate *now = [NSDate date];
+    for (FLEXingSubscription *sub in subs) {
+        if (!sub.enabled) continue;
+        // lastFetchedAt 格式：ISO8601 字符串；若为空则视为从未拉取
+        NSDate *last = nil;
+        if (sub.lastFetchedAt.length > 0) {
+            NSISO8601DateFormatter *fmt = [NSISO8601DateFormatter new];
+            last = [fmt dateFromString:sub.lastFetchedAt];
+        }
+        BOOL stale = !last || ([now timeIntervalSinceDate:last] > interval);
+        if (stale) {
+            NSLog(@"[FlexPatch] 订阅源 %@ 已过期，自动刷新", sub.name);
+            [self fetchSubscription:sub completion:^(NSInteger count, NSError *error) {
+                if (!error) {
+                    NSLog(@"[FlexPatch] 自动刷新完成：%@ +%ld 条", sub.name, (long)count);
+                } else {
+                    NSLog(@"[FlexPatch] 自动刷新失败：%@ %@", sub.name, error.localizedDescription);
+                }
+            }];
+        }
+    }
 }
 
 + (NSString *)subscriptionsPath {

@@ -273,4 +273,10 @@
     [_lock unlock];
 }
 
+- (void)unregisterAllDeferredRules {
+    [_lock lock];
+    [_deferredRules removeAllObjects];
+    [_lock unlock];
+}
+
 @end

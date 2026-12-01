@@ -5,6 +5,7 @@
 
 #import "FLEXingRuleBridge.h"
 #import "FLEXingRuleEditorController.h"
+#import "FLEXingRuleInstaller.h"
 #import "FLEXingUnitEngine.h"
 #import <objc/runtime.h>
 
@@ -68,12 +69,88 @@
     SEL skipSel = NSSelectorFromString(@"setSkippedViewPredicate:");
     if ([flexManager respondsToSelector:skipSel]) {
         BOOL (^predicate)(UIView *) = ^BOOL(UIView *view) {
-            // 跳过 FlexPatch 自己的 UI
             return [NSStringFromClass([view class]) hasPrefix:@"FLEXing"] ||
                    [NSStringFromClass([view class]) hasPrefix:@"FlexPatch"];
         };
         ((void(*)(id,SEL,id))[flexManager methodForSelector:skipSel])(flexManager, skipSel, predicate);
     }
+
+    // ── 第二个 globals 入口："从当前前台视图创建规则" ──────────────────────────
+    // FLEX 没有暴露视图选中事件回调，使用公开 API 注册操作入口：
+    // 用户在 FLEX 中浏览完视图后，切到 Globals 点击此条目，
+    // 自动抓取当前 keyWindow 最顶层的非 FLEX 视图作为目标。
+    SEL viewRuleSel = NSSelectorFromString(@"registerGlobalEntryWithName:action:");
+    if ([flexManager respondsToSelector:viewRuleSel]) {
+        typedef void (^FLEXActionBlock)(__kindof UITableViewController *host);
+        __weak typeof(self) weakSelf = self;
+        FLEXActionBlock viewAction = ^(__kindof UITableViewController *host) {
+            [weakSelf _presentDraftFromTopViewViaHost:host];
+        };
+        ((void(*)(id,SEL,NSString*,FLEXActionBlock))
+         [flexManager methodForSelector:viewRuleSel])(flexManager, viewRuleSel,
+             @"FlexPatch — 对当前视图创建规则", viewAction);
+        NSLog(@"[FlexPatch] 已注册"对当前视图创建规则"入口");
+    }
+}
+
+// ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────
+
+- (void)_presentDraftFromTopViewViaHost:(__kindof UITableViewController *)host {
+    // 找 keyWindow 最顶层的非 FLEX / 非 FlexPatch 视图
+    UIWindow *keyWindow = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow) { keyWindow = w; break; }
+    }
+    if (!keyWindow) {
+        [self _showAlert:@"无法获取 keyWindow" host:host]; return;
+    }
+
+    UIView *target = [self _topNonFLEXViewInView:keyWindow];
+    if (!target) {
+        [self _showAlert:@"未找到合适的目标视图" host:host]; return;
+    }
+
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    FLEXingRule *draft = [self draftL2RuleFromView:target bundleID:bundleID];
+
+    // 弹出规则详情编辑器（isNew=YES，让用户确认后保存）
+    FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+        initWithRule:draft bundleID:bundleID isNew:YES];
+    detail.onSaved = ^(FLEXingRule *rule) {
+        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    };
+    if (host.navigationController) {
+        [host.navigationController pushViewController:detail animated:YES];
+    } else {
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:detail];
+        [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
+    }
+}
+
+- (UIView *)_topNonFLEXViewInView:(UIView *)view {
+    // 深度优先，返回最深的非 FLEX 叶子视图
+    for (UIView *sub in view.subviews.reverseObjectEnumerator) {
+        NSString *cls = NSStringFromClass([sub class]);
+        if ([cls hasPrefix:@"FLEX"] || [cls hasPrefix:@"FLEXing"] || [cls hasPrefix:@"FlexPatch"]) {
+            continue;
+        }
+        UIView *deeper = [self _topNonFLEXViewInView:sub];
+        if (deeper) return deeper;
+    }
+    NSString *selfCls = NSStringFromClass([view class]);
+    if ([selfCls hasPrefix:@"FLEX"] || [selfCls hasPrefix:@"FLEXing"] || [selfCls hasPrefix:@"FlexPatch"]) {
+        return nil;
+    }
+    return view;
+}
+
+- (void)_showAlert:(NSString *)msg host:(__kindof UITableViewController *)host {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"FlexPatch" message:msg
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [(UIViewController *)host presentViewController:alert animated:YES completion:nil];
 }
 
 // ─── 入口1：视图选择器 → L2 规则草稿 ─────────────────────────────────────────

@@ -156,15 +156,41 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
     FLEXingRuleSnapshot *snapshot = [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
 
-    // 简单策略：卸载全部 L1，重新安装（增量优化留阶段2）
+    // 卸载全部 L1，重新按 HookEngine 策略安装（与 installForCurrentBundle 保持一致）
     [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
 
-    NSMutableArray<FLEXingRule *> *l1Rules = [NSMutableArray array];
+    FLEXingHookEngine engine = FLEXingGetHookEngine(bundleID);
+    NSMutableArray<FLEXingRule *> *l1Rules   = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *l2l3Rules = [NSMutableArray array];
+
     for (FLEXingRule *r in snapshot.rules) {
-        if (r.layer == FLEXingRuleLayerL1) [l1Rules addObject:r];
+        switch (engine) {
+            case FLEXingHookEngineFlex3:
+                if (r.layer == FLEXingRuleLayerL1) [l1Rules addObject:r];
+                break;
+            case FLEXingHookEngineViewOnly:
+                if (r.layer == FLEXingRuleLayerL2 || r.layer == FLEXingRuleLayerL3)
+                    [l2l3Rules addObject:r];
+                break;
+            case FLEXingHookEngineAll:
+            default:
+                if (r.layer == FLEXingRuleLayerL1) [l1Rules addObject:r];
+                else [l2l3Rules addObject:r];
+                break;
+        }
     }
+
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
-    NSLog(@"[FlexPatch] 热重载完成：%lu 条 L1 规则", (unsigned long)l1Rules.count);
+
+    FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
+    [viewEngine unregisterAllDeferredRules];
+    for (FLEXingRule *r in l2l3Rules) {
+        [viewEngine registerDeferredRule:r];
+    }
+
+    NSLog(@"[FlexPatch] 热重载完成：%lu L1 + %lu L2/L3（HookEngine=%@）",
+          (unsigned long)l1Rules.count, (unsigned long)l2l3Rules.count,
+          FLEXingHookEngineName(engine));
 }
 
 // ─── 全部卸载 ─────────────────────────────────────────────────────────────────
@@ -202,14 +228,3 @@ static void _flexpatch_rules_changed(CFNotificationCenterRef center, void *obser
 }
 
 @end
-
-// ─── 独立编译单元构造函数（不改 Tweak.xm） ───────────────────────────────────
-
-__attribute__((constructor))
-static void FLEXingPatchConstructor(void) {
-    // 在 main() 之前执行，早于广告 SDK 初始化
-    // 使用 dispatch_async 到主队列，确保 NSBundle.mainBundle 已就绪
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
-    });
-}

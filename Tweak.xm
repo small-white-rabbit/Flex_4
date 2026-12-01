@@ -363,21 +363,15 @@ static void FLEXingOpenPanelMenu(__kindof UITableViewController *host) {
 
 // ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次，不影响 py 脚本锚点）────
 static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
-    // 1. 启动守卫：检查上次启动是否稳定
-    FLEXingLaunchGuardState guardState =
-        [[FLEXingLaunchGuard sharedGuard] checkStateForBundle:bundleID];
-    if (guardState == FLEXingLaunchGuardStateSafeMode) {
-        HBLogInfo(@"[FlexPatch] LaunchGuard: 安全模式，跳过规则安装");
-    } else {
-        // 2. 安装/重载 Hook 规则
-        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-        HBLogInfo(@"[FlexPatch] RuleInstaller: 规则已加载");
-    }
+    // 1. 启动守卫检查 + 规则安装（installForCurrentBundle 内部处理守卫、安装、markStable）
+    [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
 
-    // 3. 注册 FLEX 面板"FlexPatch 规则"入口
+    // 2. 注册 FLEX 面板"FlexPatch 规则"入口
     [[FLEXingRuleBridge sharedBridge] registerFLEXEntryIfNeeded:flexManager];
 
-    // 4. 启动延迟加载控制器（注册 UIWindowDidBecomeKeyNotification）
+    // 3. LazyLoadController 已在 installForCurrentBundle 内部调用，此处保留作备用路径
+    //    （如果 PatchesEnabled=NO 但 ExplorerEnabled=YES，installForCurrentBundle 会跳过
+    //     规则安装但仍需启动 FLEX UI 加载）
     [[FLEXingLazyLoadController sharedController] startForBundle:bundleID];
 
     HBLogInfo(@"[FlexPatch] ✓ 新模块启动完成（%@）", bundleID);

@@ -30,8 +30,11 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 注册一个「视图出现时」的 L2/L3 规则，待匹配视图出现时自动触发
 - (void)registerDeferredRule:(FLEXingRule *)rule;
 
-/// 取消注册
+/// 取消注册单条规则
 - (void)unregisterDeferredRule:(FLEXingRule *)rule;
+
+/// 清除所有已注册的延迟规则（热重载前调用）
+- (void)unregisterAllDeferredRules;
 
 @end
 
