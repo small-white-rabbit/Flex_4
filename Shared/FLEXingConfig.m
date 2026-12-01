@@ -171,7 +171,7 @@ static void FLEXingInitRootPathResolver(void) {
 
 NSString *FLEXingResolveRootPath(NSString *path) {
     if (path.length == 0) return path;
-    dispatch_once(&g_resolverOnce, FLEXingInitRootPathResolver);
+    dispatch_once(&g_resolverOnce, ^{ FLEXingInitRootPathResolver(); });
 
     if (g_jbroot) {
         const char *resolved = g_jbroot(path.UTF8String);
