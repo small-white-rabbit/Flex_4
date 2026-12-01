@@ -6,8 +6,10 @@
 #import "FLEXingRuleStore.h"
 #import "Shared/FLEXingConfig.h"
 
+#ifndef FLEXING_MANAGER_APP
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
 #import <rootless.h>
+#endif
 
 NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.ruleschanged";
 
@@ -51,11 +53,11 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
 // ─── 路径 ─────────────────────────────────────────────────────────────────────
 
 + (NSString *)localRulesPath {
-    return ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.rules.json");
+    return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.rules.json");
 }
 
 + (NSString *)subscribedRulesPath {
-    return ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscribed-rules.json");
+    return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscribed-rules.json");
 }
 
 // ─── 读取 ─────────────────────────────────────────────────────────────────────

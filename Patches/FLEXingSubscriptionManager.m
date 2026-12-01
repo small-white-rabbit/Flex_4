@@ -7,9 +7,12 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleModel.h"
 #import <UIKit/UIKit.h> // UIApplicationDidBecomeActiveNotification
+#import "Shared/FLEXingConfig.h" // FLEXING_ROOT_PATH_NS 宏
 
+#ifndef FLEXING_MANAGER_APP
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
 #import <rootless.h>
+#endif
 
 // ─── FLEXingSubscription ──────────────────────────────────────────────────────
 
@@ -121,7 +124,7 @@ static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
 }
 
 + (NSString *)subscriptionsPath {
-    return ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscriptions.json");
+    return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscriptions.json");
 }
 
 // ─── 加载 / 保存 ──────────────────────────────────────────────────────────────

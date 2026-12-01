@@ -113,19 +113,20 @@ FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation
 FLEXingManager_CFLAGS += -DFLEXING_MANAGER_APP=1 -fobjc-arc -w -IShared -IPatches -IFLEXingManager
 FLEXingManager_INSTALL_PATH = /Applications
 FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources
-# P7（路径一致性）— FLEXingManager_LDFLAGS 故意留空，无需显式 -lroothide：
-#   FLEXingManager 编译 Shared/FLEXingConfig.m，后者 #import <rootless.h>。
-#   在 THEOS_PACKAGE_SCHEME=roothide 下，rootless.h → rootless-compat.h → <roothide.h>，
-#   通过 clang module 的 autolink 自动把 libroothide 链接进本 App 二进制。
-#   已在 release r11 产物中做二进制级验证：FLEXingManager 与注入侧 FLEXing.dylib
-#   均加载 @loader_path/.jbroot/usr/lib/libroothide.dylib，两侧 jbroot() 解析同一路径，
-#   独立 App 编辑的规则与注入侧读到的是同一份数据。
-#   若将来禁用 clang modules（xxx_USE_MODULES=0），才需在此补
-#     FLEXingManager_LDFLAGS += -lroothide
-#   （依据：roothide/theos vendor/mod/roothide/instance/rules.mk 的告警逻辑）。
-#   运行时路径一致性仍建议真机验证：分别在 FLEXingManager 与目标 App 中打印
-#     ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.plist")
-#   确认两者完全一致。
+# P7（roothide 独立 App 路径一致性 & 启动崩溃修复）：
+#   真机证实：FLEXingManager 若在编译期通过 clang module autolink 硬链
+#   libroothide.dylib，会在启动瞬间闪退（崩溃日志 bug_type 309 / DYLD
+#   Library missing）。其 install_name 为
+#   @loader_path/.jbroot/usr/lib/libroothide.dylib，而独立 App 的沙盒容器内
+#   并无此文件，dyld 找不到即 abort。注入侧 FLEXing.dylib 不崩，是因为
+#   roothide loader 在宿主进程启动时预载了 libroothide——独立 App 没有这个预载。
+#   修复：用 -DFLEXING_MANAGER_APP=1（见上行 CFLAGS）区分 App / tweak 编译：
+#     · App 侧：Shared/FLEXingConfig.h 的 FLEXING_ROOT_PATH_NS 宏展开为运行时
+#       FLEXingResolveRootPath，从 [NSBundle mainBundle] 上溯两级推算 jbroot，
+#       dlopen 系统 <jbroot>/usr/lib/libroothide.dylib 调真 jbroot()，失败则回退
+#       字符串拼接。不硬链 → 不崩；且与注入侧走同一个 jbroot → 读写同一份规则。
+#     · tweak 侧：仍直接 #import <rootless.h>，编译期链接，宿主进程已有预载。
+#   before-package 的 otool 校验保证 App 二进制不会再次硬链 libroothide（防回归）。
 
 include $(THEOS_MAKE_PATH)/application.mk
 
@@ -137,6 +138,14 @@ before-stage::
 after-stage::
 	mkdir -p "$(THEOS_STAGING_DIR)/Library/PreferenceLoader/Preferences"
 	cp FLEXingPrefs/entry.plist "$(THEOS_STAGING_DIR)/Library/PreferenceLoader/Preferences/FLEXingPrefs.plist"
+
+# 防回归：独立 App 二进制绝不能硬链 libroothide（install_name 指向沙盒内不存在的
+# @loader_path/.jbroot/...，会致 dyld 启动阶段 abort）。检出则构建失败。
+before-package::
+	@if otool -L "$(THEOS_STAGING_DIR)/Applications/FLEXingManager.app/FLEXingManager" 2>/dev/null | grep -q 'libroothide'; then \
+		echo "ERROR: FLEXingManager binary hard-links libroothide (would crash at launch on roothide)"; \
+		exit 1; \
+	fi
 
 # For printing variables from the makefile
 print-%  : ; @echo $* = $($*)
