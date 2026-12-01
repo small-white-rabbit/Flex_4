@@ -8,6 +8,10 @@
 
 #import "Interfaces.h"
 #import "Shared/FLEXingConfig.h"
+#import "Patches/FLEXingRuleInstaller.h"
+#import "Patches/FLEXingRuleBridge.h"
+#import "Patches/FLEXingLazyLoadController.h"
+#import "Patches/FLEXingLaunchGuard.h"
 #import <rootless.h>
 #import <HBLog.h>
 #import <objc/runtime.h>
@@ -357,24 +361,35 @@ static void FLEXingOpenPanelMenu(__kindof UITableViewController *host) {
     }
 }
 
+// ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次，不影响 py 脚本锚点）────
+static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
+    // 1. 启动守卫：检查上次启动是否稳定
+    FLEXingLaunchGuardState guardState =
+        [[FLEXingLaunchGuard sharedGuard] checkStateForBundle:bundleID];
+    if (guardState == FLEXingLaunchGuardStateSafeMode) {
+        HBLogInfo(@"[FlexPatch] LaunchGuard: 安全模式，跳过规则安装");
+    } else {
+        // 2. 安装/重载 Hook 规则
+        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+        HBLogInfo(@"[FlexPatch] RuleInstaller: 规则已加载");
+    }
+
+    // 3. 注册 FLEX 面板"FlexPatch 规则"入口
+    [[FLEXingRuleBridge sharedBridge] registerFLEXEntryIfNeeded:flexManager];
+
+    // 4. 启动延迟加载控制器（注册 UIWindowDidBecomeKeyNotification）
+    [[FLEXingLazyLoadController sharedController] startForBundle:bundleID];
+
+    HBLogInfo(@"[FlexPatch] ✓ 新模块启动完成（%@）", bundleID);
+}
+
 static void FLEXingRegisterPanelEntryIfPossible(void) {
     if (flexingPanelEntryRegistered || !manager) {
         return;
     }
-
-    SEL registerSelector = NSSelectorFromString(@"registerGlobalEntryWithName:action:");
-    if (![manager respondsToSelector:registerSelector]) {
-        HBLogInfo(@"FLEXing: FLEX manager does not support panel entry registration.");
-        return;
-    }
-
-    FLEXingGlobalsRowAction action = ^(__kindof UITableViewController *host) {
-        FLEXingOpenPanelMenu(host);
-    };
-
-    ((void (*)(id, SEL, NSString *, FLEXingGlobalsRowAction))[manager methodForSelector:registerSelector])(manager, registerSelector, @"FLEXing", action);
+    // FlexPatch 新版：FLEX 面板入口已由 FLEXingRuleBridge 统一注册（见 FLEXingBootstrapNewModules）。
+    // 保留此函数供 py 构建脚本锚点使用，不再重复注册旧的 FLEXingBrowserViewController 入口。
     flexingPanelEntryRegistered = YES;
-    HBLogInfo(@"FLEXing: Registered FLEXing panel row.");
 }
 
 %hook UIWindow
@@ -549,6 +564,9 @@ static void FLEXingRegisterPanelEntryIfPossible(void) {
 
             windowsWithGestures = [NSHashTable weakObjectsHashTable];
             initialized = YES;
+
+            // FlexPatch：启动新模块（规则安装、FLEX入口注册、延迟加载、启动守卫）
+            FLEXingBootstrapNewModules(currentBundleIdentifier, manager);
         }
     }
 }
