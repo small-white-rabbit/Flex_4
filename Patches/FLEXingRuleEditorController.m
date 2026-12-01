@@ -320,7 +320,9 @@
     NSString *bid = self.bundleID ?: @"";
     if (sw.tag == 0) {
         FLEXingSavePatchesEnabled(bid, sw.on);
+#if !FLEXING_MANAGER_APP
         [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+#endif
     } else {
         FLEXingSaveExplorerEnabled(bid, sw.on);
     }
@@ -339,7 +341,9 @@
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *a) {
                 FLEXingSaveHookEngine(bid, eng);
+#if !FLEXING_MANAGER_APP
                 [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+#endif
                 [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
                              withRowAnimation:UITableViewRowAnimationAutomatic];
             }]];
@@ -440,8 +444,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     FLEXingSubscription *sub = [_subs[(NSUInteger)sw.tag] copy];
     sub.enabled = sw.on;
     [[FLEXingSubscriptionManager sharedManager] updateSubscription:sub];
-    // 触发热重载
+#if !FLEXING_MANAGER_APP
+    // 触发热重载（Manager App 只编辑规则，不安装 hook）
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+#endif
 }
 
 // 左滑删除 / 刷新
@@ -728,6 +734,10 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         [self _showAlert:@"无法试运行" message:valErr];
         return;
     }
+#if FLEXING_MANAGER_APP
+    // Manager App 内没有 hook 引擎，试运行需在目标 App 的 FLEX 面板进行
+    [self _showAlert:@"试运行不可用" message:@"此 App 只负责编辑并保存规则；试运行请在目标 App 的 FLEX 面板中进行。"];
+#else
     // 即时安装
     FLEXingUnitInstallResult result = [[FLEXingUnitEngine sharedEngine] installRule:_rule];
     NSString *msg;
@@ -743,6 +753,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     }
     [self _showAlert:@"试运行结果" message:msg];
     [self.tableView reloadData];
+#endif
 }
 
 - (void)_save {
@@ -769,8 +780,10 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         [self _showAlert:@"保存失败" message:err.localizedDescription];
         return;
     }
-    // 触发热重载
+#if !FLEXING_MANAGER_APP
+    // 触发热重载（Manager App 只编辑规则，不安装 hook）
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+#endif
     if (self.onSaved) self.onSaved(_rule);
     [self.navigationController popViewControllerAnimated:YES];
 }

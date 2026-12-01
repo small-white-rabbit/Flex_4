@@ -8,6 +8,7 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
 #import "FLEXingUnitEngine.h"
+#import "FLEXingTypeEncoding.h"
 #import <objc/runtime.h>
 
 // ─── 前向声明（方法列表页在本文件后段定义）────────────────────────────────────
@@ -305,9 +306,9 @@
     cell.textLabel.textColor = UIColor.labelColor;
 
     // typeEncoding：显示在 detailTextLabel，加可读描述
-    NSString *readable = [FLEXingUnitEngine readableDescriptionForTypeEncoding:e.typeEncoding];
+    NSString *readable = [FLEXingTypeEncoding readableDescriptionForTypeEncoding:e.typeEncoding];
     // 检查阶段1支持情况
-    NSString *unsupported = [FLEXingUnitEngine unsupportedReasonForTypeEncoding:e.typeEncoding];
+    NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:e.typeEncoding];
     if (unsupported) {
         cell.detailTextLabel.text = [NSString stringWithFormat:@"⚠ %@  %@", readable, e.typeEncoding];
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
@@ -325,7 +326,7 @@
     _FLEXingMethodEntry *e = _filteredMethods[(NSUInteger)ip.row];
 
     // 阶段1不支持的签名：提示但允许进入（用户可仍然保存规则，installRule 会给出详细错误）
-    NSString *unsupported = [FLEXingUnitEngine unsupportedReasonForTypeEncoding:e.typeEncoding];
+    NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:e.typeEncoding];
     if (unsupported) {
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:@"阶段1不支持此签名"
@@ -436,7 +437,7 @@ typedef NS_ENUM(NSInteger, _QCSection) {
                 cell.textLabel.text = @"typeEncoding";
                 cell.detailTextLabel.text = _draft.typeEncoding;
                 // 显示可读描述
-                NSString *readable = [FLEXingUnitEngine readableDescriptionForTypeEncoding:_draft.typeEncoding];
+                NSString *readable = [FLEXingTypeEncoding readableDescriptionForTypeEncoding:_draft.typeEncoding];
                 cell.textLabel.text = [NSString stringWithFormat:@"编码 %@", readable];
             }
             cell.textLabel.textColor    = UIColor.labelColor;
@@ -552,8 +553,10 @@ typedef NS_ENUM(NSInteger, _QCSection) {
         return;
     }
 
-    // 触发热重载
+#if !FLEXING_MANAGER_APP
+    // 触发热重载（Manager App 只编辑规则，不安装 hook）
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+#endif
 
     if (self.onSaved) self.onSaved(_draft);
     // onSaved 里会 dismiss 整个 nav，不需要再 pop

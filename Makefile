@@ -76,6 +76,7 @@ $(TWEAK_NAME)_GENERATOR = internal
 $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Patches/FLEXingRuleModel.m \
+	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
 	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingViewEngine.m \
@@ -103,12 +104,13 @@ FLEXingManager_FILES = \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Patches/FLEXingRuleModel.m \
+	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
 	Patches/FLEXingSubscriptionManager.m \
 	Patches/FLEXingRuleEditorController.m \
 	Patches/FLEXingMethodPickerController.m
 FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation
-FLEXingManager_CFLAGS += -fobjc-arc -w -IShared -IPatches -IFLEXingManager
+FLEXingManager_CFLAGS += -DFLEXING_MANAGER_APP=1 -fobjc-arc -w -IShared -IPatches -IFLEXingManager
 FLEXingManager_INSTALL_PATH = /Applications
 FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources
 
