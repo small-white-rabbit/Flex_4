@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingRuleInstaller.h"
+#import <UIKit/UIKit.h>
 #import "FLEXingRuleStore.h"
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"

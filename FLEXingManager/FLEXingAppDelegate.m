@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAppDelegate.h"
+#import <UIKit/UIKit.h>
 #import "FLEXingRootViewController.h"
 #import <rootless.h> // 仅为下方 P7 真机验证注释行提供 ROOT_PATH_NS 声明
 

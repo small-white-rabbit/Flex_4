@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAppSettingsViewController.h"
+#import <UIKit/UIKit.h>
 #import "../Shared/FLEXingConfig.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 

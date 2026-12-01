@@ -6,6 +6,7 @@
 #import "FLEXingSubscriptionManager.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleModel.h"
+#import <UIKit/UIKit.h> // UIApplicationDidBecomeActiveNotification
 
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
 #import <rootless.h>

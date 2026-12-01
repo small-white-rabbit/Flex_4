@@ -12,6 +12,7 @@
 //-------------------------------//
 
 #import "Interfaces.h"
+#import <UIKit/UIKit.h>
 
 %group iOS13StatusBar
 // Runs in SpringBoard; forwards status bar events to app

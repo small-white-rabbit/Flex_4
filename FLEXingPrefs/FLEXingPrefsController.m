@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingPrefsController.h"
+#import <UIKit/UIKit.h>
 #import "FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
 #import <CoreFoundation/CoreFoundation.h>

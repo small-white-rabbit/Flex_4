@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingViewEngine.h"
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
 @interface FLEXingViewEngine ()

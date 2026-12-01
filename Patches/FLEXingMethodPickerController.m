@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingMethodPickerController.h"
+#import <UIKit/UIKit.h>
 #import "FLEXingRuleModel.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"

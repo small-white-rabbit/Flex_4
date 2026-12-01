@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingRootViewController.h"
+#import <UIKit/UIKit.h>
 #import "FLEXingAppSettingsViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import <sys/sysctl.h>

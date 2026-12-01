@@ -7,6 +7,7 @@
 //
 
 #import "Interfaces.h"
+#import <UIKit/UIKit.h>
 #import "Shared/FLEXingConfig.h"
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
