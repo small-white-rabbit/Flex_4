@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingRuleModel.h"
+#import <UIKit/UIKit.h>
 
 const NSInteger FLEXingRuleCurrentSchemaVersion = 1;
 
