@@ -93,6 +93,27 @@ $(TWEAK_NAME)_LDFLAGS += -lsubstrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
+# ─── FLEXingManager.app（独立 App，SpringBoard 图标）────────────────────────
+APPLICATION_NAME = FLEXingManager
+FLEXingManager_FILES = \
+	FLEXingManager/main.m \
+	FLEXingManager/FLEXingAppDelegate.m \
+	FLEXingManager/FLEXingRootViewController.m \
+	FLEXingManager/FLEXingAppSettingsViewController.m \
+	Shared/FLEXingConfig.m \
+	Shared/FLEXingAppConfig.m \
+	Patches/FLEXingRuleModel.m \
+	Patches/FLEXingRuleStore.m \
+	Patches/FLEXingSubscriptionManager.m \
+	Patches/FLEXingRuleEditorController.m \
+	Patches/FLEXingMethodPickerController.m
+FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation
+FLEXingManager_CFLAGS += -fobjc-arc -w -IShared -IPatches -IFLEXingManager
+FLEXingManager_INSTALL_PATH = /Applications
+FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources
+
+include $(THEOS_MAKE_PATH)/application.mk
+
 before-stage::
 	find . -name ".DS_Store" -delete
 

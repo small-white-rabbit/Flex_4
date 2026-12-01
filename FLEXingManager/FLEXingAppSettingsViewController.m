@@ -5,6 +5,7 @@
 
 #import "FLEXingAppSettingsViewController.h"
 #import "../Shared/FLEXingConfig.h"
+#import "../Patches/FLEXingRuleEditorController.h"
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
@@ -70,11 +71,11 @@ static NSString * const FLEXingAppPathKey = @"path";
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    return 4; // Application / FLEX launch / Saved adjustments / FlexPatch 规则
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 3 : (section == 1 ? 2 : 1);
+    return section == 0 ? 3 : (section == 1 ? 2 : (section == 2 ? 1 : 1));
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -84,7 +85,10 @@ static NSString * const FLEXingAppPathKey = @"path";
     if (section == 1) {
         return @"FLEX launch";
     }
-    return @"Saved adjustments";
+    if (section == 2) {
+        return @"Saved adjustments";
+    }
+    return @"FlexPatch 规则";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -93,6 +97,9 @@ static NSString * const FLEXingAppPathKey = @"path";
     }
     if (section == 2) {
         return @"Use this field to store notes, selectors, class names, offsets, or adjustment details you want available next time this app starts.";
+    }
+    if (section == 3) {
+        return @"在此管理针对该 App 的去广告 / Hook 规则和订阅源，规则写入共享配置，目标 App 重启后生效。";
     }
     return nil;
 }
@@ -141,10 +148,32 @@ static NSString * const FLEXingAppPathKey = @"path";
         [subview removeFromSuperview];
     }
 
+    if (indexPath.section == 3) {
+        cell.textLabel.text = @"管理规则与订阅源 →";
+        cell.textLabel.textColor = UIColor.systemBlueColor;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
     self.adjustmentsTextView.frame = CGRectInset(cell.contentView.bounds, 12.0, 8.0);
     self.adjustmentsTextView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [cell.contentView addSubview:self.adjustmentsTextView];
     return cell;
+}
+
+// section 3: FlexPatch 规则入口 cell（在 cellForRowAtIndexPath 末尾逻辑外单独处理）
+// 注：section 3 的 cell 渲染在 cellForRowAtIndexPath 里的 identifier 分支里无法正常 dequeue，
+// 直接在此方法之后通过 didSelectRow 处理跳转即可；cell 本身用默认样式显示箭头。
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 3) {
+        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+        FLEXingRuleEditorController *editor =
+            [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
+        [self.navigationController pushViewController:editor animated:YES];
+    }
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
