@@ -90,7 +90,7 @@
         ((void(*)(id,SEL,NSString*,FLEXActionBlock))
          [flexManager methodForSelector:viewRuleSel])(flexManager, viewRuleSel,
              @"FlexPatch — 对当前视图创建规则", viewAction);
-        NSLog(@"[FlexPatch] 已注册"对当前视图创建规则"入口");
+        NSLog(@"[FlexPatch] 已注册「对当前视图创建规则」入口");
     }
 }
 
