@@ -113,7 +113,8 @@
                 FLEXingMethodPickerController *picker =
                     [[FLEXingMethodPickerController alloc] initForBundle:weak.bundleID];
                 picker.onSaved = ^(FLEXingRule *rule) {
-                    [weak->_ruleListVC reload];
+                    __strong typeof(weak) strongSelf = weak;
+                    [strongSelf.ruleListVC reload];
                 };
                 UINavigationController *nav =
                     [[UINavigationController alloc] initWithRootViewController:picker];
@@ -130,7 +131,8 @@
                 FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
                     initWithRule:draft bundleID:weak.bundleID isNew:YES];
                 detail.onSaved = ^(FLEXingRule *rule) {
-                    [weak->_ruleListVC reload];
+                    __strong typeof(weak) strongSelf = weak;
+                    [strongSelf.ruleListVC reload];
                 };
                 [weak.navigationController pushViewController:detail animated:YES];
             }]];
