@@ -1,0 +1,43 @@
+//
+//  FLEXingRuleBridge.h
+//  FlexPatch — FLEX 接线层 + 四条入口桥接
+//
+//  通过 FLEXManager registerGlobalEntryWithName:viewControllerFutureBlock:
+//  挂进 FLEX 面板，Tweak.xm 零改动。
+//
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import "FLEXingRuleModel.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface FLEXingRuleBridge : NSObject
+
++ (instancetype)sharedBridge;
+
+/// 将「规则编辑器」入口注册到 FLEX 全局菜单（需在 FLEXManager 加载后调用）
+- (void)registerFLEXEntryIfNeeded:(id)flexManager;
+
+/// 四条入口 → 生成规则草稿 ─────────────────────────────────────────────────────
+
+/// 入口1：从 FLEX 视图选择器（UIView 实例）生成 L2 规则草稿
+- (FLEXingRule *)draftL2RuleFromView:(UIView *)view bundleID:(NSString *)bundleID;
+
+/// 入口2：从 Heap Objects 实例 → 类 → 方法列表，让用户选择 selector，生成 L1 规则草稿
+/// 返回该实例所在类的方法列表（供 UI 展示），userInfo 含 className
+- (NSArray<NSDictionary *> *)methodListForObject:(id)object;
+
+/// 入口3：从类浏览器（已知 className）→ 方法列表
+- (NSArray<NSDictionary *> *)methodListForClassName:(NSString *)className;
+
+/// 入口4：从方法列表行（已有 className/selector/typeEncoding）生成 L1 规则草稿（最短路径）
+- (FLEXingRule *)draftL1RuleFromClass:(NSString *)className
+                             selector:(NSString *)selector
+                        isClassMethod:(BOOL)isClassMethod
+                         typeEncoding:(NSString *)typeEncoding
+                             bundleID:(NSString *)bundleID;
+
+@end
+
+NS_ASSUME_NONNULL_END

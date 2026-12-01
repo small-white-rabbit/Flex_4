@@ -1,0 +1,293 @@
+//
+//  FLEXingRuleModel.m
+//  FlexPatch
+//
+
+#import "FLEXingRuleModel.h"
+
+const NSInteger FLEXingRuleCurrentSchemaVersion = 1;
+
+NSString * const FLEXingRuleInstallPhaseConstructor   = @"constructor";
+NSString * const FLEXingRuleInstallPhaseOnClassLoad   = @"onClassLoad";
+NSString * const FLEXingRuleInstallPhaseOnViewAppear  = @"onViewAppear";
+NSString * const FLEXingRuleScopePersistent           = @"persistent";
+NSString * const FLEXingRuleScopeOncePerInstance      = @"oncePerInstance";
+NSString * const FLEXingRuleScopeLaunchOnly           = @"launchOnly";
+
+// ─── 字典 key 常量（内部） ────────────────────────────────────────────────────
+
+static NSString * const kRuleUUID             = @"ruleUUID";
+static NSString * const kSchemaVersion        = @"schemaVersion";
+static NSString * const kName                 = @"name";
+static NSString * const kNote                 = @"note";
+static NSString * const kBundleIdentifier     = @"bundleIdentifier";
+static NSString * const kAppVersionCreated    = @"appVersionCreated";
+static NSString * const kNeedsVersionReview   = @"needsVersionReview";
+static NSString * const kEnabled              = @"enabled";
+static NSString * const kLayer                = @"layer";
+static NSString * const kClassName            = @"className";
+static NSString * const kSelector             = @"selector";
+static NSString * const kIsClassMethod        = @"isClassMethod";
+static NSString * const kTypeEncoding         = @"typeEncoding";
+static NSString * const kAbiValidated         = @"abiValidated";
+static NSString * const kAncestorSignature    = @"ancestorSignature";
+static NSString * const kWindowClass          = @"windowClass";
+static NSString * const kSameClassIndex       = @"sameClassIndex";
+static NSString * const kAction               = @"action";
+static NSString * const kValueType            = @"valueType";
+static NSString * const kValue                = @"value";
+static NSString * const kArgumentIndex        = @"argumentIndex";
+static NSString * const kReclaimTargets       = @"reclaimTargets";
+static NSString * const kInstallPhase         = @"installPhase";
+static NSString * const kScope                = @"scope";
+static NSString * const kSingleHookOwner      = @"singleHookOwner";
+static NSString * const kRecoverable          = @"recoverable";
+static NSString * const kSource               = @"source";
+static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
+
+// ─── FLEXingReclaimTarget ────────────────────────────────────────────────────
+
+@implementation FLEXingReclaimTarget
+
++ (BOOL)supportsSecureCoding { return YES; }
+
++ (instancetype)targetWithConstraintIdentifier:(nullable NSString *)identifier originalConstant:(CGFloat)constant {
+    FLEXingReclaimTarget *t = [FLEXingReclaimTarget new];
+    t.constraintIdentifier = identifier;
+    t.originalConstant = constant;
+    t.originalFrame = CGRectZero;
+    return t;
+}
+
++ (instancetype)targetWithOriginalFrame:(CGRect)frame {
+    FLEXingReclaimTarget *t = [FLEXingReclaimTarget new];
+    t.originalFrame = frame;
+    t.originalConstant = 0;
+    return t;
+}
+
+- (NSDictionary *)toDictionary {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    if (self.constraintIdentifier) d[@"constraintIdentifier"] = self.constraintIdentifier;
+    d[@"originalConstant"] = @(self.originalConstant);
+    d[@"originalFrame"] = NSStringFromCGRect(self.originalFrame);
+    d[@"archived"] = @(self.archived);
+    return d;
+}
+
++ (nullable instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:NSDictionary.class]) return nil;
+    FLEXingReclaimTarget *t = [FLEXingReclaimTarget new];
+    t.constraintIdentifier = dict[@"constraintIdentifier"];
+    t.originalConstant = [dict[@"originalConstant"] doubleValue];
+    NSString *frameStr = dict[@"originalFrame"];
+    t.originalFrame = frameStr ? CGRectFromString(frameStr) : CGRectZero;
+    t.archived = [dict[@"archived"] boolValue];
+    return t;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    self = [super init];
+    self.constraintIdentifier = [coder decodeObjectOfClass:NSString.class forKey:@"ci"];
+    self.originalConstant     = [coder decodeDoubleForKey:@"oc"];
+    self.archived             = [coder decodeBoolForKey:@"ar"];
+    NSString *fs = [coder decodeObjectOfClass:NSString.class forKey:@"of"];
+    self.originalFrame = fs ? CGRectFromString(fs) : CGRectZero;
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeObject:self.constraintIdentifier forKey:@"ci"];
+    [coder encodeDouble:self.originalConstant forKey:@"oc"];
+    [coder encodeBool:self.archived forKey:@"ar"];
+    [coder encodeObject:NSStringFromCGRect(self.originalFrame) forKey:@"of"];
+}
+
+@end
+
+// ─── FLEXingRule ─────────────────────────────────────────────────────────────
+
+@implementation FLEXingRule
+
++ (instancetype)newLocalRuleForBundle:(NSString *)bundleID {
+    FLEXingRule *r = [FLEXingRule new];
+    r.ruleUUID          = [[NSUUID UUID] UUIDString];
+    r.schemaVersion     = FLEXingRuleCurrentSchemaVersion;
+    r.bundleIdentifier  = bundleID ?: @"";
+    r.enabled           = YES;
+    r.layer             = FLEXingRuleLayerL1;
+    r.isClassMethod     = NO;
+    r.abiValidated      = NO;
+    r.action            = FLEXingRuleActionSkip;
+    r.valueType         = FLEXingRuleValueTypeVoid;
+    r.argumentIndex     = 0;
+    r.sameClassIndex    = 0;
+    r.singleHookOwner   = YES;
+    r.recoverable       = YES;
+    r.source            = FLEXingRuleSourceLocal;
+    r.installPhase      = FLEXingRuleInstallPhaseConstructor;
+    r.scope             = FLEXingRuleScopePersistent;
+    r.hitCount          = 0;
+    return r;
+}
+
+// ─── 反序列化 ─────────────────────────────────────────────────────────────────
+
++ (nullable instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:NSDictionary.class]) return nil;
+
+    // schema 版本检查：不支持的版本跳过（分支 48）
+    NSInteger schemaVer = [dict[kSchemaVersion] integerValue];
+    if (schemaVer > FLEXingRuleCurrentSchemaVersion) {
+        NSLog(@"[FlexPatch] 跳过不支持的规则 schema 版本 %ld", (long)schemaVer);
+        return nil;
+    }
+
+    FLEXingRule *r = [FLEXingRule new];
+
+    // 必须字段
+    r.ruleUUID = dict[kRuleUUID] ?: [[NSUUID UUID] UUIDString];
+    r.schemaVersion = schemaVer > 0 ? schemaVer : FLEXingRuleCurrentSchemaVersion;
+    r.bundleIdentifier = dict[kBundleIdentifier] ?: @"";
+
+    // 可选字段
+    r.name               = dict[kName];
+    r.note               = dict[kNote];
+    r.appVersionCreated  = dict[kAppVersionCreated];
+    r.needsVersionReview = [dict[kNeedsVersionReview] boolValue];
+    r.enabled            = dict[kEnabled] ? [dict[kEnabled] boolValue] : YES;
+
+    r.layer         = (FLEXingRuleLayer)[dict[kLayer] integerValue];
+    r.className     = dict[kClassName];
+    r.selector      = dict[kSelector];
+    r.isClassMethod = [dict[kIsClassMethod] boolValue];
+    r.typeEncoding  = dict[kTypeEncoding];
+    r.abiValidated  = [dict[kAbiValidated] boolValue];
+
+    r.ancestorSignature = dict[kAncestorSignature];
+    r.windowClass       = dict[kWindowClass];
+    r.sameClassIndex    = [dict[kSameClassIndex] integerValue];
+
+    r.action        = (FLEXingRuleAction)[dict[kAction] integerValue];
+    r.valueType     = (FLEXingRuleValueType)[dict[kValueType] integerValue];
+    r.value         = dict[kValue];
+    r.argumentIndex = [dict[kArgumentIndex] integerValue];
+
+    // L3 回收目标
+    NSArray *reclaimRaw = dict[kReclaimTargets];
+    if ([reclaimRaw isKindOfClass:NSArray.class]) {
+        NSMutableArray<FLEXingReclaimTarget *> *targets = [NSMutableArray array];
+        for (id item in reclaimRaw) {
+            FLEXingReclaimTarget *t = [FLEXingReclaimTarget fromDictionary:item];
+            if (t) [targets addObject:t];
+        }
+        r.reclaimTargets = targets;
+    }
+
+    r.installPhase    = dict[kInstallPhase] ?: FLEXingRuleInstallPhaseConstructor;
+    r.scope           = dict[kScope]        ?: FLEXingRuleScopePersistent;
+    r.singleHookOwner = dict[kSingleHookOwner] ? [dict[kSingleHookOwner] boolValue] : YES;
+    r.recoverable     = dict[kRecoverable]  ? [dict[kRecoverable] boolValue] : YES;
+
+    r.source            = (FLEXingRuleSource)[dict[kSource] integerValue];
+    r.subscriptionUUID  = dict[kSubscriptionUUID];
+
+    r.hitCount     = 0;
+    r.installStatus = nil;
+
+    return r;
+}
+
+// ─── 序列化 ───────────────────────────────────────────────────────────────────
+
+- (NSDictionary *)toDictionary {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[kSchemaVersion]    = @(self.schemaVersion);
+    d[kRuleUUID]         = self.ruleUUID ?: @"";
+    d[kBundleIdentifier] = self.bundleIdentifier ?: @"";
+    d[kEnabled]          = @(self.enabled);
+    d[kLayer]            = @(self.layer);
+    d[kAction]           = @(self.action);
+    d[kValueType]        = @(self.valueType);
+    d[kSource]           = @(self.source);
+    d[kInstallPhase]     = self.installPhase ?: FLEXingRuleInstallPhaseConstructor;
+    d[kScope]            = self.scope        ?: FLEXingRuleScopePersistent;
+    d[kSingleHookOwner]  = @(self.singleHookOwner);
+    d[kRecoverable]      = @(self.recoverable);
+    d[kIsClassMethod]    = @(self.isClassMethod);
+    d[kAbiValidated]     = @(self.abiValidated);
+    d[kArgumentIndex]    = @(self.argumentIndex);
+    d[kSameClassIndex]   = @(self.sameClassIndex);
+    d[kNeedsVersionReview] = @(self.needsVersionReview);
+
+    if (self.name)              d[kName]              = self.name;
+    if (self.note)              d[kNote]              = self.note;
+    if (self.appVersionCreated) d[kAppVersionCreated] = self.appVersionCreated;
+    if (self.className)         d[kClassName]         = self.className;
+    if (self.selector)          d[kSelector]          = self.selector;
+    if (self.typeEncoding)      d[kTypeEncoding]      = self.typeEncoding;
+    if (self.value)             d[kValue]             = self.value;
+    if (self.ancestorSignature) d[kAncestorSignature] = self.ancestorSignature;
+    if (self.windowClass)       d[kWindowClass]       = self.windowClass;
+    if (self.subscriptionUUID)  d[kSubscriptionUUID]  = self.subscriptionUUID;
+
+    if (self.reclaimTargets.count > 0) {
+        NSMutableArray *raw = [NSMutableArray array];
+        for (FLEXingReclaimTarget *t in self.reclaimTargets) {
+            [raw addObject:[t toDictionary]];
+        }
+        d[kReclaimTargets] = raw;
+    }
+    return d;
+}
+
+// ─── 去重键 ───────────────────────────────────────────────────────────────────
+
+- (NSString *)deduplicationKey {
+    NSString *cls = self.className ?: @"*";
+    NSString *sel = self.selector  ?: @"*";
+    if (self.layer == FLEXingRuleLayerL1) {
+        return [NSString stringWithFormat:@"L1:%@.%@", cls, sel];
+    } else if (self.layer == FLEXingRuleLayerL2) {
+        return [NSString stringWithFormat:@"L2:%@", cls];
+    } else {
+        return [NSString stringWithFormat:@"L3:%@", cls];
+    }
+}
+
+// ─── 验证 ─────────────────────────────────────────────────────────────────────
+
+- (nullable NSString *)validationError {
+    if (self.bundleIdentifier.length == 0) return @"规则缺少 bundleIdentifier";
+
+    if (self.layer == FLEXingRuleLayerL1) {
+        if (self.className.length == 0)  return @"L1 规则缺少 className";
+        if (self.selector.length == 0)   return @"L1 规则缺少 selector";
+        if (self.typeEncoding.length == 0) return @"L1 规则缺少 typeEncoding，请重新从方法列表选取";
+
+        // 阶段 1：结构体返回值、浮点、变参拒绝
+        if (self.typeEncoding.length > 0) {
+            char retType = self.typeEncoding.UTF8String[0];
+            // 结构体 {, 变参 ..., 位域 b
+            if (retType == '{' || retType == '(' || retType == 'b') {
+                return @"不支持结构体返回值（阶段 2 实现），请选其他方法";
+            }
+            // 变参方法（含 "..." 类型编码时 method_getNumberOfArguments 不可信，保守拒绝）
+        }
+
+        if (!self.abiValidated) return @"该签名族尚未在实机验证（abiValidated=NO），安装前请确认";
+    }
+
+    if (self.layer == FLEXingRuleLayerL2 && self.className.length == 0) {
+        return @"L2 规则缺少 className";
+    }
+    return nil;
+}
+
+// ─── NSCopying ────────────────────────────────────────────────────────────────
+
+- (id)copyWithZone:(nullable NSZone *)zone {
+    return [FLEXingRule fromDictionary:[self toDictionary]];
+}
+
+@end

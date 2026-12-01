@@ -1,0 +1,82 @@
+//
+//  FLEXingRuleStore.h
+//  FlexPatch — 规则持久化与内存快照
+//
+//  存储路线 A：ROOT_PATH_NS，与现有 .plist 同目录
+//  本地规则：  com.roothide.flexpatch.rules.json
+//  订阅缓存：  com.roothide.flexpatch.subscribed-rules.json
+//  合并快照：  仅内存，执行期只读白名单字段（见 FLEXingRuleModel.h §3.2）
+//
+
+#import <Foundation/Foundation.h>
+#import "FLEXingRuleModel.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// 本地规则或订阅缓存发生变化时 Darwin 通知名
+extern NSString * const FLEXingRulesChangedNotification;
+
+// ─── 合并后的执行快照 ────────────────────────────────────────────────────────
+
+@interface FLEXingRuleSnapshot : NSObject
+/// 合并去重后、已过滤 bundleIdentifier + enabled + abiValidated 的规则列表
+@property (nonatomic, readonly) NSArray<FLEXingRule *> *rules;
+/// 快照生成时间（调试用）
+@property (nonatomic, readonly) NSDate *createdAt;
++ (instancetype)snapshotWithRules:(NSArray<FLEXingRule *> *)rules;
+@end
+
+// ─── FLEXingRuleStore ────────────────────────────────────────────────────────
+
+@interface FLEXingRuleStore : NSObject
+
++ (instancetype)sharedStore;
+
+// ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
+
+/// 返回当前所有本地规则（内存副本，每次调用均为最新状态）
+- (NSArray<FLEXingRule *> *)allLocalRules;
+
+/// 仅返回指定 bundleIdentifier 的本地规则
+- (NSArray<FLEXingRule *> *)localRulesForBundle:(NSString *)bundleID;
+
+/// 添加或更新一条本地规则（以 ruleUUID 为键）；写入磁盘并发 Darwin 通知
+- (BOOL)saveLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing _Nullable *)error;
+
+/// 批量写入，用于订阅合并后一次性刷新缓存
+- (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
+
+/// 删除指定 ruleUUID 的本地规则
+- (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing _Nullable *)error;
+
+// ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
+
+/// 写入订阅拉取结果缓存（整体替换，非增量）
+- (BOOL)saveSubscribedRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
+
+/// 读取订阅缓存（所有订阅源合并后的 raw 结果，不含本地规则）
+- (NSArray<FLEXingRule *> *)allSubscribedRules;
+
+// ─── 合并快照 ─────────────────────────────────────────────────────────────────
+
+/// 生成指定 bundleIdentifier 的合并执行快照（本地 > 订阅，去重）
+/// 执行期只调用此方法，不直接操作磁盘
+- (FLEXingRuleSnapshot *)mergedSnapshotForBundle:(NSString *)bundleID;
+
+/// 生成所有 bundle 的合并快照（构造期安装器用）
+- (FLEXingRuleSnapshot *)mergedSnapshotForCurrentBundle;
+
+// ─── 重载 ─────────────────────────────────────────────────────────────────────
+
+/// 从磁盘重新加载规则（本地 + 订阅缓存），更新内存状态
+/// 收到 Darwin 通知时由 FLEXingRuleInstaller 调用
+- (void)reloadFromDisk;
+
+// ─── 路径 ─────────────────────────────────────────────────────────────────────
+
++ (NSString *)localRulesPath;
++ (NSString *)subscribedRulesPath;
+
+@end
+
+NS_ASSUME_NONNULL_END

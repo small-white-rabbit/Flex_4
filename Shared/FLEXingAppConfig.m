@@ -1,0 +1,122 @@
+//
+//  FLEXingAppConfig.m
+//  FlexPatch
+//
+//  所有读写都经过 FLEXingConfig 的 plist 路径，不另建文件。
+//  向后兼容：字段不存在时从 Enabled 推导默认值。
+//
+
+#import "FLEXingAppConfig.h"
+#import "FLEXingConfig.h"
+
+// plist key 常量（新增字段）
+static NSString * const kPatchesEnabled        = @"PatchesEnabled";
+static NSString * const kExplorerEnabled       = @"ExplorerEnabled";
+static NSString * const kHookEngine            = @"HookEngine";
+static NSString * const kExplorerLoadTrigger   = @"ExplorerLoadTrigger";
+static NSString * const kApplicationsKey       = @"Applications";
+
+// ─── 内部辅助 ─────────────────────────────────────────────────────────────────
+
+static NSDictionary *_appDict(NSString *bundleID) {
+    NSDictionary *prefs = FLEXingLoadPreferences();
+    NSDictionary *apps  = prefs[kApplicationsKey];
+    if (![apps isKindOfClass:NSDictionary.class]) return @{};
+    NSDictionary *app = apps[bundleID];
+    return [app isKindOfClass:NSDictionary.class] ? app : @{};
+}
+
+static BOOL _saveBundleKey(NSString *bundleID, NSString *key, id value) {
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *apps  = prefs[kApplicationsKey];
+    if (![apps isKindOfClass:NSMutableDictionary.class]) {
+        apps = [NSMutableDictionary dictionary];
+        prefs[kApplicationsKey] = apps;
+    }
+    NSMutableDictionary *app = [apps[bundleID] mutableCopy] ?: [NSMutableDictionary dictionary];
+    app[key] = value;
+    apps[bundleID] = app;
+
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:&err];
+    if (!data) {
+        NSLog(@"[FlexPatch] AppConfig 写入失败（序列化）：%@", err.localizedDescription);
+        return NO;
+    }
+    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (ok) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
+            NULL, NULL, YES
+        );
+    }
+    return ok;
+}
+
+// ─── 读取 ─────────────────────────────────────────────────────────────────────
+
+BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier) {
+    NSDictionary *app = _appDict(bundleIdentifier);
+    if (app[kPatchesEnabled]) return [app[kPatchesEnabled] boolValue];
+    // 向后兼容：字段不存在时继承 Enabled
+    return FLEXingIsBundleEnabled(bundleIdentifier);
+}
+
+BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier) {
+    NSDictionary *app = _appDict(bundleIdentifier);
+    if (app[kExplorerEnabled]) return [app[kExplorerEnabled] boolValue];
+    return FLEXingIsBundleEnabled(bundleIdentifier);
+}
+
+FLEXingHookEngine FLEXingGetHookEngine(NSString *bundleIdentifier) {
+    NSDictionary *app = _appDict(bundleIdentifier);
+    if (app[kHookEngine]) return (FLEXingHookEngine)[app[kHookEngine] integerValue];
+    return FLEXingHookEngineAll; // 默认全部
+}
+
+FLEXingExplorerLoadTrigger FLEXingGetExplorerLoadTrigger(NSString *bundleIdentifier) {
+    NSDictionary *app = _appDict(bundleIdentifier);
+    if (app[kExplorerLoadTrigger]) return (FLEXingExplorerLoadTrigger)[app[kExplorerLoadTrigger] integerValue];
+    return FLEXingExplorerLoadTriggerWindowReady; // 默认方案A
+}
+
+// ─── 写入 ─────────────────────────────────────────────────────────────────────
+
+BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled) {
+    return _saveBundleKey(bundleIdentifier, kPatchesEnabled, @(enabled));
+}
+
+BOOL FLEXingSaveExplorerEnabled(NSString *bundleIdentifier, BOOL enabled) {
+    return _saveBundleKey(bundleIdentifier, kExplorerEnabled, @(enabled));
+}
+
+BOOL FLEXingSaveHookEngine(NSString *bundleIdentifier, FLEXingHookEngine engine) {
+    return _saveBundleKey(bundleIdentifier, kHookEngine, @(engine));
+}
+
+BOOL FLEXingSaveExplorerLoadTrigger(NSString *bundleIdentifier, FLEXingExplorerLoadTrigger trigger) {
+    return _saveBundleKey(bundleIdentifier, kExplorerLoadTrigger, @(trigger));
+}
+
+// ─── 可读描述 ─────────────────────────────────────────────────────────────────
+
+NSString *FLEXingHookEngineName(FLEXingHookEngine engine) {
+    switch (engine) {
+        case FLEXingHookEngineAll:      return @"全部（L1+L2+L3）";
+        case FLEXingHookEngineFlex3:    return @"方式一：Flex3式（仅方法层 L1）";
+        case FLEXingHookEngineViewOnly: return @"方式二：视图层（仅 L2/L3）";
+        default:                        return @"未知";
+    }
+}
+
+NSString *FLEXingExplorerLoadTriggerName(FLEXingExplorerLoadTrigger trigger) {
+    switch (trigger) {
+        case FLEXingExplorerLoadTriggerWindowReady: return @"App 界面就绪时（推荐）";
+        case FLEXingExplorerLoadTriggerGesture:     return @"首次手势触发时（更隐蔽）";
+        default:                                    return @"未知";
+    }
+}

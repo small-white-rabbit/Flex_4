@@ -1,0 +1,157 @@
+//
+//  FLEXingRuleModel.h
+//  FlexPatch — 规则数据模型
+//
+//  三层动作词表：
+//    L1 方法层（Flex3 式 MSHookMessageEx）
+//    L2 视图层（hidden / alpha / removeFromSuperview 等）
+//    L3 占位回收层（约束归零 / frame 归零 / 行高代理）
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// ─── 枚举 ──────────────────────────────────────────────────────────────────
+
+typedef NS_ENUM(NSInteger, FLEXingRuleLayer) {
+    FLEXingRuleLayerL1 = 1,   // 方法层
+    FLEXingRuleLayerL2 = 2,   // 视图层
+    FLEXingRuleLayerL3 = 3,   // 占位回收层
+};
+
+// L1 动作
+typedef NS_ENUM(NSInteger, FLEXingRuleAction) {
+    // L1
+    FLEXingRuleActionReturnValue = 0,       // 覆盖返回值，不调用原实现
+    FLEXingRuleActionSkip,                  // 完全跳过原实现
+    FLEXingRuleActionSetArgument,           // 修改指定参数后调用原实现
+    FLEXingRuleActionCallOrigThenOverride,  // 调用原实现后覆盖返回值
+    // L2
+    FLEXingRuleActionHidden,                // hidden = YES（保留占位）
+    FLEXingRuleActionAlphaZero,             // alpha = 0 + 禁用交互
+    FLEXingRuleActionDisableInteraction,    // 仅禁用交互
+    FLEXingRuleActionRemoveFromSuperview,   // 从视图树移除（不可恢复）
+    FLEXingRuleActionFinishCountdown,       // 倒计时归零
+    FLEXingRuleActionActivateControl,       // 触发唯一原生跳过控件
+    // L3
+    FLEXingRuleActionReclaimConstraints,    // 约束归零 + layoutIfNeeded
+    FLEXingRuleActionReclaimFrame,          // frame 归零 + layoutIfNeeded
+    FLEXingRuleActionReclaimRowHeight,      // 列表行高代理返回 0
+};
+
+// L1 值类型（returnValue / setArgument 时使用）
+typedef NS_ENUM(NSInteger, FLEXingRuleValueType) {
+    FLEXingRuleValueTypeVoid = 0,
+    FLEXingRuleValueTypeObject,     // id / nil
+    FLEXingRuleValueTypeBoolean,    // BOOL
+    FLEXingRuleValueTypeInteger,    // int / NSInteger
+    FLEXingRuleValueTypeFloating,   // float / double（阶段1拒绝结构体）
+    FLEXingRuleValueTypeString,     // NSString 字面量
+    FLEXingRuleValueTypeNull,       // nil / NULL
+};
+
+// 规则来源
+typedef NS_ENUM(NSInteger, FLEXingRuleSource) {
+    FLEXingRuleSourceLocal = 0,     // 本地手动创建，优先级最高
+    FLEXingRuleSourceSubscribed,    // 来自订阅源
+};
+
+// ─── L3 回收目标记录 ────────────────────────────────────────────────────────
+
+@interface FLEXingReclaimTarget : NSObject <NSSecureCoding>
+/// 约束标识（如 NSLayoutConstraint 的 identifier 或 index 偏移）
+@property (nonatomic, copy, nullable) NSString *constraintIdentifier;
+/// 原始 constant 值（约束归零时归档）
+@property (nonatomic) CGFloat originalConstant;
+/// 原始 frame（frame 归零时归档）
+@property (nonatomic) CGRect originalFrame;
+/// 是否已归档（防止重复归档）
+@property (nonatomic) BOOL archived;
++ (instancetype)targetWithConstraintIdentifier:(nullable NSString *)identifier originalConstant:(CGFloat)constant;
++ (instancetype)targetWithOriginalFrame:(CGRect)frame;
+- (NSDictionary *)toDictionary;
++ (nullable instancetype)fromDictionary:(NSDictionary *)dict;
+@end
+
+// ─── 主规则模型 ─────────────────────────────────────────────────────────────
+
+@interface FLEXingRule : NSObject <NSCopying>
+
+// 标识
+@property (nonatomic, copy) NSString *ruleUUID;
+@property (nonatomic) NSInteger schemaVersion;
+@property (nonatomic, copy, nullable) NSString *name;    // 中文显示名
+@property (nonatomic, copy, nullable) NSString *note;    // 用户备注
+
+// 范围
+@property (nonatomic, copy) NSString *bundleIdentifier;
+@property (nonatomic, copy, nullable) NSString *appVersionCreated;
+@property (nonatomic) BOOL needsVersionReview;
+@property (nonatomic) BOOL enabled;
+
+// 分层
+@property (nonatomic) FLEXingRuleLayer layer;
+
+// L1 定位
+@property (nonatomic, copy, nullable) NSString *className;
+@property (nonatomic, copy, nullable) NSString *selector;
+@property (nonatomic) BOOL isClassMethod;
+@property (nonatomic, copy, nullable) NSString *typeEncoding;
+@property (nonatomic) BOOL abiValidated;
+
+// L2 视图定位（结构特征，仅生成期与诊断使用）
+@property (nonatomic, copy, nullable) NSString *ancestorSignature;
+@property (nonatomic, copy, nullable) NSString *windowClass;
+@property (nonatomic) NSInteger sameClassIndex;
+
+// 动作
+@property (nonatomic) FLEXingRuleAction action;
+@property (nonatomic) FLEXingRuleValueType valueType;
+@property (nonatomic, copy, nullable) NSString *value;   // 字面量
+@property (nonatomic) NSInteger argumentIndex;           // setArgument 专用
+@property (nonatomic, strong, nullable) NSArray<FLEXingReclaimTarget *> *reclaimTargets; // L3
+
+// 生效控制
+@property (nonatomic, copy) NSString *installPhase;      // "constructor" / "onClassLoad" / "onViewAppear"
+@property (nonatomic, copy) NSString *scope;             // "persistent" / "oncePerInstance" / "launchOnly"
+@property (nonatomic) BOOL singleHookOwner;
+@property (nonatomic) BOOL recoverable;
+
+// 来源
+@property (nonatomic) FLEXingRuleSource source;
+@property (nonatomic, copy, nullable) NSString *subscriptionUUID; // 若来自订阅源
+
+// 运行时诊断（不持久化，内存态）
+@property (nonatomic, copy, nullable) NSString *installStatus; // "installed" / "classNotFound" / "signatureMismatch" / "unsupportedSignature" / "needsReboot" / "unvalidated"
+@property (nonatomic) NSInteger hitCount;
+
+// ─── 工厂方法 ───────────────────────────────────────────────────────────────
+
++ (instancetype)newLocalRuleForBundle:(NSString *)bundleID;
++ (nullable instancetype)fromDictionary:(NSDictionary *)dict;
+- (NSDictionary *)toDictionary;
+
+// ─── 去重键 ─────────────────────────────────────────────────────────────────
+
+/// 合并去重键：className.selector@layer（L1）或 className@layer（L2/L3）
+- (NSString *)deduplicationKey;
+
+// ─── 验证 ───────────────────────────────────────────────────────────────────
+
+/// 返回 nil 表示可安装，否则返回拒绝原因中文描述
+- (nullable NSString *)validationError;
+
+@end
+
+// ─── Schema 版本常量 ─────────────────────────────────────────────────────────
+
+extern const NSInteger FLEXingRuleCurrentSchemaVersion;
+extern NSString * const FLEXingRuleInstallPhaseConstructor;
+extern NSString * const FLEXingRuleInstallPhaseOnClassLoad;
+extern NSString * const FLEXingRuleInstallPhaseOnViewAppear;
+extern NSString * const FLEXingRuleScopePersistent;
+extern NSString * const FLEXingRuleScopeOncePerInstance;
+extern NSString * const FLEXingRuleScopeLaunchOnly;
+
+NS_ASSUME_NONNULL_END

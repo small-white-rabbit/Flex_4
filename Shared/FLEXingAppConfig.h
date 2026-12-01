@@ -1,0 +1,65 @@
+//
+//  FLEXingAppConfig.h
+//  FlexPatch — 按 App 统一配置（Shared，设置页与 tweak 侧共用）
+//
+//  扩展现有 FLEXingConfig 的 plist，新增四个字段，向后兼容：
+//    PatchesEnabled    — 去广告/Hook规则开关（默认继承 Enabled）
+//    ExplorerEnabled   — FLEX UI识别开关（默认继承 Enabled）
+//    HookEngine        — Hook引擎策略（0=全部, 1=Flex3式L1, 2=视图层L2/L3）
+//    ExplorerLoadTrigger — 加载时机（0=UIWindow就绪, 1=首次手势触发）
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// ─── Hook 引擎策略枚举 ────────────────────────────────────────────────────────
+
+typedef NS_ENUM(NSInteger, FLEXingHookEngine) {
+    FLEXingHookEngineAll      = 0,  // 默认：L1+L2+L3 全部生效
+    FLEXingHookEngineFlex3    = 1,  // 方式一：仅 L1 方法层（Flex3式，启动即生效）
+    FLEXingHookEngineViewOnly = 2,  // 方式二：仅 L2/L3 视图层（视图出现时触发）
+};
+
+// ─── FLEX UI 加载时机枚举 ─────────────────────────────────────────────────────
+
+typedef NS_ENUM(NSInteger, FLEXingExplorerLoadTrigger) {
+    FLEXingExplorerLoadTriggerWindowReady = 0, // 默认：UIWindowDidBecomeKeyNotification
+    FLEXingExplorerLoadTriggerGesture     = 1, // 首次手势触发时才 dlopen
+};
+
+// ─── 读取函数 ─────────────────────────────────────────────────────────────────
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// 去广告/Hook规则是否启用（默认：继承 FLEXingIsBundleEnabled）
+BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier);
+
+/// FLEX UI识别是否启用（默认：继承 FLEXingIsBundleEnabled）
+BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier);
+
+/// Hook引擎策略（默认：FLEXingHookEngineAll）
+FLEXingHookEngine FLEXingGetHookEngine(NSString *bundleIdentifier);
+
+/// FLEX UI加载时机（默认：FLEXingExplorerLoadTriggerWindowReady）
+FLEXingExplorerLoadTrigger FLEXingGetExplorerLoadTrigger(NSString *bundleIdentifier);
+
+// ─── 写入函数 ─────────────────────────────────────────────────────────────────
+
+BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);
+BOOL FLEXingSaveExplorerEnabled(NSString *bundleIdentifier, BOOL enabled);
+BOOL FLEXingSaveHookEngine(NSString *bundleIdentifier, FLEXingHookEngine engine);
+BOOL FLEXingSaveExplorerLoadTrigger(NSString *bundleIdentifier, FLEXingExplorerLoadTrigger trigger);
+
+// ─── 可读描述（供 UI 展示） ───────────────────────────────────────────────────
+
+NSString *FLEXingHookEngineName(FLEXingHookEngine engine);
+NSString *FLEXingExplorerLoadTriggerName(FLEXingExplorerLoadTrigger trigger);
+
+#ifdef __cplusplus
+}
+#endif
+
+NS_ASSUME_NONNULL_END

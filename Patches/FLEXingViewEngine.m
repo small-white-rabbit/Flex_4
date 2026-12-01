@@ -1,0 +1,276 @@
+//
+//  FLEXingViewEngine.m
+//  FlexPatch
+//
+
+#import "FLEXingViewEngine.h"
+#import <objc/runtime.h>
+
+@interface FLEXingViewEngine ()
+/// ruleUUID → 归档原值（用于 L3 恢复）
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<FLEXingReclaimTarget *> *> *archivedTargets;
+/// 延迟规则（L2/L3，待视图出现时匹配）
+@property (nonatomic, strong) NSMutableArray<FLEXingRule *> *deferredRules;
+@property (nonatomic, strong) NSLock *lock;
+@end
+
+@implementation FLEXingViewEngine
+
++ (instancetype)sharedEngine {
+    static FLEXingViewEngine *e;
+    static dispatch_once_t t;
+    dispatch_once(&t, ^{ e = [[FLEXingViewEngine alloc] initPrivate]; });
+    return e;
+}
+
+- (instancetype)initPrivate {
+    self = [super init];
+    _archivedTargets = [NSMutableDictionary dictionary];
+    _deferredRules   = [NSMutableArray array];
+    _lock            = [NSLock new];
+    return self;
+}
+
+// ─── 应用规则到视图 ───────────────────────────────────────────────────────────
+
+- (FLEXingViewApplyResult)applyRule:(FLEXingRule *)rule toView:(UIView *)view {
+    if (!view) return FLEXingViewApplyResultViewNil;
+
+    switch (rule.action) {
+
+        // ── L2 ────────────────────────────────────────────────────────────────
+
+        case FLEXingRuleActionHidden: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                view.hidden = YES;
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        case FLEXingRuleActionAlphaZero: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                view.alpha = 0.0;
+                view.userInteractionEnabled = NO;
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        case FLEXingRuleActionDisableInteraction: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                view.userInteractionEnabled = NO;
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        case FLEXingRuleActionRemoveFromSuperview: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [view removeFromSuperview];
+            });
+            rule.recoverable = NO;
+            rule.installStatus = @"needsReboot";
+            return FLEXingViewApplyResultUnrecoverable;
+        }
+
+        case FLEXingRuleActionFinishCountdown: {
+            // 尝试调用常见的倒计时结束 selector
+            dispatch_async(dispatch_get_main_queue(), ^{
+                SEL selectors[] = {
+                    NSSelectorFromString(@"finishCountdown"),
+                    NSSelectorFromString(@"skipCountdown"),
+                    NSSelectorFromString(@"closeAd"),
+                    NSSelectorFromString(@"skipAd"),
+                };
+                for (NSUInteger i = 0; i < sizeof(selectors)/sizeof(SEL); i++) {
+                    if ([view respondsToSelector:selectors[i]]) {
+                        // 安全调用，不用 performSelector（静态分析警告）
+                        ((void(*)(id,SEL))[view methodForSelector:selectors[i]])(view, selectors[i]);
+                        break;
+                    }
+                }
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        case FLEXingRuleActionActivateControl: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                // 找第一个 UIButton 或 UIControl 子视图并发送 touchUpInside
+                for (UIView *sub in view.subviews) {
+                    if ([sub isKindOfClass:UIControl.class]) {
+                        [(UIControl *)sub sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        break;
+                    }
+                }
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        // ── L3：约束归零 ───────────────────────────────────────────────────────
+
+        case FLEXingRuleActionReclaimConstraints: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSMutableArray<FLEXingReclaimTarget *> *archived = [NSMutableArray array];
+                for (NSLayoutConstraint *c in view.constraints) {
+                    // 仅处理视图自身的宽/高约束（firstItem == view && secondItem == nil）
+                    if (c.firstItem == view && c.secondItem == nil &&
+                        (c.firstAttribute == NSLayoutAttributeWidth ||
+                         c.firstAttribute == NSLayoutAttributeHeight)) {
+                        FLEXingReclaimTarget *t = [FLEXingReclaimTarget
+                            targetWithConstraintIdentifier:c.identifier ?: @""
+                            originalConstant:c.constant];
+                        t.archived = YES;
+                        c.constant = 0;
+                        [archived addObject:t];
+                    }
+                }
+                // 也处理父视图对该视图的约束
+                UIView *parent = view.superview;
+                if (parent) {
+                    for (NSLayoutConstraint *c in parent.constraints) {
+                        if ((c.firstItem == view || c.secondItem == view) &&
+                            (c.firstAttribute == NSLayoutAttributeWidth ||
+                             c.firstAttribute == NSLayoutAttributeHeight)) {
+                            FLEXingReclaimTarget *t = [FLEXingReclaimTarget
+                                targetWithConstraintIdentifier:c.identifier ?: @""
+                                originalConstant:c.constant];
+                            t.archived = YES;
+                            c.constant = 0;
+                            [archived addObject:t];
+                        }
+                    }
+                    [parent setNeedsLayout];
+                    [parent layoutIfNeeded];
+                }
+
+                [self->_lock lock];
+                self->_archivedTargets[rule.ruleUUID] = archived;
+                [self->_lock unlock];
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        // ── L3：frame 归零 ─────────────────────────────────────────────────────
+
+        case FLEXingRuleActionReclaimFrame: {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FLEXingReclaimTarget *t = [FLEXingReclaimTarget targetWithOriginalFrame:view.frame];
+                t.archived = YES;
+                view.frame = CGRectZero;
+
+                UIView *parent = view.superview;
+                if (parent) {
+                    [parent setNeedsLayout];
+                    [parent layoutIfNeeded];
+                }
+
+                [self->_lock lock];
+                self->_archivedTargets[rule.ruleUUID] = [NSMutableArray arrayWithObject:t];
+                [self->_lock unlock];
+            });
+            rule.installStatus = @"installed";
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        // ── L3：列表行高 ───────────────────────────────────────────────────────
+        // reclaimRowHeight 在阶段1通过 L1 hook tableView:heightForRowAtIndexPath: 实现
+        // 此处仅记录意图，实际由 FLEXingUnitEngine 的 L1 规则驱动
+        case FLEXingRuleActionReclaimRowHeight: {
+            rule.installStatus = @"reclaimRowHeight 需配合 L1 规则，请在规则编辑器中选择目标 heightForRow 方法";
+            return FLEXingViewApplyResultUnsupportedAction;
+        }
+
+        default:
+            return FLEXingViewApplyResultUnsupportedAction;
+    }
+}
+
+// ─── 恢复（逆序） ─────────────────────────────────────────────────────────────
+
+- (BOOL)revertRule:(FLEXingRule *)rule forView:(UIView *)view needsReboot:(BOOL *)needsReboot {
+    if (!rule.recoverable) {
+        if (needsReboot) *needsReboot = YES;
+        return NO;
+    }
+
+    [_lock lock];
+    NSMutableArray<FLEXingReclaimTarget *> *archived = _archivedTargets[rule.ruleUUID];
+    [_lock unlock];
+
+    switch (rule.action) {
+        case FLEXingRuleActionHidden:
+            if (view) dispatch_async(dispatch_get_main_queue(), ^{ view.hidden = NO; });
+            break;
+        case FLEXingRuleActionAlphaZero:
+            if (view) dispatch_async(dispatch_get_main_queue(), ^{
+                view.alpha = 1.0;
+                view.userInteractionEnabled = YES;
+            });
+            break;
+        case FLEXingRuleActionDisableInteraction:
+            if (view) dispatch_async(dispatch_get_main_queue(), ^{ view.userInteractionEnabled = YES; });
+            break;
+        case FLEXingRuleActionReclaimConstraints:
+            if (archived.count > 0 && view) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    // 仅恢复归档了 identifier 的约束
+                    NSMutableSet *ids = [NSMutableSet set];
+                    for (FLEXingReclaimTarget *t in archived) {
+                        if (t.constraintIdentifier.length > 0) [ids addObject:t.constraintIdentifier];
+                    }
+                    for (NSLayoutConstraint *c in view.constraints) {
+                        for (FLEXingReclaimTarget *t in archived) {
+                            if ([c.identifier isEqualToString:t.constraintIdentifier]) {
+                                c.constant = t.originalConstant;
+                            }
+                        }
+                    }
+                    [view.superview setNeedsLayout];
+                    [view.superview layoutIfNeeded];
+                });
+            }
+            break;
+        case FLEXingRuleActionReclaimFrame:
+            if (archived.firstObject && view) {
+                CGRect orig = archived.firstObject.originalFrame;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    view.frame = orig;
+                    [view.superview setNeedsLayout];
+                    [view.superview layoutIfNeeded];
+                });
+            }
+            break;
+        default:
+            break;
+    }
+
+    if (needsReboot) *needsReboot = NO;
+    return YES;
+}
+
+// ─── 延迟规则注册 ─────────────────────────────────────────────────────────────
+
+- (void)registerDeferredRule:(FLEXingRule *)rule {
+    [_lock lock];
+    // 以 ruleUUID 去重
+    for (FLEXingRule *r in _deferredRules) {
+        if ([r.ruleUUID isEqualToString:rule.ruleUUID]) {
+            [_lock unlock];
+            return;
+        }
+    }
+    [_deferredRules addObject:rule];
+    [_lock unlock];
+}
+
+- (void)unregisterDeferredRule:(FLEXingRule *)rule {
+    [_lock lock];
+    [_deferredRules filterUsingPredicate:[NSPredicate predicateWithFormat:@"ruleUUID != %@", rule.ruleUUID]];
+    [_lock unlock];
+}
+
+@end

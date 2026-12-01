@@ -1,0 +1,832 @@
+﻿//
+//  FLEXingRuleEditorController.m
+//  FlexPatch
+//
+
+#import "FLEXingRuleEditorController.h"
+#import "FLEXingRuleStore.h"
+#import "FLEXingRuleInstaller.h"
+#import "FLEXingUnitEngine.h"
+#import "FLEXingLaunchGuard.h"
+#import "FLEXingSubscriptionManager.h"
+#import "FLEXingMethodPickerController.h"
+#import "Shared/FLEXingAppConfig.h"
+
+// ─── 规则列表页（嵌入 Tab） ───────────────────────────────────────────────────
+
+@interface FLEXingRuleListViewController : UITableViewController
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, strong) NSArray<FLEXingRule *> *rules;
+- (void)reload;
+@end
+
+// ─── 订阅源列表页（嵌入 Tab） ─────────────────────────────────────────────────
+
+@interface FLEXingSubscriptionListViewController : UITableViewController
+- (void)reload;
+@end
+
+// ─── FLEXingRuleEditorController ─────────────────────────────────────────────
+
+@interface FLEXingRuleEditorController ()
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, strong) UISegmentedControl *segControl;
+@property (nonatomic, strong) FLEXingRuleListViewController *ruleListVC;
+@property (nonatomic, strong) FLEXingSubscriptionListViewController *subListVC;
+@end
+
+@implementation FLEXingRuleEditorController
+
+- (instancetype)initForCurrentBundle {
+    return [self initForBundle:(NSBundle.mainBundle.bundleIdentifier ?: @"")];
+}
+
+- (instancetype)initForBundle:(NSString *)bundleID {
+    self = [super init];
+    _bundleID = bundleID;
+    self.title = @"FlexPatch 规则";
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    // 顶部分段控件：规则列表 / 订阅源
+    _segControl = [[UISegmentedControl alloc] initWithItems:@[@"规则列表", @"订阅源"]];
+    _segControl.selectedSegmentIndex = 0;
+    [_segControl addTarget:self action:@selector(_segChanged) forControlEvents:UIControlEventValueChanged];
+    self.navigationItem.titleView = _segControl;
+
+    // 添加按钮
+    UIBarButtonItem *addBtn = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+        target:self action:@selector(_addTapped)];
+    self.navigationItem.rightBarButtonItem = addBtn;
+
+    // 子 VC
+    _ruleListVC = [[FLEXingRuleListViewController alloc] init];
+    _ruleListVC.bundleID = _bundleID;
+    _subListVC  = [[FLEXingSubscriptionListViewController alloc] init];
+
+    [self _showVC:_ruleListVC];
+}
+
+- (void)_segChanged {
+    if (_segControl.selectedSegmentIndex == 0) {
+        [self _showVC:_ruleListVC];
+    } else {
+        [self _showVC:_subListVC];
+    }
+}
+
+- (void)_showVC:(UIViewController *)vc {
+    // 移除当前子 VC
+    for (UIViewController *child in self.childViewControllers) {
+        [child willMoveToParentViewController:nil];
+        [child.view removeFromSuperview];
+        [child removeFromParentViewController];
+    }
+    // 添加新子 VC
+    [self addChildViewController:vc];
+    vc.view.frame = self.view.bounds;
+    vc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:vc.view];
+    [vc didMoveToParentViewController:self];
+}
+
+- (void)_addTapped {
+    if (_segControl.selectedSegmentIndex == 0) {
+        // 弹 ActionSheet：两种添加规则方式
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"添加规则"
+            message:nil
+            preferredStyle:UIAlertControllerStyleActionSheet];
+
+        __weak typeof(self) weak = self;
+
+        // 方案A：从 Explorer 选取方法（运行时读取，typeEncoding 自动填入）
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:@"从 Explorer 选取方法"
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                FLEXingMethodPickerController *picker =
+                    [[FLEXingMethodPickerController alloc] initForBundle:weak.bundleID];
+                picker.onSaved = ^(FLEXingRule *rule) {
+                    [weak->_ruleListVC reload];
+                };
+                UINavigationController *nav =
+                    [[UINavigationController alloc] initWithRootViewController:picker];
+                nav.modalPresentationStyle = UIModalPresentationFormSheet;
+                [weak presentViewController:nav animated:YES completion:nil];
+            }]];
+
+        // 方案B：手动填写（适用于未运行的 App 或离线填写）
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:@"手动填写规则"
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                FLEXingRule *draft = [FLEXingRule newLocalRuleForBundle:weak.bundleID];
+                FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+                    initWithRule:draft bundleID:weak.bundleID isNew:YES];
+                detail.onSaved = ^(FLEXingRule *rule) {
+                    [weak->_ruleListVC reload];
+                };
+                [weak.navigationController pushViewController:detail animated:YES];
+            }]];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:sheet animated:YES completion:nil];
+    } else {
+        // 添加新订阅源
+        [self _promptAddSubscription];
+    }
+}
+
+- (void)_promptAddSubscription {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"添加订阅源"
+        message:@"请输入 HTTPS 规则源 URL 和显示名称"
+        preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"https://example.com/rules.json";
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"订阅源名称（可选）";
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *url  = alert.textFields[0].text ?: @"";
+        NSString *name = alert.textFields[1].text;
+        if (url.length == 0) return;
+        if (!name.length) name = url.lastPathComponent;
+
+        FLEXingSubscription *sub = [FLEXingSubscription subscriptionWithName:name url:url];
+        [[FLEXingSubscriptionManager sharedManager] addSubscription:sub];
+        [self->_subListVC reload];
+
+        // 立即拉取
+        [[FLEXingSubscriptionManager sharedManager] fetchSubscription:sub
+            completion:^(NSInteger count, NSError *error) {
+                [self->_subListVC reload];
+                if (error) {
+                    UIAlertController *err = [UIAlertController
+                        alertControllerWithTitle:@"拉取失败"
+                        message:error.localizedDescription
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                    [self presentViewController:err animated:YES completion:nil];
+                }
+            }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
+// ─── FLEXingRuleListViewController ───────────────────────────────────────────
+
+@implementation FLEXingRuleListViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"RuleCell"];
+    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ConfigCell"];
+    [self reload];
+}
+
+- (void)reload {
+    self.rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
+    return 2; // section 0: 应用配置, section 1: 规则列表
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? @"当前应用配置" : @"规则列表";
+}
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 4; // PatchesEnabled, ExplorerEnabled, HookEngine, ExplorerLoadTrigger
+    return self.rules.count > 0 ? self.rules.count : 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // ── section 0：应用配置 ───────────────────────────────────────────────────
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"ConfigCell" forIndexPath:indexPath];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+
+        NSString *bid = self.bundleID ?: @"";
+
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"去广告规则（PatchesEnabled）";
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = FLEXingIsPatchesEnabled(bid);
+            sw.tag = 0;
+            [sw addTarget:self action:@selector(_configSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = @"FLEX UI识别（ExplorerEnabled）";
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = FLEXingIsExplorerEnabled(bid);
+            sw.tag = 1;
+            [sw addTarget:self action:@selector(_configSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (indexPath.row == 2) {
+            FLEXingHookEngine eng = FLEXingGetHookEngine(bid);
+            cell.textLabel.text = @"Hook 引擎策略";
+            cell.detailTextLabel.text = FLEXingHookEngineName(eng);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            // row == 3: ExplorerLoadTrigger
+            FLEXingExplorerLoadTrigger trig = FLEXingGetExplorerLoadTrigger(bid);
+            cell.textLabel.text = @"FLEX UI 加载时机";
+            cell.detailTextLabel.text = FLEXingExplorerLoadTriggerName(trig);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
+
+    // ── section 1：规则列表（原逻辑）────────────────────────────────────────
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"RuleCell" forIndexPath:indexPath];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+
+    if (self.rules.count == 0) {
+        cell.textLabel.text = @"暂无规则";
+        cell.detailTextLabel.text = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+
+    FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+    NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
+                         rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
+
+    cell.textLabel.text = rule.name.length > 0 ? rule.name :
+        [NSString stringWithFormat:@"[%@] %@", layerTag, rule.selector ?: rule.className ?: @"未命名"];
+
+    // 状态显示
+    NSString *status = rule.installStatus ?: (rule.enabled ? @"待安装" : @"已禁用");
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", layerTag, status];
+
+    // 颜色：已安装绿，禁用灰，错误红
+    if ([status isEqualToString:@"installed"]) {
+        cell.textLabel.textColor = UIColor.labelColor;
+    } else if (!rule.enabled) {
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+    } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] || [status containsString:@"不一致"]) {
+        cell.textLabel.textColor = UIColor.systemRedColor;
+    }
+
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tv deselectRowAtIndexPath:indexPath animated:YES];
+
+    // section 0：HookEngine 选择（row 2）
+    if (indexPath.section == 0 && indexPath.row == 2) {
+        [self _pickHookEngine];
+        return;
+    }
+    // section 0：ExplorerLoadTrigger 选择（row 3）
+    if (indexPath.section == 0 && indexPath.row == 3) {
+        [self _pickExplorerLoadTrigger];
+        return;
+    }
+    if (indexPath.section != 1 || self.rules.count == 0) return;
+
+    FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+    FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+        initWithRule:rule bundleID:self.bundleID isNew:NO];
+    __weak typeof(self) weak = self;
+    detail.onSaved = ^(FLEXingRule *r) { [weak reload]; };
+    [self.navigationController pushViewController:detail animated:YES];
+}
+
+- (void)_configSwitchChanged:(UISwitch *)sw {
+    NSString *bid = self.bundleID ?: @"";
+    if (sw.tag == 0) {
+        FLEXingSavePatchesEnabled(bid, sw.on);
+        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    } else {
+        FLEXingSaveExplorerEnabled(bid, sw.on);
+    }
+}
+
+- (void)_pickHookEngine {
+    NSString *bid = self.bundleID ?: @"";
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Hook 引擎策略" message:@"选择此应用的去广告规则执行方式"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSInteger i = 0; i <= 2; i++) {
+        FLEXingHookEngine eng = (FLEXingHookEngine)i;
+        NSString *name = FLEXingHookEngineName(eng);
+        BOOL current = (FLEXingGetHookEngine(bid) == eng);
+        NSString *title = current ? [NSString stringWithFormat:@"✓ %@", name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                FLEXingSaveHookEngine(bid, eng);
+                [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+                [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
+                             withRowAnimation:UITableViewRowAnimationAutomatic];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self.navigationController presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_pickExplorerLoadTrigger {
+    NSString *bid = self.bundleID ?: @"";
+    FLEXingExplorerLoadTrigger current = FLEXingGetExplorerLoadTrigger(bid);
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"FLEX UI 加载时机"
+        message:@"方案A：UIWindow就绪时立即加载（默认）\n方案B：首次手势触发时懒加载（节省内存）"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    NSDictionary<NSNumber *, NSString *> *options = @{
+        @(FLEXingExplorerLoadTriggerWindowReady): @"方案A — UIWindow 就绪时加载",
+        @(FLEXingExplorerLoadTriggerGesture):     @"方案B — 首次手势触发时加载",
+    };
+    for (NSNumber *key in @[@(FLEXingExplorerLoadTriggerWindowReady),
+                             @(FLEXingExplorerLoadTriggerGesture)]) {
+        FLEXingExplorerLoadTrigger trig = (FLEXingExplorerLoadTrigger)key.integerValue;
+        NSString *name = options[key];
+        BOOL isCurrent = (current == trig);
+        NSString *title = isCurrent ? [NSString stringWithFormat:@"✓ %@", name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                FLEXingSaveExplorerLoadTrigger(bid, trig);
+                [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
+                             withRowAnimation:UITableViewRowAnimationAutomatic];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self.navigationController presentViewController:sheet animated:YES completion:nil];
+}
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle == UITableViewCellEditingStyleDelete && indexPath.section == 1 && self.rules.count > 0) {
+        FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+        [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+        [self reload];
+    }
+}
+
+@end
+
+// ─── FLEXingSubscriptionListViewController ───────────────────────────────────
+
+@implementation FLEXingSubscriptionListViewController {
+    NSArray<FLEXingSubscription *> *_subs;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"SubCell"];
+    [self reload];
+}
+
+- (void)reload {
+    _subs = [[FLEXingSubscriptionManager sharedManager] allSubscriptions];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    return _subs.count > 0 ? _subs.count : 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"SubCell" forIndexPath:indexPath];
+    cell.textLabel.numberOfLines = 2;
+
+    if (_subs.count == 0) {
+        cell.textLabel.text = @"暂无订阅源\n点击右上角 + 添加";
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+
+    FLEXingSubscription *sub = _subs[(NSUInteger)indexPath.row];
+
+    // 开关
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = sub.enabled;
+    sw.tag = indexPath.row;
+    [sw addTarget:self action:@selector(_toggleSub:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+
+    NSString *lastFetch = sub.lastFetchedAt ? [NSString stringWithFormat:@"更新于 %@", sub.lastFetchedAt] : @"未拉取";
+    NSString *errorPart = sub.lastError ? [NSString stringWithFormat:@" ⚠ %@", sub.lastError] : @"";
+    cell.textLabel.text = [NSString stringWithFormat:@"%@\n%@ · %ld 条规则%@",
+        sub.name, lastFetch, (long)sub.ruleCount, errorPart];
+
+    return cell;
+}
+
+- (void)_toggleSub:(UISwitch *)sw {
+    if ((NSUInteger)sw.tag >= _subs.count) return;
+    FLEXingSubscription *sub = [_subs[(NSUInteger)sw.tag] copy];
+    sub.enabled = sw.on;
+    [[FLEXingSubscriptionManager sharedManager] updateSubscription:sub];
+    // 触发热重载
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+}
+
+// 左滑删除 / 刷新
+- (NSArray<UITableViewRowAction *> *)tableView:(UITableView *)tv
+                          editActionsForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (_subs.count == 0) return @[];
+
+    FLEXingSubscription *sub = _subs[(NSUInteger)indexPath.row];
+
+    UITableViewRowAction *del = [UITableViewRowAction
+        rowActionWithStyle:UITableViewRowActionStyleDestructive title:@"删除"
+        handler:^(UITableViewRowAction *a, NSIndexPath *ip) {
+            [[FLEXingSubscriptionManager sharedManager] removeSubscriptionWithUUID:sub.subscriptionUUID];
+            [self reload];
+        }];
+
+    UITableViewRowAction *refresh = [UITableViewRowAction
+        rowActionWithStyle:UITableViewRowActionStyleNormal title:@"刷新"
+        handler:^(UITableViewRowAction *a, NSIndexPath *ip) {
+            [[FLEXingSubscriptionManager sharedManager] fetchSubscription:sub
+                completion:^(NSInteger count, NSError *error) {
+                    [self reload];
+                }];
+        }];
+    refresh.backgroundColor = UIColor.systemBlueColor;
+    return @[del, refresh];
+}
+
+@end
+
+// ─── FLEXingRuleDetailController ─────────────────────────────────────────────
+
+typedef NS_ENUM(NSInteger, RuleDetailSection) {
+    RuleDetailSectionInfo = 0,
+    RuleDetailSectionL1,
+    RuleDetailSectionAction,
+    RuleDetailSectionControl,
+};
+
+@interface FLEXingRuleDetailController ()
+@property (nonatomic, strong) FLEXingRule *rule;
+@property (nonatomic, copy)   NSString *bundleID;
+@property (nonatomic) BOOL isNew;
+@end
+
+@implementation FLEXingRuleDetailController
+
+- (instancetype)initWithRule:(FLEXingRule *)rule bundleID:(NSString *)bundleID isNew:(BOOL)isNew {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    _rule = [rule copy];
+    _bundleID = bundleID;
+    _isNew = isNew;
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = _isNew ? @"新建规则" : @"编辑规则";
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+    UIBarButtonItem *save = [[UIBarButtonItem alloc]
+        initWithTitle:@"保存" style:UIBarButtonItemStyleDone
+        target:self action:@selector(_save)];
+    self.navigationItem.rightBarButtonItem = save;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 4; }
+
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case RuleDetailSectionInfo:    return @"基本信息";
+        case RuleDetailSectionL1:      return @"L1 目标方法（方法层 Hook）";
+        case RuleDetailSectionAction:  return @"动作";
+        case RuleDetailSectionControl: return @"控制";
+        default: return nil;
+    }
+}
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    switch (section) {
+        case RuleDetailSectionInfo:    return 2; // 名称、备注
+        case RuleDetailSectionL1:      return 4; // className, selector, typeEncoding, abiValidated
+        case RuleDetailSectionAction:  return 3; // action, valueType, value
+        case RuleDetailSectionControl: return 3; // 启用/禁用、试运行、安装状态
+        default: return 0;
+    }
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+    switch (indexPath.section) {
+        case RuleDetailSectionInfo:
+            if (indexPath.row == 0) {
+                cell.textLabel.text = @"名称";
+                cell.detailTextLabel.text = _rule.name ?: @"（点击设置）";
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else {
+                cell.textLabel.text = @"备注";
+                cell.detailTextLabel.text = _rule.note ?: @"（点击设置）";
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            }
+            break;
+
+        case RuleDetailSectionL1:
+            if (indexPath.row == 0) {
+                cell.textLabel.text = @"className";
+                cell.detailTextLabel.text = _rule.className ?: @"未设置";
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else if (indexPath.row == 1) {
+                cell.textLabel.text = @"selector";
+                cell.detailTextLabel.text = _rule.selector ?: @"未设置";
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else if (indexPath.row == 2) {
+                cell.textLabel.text = @"typeEncoding";
+                cell.detailTextLabel.text = _rule.typeEncoding ?: @"未设置";
+            } else {
+                cell.textLabel.text = @"ABI 已验证";
+                UISwitch *sw = [[UISwitch alloc] init];
+                sw.on = _rule.abiValidated;
+                [sw addTarget:self action:@selector(_toggleABI:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = sw;
+            }
+            break;
+
+        case RuleDetailSectionAction:
+            if (indexPath.row == 0) {
+                cell.textLabel.text = @"动作";
+                cell.detailTextLabel.text = [self _actionName:_rule.action];
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else if (indexPath.row == 1) {
+                cell.textLabel.text = @"值类型";
+                cell.detailTextLabel.text = [self _valueTypeName:_rule.valueType];
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else {
+                cell.textLabel.text = @"返回值";
+                cell.detailTextLabel.text = _rule.value ?: @"nil";
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            }
+            break;
+
+        case RuleDetailSectionControl:
+            if (indexPath.row == 0) {
+                cell.textLabel.text = @"启用规则";
+                UISwitch *sw = [[UISwitch alloc] init];
+                sw.on = _rule.enabled;
+                [sw addTarget:self action:@selector(_toggleEnabled:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = sw;
+            } else if (indexPath.row == 1) {
+                cell.textLabel.text = @"试运行（立即热加载）";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else {
+                cell.textLabel.text = @"安装状态";
+                cell.detailTextLabel.text = _rule.installStatus ?: @"未安装";
+            }
+            break;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tv deselectRowAtIndexPath:indexPath animated:YES];
+
+    // 名称/备注编辑
+    if (indexPath.section == RuleDetailSectionInfo) {
+        BOOL isName = indexPath.row == 0;
+        NSString *title = isName ? @"规则名称" : @"备注";
+        NSString *current = isName ? _rule.name : _rule.note;
+        [self _promptEditText:title current:current handler:^(NSString *text) {
+            if (isName) self->_rule.name = text;
+            else self->_rule.note = text;
+            [self.tableView reloadData];
+        }];
+        return;
+    }
+
+    // className / selector 编辑
+    if (indexPath.section == RuleDetailSectionL1 && indexPath.row < 2) {
+        BOOL isClass = indexPath.row == 0;
+        NSString *title  = isClass ? @"className" : @"selector";
+        NSString *current = isClass ? _rule.className : _rule.selector;
+        [self _promptEditText:title current:current handler:^(NSString *text) {
+            if (isClass) self->_rule.className = text;
+            else self->_rule.selector = text;
+            [self.tableView reloadData];
+        }];
+        return;
+    }
+
+    // 动作选择
+    if (indexPath.section == RuleDetailSectionAction && indexPath.row == 0) {
+        [self _pickAction];
+        return;
+    }
+
+    // 值类型选择
+    if (indexPath.section == RuleDetailSectionAction && indexPath.row == 1) {
+        [self _pickValueType];
+        return;
+    }
+
+    // 返回值编辑
+    if (indexPath.section == RuleDetailSectionAction && indexPath.row == 2) {
+        [self _promptEditText:@"返回值（字面量）" current:_rule.value handler:^(NSString *text) {
+            self->_rule.value = text;
+            [self.tableView reloadData];
+        }];
+        return;
+    }
+
+    // 试运行
+    if (indexPath.section == RuleDetailSectionControl && indexPath.row == 1) {
+        [self _dryRun];
+        return;
+    }
+}
+
+- (void)_toggleABI:(UISwitch *)sw   { _rule.abiValidated = sw.on; }
+- (void)_toggleEnabled:(UISwitch *)sw { _rule.enabled = sw.on; }
+
+- (void)_pickAction {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择动作"
+                                    message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSDictionary<NSNumber *, NSString *> *options = @{
+        @(FLEXingRuleActionSkip):               @"skip — 跳过原实现",
+        @(FLEXingRuleActionReturnValue):        @"returnValue — 覆盖返回值",
+        @(FLEXingRuleActionSetArgument):        @"setArgument — 修改参数",
+        @(FLEXingRuleActionCallOrigThenOverride): @"callOrigThenOverride — 调原实现后覆盖",
+        @(FLEXingRuleActionHidden):             @"hidden — 视图隐藏（L2）",
+        @(FLEXingRuleActionAlphaZero):          @"alphaZero — 透明（L2）",
+        @(FLEXingRuleActionRemoveFromSuperview):@"removeFromSuperview — 移除视图（L2）",
+        @(FLEXingRuleActionReclaimConstraints): @"reclaimConstraints — 约束归零（L3）",
+        @(FLEXingRuleActionReclaimFrame):       @"reclaimFrame — frame 归零（L3）",
+    };
+    for (NSNumber *key in options) {
+        NSString *title = options[key];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                self->_rule.action = (FLEXingRuleAction)key.integerValue;
+                // 自动设置 layer
+                NSInteger act = key.integerValue;
+                if (act >= FLEXingRuleActionHidden && act <= FLEXingRuleActionActivateControl) {
+                    self->_rule.layer = FLEXingRuleLayerL2;
+                } else if (act >= FLEXingRuleActionReclaimConstraints) {
+                    self->_rule.layer = FLEXingRuleLayerL3;
+                } else {
+                    self->_rule.layer = FLEXingRuleLayerL1;
+                }
+                [self.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_pickValueType {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择值类型"
+                                    message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSDictionary *opts = @{
+        @(FLEXingRuleValueTypeVoid):    @"void",
+        @(FLEXingRuleValueTypeObject):  @"id/object",
+        @(FLEXingRuleValueTypeBoolean): @"BOOL",
+        @(FLEXingRuleValueTypeInteger): @"int/NSInteger",
+        @(FLEXingRuleValueTypeNull):    @"null/nil",
+        @(FLEXingRuleValueTypeString):  @"NSString 字面量",
+    };
+    for (NSNumber *key in opts) {
+        [sheet addAction:[UIAlertAction actionWithTitle:opts[key] style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                self->_rule.valueType = (FLEXingRuleValueType)key.integerValue;
+                [self.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_dryRun {
+    // 验证
+    NSString *valErr = [_rule validationError];
+    if (valErr) {
+        [self _showAlert:@"无法试运行" message:valErr];
+        return;
+    }
+    // 即时安装
+    FLEXingUnitInstallResult result = [[FLEXingUnitEngine sharedEngine] installRule:_rule];
+    NSString *msg;
+    switch (result) {
+        case FLEXingUnitInstallResultSuccess:         msg = @"✓ 已安装，规则立即生效"; break;
+        case FLEXingUnitInstallResultAlreadyInstalled:msg = @"✓ 已安装（之前已安装过）"; break;
+        case FLEXingUnitInstallResultClassNotFound:   msg = @"类尚未加载，已登记重扫"; break;
+        case FLEXingUnitInstallResultMethodNotFound:  msg = @"方法未找到，请检查 selector"; break;
+        case FLEXingUnitInstallResultSignatureMismatch: msg = @"类型编码不一致（App 可能已更新）"; break;
+        case FLEXingUnitInstallResultUnsupportedSignature: msg = _rule.installStatus ?: @"签名不支持"; break;
+        case FLEXingUnitInstallResultABIUnvalidated:  msg = @"请先勾选「ABI 已验证」"; break;
+        default: msg = [NSString stringWithFormat:@"安装失败（%ld）", (long)result]; break;
+    }
+    [self _showAlert:@"试运行结果" message:msg];
+    [self.tableView reloadData];
+}
+
+- (void)_save {
+    NSString *valErr = [_rule validationError];
+    if (valErr && _rule.layer == FLEXingRuleLayerL1 && _rule.enabled) {
+        // 允许保存带警告的规则（abiValidated=NO），只提示
+        UIAlertController *confirm = [UIAlertController
+            alertControllerWithTitle:@"保存时有警告" message:valErr
+            preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"仍然保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self _commitSave];
+        }]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:confirm animated:YES completion:nil];
+        return;
+    }
+    [self _commitSave];
+}
+
+- (void)_commitSave {
+    NSError *err = nil;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:_rule error:&err];
+    if (err) {
+        [self _showAlert:@"保存失败" message:err.localizedDescription];
+        return;
+    }
+    // 触发热重载
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    if (self.onSaved) self.onSaved(_rule);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+// ─── 工具 ─────────────────────────────────────────────────────────────────────
+
+- (void)_promptEditText:(NSString *)title current:(nullable NSString *)current handler:(void(^)(NSString *))handler {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:nil
+                                    preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = current ?: @"";
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        handler(alert.textFields.firstObject.text ?: @"");
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)_showAlert:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message
+                                    preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (NSString *)_actionName:(FLEXingRuleAction)action {
+    NSDictionary *m = @{
+        @(FLEXingRuleActionSkip):               @"skip",
+        @(FLEXingRuleActionReturnValue):        @"returnValue",
+        @(FLEXingRuleActionSetArgument):        @"setArgument",
+        @(FLEXingRuleActionCallOrigThenOverride): @"callOrigThenOverride",
+        @(FLEXingRuleActionHidden):             @"hidden（L2）",
+        @(FLEXingRuleActionAlphaZero):          @"alphaZero（L2）",
+        @(FLEXingRuleActionDisableInteraction): @"disableInteraction（L2）",
+        @(FLEXingRuleActionRemoveFromSuperview):@"removeFromSuperview（L2）",
+        @(FLEXingRuleActionFinishCountdown):    @"finishCountdown（L2）",
+        @(FLEXingRuleActionActivateControl):    @"activateControl（L2）",
+        @(FLEXingRuleActionReclaimConstraints): @"reclaimConstraints（L3）",
+        @(FLEXingRuleActionReclaimFrame):       @"reclaimFrame（L3）",
+        @(FLEXingRuleActionReclaimRowHeight):   @"reclaimRowHeight（L3）",
+    };
+    return m[@(action)] ?: @"unknown";
+}
+
+- (NSString *)_valueTypeName:(FLEXingRuleValueType)vt {
+    NSDictionary *m = @{
+        @(FLEXingRuleValueTypeVoid):    @"void",
+        @(FLEXingRuleValueTypeObject):  @"id/object",
+        @(FLEXingRuleValueTypeBoolean): @"BOOL",
+        @(FLEXingRuleValueTypeInteger): @"int",
+        @(FLEXingRuleValueTypeFloating):@"float/double",
+        @(FLEXingRuleValueTypeString):  @"NSString",
+        @(FLEXingRuleValueTypeNull):    @"nil",
+    };
+    return m[@(vt)] ?: @"unknown";
+}
+
+@end

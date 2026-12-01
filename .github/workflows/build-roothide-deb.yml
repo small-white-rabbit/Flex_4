@@ -1,0 +1,346 @@
+name: Build FlexPatch roothide DEB
+
+run-name: FlexPatch roothide / ${{ github.event_name }} / ${{ github.sha }}
+
+on:
+  push:
+    branches:
+      - rootless
+      - main
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE*'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner OS. Intel macOS is required and reliable: Xcode clang produces the versioned ptrauth arm64e ABI that iOS 14+ Settings needs. macos-latest is an arm64 runner with known capacity cancellations. Ubuntu (clang 11) only produces the old ABI and will FAIL the ABI check.'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-latest
+          - ubuntu-latest
+      flex_ref:
+        description: 'FLEX submodule revision: "pinned" = the gitlink recorded by this repo (safest), "master" = upstream FLEXTool/FLEX HEAD, or a commit SHA.'
+        required: false
+        default: 'pinned'
+        type: string
+      publish_release:
+        description: 'Publish the .deb to a GitHub Release. Pushes always publish; this switch only affects manual runs, where it defaults to on.'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: build-roothide-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # The Settings app is an arm64e platform binary using the versioned ptrauth
+    # ABI on iOS 14+. A PreferenceLoader bundle with an OLD-ABI arm64e slice
+    # passes dlopen_preflight but aborts the whole Settings app when dyld loads
+    # it. Linux clang 11 (the only stable L1ghtmann toolchain) emits the old
+    # ABI; Xcode clang (clang 12+) on macOS emits the versioned ABI. The strict
+    # ABI assertion below rejects any old-ABI build, so macOS is the default.
+    #
+    # `macos-latest` is an arm64 runner. Run #13 was cancelled after 15 minutes
+    # without executing a single step: "The job was not acquired by Runner of
+    # type hosted even after multiple attempts" / "jobs targeting macOS arm64
+    # runners may experience longer queue times". Use the Intel macOS label:
+    # separate capacity pool, same Xcode clang, same versioned ptrauth arm64e.
+    name: Build FLEXing (roothide)
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      THEOS_PACKAGE_SCHEME: roothide
+      ARCHS: arm64
+      FLEX_REF: ${{ inputs.flex_ref || 'pinned' }}
+
+    steps:
+      - name: Check out repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Select FLEX submodule revision
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ref="${FLEX_REF:-pinned}"
+          echo "Requested FLEX ref: $ref"
+          if [ "$ref" = "pinned" ]; then
+            echo "Using the gitlink pinned by this repository:"
+            git submodule status libflex/FLEX
+          else
+            # checkout@v4 may create a shallow submodule; unshallow before checking out another ref.
+            git -C libflex/FLEX fetch --unshallow origin || git -C libflex/FLEX fetch origin
+            if [ "$ref" = "master" ]; then
+              git -C libflex/FLEX checkout --detach origin/master
+            else
+              git -C libflex/FLEX checkout --detach "$ref"
+            fi
+            echo "FLEX submodule now at:"
+            git -C libflex/FLEX log -1 --pretty='%h %ad %s' --date=short
+          fi
+          echo "Reflex submodule (not built by the root Makefile):"
+          git submodule status libreflex/Reflex || true
+
+      - name: Install roothide/theos (no apt)
+        shell: bash
+        env:
+          # install-sdk queries api.github.com for the latest theos/sdks release;
+          # an authenticated request avoids the unauthenticated 60 req/hour limit.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          # bin/install-theos hardcodes the "libxml2" apt package, which has no
+          # installation candidate on recent Ubuntu images, and exits 3 on that
+          # dependency step. Hosted runners already ship everything else Theos
+          # needs (clang/make, curl, git, perl, zip, rsync, xz, dpkg-deb,
+          # ncurses), so reproduce the installer's Linux steps without apt.
+          # --recursive is mandatory: vendor/include (roothide/headers) and
+          # vendor/lib (roothide/lib) are submodules needed by the roothide mod.
+          git clone --recursive https://github.com/roothide/theos.git "$THEOS"
+          echo "roothide/theos HEAD: $(git -C "$THEOS" rev-parse HEAD)"
+
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64|aarch64) ;;
+              *) echo "::error::No precompiled iOS toolchain for $arch"; exit 1 ;;
+            esac
+            mkdir -p "$THEOS/toolchain"
+            # Same asset the upstream installer downloads. It bundles clang,
+            # cctools and ldid, so no system ldid package is needed either.
+            # NOTE: L1ghtmann's clang 19 prerelease was tried here but its libc++
+            # headers lack __config_site, so Theos' -fmodules builds fail with
+            # hundreds of "could not build module" errors. Stay on v11.1.0-L3.
+            # clang 11 emits the OLD arm64e ABI, so a Linux build is a
+            # diagnostic-only path: the strict ABI check below will reject it.
+            curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${arch}.tar.xz" \
+              | tar -xJf - -C "$THEOS/toolchain/"
+            test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+            "$THEOS/toolchain/linux/iphone/bin/clang" --version
+            echo "ldid bundled with toolchain: $(find "$THEOS/toolchain" -type f -name ldid -print -quit)"
+          else
+            # macOS builds with Xcode clang (clang 12+), which is REQUIRED to
+            # produce the versioned ptrauth arm64e ABI for the Settings bundle.
+            # Only ldid is missing from the stock image.
+            brew install ldid xz dpkg \
+              || echo "::warning::brew install failed; continuing with preinstalled tools"
+            clang --version || true
+          fi
+
+          # install-sdk only uses curl + tar; no package manager is involved.
+          "$THEOS/bin/install-sdk" latest
+          test -d "$THEOS/sdks"
+          ls -la "$THEOS/sdks"
+
+      - name: Record build inputs
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "Runner OS: $RUNNER_OS"
+          echo "FLEX  : $(git -C libflex/FLEX rev-parse HEAD)"
+          echo "Reflex: $(git -C libreflex/Reflex rev-parse HEAD 2>/dev/null || echo 'not checked out')"
+          echo "Theos : $(git -C "$THEOS" rev-parse HEAD)"
+          echo "Scheme: $THEOS_PACKAGE_SCHEME"
+          echo "Archs : $ARCHS"
+
+      - name: Build roothide package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Both Makefiles default the scheme to rootless via ?=, so this command-line
+          # assignment selects roothide and is inherited by sub-makes via MAKEFLAGS.
+          # ARCHS=arm64 keeps the injected dylib arm64; FLEXingPrefs/Makefile uses
+          # `override ARCHS := arm64 arm64e` so the Settings bundle also gets an
+          # arm64e slice. On macOS that slice is built by Xcode clang with the
+          # versioned ptrauth ABI, which iOS 14+ Settings requires.
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64
+          ls -la packages
+          for deb in packages/*.deb; do
+            [ -e "$deb" ] || { echo "::error::no .deb was produced"; exit 1; }
+            dpkg-deb -I "$deb"
+          done
+
+      - name: Verify build-time patches were applied
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Makefile runs tools/*.py through $(shell ... >/dev/null 2>&1 || true), so a failed
+          # patch is silent. Assert that the marker each patch injects is present in Tweak.xm.
+          for marker in \
+            FLEX4BetaAppInjectionPathFixMarker \
+            FLEX4BetaAutoFlexOptionAMarker \
+            FLEX4BetaImmediateDefaultsPatchMarker \
+            FLEXingFastVisualGlobalSearchPatchMarker \
+            FLEX4BetaForceOpenAppsPatchMarker \
+            FLEX4BetaForceOpenLogsPatchMarker ; do
+            if ! grep -q "$marker" Tweak.xm; then
+              echo "::error::Build-time patch marker missing from Tweak.xm: $marker"
+              exit 1
+            fi
+            echo "OK: $marker"
+          done
+
+      - name: Verify the artifact is a roothide package
+        id: verify
+        shell: bash
+        run: |
+          set -euxo pipefail
+          command -v dpkg-deb >/dev/null || { echo "::error::dpkg-deb is not available"; exit 1; }
+          deb=""
+          for f in packages/*.deb; do
+            [ -e "$f" ] || continue
+            deb="$f"
+            break
+          done
+          [ -n "$deb" ] || { echo "::error::no .deb found in packages/"; exit 1; }
+          echo "deb=$deb"
+          arch=$(dpkg-deb -f "$deb" Architecture)
+          pkg=$(dpkg-deb -f "$deb" Package)
+          ver=$(dpkg-deb -f "$deb" Version)
+          echo "Package=$pkg Version=$ver Architecture=$arch"
+          # roothide/theos vendor/mod/roothide/package/deb.mk forces THEOS_PACKAGE_ARCH to
+          # iphoneos-arm64e. If this is iphoneos-arm64, the scheme did not take effect and
+          # a rootless (or rootful) package was produced instead.
+          if [ "$arch" != "iphoneos-arm64e" ]; then
+            echo "::error::Expected iphoneos-arm64e (roothide), got '$arch'. THEOS_PACKAGE_SCHEME=roothide did not take effect."
+            exit 1
+          fi
+          # This package bundles libFLEX.dylib and libFLEX.plist itself (aggregate.mk
+          # merges the libflex subproject into the top-level deb). A device that still
+          # has the standalone libflex package installed would otherwise fail with
+          # dpkg "trying to overwrite .../libFLEX.dylib, which is also in package
+          # libflex". Assert the takeover fields are present in the built deb so a
+          # future control edit cannot silently reintroduce the install failure.
+          conflicts=$(dpkg-deb -f "$deb" Conflicts || true)
+          replaces=$(dpkg-deb -f "$deb" Replaces || true)
+          case " $conflicts " in
+            *" libflex "*) echo "OK: Conflicts: $conflicts" ;;
+            *) echo "::error::deb control is missing 'Conflicts: libflex' (got '$conflicts')"; exit 1 ;;
+          esac
+          case " $replaces " in
+            *" libflex "*) echo "OK: Replaces: $replaces" ;;
+            *) echo "::error::deb control is missing 'Replaces: libflex' (got '$replaces')"; exit 1 ;;
+          esac
+          dpkg-deb -c "$deb" > "$RUNNER_TEMP/deb-contents.txt"
+          echo "Contents (first 40 entries):"
+          head -40 "$RUNNER_TEMP/deb-contents.txt"
+          echo "libFLEX.dylib entries in package:"
+          grep -c "libFLEX.dylib" "$RUNNER_TEMP/deb-contents.txt" || true
+          # The Settings pane and its PreferenceLoader entry must ship in the same
+          # deb; without them the per-app allowlist cannot be edited on device.
+          for required in \
+            'Library/PreferenceBundles/FLEXingPrefs.bundle/' \
+            'Library/PreferenceBundles/FLEXingPrefs.bundle/Info.plist' \
+            'Library/PreferenceBundles/FLEXingPrefs.bundle/icon.png' \
+            'Library/PreferenceBundles/FLEXingPrefs.bundle/icon@2x.png' \
+            'Library/PreferenceBundles/FLEXingPrefs.bundle/icon@3x.png' \
+            'Library/PreferenceLoader/Preferences/FLEXingPrefs.plist' ; do
+            if ! grep -q "$required" "$RUNNER_TEMP/deb-contents.txt"; then
+              echo "::error::deb is missing $required"
+              exit 1
+            fi
+            echo "OK: $required"
+          done
+          {
+            echo "deb_path=$deb"
+            echo "deb_arch=$arch"
+            echo "deb_version=$ver"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify settings bundle ABI and resources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          root="$RUNNER_TEMP/deb-root"
+          rm -rf "$root"; mkdir -p "$root"
+          dpkg-deb -x packages/*.deb "$root"
+          bundle="$root/Library/PreferenceBundles/FLEXingPrefs.bundle"
+          test -f "$bundle/FLEXingPrefs" \
+            || { echo "::error::FLEXingPrefs bundle binary is missing"; exit 1; }
+          # Hard failure on the OLD arm64e ABI: with clang 11 the slice is
+          # accepted by dlopen_preflight but aborts the whole Settings app when
+          # dyld loads it into the versioned-ABI arm64e process on iOS 14+.
+          python3 .github/scripts/check_bundle_arch.py --require-versioned-abi "$bundle/FLEXingPrefs"
+          # iOS Settings icons are 29pt (29/58/87 px). 60/120/180 are home-screen
+          # app icon sizes and render the Settings row roughly twice as large.
+          # Also assert Info.plist resolves CFBundleExecutable / NSPrincipalClass
+          # and that the Settings row label is exactly "FLEX 4 Beta" (no 「设置」).
+          python3 .github/scripts/check_settings_resources.py "$bundle" \
+            "$root/Library/PreferenceLoader/Preferences/FLEXingPrefs.plist"
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages
+          # sha256sum is Linux-only; macOS runners ship shasum instead.
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum ./*.deb > SHA256SUMS
+          else
+            shasum -a 256 ./*.deb > SHA256SUMS
+          fi
+          cat SHA256SUMS
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flexing-roothide-deb-${{ github.run_number }}
+          path: packages/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        # inputs.* is empty for push events, so the previous `inputs.publish_release == true`
+        # test could never be true there and every push silently skipped the Release.
+        if: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          # The tag carries both the deb Version and the run number: the Version alone is
+          # static in ./control, so it cannot distinguish two builds of the same version,
+          # and a repeated tag would make asset uploads collide.
+          tag_name: roothide-v${{ steps.verify.outputs.deb_version }}-r${{ github.run_number }}
+          name: FLEX 4 Beta v${{ steps.verify.outputs.deb_version }} · roothide r${{ github.run_number }}
+          body: |
+            roothide build of FlexPatch Beta, produced with `THEOS_PACKAGE_SCHEME=roothide`.
+
+            | Field | Value |
+            | --- | --- |
+            | Package | `com.roothide.flexpatch` |
+            | Version | `${{ steps.verify.outputs.deb_version }}` |
+            | Architecture | `${{ steps.verify.outputs.deb_arch }}` |
+            | Runner | macOS / Xcode clang (versioned ptrauth arm64e) |
+            | FLEX core | `FLEXTool/FLEX` submodule |
+            | Commit | `${{ github.sha }}` |
+            | Build | run #${{ github.run_number }} |
+
+            **FlexPatch Beta** = FLEX4 UI 识别 × Flex3 式方法 Hook × 去广告 × roothide
+
+            设备端安装：
+
+            ```
+            apt install ./com.roothide.flexpatch_..._iphoneos-arm64e.deb
+            ```
+
+            安装后 respring。打开「设置 → FlexPatch Beta」勾选需要加载的应用，然后从后台彻底退出并重新打开目标应用。
+            在 FLEX 面板中选择「FlexPatch 规则」可管理去广告 Hook 规则和订阅源。
+
+            安装前请用 `SHA256SUMS` 校验下载文件。
+          make_latest: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            packages/*.deb
+            packages/SHA256SUMS

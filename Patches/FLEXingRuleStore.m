@@ -1,0 +1,272 @@
+//
+//  FLEXingRuleStore.m
+//  FlexPatch
+//
+
+#import "FLEXingRuleStore.h"
+#import "Shared/FLEXingConfig.h"
+
+#define DISABLE_ROOTLESS_COMPAT_WARNING 1
+#import <rootless.h>
+
+NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.ruleschanged";
+
+// ─── FLEXingRuleSnapshot ─────────────────────────────────────────────────────
+
+@implementation FLEXingRuleSnapshot
++ (instancetype)snapshotWithRules:(NSArray<FLEXingRule *> *)rules {
+    FLEXingRuleSnapshot *s = [FLEXingRuleSnapshot new];
+    s->_rules = [rules copy];
+    s->_createdAt = [NSDate date];
+    return s;
+}
+@end
+
+// ─── FLEXingRuleStore ─────────────────────────────────────────────────────────
+
+@interface FLEXingRuleStore ()
+@property (nonatomic, strong) NSMutableArray<FLEXingRule *> *localRules;
+@property (nonatomic, strong) NSMutableArray<FLEXingRule *> *subscribedRules;
+@property (nonatomic, strong) NSLock *lock;
+@end
+
+@implementation FLEXingRuleStore
+
++ (instancetype)sharedStore {
+    static FLEXingRuleStore *s;
+    static dispatch_once_t t;
+    dispatch_once(&t, ^{ s = [[FLEXingRuleStore alloc] initPrivate]; });
+    return s;
+}
+
+- (instancetype)initPrivate {
+    self = [super init];
+    _lock = [NSLock new];
+    _localRules = [NSMutableArray array];
+    _subscribedRules = [NSMutableArray array];
+    [self reloadFromDisk];
+    return self;
+}
+
+// ─── 路径 ─────────────────────────────────────────────────────────────────────
+
++ (NSString *)localRulesPath {
+    return ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.rules.json");
+}
+
++ (NSString *)subscribedRulesPath {
+    return ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscribed-rules.json");
+}
+
+// ─── 读取 ─────────────────────────────────────────────────────────────────────
+
+- (void)reloadFromDisk {
+    [_lock lock];
+    _localRules     = [self _loadRulesFromPath:[FLEXingRuleStore localRulesPath]];
+    _subscribedRules = [self _loadRulesFromPath:[FLEXingRuleStore subscribedRulesPath]];
+    [_lock unlock];
+}
+
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path {
+    NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return result;
+
+    NSError *err = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&err];
+    if (!data) {
+        NSLog(@"[FlexPatch] 读取规则文件失败：%@ — %@", path.lastPathComponent, err.localizedDescription);
+        return result;
+    }
+
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (![obj isKindOfClass:NSArray.class]) {
+        NSLog(@"[FlexPatch] 规则文件格式错误（非 JSON 数组）：%@", path.lastPathComponent);
+        return result;
+    }
+
+    NSInteger skipped = 0;
+    for (id item in (NSArray *)obj) {
+        FLEXingRule *rule = [FLEXingRule fromDictionary:item];
+        if (rule) {
+            [result addObject:rule];
+        } else {
+            skipped++;
+        }
+    }
+    if (skipped > 0) {
+        NSLog(@"[FlexPatch] 跳过 %ld 条损坏规则（%@）", (long)skipped, path.lastPathComponent);
+    }
+    return result;
+}
+
+// ─── 写入（原子写：先写 .tmp，再 rename） ────────────────────────────────────
+
+- (BOOL)_writeRules:(NSArray<FLEXingRule *> *)rules toPath:(NSString *)path error:(NSError *__autoreleasing *)error {
+    NSMutableArray *dicts = [NSMutableArray arrayWithCapacity:rules.count];
+    for (FLEXingRule *r in rules) {
+        [dicts addObject:[r toDictionary]];
+    }
+
+    NSError *jsonErr = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dicts
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:&jsonErr];
+    if (!data) {
+        if (error) *error = jsonErr;
+        NSLog(@"[FlexPatch] 序列化规则失败：%@", jsonErr.localizedDescription);
+        return NO;
+    }
+
+    NSString *tmpPath = [path stringByAppendingString:@".tmp"];
+    NSError *writeErr = nil;
+    if (![data writeToFile:tmpPath options:NSDataWritingAtomic error:&writeErr]) {
+        if (error) *error = writeErr;
+        NSLog(@"[FlexPatch] 规则写入失败（tmp）：%@", writeErr.localizedDescription);
+        return NO;
+    }
+
+    NSError *moveErr = nil;
+    if (![[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:path error:&moveErr]) {
+        // moveItem 若目标存在会失败，先删再 move
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        if (![[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:path error:&moveErr]) {
+            if (error) *error = moveErr;
+            NSLog(@"[FlexPatch] 规则 rename 失败：%@", moveErr.localizedDescription);
+            return NO;
+        }
+    }
+
+    // Darwin 通知：让 tweak 侧热重载
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge CFStringRef)FLEXingRulesChangedNotification,
+        NULL, NULL, YES
+    );
+    return YES;
+}
+
+// ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
+
+- (NSArray<FLEXingRule *> *)allLocalRules {
+    [_lock lock];
+    NSArray *copy = [_localRules copy];
+    [_lock unlock];
+    return copy;
+}
+
+- (NSArray<FLEXingRule *> *)localRulesForBundle:(NSString *)bundleID {
+    [_lock lock];
+    NSArray *copy = [_localRules copy];
+    [_lock unlock];
+    NSMutableArray *result = [NSMutableArray array];
+    for (FLEXingRule *r in copy) {
+        if ([r.bundleIdentifier isEqualToString:bundleID]) [result addObject:r];
+    }
+    return result;
+}
+
+- (BOOL)saveLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error {
+    if (!rule) return NO;
+    [_lock lock];
+    // 以 ruleUUID 为键，存在则更新，不存在则追加
+    NSUInteger idx = [_localRules indexOfObjectPassingTest:^BOOL(FLEXingRule *r, NSUInteger i, BOOL *stop) {
+        return [r.ruleUUID isEqualToString:rule.ruleUUID];
+    }];
+    if (idx != NSNotFound) {
+        [_localRules replaceObjectAtIndex:idx withObject:rule];
+    } else {
+        [_localRules addObject:rule];
+    }
+    NSArray *snapshot = [_localRules copy];
+    [_lock unlock];
+    return [self _writeRules:snapshot toPath:[FLEXingRuleStore localRulesPath] error:error];
+}
+
+- (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
+    [_lock lock];
+    _localRules = [rules mutableCopy] ?: [NSMutableArray array];
+    NSArray *snapshot = [_localRules copy];
+    [_lock unlock];
+    return [self _writeRules:snapshot toPath:[FLEXingRuleStore localRulesPath] error:error];
+}
+
+- (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error {
+    [_lock lock];
+    [_localRules filterUsingPredicate:[NSPredicate predicateWithFormat:@"ruleUUID != %@", uuid]];
+    NSArray *snapshot = [_localRules copy];
+    [_lock unlock];
+    return [self _writeRules:snapshot toPath:[FLEXingRuleStore localRulesPath] error:error];
+}
+
+// ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
+
+- (BOOL)saveSubscribedRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
+    [_lock lock];
+    _subscribedRules = [rules mutableCopy] ?: [NSMutableArray array];
+    NSArray *snapshot = [_subscribedRules copy];
+    [_lock unlock];
+    return [self _writeRules:snapshot toPath:[FLEXingRuleStore subscribedRulesPath] error:error];
+}
+
+- (NSArray<FLEXingRule *> *)allSubscribedRules {
+    [_lock lock];
+    NSArray *copy = [_subscribedRules copy];
+    [_lock unlock];
+    return copy;
+}
+
+// ─── 合并快照（本地 > 订阅，去重） ────────────────────────────────────────────
+
+- (FLEXingRuleSnapshot *)mergedSnapshotForBundle:(NSString *)bundleID {
+    [_lock lock];
+    NSArray<FLEXingRule *> *local      = [_localRules copy];
+    NSArray<FLEXingRule *> *subscribed = [_subscribedRules copy];
+    [_lock unlock];
+
+    NSMutableDictionary<NSString *, FLEXingRule *> *merged = [NSMutableDictionary dictionary];
+
+    // 1. 本地规则优先入表
+    for (FLEXingRule *r in local) {
+        if (![r.bundleIdentifier isEqualToString:bundleID]) continue;
+        if (!r.enabled) continue;
+        // abiValidated 检查由 FLEXingUnitEngine 在安装时做，这里不过滤（允许UI展示未验证规则）
+        NSString *key = [r deduplicationKey];
+        merged[key] = r;
+        // 也以 ruleUUID 为备用键，确保同 UUID 不出现两次
+        merged[r.ruleUUID] = r;
+    }
+
+    // 2. 订阅规则：去重键或 ruleUUID 已存在则跳过（本地优先）
+    for (FLEXingRule *r in subscribed) {
+        if (![r.bundleIdentifier isEqualToString:bundleID]) continue;
+        if (!r.enabled) continue;
+        NSString *key = [r deduplicationKey];
+        if (merged[key] || merged[r.ruleUUID]) continue;
+        merged[key] = r;
+        merged[r.ruleUUID] = r;
+    }
+
+    // 3. 收集去重后的唯一规则（同一对象可能以 key 和 uuid 两个 key 存在，需去重）
+    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    for (FLEXingRule *r in merged.allValues) {
+        if ([seen containsObject:r.ruleUUID]) continue;
+        [seen addObject:r.ruleUUID];
+        [result addObject:r];
+    }
+
+    // 4. 按 layer 升序排序（L1 → L2 → L3），保证执行顺序
+    [result sortUsingComparator:^NSComparisonResult(FLEXingRule *a, FLEXingRule *b) {
+        if (a.layer != b.layer) return a.layer < b.layer ? NSOrderedAscending : NSOrderedDescending;
+        return [a.ruleUUID compare:b.ruleUUID];
+    }];
+
+    return [FLEXingRuleSnapshot snapshotWithRules:result];
+}
+
+- (FLEXingRuleSnapshot *)mergedSnapshotForCurrentBundle {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    return [self mergedSnapshotForBundle:bundleID];
+}
+
+@end
