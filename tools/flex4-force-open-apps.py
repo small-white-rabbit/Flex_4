@@ -325,13 +325,38 @@ static void FLEX4BetaOpenForceOpenAppsMenu(__kindof UITableViewController *host)
 
 
 def patch_tweak(text):
+    # 重复执行（例如本地多次 make）时锚点已被改写，直接早退，避免二次注入失败。
+    if 'FLEX4BetaForceOpenAppsPatchMarker' in text and 'FLEXingGlobalsRowAction forceOpenAction' in text:
+        print('Skipped already patched: force open apps view controller and row registration')
+        return text
+
     text = insert_before(text, 'static void FLEXingOpenPanelMenu(__kindof UITableViewController *host) {\n', FORCE_OPEN_VIEW_CONTROLLER, 'force open apps view controller')
 
-    old_register = '''    ((void (*)(id, SEL, NSString *, FLEXingGlobalsRowAction))[manager methodForSelector:registerSelector])(manager, registerSelector, @"FLEX 4 Beta", action);
+    # ffe71e0 把旧的 FLEXing 面板行注册收敛到 FLEXingRuleBridge，并把
+    # FLEXingRegisterPanelEntryIfPossible 保留为 py 脚本锚点。这里按新结构注入
+    # Force Open Apps 行，同时保留 manager/registerSelector/forceOpenAction 与
+    # flexingPanelEntryRegistered = YES 锚点，供 force-open-logs 系列脚本继续打补丁。
+    old_register = '''static void FLEXingRegisterPanelEntryIfPossible(void) {
+    if (flexingPanelEntryRegistered || !manager) {
+        return;
+    }
+    // FlexPatch 新版：FLEX 面板入口已由 FLEXingRuleBridge 统一注册（见 FLEXingBootstrapNewModules）。
+    // 保留此函数供 py 构建脚本锚点使用，不再重复注册旧的 FLEXingBrowserViewController 入口。
     flexingPanelEntryRegistered = YES;
-    HBLogInfo(@"FLEXing: Registered FLEX 4 Beta panel row.");
+}
 '''
-    new_register = '''    ((void (*)(id, SEL, NSString *, FLEXingGlobalsRowAction))[manager methodForSelector:registerSelector])(manager, registerSelector, @"FLEX 4 Beta", action);
+    new_register = '''static void FLEXingRegisterPanelEntryIfPossible(void) {
+    if (flexingPanelEntryRegistered || !manager) {
+        return;
+    }
+    // FlexPatch 新版：FLEX 面板入口已由 FLEXingRuleBridge 统一注册（见 FLEXingBootstrapNewModules）。
+    // 保留此函数供 py 构建脚本锚点使用，不再重复注册旧的 FLEXingBrowserViewController 入口。
+
+    SEL registerSelector = NSSelectorFromString(@"registerGlobalEntryWithName:action:");
+    if (![manager respondsToSelector:registerSelector]) {
+        HBLogInfo(@"FLEXing: FLEX manager does not support panel entry registration.");
+        return;
+    }
 
     FLEXingGlobalsRowAction forceOpenAction = ^(__kindof UITableViewController *host) {
         FLEX4BetaOpenForceOpenAppsMenu(host);
@@ -340,6 +365,7 @@ def patch_tweak(text):
 
     flexingPanelEntryRegistered = YES;
     HBLogInfo(@"FLEXing: Registered FLEX 4 Beta and Force Open Apps panel rows.");
+}
 '''
     text = replace_once(text, old_register, new_register, 'force open custom row registration')
 
