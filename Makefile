@@ -113,6 +113,19 @@ FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation
 FLEXingManager_CFLAGS += -DFLEXING_MANAGER_APP=1 -fobjc-arc -w -IShared -IPatches -IFLEXingManager
 FLEXingManager_INSTALL_PATH = /Applications
 FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources
+# P7（路径一致性）— FLEXingManager_LDFLAGS 故意留空，无需显式 -lroothide：
+#   FLEXingManager 编译 Shared/FLEXingConfig.m，后者 #import <rootless.h>。
+#   在 THEOS_PACKAGE_SCHEME=roothide 下，rootless.h → rootless-compat.h → <roothide.h>，
+#   通过 clang module 的 autolink 自动把 libroothide 链接进本 App 二进制。
+#   已在 release r11 产物中做二进制级验证：FLEXingManager 与注入侧 FLEXing.dylib
+#   均加载 @loader_path/.jbroot/usr/lib/libroothide.dylib，两侧 jbroot() 解析同一路径，
+#   独立 App 编辑的规则与注入侧读到的是同一份数据。
+#   若将来禁用 clang modules（xxx_USE_MODULES=0），才需在此补
+#     FLEXingManager_LDFLAGS += -lroothide
+#   （依据：roothide/theos vendor/mod/roothide/instance/rules.mk 的告警逻辑）。
+#   运行时路径一致性仍建议真机验证：分别在 FLEXingManager 与目标 App 中打印
+#     ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.plist")
+#   确认两者完全一致。
 
 include $(THEOS_MAKE_PATH)/application.mk
 
