@@ -5,6 +5,7 @@
 
 #import "FLEXingRuleBridge.h"
 #import "FLEXingRuleEditorController.h"
+#import "FLEXingUnitEngine.h"
 #import <objc/runtime.h>
 
 @interface FLEXingRuleBridge ()
@@ -194,6 +195,3 @@
 }
 
 @end
-
-// 避免循环依赖：FLEXingUnitEngine 已在 .h 中通过 FLEXingRuleModel 间接引入
-#import "FLEXingUnitEngine.h"
