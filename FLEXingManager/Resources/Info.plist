@@ -26,5 +26,24 @@
 	<string>15.0</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon-20@2x</string>
+				<string>AppIcon-20@3x</string>
+				<string>AppIcon-29@2x</string>
+				<string>AppIcon-29@3x</string>
+				<string>AppIcon-40@2x</string>
+				<string>AppIcon-40@3x</string>
+				<string>AppIcon-60@2x</string>
+				<string>AppIcon-60@3x</string>
+			</array>
+			<key>UIPrerenderedIcon</key>
+			<false/>
+		</dict>
+	</dict>
 </dict>
 </plist>
