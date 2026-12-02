@@ -563,21 +563,12 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"勾选只控制 FLEX 面板是否加载。补丁按每个应用的「去广告 / Hook 规则」独立生效，不受这里的勾选影响。修改后请从后台上划彻底退出目标应用并重新打开。";
+    if (section != 0) {
+        if (self.visibleApplications.count > 0) return nil;
+        if (self.enabledOnlyMode) return @"当前没有已选择的应用。";
+        return @"没有匹配的应用。";
     }
-    if (self.enabledOnlyMode) {
-        if (self.visibleApplications.count == 0) {
-            return self.query.length > 0
-                ? @"搜索词没有匹配到任何已选择的应用。"
-                : @"当前没有已选择的应用。点顶部「返回全部应用」去勾选。";
-        }
-        return @"这里列出已启用 FLEX 的应用，以及关闭了 FLEX 但仍有规则的应用；直接关闭开关即可取消 FLEX。";
-    }
-    if (self.visibleApplications.count == 0) {
-        return @"没有匹配的应用。可点「添加应用」直接输入 Bundle ID。";
-    }
-    return @"已启用 FLEX、有补丁规则以及最近操作的应用自动排在最前。点应用可配置 FLEX 与规则；左滑可删除手动添加的条目。";
+    return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -640,7 +631,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
                                          (unsigned long)enabled];
         } else {
             cell.textLabel.text = @"已启用应用";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"共 %lu 个应用 · 已启用 %lu 个 · 点开可快速取消",
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"共 %lu 个 · 已启用 %lu 个",
                                          (unsigned long)self.allApplications.count, (unsigned long)enabled];
         }
         return cell;
@@ -648,7 +639,6 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
     if (row == 1) {
         cell.textLabel.text = @"显示系统应用";
-        cell.detailTextLabel.text = @"包含 SpringBoard 与系统内置应用";
         if (!self.systemSwitch) {
             self.systemSwitch = [[UISwitch alloc] init];
             [self.systemSwitch addTarget:self action:@selector(systemSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -660,14 +650,12 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
     if (row == 2) {
         cell.textLabel.text = @"添加应用";
-        cell.detailTextLabel.text = @"手动输入 Bundle ID";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         return cell;
     }
 
     cell.textLabel.text = @"全部关闭";
-    cell.detailTextLabel.text = @"在所有应用中停用 FLEX";
     cell.textLabel.textColor = UIColor.systemRedColor;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     return cell;

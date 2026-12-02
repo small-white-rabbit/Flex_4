@@ -94,6 +94,11 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 导入共享列表（按去重键合并），导入成功后删除沙盒副本。返回导入条数。
 + (NSUInteger)importRulesFromApplicationContainers;
 
+/// 同上，但返回诊断信息：
+/// containers = 检查的容器路径数，files = 找到的规则文件数，imported = 导入条数，
+/// persisted = 是否成功写入共享文件。用于「设置 → 数据与诊断」手动排查。
++ (NSDictionary<NSString *, id> *)importRulesFromApplicationContainersDetailed;
+
 @end
 
 NS_ASSUME_NONNULL_END

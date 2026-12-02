@@ -34,6 +34,10 @@ NSString *FLEXingResolveRootPath(NSString *path);
 // 注意：jbroot() 对“尚不存在”的文件会原样返回真实路径，因此写共享文件时还需要这个
 // 不依赖文件是否存在的 jbroot 候选，否则 App 会去写真实 /var/mobile 并被沙盒拒绝。
 NSString *FLEXingBundleJBRootPath(void);
+// 所有可能的 jbroot 前缀（不含空串）：安装位置推算值 + 运行时发现的
+// /var/containers/Bundle/Application/.jbroot-* 与 /var/jb。
+// 注入侧只用 jbroot 路径写共享文件，独立 App 必须覆盖这些前缀才能读写同一份数据。
+NSArray<NSString *> *FLEXingRootPrefixCandidates(void);
 #endif
 
 NSString *FLEXingPreferencesPath(void);

@@ -285,10 +285,9 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
 - (void)showUsage {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"使用说明"
-                         message:@"1. 在「选择目标应用」里勾选需要加载 FLEX 的应用。\n"
-                                 @"2. 从后台彻底退出目标应用并重新打开，FLEX 工具栏会自动显示。\n"
-                                 @"3. 在「规则」页按用途筛选、启停或编辑规则；新建规则可在首页完成。\n"
-                                 @"4. 补丁只受每个 App 的「去广告 / Hook 规则」开关控制，与「启用 FLEX」无关：取消勾选 FLEX 后补丁仍然生效。"
+                         message:@"1. 在「选择目标应用」勾选应用。\n"
+                                 @"2. 从后台退出目标应用后重新打开。\n"
+                                 @"3. 规则修改后同样需要重启目标应用。"
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -307,9 +306,6 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == FLEXingHomeSectionActions) {
-        return @"启用应用后需从后台彻底退出并重新打开；规则默认在目标 App 下次启动时加载。";
-    }
     return nil;
 }
 
@@ -324,7 +320,7 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
     if (indexPath.section == FLEXingHomeSectionHelp) {
         cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
         cell.textLabel.text = @"查看使用说明";
-        cell.detailTextLabel.text = @"启用、重启与规则生效顺序";
+        cell.detailTextLabel.text = nil;
         return cell;
     }
 
@@ -332,22 +328,22 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
         case FLEXingHomeActionApps:
             cell.imageView.image = [UIImage systemImageNamed:@"app.badge.checkmark"];
             cell.textLabel.text = @"选择目标应用";
-            cell.detailTextLabel.text = @"选择应用；FLEX 面板与补丁可分别开关";
+            cell.detailTextLabel.text = @"FLEX 与补丁可分别开关";
             break;
         case FLEXingHomeActionNewRule:
             cell.imageView.image = [UIImage systemImageNamed:@"plus.circle"];
             cell.textLabel.text = @"新建规则";
-            cell.detailTextLabel.text = @"按用途创建元素规则或方法规则";
+            cell.detailTextLabel.text = @"按用途创建规则";
             break;
         case FLEXingHomeActionRules:
             cell.imageView.image = [UIImage systemImageNamed:@"list.bullet.rectangle"];
             cell.textLabel.text = @"规则管理";
-            cell.detailTextLabel.text = @"按用途筛选，启停、编辑或删除规则";
+            cell.detailTextLabel.text = @"筛选、启停或编辑规则";
             break;
         case FLEXingHomeActionSubscriptions:
             cell.imageView.image = [UIImage systemImageNamed:@"arrow.down.circle"];
             cell.textLabel.text = @"订阅与导入";
-            cell.detailTextLabel.text = @"HTTPS 订阅源、剪贴板与文件导入";
+            cell.detailTextLabel.text = @"订阅源与规则导入";
             break;
     }
     return cell;

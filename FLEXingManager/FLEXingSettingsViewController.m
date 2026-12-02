@@ -4,7 +4,6 @@
 //
 
 #import "FLEXingSettingsViewController.h"
-#import "FLEXingAppsViewController.h"
 #import "FLEXingSubscriptionsViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
@@ -24,26 +23,14 @@
 }
 
 - (void)reloadData {
-    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    // 与规则页同一套同步路径：先导入目标 App 沙盒里的规则，再回读磁盘。
+    if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
+        [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    }
     [self.tableView reloadData];
 }
 
-#pragma mark - Data helpers
-
-- (NSUInteger)enabledApplicationCount {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSDictionary *applications = preferences[@"Applications"];
-    if (![applications isKindOfClass:NSDictionary.class]) return 0;
-
-    NSUInteger count = 0;
-    for (NSString *bundleIdentifier in applications) {
-        NSDictionary *settings = applications[bundleIdentifier];
-        if (![settings isKindOfClass:NSDictionary.class]) continue;
-        NSNumber *enabled = settings[@"Enabled"];
-        if ([enabled respondsToSelector:@selector(boolValue)] && enabled.boolValue) count += 1;
-    }
-    return count;
-}
+#pragma mark - Helpers
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
@@ -53,54 +40,55 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-#pragma mark - Actions
-
-- (void)pickDefaultHookEngine {
-    FLEXingHookEngine current = FLEXingGetDefaultHookEngine();
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"默认 Hook 引擎策略"
-                         message:@"应用未单独配置时使用"
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-
-    for (NSInteger index = 0; index <= 2; index++) {
-        FLEXingHookEngine engine = (FLEXingHookEngine)index;
-        NSString *name = FLEXingHookEngineName(engine);
-        NSString *title = current == engine ? [NSString stringWithFormat:@"✓ %@", name] : name;
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            FLEXingSaveDefaultHookEngine(engine);
-            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
-                         withRowAnimation:UITableViewRowAnimationAutomatic];
-        }]];
+/// 下拉选择：选项收进 cell 右侧的菜单按钮，避免再跳一层页面。
+- (UIButton *)dropdownButtonWithTitle:(NSString *)title actions:(NSArray<UIAction *> *)actions {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:[NSString stringWithFormat:@"%@ ▾", title] forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    if (@available(iOS 14.0, *)) {
+        button.showsMenuAsPrimaryAction = YES;
+        button.menu = [UIMenu menuWithChildren:actions];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
+    [button sizeToFit];
+    return button;
 }
 
-- (void)pickDefaultLoadTrigger {
-    FLEXingExplorerLoadTrigger current = FLEXingGetDefaultExplorerLoadTrigger();
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"默认 FLEX UI 加载时机"
-                         message:@"应用未单独配置时使用"
-                  preferredStyle:UIAlertControllerStyleActionSheet];
+- (NSArray<UIAction *> *)hookEngineActions {
+    FLEXingHookEngine current = FLEXingGetDefaultHookEngine();
+    NSMutableArray<UIAction *> *actions = [NSMutableArray array];
+    for (NSInteger index = 0; index <= 2; index++) {
+        FLEXingHookEngine engine = (FLEXingHookEngine)index;
+        UIAction *action = [UIAction actionWithTitle:FLEXingHookEngineName(engine)
+                                               image:nil
+                                          identifier:nil
+                                             handler:^(UIAction *selected) {
+            FLEXingSaveDefaultHookEngine(engine);
+            [self.tableView reloadData];
+        }];
+        if (current == engine) action.state = UIMenuElementStateOn;
+        [actions addObject:action];
+    }
+    return actions;
+}
 
+- (NSArray<UIAction *> *)loadTriggerActions {
+    FLEXingExplorerLoadTrigger current = FLEXingGetDefaultExplorerLoadTrigger();
     NSArray<NSNumber *> *options = @[@(FLEXingExplorerLoadTriggerWindowReady),
                                      @(FLEXingExplorerLoadTriggerGesture)];
+    NSMutableArray<UIAction *> *actions = [NSMutableArray array];
     for (NSNumber *key in options) {
         FLEXingExplorerLoadTrigger trigger = (FLEXingExplorerLoadTrigger)key.integerValue;
-        NSString *name = FLEXingExplorerLoadTriggerName(trigger);
-        NSString *title = current == trigger ? [NSString stringWithFormat:@"✓ %@", name] : name;
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UIAction *action = [UIAction actionWithTitle:FLEXingExplorerLoadTriggerName(trigger)
+                                               image:nil
+                                          identifier:nil
+                                             handler:^(UIAction *selected) {
             FLEXingSaveDefaultExplorerLoadTrigger(trigger);
-            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
-                         withRowAnimation:UITableViewRowAnimationAutomatic];
-        }]];
+            [self.tableView reloadData];
+        }];
+        if (current == trigger) action.state = UIMenuElementStateOn;
+        [actions addObject:action];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
+    return actions;
 }
 
 - (void)copyPath:(NSString *)path {
@@ -109,39 +97,39 @@
     [self showAlert:@"路径已复制" message:path];
 }
 
+- (void)importFromApplications {
+    NSDictionary *report = [FLEXingRuleStore importRulesFromApplicationContainersDetailed];
+    NSUInteger containers = [report[@"containers"] unsignedIntegerValue];
+    NSUInteger files = [report[@"files"] unsignedIntegerValue];
+    NSUInteger imported = [report[@"imported"] unsignedIntegerValue];
+
+    NSString *message = [NSString stringWithFormat:@"检查 %lu 个应用容器，找到 %lu 份规则文件，导入 %lu 条。",
+                         (unsigned long)containers, (unsigned long)files, (unsigned long)imported];
+    if (imported == 0) {
+        message = [message stringByAppendingString:@"\n\n若为 0：请先在目标 App 内的 FLEX 菜单里新建一条规则，再回到这里重试。"];
+    }
+    [self showAlert:@"导入结果" message:message];
+    [self.tableView reloadData];
+}
+
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case 0: return @"应用加载";
-        case 1: return @"默认规则配置";
-        case 2: return @"数据与诊断";
-        case 3: return @"关于";
+        case 0: return @"默认规则";
+        case 1: return @"数据与诊断";
+        case 2: return @"关于";
         default: return nil;
     }
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"设置项已合并进本 App：在这里管理哪些应用加载 FLEX，不再需要打开系统「设置」。";
-    }
-    if (section == 1) {
-        return @"这里只影响没有单独配置的应用；单个应用的配置可在「应用管理 → 应用详情」中覆盖。";
-    }
-    if (section == 2) {
-        return @"路径由 roothide jbroot 运行时解析，与注入侧读写同一份文件。点击可复制。订阅源、导入与导出也在这里进入。";
-    }
-    return nil;
-}
-
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 1;
-        case 1: return 2;
-        case 2: return 4;
-        case 3: return 2;
+        case 0: return 2;
+        case 1: return 5;
+        case 2: return 2;
         default: return 0;
     }
 }
@@ -157,54 +145,55 @@
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    cell.detailTextLabel.numberOfLines = 2;
+    cell.detailTextLabel.text = nil;
+    cell.detailTextLabel.numberOfLines = 1;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.textLabel.numberOfLines = 1;
 
     if (indexPath.section == 0) {
-        NSUInteger enabled = [self enabledApplicationCount];
-        cell.textLabel.text = @"应用管理";
-        cell.detailTextLabel.text = enabled > 0
-            ? [NSString stringWithFormat:@"已启用 %lu 个应用 · 点开可开关或配置", (unsigned long)enabled]
-            : @"尚未启用任何应用 · 先去勾选需要加载 FLEX 的应用";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        return cell;
-    }
-
-    if (indexPath.section == 1) {
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         if (indexPath.row == 0) {
             cell.textLabel.text = @"Hook 引擎策略";
-            cell.detailTextLabel.text = FLEXingHookEngineName(FLEXingGetDefaultHookEngine());
+            cell.accessoryView = [self dropdownButtonWithTitle:FLEXingHookEngineShortName(FLEXingGetDefaultHookEngine())
+                                                       actions:[self hookEngineActions]];
         } else {
             cell.textLabel.text = @"FLEX UI 加载时机";
-            cell.detailTextLabel.text = FLEXingExplorerLoadTriggerName(FLEXingGetDefaultExplorerLoadTrigger());
+            cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetDefaultExplorerLoadTrigger())
+                                                       actions:[self loadTriggerActions]];
         }
         return cell;
     }
 
-    if (indexPath.section == 2) {
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        if (indexPath.row == 0) {
-            NSUInteger localCount = [[FLEXingRuleStore sharedStore] allLocalRules].count;
-            NSUInteger subscribedCount = [[FLEXingRuleStore sharedStore] allSubscribedRules].count;
-            cell.textLabel.text = @"规则数量";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条 · 订阅缓存 %lu 条",
-                                         (unsigned long)localCount, (unsigned long)subscribedCount];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (indexPath.row == 1) {
-            cell.textLabel.text = @"本地规则文件";
-            cell.detailTextLabel.text = [FLEXingRuleStore localRulesPath];
-        } else if (indexPath.row == 2) {
-            cell.textLabel.text = @"偏好设置文件";
-            cell.detailTextLabel.text = FLEXingPreferencesPath();
-        } else {
-            cell.textLabel.text = @"订阅与导入";
-            cell.detailTextLabel.text = @"管理 HTTPS 订阅源，导入或导出规则";
-            cell.textLabel.textColor = UIColor.systemBlueColor;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    if (indexPath.section == 1) {
+        switch (indexPath.row) {
+            case 0: {
+                NSUInteger localCount = [[FLEXingRuleStore sharedStore] allLocalRules].count;
+                NSUInteger subscribedCount = [[FLEXingRuleStore sharedStore] allSubscribedRules].count;
+                cell.textLabel.text = @"规则数量";
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条 · 订阅 %lu 条",
+                                             (unsigned long)localCount, (unsigned long)subscribedCount];
+                break;
+            }
+            case 1:
+                cell.textLabel.text = @"从目标 App 导入";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
+            case 2:
+                cell.textLabel.text = @"本地规则文件";
+                cell.detailTextLabel.text = [FLEXingRuleStore localRulesPath];
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
+            case 3:
+                cell.textLabel.text = @"偏好设置文件";
+                cell.detailTextLabel.text = FLEXingPreferencesPath();
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
+            default:
+                cell.textLabel.text = @"订阅与导入";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
         }
         return cell;
     }
@@ -213,10 +202,8 @@
         NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.4";
         cell.textLabel.text = @"版本";
         cell.detailTextLabel.text = [NSString stringWithFormat:@"FLEXing Manager %@ · FlexPatch", version];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
         cell.textLabel.text = @"使用说明";
-        cell.detailTextLabel.text = @"启用应用 → 重启目标应用 → FLEX 自动显示";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     }
@@ -226,21 +213,11 @@
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-    if (indexPath.section == 0) {
-        [self.navigationController pushViewController:[[FLEXingAppsViewController alloc] init] animated:YES];
-        return;
-    }
-
     if (indexPath.section == 1) {
-        if (indexPath.row == 0) [self pickDefaultHookEngine];
-        else [self pickDefaultLoadTrigger];
-        return;
-    }
-
-    if (indexPath.section == 2) {
-        if (indexPath.row == 1) [self copyPath:[FLEXingRuleStore localRulesPath]];
-        else if (indexPath.row == 2) [self copyPath:FLEXingPreferencesPath()];
-        else if (indexPath.row == 3) {
+        if (indexPath.row == 1) [self importFromApplications];
+        else if (indexPath.row == 2) [self copyPath:[FLEXingRuleStore localRulesPath]];
+        else if (indexPath.row == 3) [self copyPath:FLEXingPreferencesPath()];
+        else if (indexPath.row == 4) {
             [self.navigationController pushViewController:
                 [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
                                              animated:YES];
@@ -248,13 +225,11 @@
         return;
     }
 
-    if (indexPath.row == 1) {
+    if (indexPath.section == 2 && indexPath.row == 1) {
         [self showAlert:@"使用说明"
-                 message:@"1. 在「首页 → 选择目标应用」勾选需要加载 FLEX 的应用。\n"
-                         @"2. 从后台彻底退出目标应用并重新打开。\n"
-                         @"3. 启动后 FLEX 工具栏会自动显示；若未显示，三指长按屏幕约 0.5 秒呼出。\n"
-                         @"4. 「规则」页的规则会在目标应用下次启动时加载，修改后需要重启目标应用。\n"
-                         @"5. 订阅源与导入的规则会自动合并，本地规则优先。"];
+                 message:@"1. 在「首页 → 选择目标应用」勾选应用。\n"
+                         @"2. 从后台退出目标应用后重新打开。\n"
+                         @"3. 规则修改后同样需要重启目标应用。"];
     }
 }
 

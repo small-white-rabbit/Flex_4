@@ -170,3 +170,20 @@ NSString *FLEXingExplorerLoadTriggerName(FLEXingExplorerLoadTrigger trigger) {
         default:                                    return @"未知";
     }
 }
+
+NSString *FLEXingHookEngineShortName(FLEXingHookEngine engine) {
+    switch (engine) {
+        case FLEXingHookEngineAll:      return @"全部";
+        case FLEXingHookEngineFlex3:    return @"仅方法层";
+        case FLEXingHookEngineViewOnly: return @"仅视图层";
+        default:                        return @"未知";
+    }
+}
+
+NSString *FLEXingExplorerLoadTriggerShortName(FLEXingExplorerLoadTrigger trigger) {
+    switch (trigger) {
+        case FLEXingExplorerLoadTriggerWindowReady: return @"界面就绪";
+        case FLEXingExplorerLoadTriggerGesture:     return @"手势触发";
+        default:                                    return @"未知";
+    }
+}

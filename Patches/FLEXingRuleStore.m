@@ -78,13 +78,12 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 // 规则文件会原样返回 /var/mobile/...。只认 jbroot 路径会同时踩两个坑：
 //   · 独立 App 写 jbroot 目录被拒（目录常常是 root 所有）；
 //   · 注入侧与 App 侧解析出不同路径，规则互相看不见。
-// 因此每条规则路径都登记两份候选：jbroot 路径 + 未重写的真实路径。
+// 因此每条规则路径都登记多份候选：各可能的 jbroot 路径 + 未重写的真实路径。
 static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (resolvedPath.length == 0) {
         return candidates;
     }
-    [candidates addObject:resolvedPath];
 
     NSString *realPath = nil;
     NSRange range = [resolvedPath rangeOfString:@"/var/mobile/Library/Preferences/"];
@@ -95,17 +94,23 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     }
 
 #ifdef FLEXING_MANAGER_APP
-    // 独立 App 内 jbroot() 对“还不存在”的规则文件会原样返回真实路径，而注入侧在文件
-    // 出现后会把它重定向回 jbroot。因此必须补上由安装位置推算的 jbroot 路径，
-    // 否则 App 只能写真实路径（沙盒拒绝），注入侧也永远读不到规则。
-    NSString *bundleRoot = FLEXingBundleJBRootPath();
-    if (bundleRoot.length > 0 && realPath.length > 0) {
-        NSString *jbrootPath = [bundleRoot stringByAppendingString:realPath];
-        if (![candidates containsObject:jbrootPath]) {
-            [candidates addObject:jbrootPath];
+    // 注入侧只用 jbroot 路径写共享文件，且 App 的安装位置（deb / TrollStore）不一定
+    // 能推出 jbroot。把所有发现到的 jbroot 前缀排在真实路径之前，写入时优先落到
+    // 与注入侧相同的文件；都不可写时再由下面的真实路径兜底。
+    if (realPath.length > 0) {
+        for (NSString *prefix in FLEXingRootPrefixCandidates()) {
+            if (prefix.length == 0) continue;
+            NSString *jbrootPath = [prefix stringByAppendingString:realPath];
+            if (![candidates containsObject:jbrootPath]) {
+                [candidates addObject:jbrootPath];
+            }
         }
     }
 #endif
+
+    if (resolvedPath.length > 0 && ![candidates containsObject:resolvedPath]) {
+        [candidates addObject:resolvedPath];
+    }
 
     if (realPath.length > 0 && ![candidates containsObject:realPath]) {
         [candidates addObject:realPath];
@@ -126,18 +131,81 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
 // 这样在目标 App 的 FLEX 面板里新建的规则，回到独立 App 就能看到并统一管理。
 // 合并基底固定取磁盘上的最新共享文件（而不是内存快照）：App 启动后其它进程
 // 可能已经更新了共享文件，用内存回写会把那些规则覆盖掉。
-+ (NSUInteger)importRulesFromApplicationContainers {
-#ifdef FLEXING_MANAGER_APP
-    NSString *const containersRoot = @"/var/mobile/Containers/Data/Application";
-    NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSError *listError = nil;
-    NSArray<NSString *> *containers = [fileManager contentsOfDirectoryAtPath:containersRoot error:&listError];
-    if (containers.count == 0) {
-        if (listError) {
-            NSLog(@"[FlexPatch] 扫描目标 App 容器失败（%@）：%@", containersRoot, listError.localizedDescription);
+
+static NSString * const FLEXingContainerRulesRelativePath =
+    @"Library/Preferences/com.roothide.flexpatch.rules.json";
+
+// 容器根候选：优先用本 App 自己容器的上一级（不依赖固定挂载前缀），
+// 再补上常见挂载点。部分越狱环境下固定前缀与实际路径不一致，单靠一种会漏。
++ (NSArray<NSString *> *)applicationContainerRoots {
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    void (^addRoot)(NSString *) = ^(NSString *path) {
+        if (path.length == 0) return;
+        if (![roots containsObject:path]) [roots addObject:path];
+    };
+
+    // 本 App 的容器是 <容器根>/<UUID>，上溯一级即所有数据容器的根。
+    NSString *home = NSHomeDirectory();
+    NSString *parent = [home stringByDeletingLastPathComponent];
+    if ([parent.lastPathComponent isEqualToString:@"Application"]) addRoot(parent);
+    addRoot(@"/var/mobile/Containers/Data/Application");
+    addRoot(@"/private/var/mobile/Containers/Data/Application");
+    return roots;
+}
+
+// 每个应用容器里的规则文件路径。优先向 LSApplicationWorkspace 要真实 dataContainerURL，
+// 它由系统直接给出，不受挂载前缀或沙盒目录枚举权限影响；拿不到时再用目录扫描兜底。
++ (NSArray<NSString *> *)applicationContainerRulePaths {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    void (^addContainer)(NSString *) = ^(NSString *container) {
+        if (container.length == 0) return;
+        NSString *path = [container stringByAppendingPathComponent:FLEXingContainerRulesRelativePath];
+        if (![paths containsObject:path]) [paths addObject:path];
+    };
+
+    @try {
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        SEL defaultSelector = NSSelectorFromString(@"defaultWorkspace");
+        SEL listSelector = NSSelectorFromString(@"allInstalledApplications");
+        if (workspaceClass && [workspaceClass respondsToSelector:defaultSelector]) {
+            id workspace = ((id (*)(id, SEL))[workspaceClass methodForSelector:defaultSelector])(workspaceClass, defaultSelector);
+            if (workspace && [workspace respondsToSelector:listSelector]) {
+                NSArray *proxies = ((id (*)(id, SEL))[workspace methodForSelector:listSelector])(workspace, listSelector);
+                if (![proxies isKindOfClass:NSArray.class]) proxies = nil;
+                for (id proxy in proxies) {
+                    SEL containerSelector = NSSelectorFromString(@"dataContainerURL");
+                    if (![proxy respondsToSelector:containerSelector]) continue;
+                    id containerURL = ((id (*)(id, SEL))[proxy methodForSelector:containerSelector])(proxy, containerSelector);
+                    if ([containerURL isKindOfClass:NSURL.class]) {
+                        addContainer([(NSURL *)containerURL path]);
+                    }
+                }
+            }
         }
-        return 0;
+    } @catch (NSException *exception) {
+        NSLog(@"[FlexPatch] 枚举应用数据容器失败：%@", exception.reason);
     }
+
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSString *root in [self applicationContainerRoots]) {
+        NSArray<NSString *> *children = [fileManager contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *child in children) {
+            addContainer([root stringByAppendingPathComponent:child]);
+        }
+    }
+    return paths;
+}
+
++ (NSUInteger)importRulesFromApplicationContainers {
+    return [[self importRulesFromApplicationContainersDetailed][@"imported"] unsignedIntegerValue];
+}
+
+// 返回诊断信息：containers = 检查的容器路径数，files = 实际存在的规则文件数，
+// imported = 合并进共享列表的条数，persisted = 是否成功写入共享文件。
++ (NSDictionary<NSString *, id> *)importRulesFromApplicationContainersDetailed {
+#ifdef FLEXING_MANAGER_APP
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSArray<NSString *> *containerPaths = [self applicationContainerRulePaths];
 
     FLEXingRuleStore *store = [self sharedStore];
     NSMutableArray<FLEXingRule *> *merged =
@@ -146,14 +214,14 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     NSArray<FLEXingRule *> *before = [merged copy];
 
     NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
+    NSUInteger foundFiles = 0;
     NSUInteger importedCount = 0;
 
-    for (NSString *container in containers) {
-        NSString *path = [[containersRoot stringByAppendingPathComponent:container]
-            stringByAppendingPathComponent:@"Library/Preferences/com.roothide.flexpatch.rules.json"];
+    for (NSString *path in containerPaths) {
         if (![fileManager fileExistsAtPath:path]) {
             continue;
         }
+        foundFiles++;
 
         NSArray<FLEXingRule *> *rules = [store _loadRulesFromPath:path];
         if (rules.count == 0) {
@@ -182,8 +250,13 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
         [importedPaths addObject:path];
     }
 
+    NSMutableDictionary<NSString *, id> *report = [NSMutableDictionary dictionary];
+    report[@"containers"] = @(containerPaths.count);
+    report[@"files"] = @(foundFiles);
+    report[@"imported"] = @(importedCount);
+
     if (importedCount == 0) {
-        return 0;
+        return report;
     }
 
     // 内容与共享文件完全一致时不回写：否则「写共享 → Darwin 通知 → 再次导入」
@@ -201,7 +274,8 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
         for (NSString *path in importedPaths) {
             [fileManager removeItemAtPath:path error:nil];
         }
-        return 0;
+        report[@"imported"] = @0;
+        return report;
     }
 
     NSError *writeError = nil;
@@ -224,11 +298,13 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
             [fileManager removeItemAtPath:path error:nil];
         }
     }
-    NSLog(@"[FlexPatch] 已从目标 App 沙盒导入 %lu 条规则（%@）",
-          (unsigned long)importedCount, persisted ? @"已写入共享文件" : @"仅本次会话可见");
-    return importedCount;
+    report[@"persisted"] = @(persisted);
+    NSLog(@"[FlexPatch] 已从目标 App 沙盒导入 %lu 条规则（检查 %lu 个容器 / %lu 份文件，%@）",
+          (unsigned long)importedCount, (unsigned long)containerPaths.count, (unsigned long)foundFiles,
+          persisted ? @"已写入共享文件" : @"仅本次会话可见");
+    return report;
 #else
-    return 0;
+    return @{@"containers": @0, @"files": @0, @"imported": @0};
 #endif
 }
 
@@ -557,6 +633,10 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
 
     NSError *sharedError = nil;
     if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
+#ifndef FLEXING_MANAGER_APP
+        // 镜像副本同样要删，否则独立 App 导入容器时会把它又拉回来。
+        [self _removeProcessLocalRuleWithUUID:uuid error:nil];
+#endif
         return YES;
     }
 

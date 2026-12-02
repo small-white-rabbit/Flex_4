@@ -64,6 +64,10 @@ BOOL FLEXingSaveDefaultExplorerLoadTrigger(FLEXingExplorerLoadTrigger trigger);
 NSString *FLEXingHookEngineName(FLEXingHookEngine engine);
 NSString *FLEXingExplorerLoadTriggerName(FLEXingExplorerLoadTrigger trigger);
 
+/// 下拉按钮用的短名称：完整名称放入菜单，按钮上只显示短名，避免挤掉左侧标题。
+NSString *FLEXingHookEngineShortName(FLEXingHookEngine engine);
+NSString *FLEXingExplorerLoadTriggerShortName(FLEXingExplorerLoadTrigger trigger);
+
 #ifdef __cplusplus
 }
 #endif

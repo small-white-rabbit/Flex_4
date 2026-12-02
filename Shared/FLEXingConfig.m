@@ -424,4 +424,40 @@ NSString *FLEXingBundleJBRootPath(void) {
     dispatch_once(&g_resolverOnce, ^{ FLEXingInitRootPathResolver(); });
     return g_fallbackJBRoot ?: @"";
 }
+
+NSArray<NSString *> *FLEXingRootPrefixCandidates(void) {
+    NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+    void (^addPrefix)(NSString *) = ^(NSString *path) {
+        if (path.length == 0) return;
+        NSString *normalized = [path hasSuffix:@"/"] ? [path substringToIndex:path.length - 1] : path;
+        if (normalized.length == 0) return;
+        if (![prefixes containsObject:normalized]) [prefixes addObject:normalized];
+    };
+
+    // 安装位置推算的 jbroot 只在真正位于某个 jbroot 内时才有效（/ 会被下面的
+    // 真实路径候选覆盖，这里直接忽略）。
+    NSString *bundleRoot = FLEXingBundleJBRootPath();
+    if (![bundleRoot isEqualToString:@"/"]) addPrefix(bundleRoot);
+
+    // roothide 的 jbroot 是 /var/containers/Bundle/Application 下的隐藏目录。
+    // App 可能以 deb 或 TrollStore 方式安装，安装位置上溯不一定等于 jbroot，
+    // 直接按目录名发现最可靠；只认包含 usr/lib 的条目，避免误判普通容器。
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSArray<NSString *> *containerRoots = @[@"/var/containers/Bundle/Application",
+                                           @"/private/var/containers/Bundle/Application"];
+    for (NSString *root in containerRoots) {
+        NSArray<NSString *> *children = [fileManager contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *child in children) {
+            if (![child hasPrefix:@".jbroot"]) continue;
+            NSString *candidate = [root stringByAppendingPathComponent:child];
+            if ([fileManager fileExistsAtPath:[candidate stringByAppendingPathComponent:@"usr/lib"]]) {
+                addPrefix(candidate);
+            }
+        }
+    }
+
+    // rootless 布局。
+    if ([fileManager fileExistsAtPath:@"/var/jb/usr/lib"]) addPrefix(@"/var/jb");
+    return prefixes;
+}
 #endif

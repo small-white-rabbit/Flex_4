@@ -416,7 +416,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
                 ? @"换个关键词，或把用途筛选切回「全部」查看所有规则。"
                 : @"还没有规则。点右上角 + 按用途快速新建元素或方法规则。";
         }
-        return @"右侧开关即时启停；点击行编辑，左滑可复制或删除。补丁只受该 App 的「去广告 / Hook 规则」开关控制，与「启用 FLEX」无关；重启目标 App 后生效。";
+        return @"点击行编辑，左滑复制或删除。重启目标 App 后生效。";
     }
     return nil;
 }
