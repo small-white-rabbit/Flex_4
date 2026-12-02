@@ -339,8 +339,10 @@
     NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
                          rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
 
-    cell.textLabel.text = rule.name.length > 0 ? rule.name :
+    NSString *baseName = rule.name.length > 0 ? rule.name :
         [NSString stringWithFormat:@"[%@] %@", layerTag, rule.selector ?: rule.className ?: @"未命名"];
+    cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
+                           FLEXingRuleValueTypeShortName(rule.valueType), baseName];
 
     // 状态显示
     NSString *status = rule.installStatus ?: (rule.enabled ? @"待安装" : @"已禁用");

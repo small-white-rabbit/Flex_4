@@ -190,15 +190,17 @@
 @property (nonatomic, strong) UIBarButtonItem *doneButton;
 @property (nonatomic, strong) UIBarButtonItem *addButton;
 @property (nonatomic, assign) BOOL bridgeAvailable;
-// 长按进入 / 全选 / 滑动连选
+// 全选 / 左侧区域滑动连选
 @property (nonatomic, strong) UIPanGestureRecognizer *panGesture;
 @property (nonatomic, assign) BOOL panIsSelecting;
 @property (nonatomic, strong) NSMutableSet<NSIndexPath *> *visitedDuringPan;
 @property (nonatomic, strong) UIBarButtonItem *selectAllButton;
 @property (nonatomic, assign) BOOL allSelected;
-// 边缘自动滚动
-@property (nonatomic, strong) NSTimer *autoScrollTimer;
-@property (nonatomic, assign) CGFloat autoScrollSpeed;
+// 固定在页面底部的多选操作条，避免模态页面的 navigation toolbar 触摸失效
+@property (nonatomic, strong) UIToolbar *batchToolbar;
+@property (nonatomic, assign) UIEdgeInsets contentInsetBeforeBatch;
+@property (nonatomic, assign) UIEdgeInsets indicatorInsetsBeforeBatch;
+@property (nonatomic, assign) BOOL batchInsetSaved;
 @end
 
 @implementation FLEXingMethodListController
@@ -255,14 +257,38 @@
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
                target:self action:@selector(_toggleSelectAll)];
 
-    // 滑动连选（仅多选模式启用）
+    // 操作条由当前 VC 持有并固定到导航层，不依赖 form sheet 的 navigation toolbar。
+    self.batchToolbar = [[UIToolbar alloc] init];
+    self.batchToolbar.translatesAutoresizingMaskIntoConstraints = NO;
+    self.batchToolbar.hidden = YES;
+    [self.batchToolbar setItems:@[
+        self.selectAllButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+        self.addButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+    ] animated:NO];
+    UIView *toolbarHost = self.navigationController.view;
+    [toolbarHost addSubview:self.batchToolbar];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.batchToolbar.leadingAnchor constraintEqualToAnchor:toolbarHost.leadingAnchor],
+        [self.batchToolbar.trailingAnchor constraintEqualToAnchor:toolbarHost.trailingAnchor],
+        [self.batchToolbar.bottomAnchor constraintEqualToAnchor:toolbarHost.safeAreaLayoutGuide.bottomAnchor],
+        [self.batchToolbar.heightAnchor constraintEqualToConstant:52.0],
+    ]];
+
+    // 仅左侧 70pt 的竖向拖动用于连选；其余区域始终交给列表滚动。
     self.panGesture = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(_handlePan:)];
     self.panGesture.delegate = self;
     self.panGesture.enabled = NO;
     [self.tableView addGestureRecognizer:self.panGesture];
+    [self.tableView.panGestureRecognizer requireGestureRecognizerToFail:self.panGesture];
 
     [self _reloadMethods];
+}
+
+- (void)dealloc {
+    [_batchToolbar removeFromSuperview];
 }
 
 // ─── 批量多选模式 ─────────────────────────────────────────────────────────────
@@ -271,18 +297,23 @@
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:YES];
     self.panGesture.enabled = YES;
-    // 相册式仲裁：连选 pan 优先于列表滚动；非多选时本手势 enabled=NO 立即失败，滚动恢复
-    [self.tableView.panGestureRecognizer requireGestureRecognizerToFail:self.panGesture];
     self.navigationItem.rightBarButtonItem = self.doneButton;
     self.allSelected = NO;
     self.selectAllButton.title = @"全选";
-    self.toolbarItems = @[
-        self.selectAllButton,
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
-        self.addButton,
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
-    ];
-    [self.navigationController setToolbarHidden:NO animated:YES];
+
+    if (!self.batchInsetSaved) {
+        self.contentInsetBeforeBatch = self.tableView.contentInset;
+        self.indicatorInsetsBeforeBatch = self.tableView.scrollIndicatorInsets;
+        self.batchInsetSaved = YES;
+    }
+    UIEdgeInsets contentInset = self.contentInsetBeforeBatch;
+    contentInset.bottom += 52.0;
+    self.tableView.contentInset = contentInset;
+    UIEdgeInsets indicatorInsets = self.indicatorInsetsBeforeBatch;
+    indicatorInsets.bottom += 52.0;
+    self.tableView.scrollIndicatorInsets = indicatorInsets;
+    self.batchToolbar.hidden = NO;
+    [self.navigationController.view bringSubviewToFront:self.batchToolbar];
     [self _updateAddButton];
 }
 
@@ -291,10 +322,13 @@
     self.panGesture.enabled = NO;
     self.allSelected = NO;
     self.selectAllButton.title = @"全选";
-    [self.autoScrollTimer invalidate];
-    self.autoScrollTimer = nil;
+    self.batchToolbar.hidden = YES;
+    if (self.batchInsetSaved) {
+        self.tableView.contentInset = self.contentInsetBeforeBatch;
+        self.tableView.scrollIndicatorInsets = self.indicatorInsetsBeforeBatch;
+        self.batchInsetSaved = NO;
+    }
     self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
-    [self.navigationController setToolbarHidden:YES animated:YES];
 }
 
 - (void)_toggleSelectAll {
@@ -343,68 +377,31 @@
                     [self _updateAddButton];
                 }
             }
-            // 边缘自动滚动：手指距顶/底 60pt 内触发
-            [self _updateAutoScrollForLocation:[pan locationInView:self.view]];
             break;
         }
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled:
         case UIGestureRecognizerStateFailed:
-            [self.autoScrollTimer invalidate];
-            self.autoScrollTimer = nil;
+            self.visitedDuringPan = nil;
             break;
         default:
             break;
     }
 }
 
-- (void)_updateAutoScrollForLocation:(CGPoint)locationInView {
-    CGFloat viewHeight = self.view.bounds.size.height;
-    CGFloat edgeZone = 60.0;
-    CGFloat speed = 0;
-    if (locationInView.y < edgeZone) {
-        speed = -((edgeZone - locationInView.y) / edgeZone) * 8.0;
-    } else if (locationInView.y > viewHeight - edgeZone) {
-        speed = ((locationInView.y - (viewHeight - edgeZone)) / edgeZone) * 8.0;
-    }
-    self.autoScrollSpeed = speed;
-    if (speed != 0) {
-        if (!self.autoScrollTimer) {
-            self.autoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0
-                                                                   target:self
-                                                                 selector:@selector(_autoScrollFire)
-                                                                 userInfo:nil repeats:YES];
-        }
-    } else {
-        [self.autoScrollTimer invalidate];
-        self.autoScrollTimer = nil;
-    }
+// 空间分离比多个手势互相抢占更稳定：左 70pt 竖滑连选，其余区域只滚动。
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer != self.panGesture) return YES;
+    if (!self.tableView.isEditing) return NO;
+
+    CGPoint location = [gestureRecognizer locationInView:self.tableView];
+    if (location.x < 0 || location.x > 70.0) return NO;
+    if (![self.tableView indexPathForRowAtPoint:location]) return NO;
+
+    CGPoint velocity = [self.panGesture velocityInView:self.tableView];
+    return ABS(velocity.y) > ABS(velocity.x);
 }
 
-- (void)_autoScrollFire {
-    UIScrollView *sv = self.tableView;
-    CGFloat newY = sv.contentOffset.y + self.autoScrollSpeed;
-    CGFloat maxY = sv.contentSize.height - sv.bounds.size.height;
-    if (maxY < 0) maxY = 0;
-    newY = MAX(0, MIN(newY, maxY));
-    sv.contentOffset = CGPointMake(sv.contentOffset.x, newY);
-    // 滚动过程中持续对当前手指位置的行做连选
-    CGPoint pt = [self.panGesture locationInView:self.tableView];
-    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
-    if (ip && ![self.visitedDuringPan containsObject:ip] && ip.row < (NSInteger)_filteredMethods.count) {
-        [self.visitedDuringPan addObject:ip];
-        NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-        if (self.panIsSelecting && ![selected containsObject:ip]) {
-            [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-            [self _updateAddButton];
-        } else if (!self.panIsSelecting && [selected containsObject:ip]) {
-            [self.tableView deselectRowAtIndexPath:ip animated:NO];
-            [self _updateAddButton];
-        }
-    }
-}
-
-// 连选 pan 与滚动互斥，由 requireGestureRecognizerToFail 仲裁优先级
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
     return NO;
@@ -623,7 +620,8 @@ typedef NS_ENUM(NSInteger, _QCSection) {
     _draft.typeEncoding = entry.typeEncoding;
     _draft.isClassMethod = entry.isClassMethod;
     _draft.action       = FLEXingRuleActionSkip;
-    _draft.valueType    = FLEXingRuleValueTypeVoid;
+    _draft.valueType    = FLEXingRuleValueTypeForTypeEncoding(entry.typeEncoding);
+    _draft.value        = FLEXingRuleDefaultValueForValueType(_draft.valueType);
     _draft.abiValidated = YES;
     return self;
 }
