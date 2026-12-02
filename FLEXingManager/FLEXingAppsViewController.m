@@ -243,21 +243,42 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     [self persistPreferences];
 }
 
+/// 把 PatchesEnabled 写进内存快照，统一由 persistPreferences 落盘，
+/// 避免「直接写盘 + 快照回写」两条路径互相覆盖。
+- (void)writeSnapshotPatches:(BOOL)enabled forBundleIdentifier:(NSString *)bundleIdentifier {
+    if (bundleIdentifier.length == 0) return;
+    NSMutableDictionary *preferences = [self.preferencesSnapshot mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+
+    id existingSettings = applications[bundleIdentifier];
+    NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
+        ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
+    settings[@"PatchesEnabled"] = @(enabled);
+    applications[bundleIdentifier] = settings;
+    preferences[FLEXingApplicationsKey] = applications;
+    self.preferencesSnapshot = preferences;
+}
+
 - (void)setEnabled:(BOOL)enabled forBundleIdentifier:(NSString *)bundleIdentifier {
     if (bundleIdentifier.length == 0) return;
+
+    BOOL hasRules = [self.bundlesWithRules containsObject:bundleIdentifier];
+    if (hasRules) {
+        // 有规则时，列表开关只控制「去广告 / Hook 规则」；FLEX 面板保持原状态。
+        // 这样关闭开关 = 停用补丁，而不是把 FLEX 和补丁一起关掉。
+        [self writeSnapshotPatches:enabled forBundleIdentifier:bundleIdentifier];
+        [self persistPreferences];
+        [self applyFilter];
+        return;
+    }
 
     BOOL autoShow = [self settingsForBundle:bundleIdentifier].count > 0
         ? [self shouldAutoShowBundle:bundleIdentifier] : YES;
     [self writeSnapshotForBundle:bundleIdentifier enabled:enabled autoShow:autoShow];
+    // 没有规则的应用：开启时一并打开补丁（让之后新建的规则可直接生效），
+    // 关闭时补丁也关闭。
+    [self writeSnapshotPatches:enabled forBundleIdentifier:bundleIdentifier];
     [self persistPreferences];
-
-    // 首页开关与「去广告 / Hook 规则」联动：
-    //   开启 App → 补丁也开启（确保规则能生效）
-    //   关闭 App → 若该 App 已有规则，则保留补丁开启（补丁与 FLEX UI 解耦），
-    //             否则补丁随 FLEX 一起关
-    BOOL hasRules = [self.bundlesWithRules containsObject:bundleIdentifier];
-    BOOL patches = enabled || hasRules;
-    FLEXingSavePatchesEnabled(bundleIdentifier, patches);
 
     if (enabled) [self maybeShowRestartNotice];
 }
@@ -498,9 +519,9 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
             NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
                 ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
             settings[FLEXingEnabledKey] = @NO;
-            applications[bundleIdentifier] = settings;
             // 关闭 FLEX 后，有规则的 App 保持补丁开启，让规则继续生效。
-            FLEXingSavePatchesEnabled(bundleIdentifier, [hasRules containsObject:bundleIdentifier]);
+            settings[@"PatchesEnabled"] = @([hasRules containsObject:bundleIdentifier]);
+            applications[bundleIdentifier] = settings;
         }
         preferences[FLEXingApplicationsKey] = applications;
         self.preferencesSnapshot = preferences;
@@ -596,13 +617,23 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     BOOL enabled = [self isBundleEnabled:application.bundleIdentifier];
     BOOL autoShow = [self shouldAutoShowBundle:application.bundleIdentifier];
     BOOL hasRules = [self.bundlesWithRules containsObject:application.bundleIdentifier ?: @""];
+    BOOL patches = FLEXingIsPatchesEnabled(application.bundleIdentifier);
 
     cell.textLabel.text = application.displayName;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.textLabel.numberOfLines = 1;
-    NSString *stateText = enabled
-        ? (autoShow ? @" · 已启用" : @" · 已启用（不自动显示）")
-        : (hasRules ? @" · 补丁已开启（FLEX 关闭）" : @"");
+
+    // 开关语义：有规则时跟随「去广告 / Hook 规则」，没规则时才是 FLEX 选择开关。
+    // 这样关掉 FLEX 面板不会让补丁一起失效。
+    NSString *stateText;
+    if (hasRules) {
+        stateText = patches ? @" · 补丁已开启" : @" · 补丁已关闭";
+        if (enabled) stateText = [stateText stringByAppendingString:@" · FLEX 开启"];
+    } else {
+        stateText = enabled
+            ? (autoShow ? @" · FLEX 已启用" : @" · FLEX 已启用（不自动显示）")
+            : @"";
+    }
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@%@", application.bundleIdentifier,
                                  running ? @" · 运行中" : @"",
                                  stateText];
@@ -613,7 +644,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
     FLEXingAppSwitch *toggle = [[FLEXingAppSwitch alloc] init];
     toggle.bundleIdentifier = application.bundleIdentifier;
-    toggle.on = enabled;
+    toggle.on = hasRules ? patches : enabled;
     [toggle addTarget:self action:@selector(appSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = toggle;
 

@@ -703,6 +703,62 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     return results;
 }
 
+// manager 侧：逐个读取容器里的规则文件并解析，输出自检结果。
+// 用于区分「文件读不到」和「读到了但解析不出规则」这两种完全不同的故障。
++ (NSArray<NSDictionary<NSString *, id> *> *)probeContainerRuleFiles {
+    NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (NSString *path in [self applicationContainerRulePaths]) {
+        if (![fm fileExistsAtPath:path]) continue;
+
+        NSMutableDictionary<NSString *, id> *item = [NSMutableDictionary dictionary];
+        item[@"path"] = path;
+
+        NSError *err = nil;
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&err];
+        if (!data) {
+            item[@"bytes"] = @0;
+            item[@"error"] = err.localizedDescription ?: @"读取失败（权限？）";
+            [results addObject:item];
+            continue;
+        }
+        item[@"bytes"] = @(data.length);
+
+        NSUInteger snippetLength = MIN((NSUInteger)400, data.length);
+        item[@"snippet"] = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, snippetLength)]
+                                                encoding:NSUTF8StringEncoding] ?: @"(非 UTF-8)";
+
+        NSError *jsonError = nil;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+        if (!obj) {
+            item[@"error"] = [NSString stringWithFormat:@"JSON 解析失败：%@", jsonError.localizedDescription ?: @"未知"];
+        } else if (![obj isKindOfClass:NSArray.class]) {
+            item[@"error"] = [NSString stringWithFormat:@"顶层不是数组，而是 %@", NSStringFromClass([obj class])];
+        } else {
+            NSArray *raw = (NSArray *)obj;
+            NSUInteger parsed = 0;
+            NSMutableArray<NSString *> *reasons = [NSMutableArray array];
+            for (id entry in raw) {
+                FLEXingRule *rule = [FLEXingRule fromDictionary:entry];
+                if (rule) {
+                    parsed++;
+                } else {
+                    [reasons addObject:@"fromDictionary 返回 nil"];
+                }
+            }
+            item[@"total"] = @(raw.count);
+            item[@"parsed"] = @(parsed);
+            if (parsed == 0) {
+                item[@"error"] = @"文件可读、JSON 是数组，但没有一条规则能解析";
+            }
+        }
+
+        [results addObject:item];
+    }
+    return results;
+}
+
 // ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
 
 - (NSArray<FLEXingRule *> *)allLocalRules {

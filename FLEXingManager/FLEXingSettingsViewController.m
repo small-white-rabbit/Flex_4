@@ -51,6 +51,43 @@
     [lines addObject:@"########## 本 App（FLEXingManager） ##########"];
     [lines addObject:[FLEXingRuleStore diagnosticReport]];
 
+    // 容器里的规则文件逐个读取 + 解析：区分「读不到」和「解析不出」。
+    [lines addObject:@""];
+    NSArray<NSDictionary<NSString *, id> *> *probes = [FLEXingRuleStore probeContainerRuleFiles];
+    [lines addObject:[NSString stringWithFormat:@"########## 容器规则文件自检（%lu 份） ##########",
+                      (unsigned long)probes.count]];
+    if (probes.count == 0) {
+        [lines addObject:@"没有找到任何容器规则文件。"];
+    } else {
+        for (NSDictionary *probe in probes) {
+            [lines addObject:@""];
+            [lines addObject:[NSString stringWithFormat:@"--- %@ ---", probe[@"path"]]];
+            [lines addObject:[NSString stringWithFormat:@"大小：%@ bytes", probe[@"bytes"] ?: @"?"]];
+            if (probe[@"error"]) {
+                [lines addObject:[NSString stringWithFormat:@"错误：%@", probe[@"error"]]];
+            }
+            if (probe[@"total"]) {
+                [lines addObject:[NSString stringWithFormat:@"JSON 条数：%@ · 成功解析：%@",
+                                  probe[@"total"], probe[@"parsed"] ?: @"0"]];
+            }
+            if (probe[@"snippet"]) {
+                [lines addObject:@"文件开头："];
+                [lines addObject:probe[@"snippet"]];
+            }
+        }
+    }
+
+    // 实际执行一次导入，显示导入结果（会顺带修正内存状态）。
+    [lines addObject:@""];
+    NSDictionary<NSString *, id> *importReport = [FLEXingRuleStore importRulesFromApplicationContainersDetailed];
+    [lines addObject:@"########## 导入执行结果 ##########"];
+    [lines addObject:[NSString stringWithFormat:@"检查容器：%@ 个", importReport[@"containers"] ?: @"0"]];
+    [lines addObject:[NSString stringWithFormat:@"找到规则文件：%@ 份", importReport[@"files"] ?: @"0"]];
+    [lines addObject:[NSString stringWithFormat:@"导入规则：%@ 条", importReport[@"imported"] ?: @"0"]];
+    [lines addObject:[NSString stringWithFormat:@"写入共享文件：%@", importReport[@"persisted"] ?: @"未写（无新增）"]];
+    [lines addObject:[NSString stringWithFormat:@"导入后内存规则数：%lu 条",
+                      (unsigned long)[[FLEXingRuleStore sharedStore] allLocalRules].count]];
+
     NSArray<NSDictionary<NSString *, id> *> *containerDiagnostics =
         [FLEXingRuleStore collectContainerDiagnostics];
 
@@ -59,12 +96,9 @@
                       (unsigned long)containerDiagnostics.count]];
 
     if (containerDiagnostics.count == 0) {
-        [lines addObject:@"未找到。"];
-        [lines addObject:@""];
-        [lines addObject:@"获取方法："];
-        [lines addObject:@"1. 打开目标 App，等 FLEX 出现；"];
-        [lines addObject:@"2. FLEX → FlexPatch 规则 → 新建/修改一条规则并保存；"];
-        [lines addObject:@"3. 回到本 App，点右上角刷新。"];
+        [lines addObject:@"未找到 com.roothide.flexpatch.diag.txt。"];
+        [lines addObject:@"说明：这份文件由注入侧在保存规则时写入；若上面的自检已找到规则文件，"];
+        [lines addObject:@"则目标 App 内的 FLEXing tweak 可能还是旧版本（需重新安装 deb 并重启 App）。"];
     } else {
         for (NSDictionary *item in containerDiagnostics) {
             [lines addObject:@""];
