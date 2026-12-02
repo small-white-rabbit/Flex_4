@@ -1,4 +1,4 @@
-﻿Package: com.roothide.flexpatch
+Package: com.roothide.flexpatch
 Name: FlexPatch Beta
 Pre-Depends: firmware (>= 15.0)
 Version: 1.1.0
