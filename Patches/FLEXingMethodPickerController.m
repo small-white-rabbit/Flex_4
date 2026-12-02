@@ -185,6 +185,11 @@
 @property (nonatomic, strong) UISearchController *searchController;
 // 分段：0 = 实例方法，1 = 类方法
 @property (nonatomic, strong) UISegmentedControl *segControl;
+// 批量添加（多选模式）
+@property (nonatomic, strong) UIBarButtonItem *selectButton;
+@property (nonatomic, strong) UIBarButtonItem *doneButton;
+@property (nonatomic, strong) UIBarButtonItem *addButton;
+@property (nonatomic, assign) BOOL bridgeAvailable;
 @end
 
 @implementation FLEXingMethodListController
@@ -219,10 +224,89 @@
     self.navigationItem.hidesSearchBarWhenScrolling = YES;
     self.definesPresentationContext = YES;
 
+    // 批量添加：FLEXingRuleBridge 只在注入侧编译，用运行时查找避免 Manager 链接失败
+    Class bridgeClass = NSClassFromString(@"FLEXingRuleBridge");
+    self.bridgeAvailable = (bridgeClass != Nil);
+    if (self.bridgeAvailable) {
+        self.selectButton = [[UIBarButtonItem alloc]
+            initWithTitle:@"选择" style:UIBarButtonItemStylePlain
+                   target:self action:@selector(_enterSelectMode)];
+        self.navigationItem.rightBarButtonItem = self.selectButton;
+    }
+    self.doneButton = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self action:@selector(_exitSelectMode)];
+    self.addButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"添加所选" style:UIBarButtonItemStyleDone
+                target:self action:@selector(_addSelected)];
+    self.addButton.enabled = NO;
+
     [self _reloadMethods];
 }
 
+// ─── 批量多选模式 ─────────────────────────────────────────────────────────────
+
+- (void)_enterSelectMode {
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    [self.tableView setEditing:YES animated:YES];
+    self.navigationItem.rightBarButtonItem = self.doneButton;
+    self.toolbarItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+        self.addButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+    ];
+    [self.navigationController setToolbarHidden:NO animated:YES];
+    [self _updateAddButton];
+}
+
+- (void)_exitSelectMode {
+    [self.tableView setEditing:NO animated:YES];
+    self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
+    [self.navigationController setToolbarHidden:YES animated:YES];
+}
+
+- (void)_updateAddButton {
+    NSUInteger count = self.tableView.indexPathsForSelectedRows.count;
+    self.addButton.enabled = count > 0;
+    self.addButton.title = count > 0
+        ? [NSString stringWithFormat:@"添加所选（%lu）", (unsigned long)count]
+        : @"添加所选";
+}
+
+- (void)_addSelected {
+    NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;
+    if (selected.count == 0) return;
+
+    NSString *className = [NSString stringWithFormat:@"%s", class_getName(_targetClass)];
+    NSMutableArray<NSDictionary *> *drafts = [NSMutableArray arrayWithCapacity:selected.count];
+    for (NSIndexPath *ip in selected) {
+        if (ip.row < 0 || ip.row >= (NSInteger)_filteredMethods.count) continue;
+        _FLEXingMethodEntry *e = _filteredMethods[(NSUInteger)ip.row];
+        // kind: 4 = 实例方法(FLEXMetadataKindMethods)，5 = 类方法(FLEXMetadataKindClassMethods)
+        [drafts addObject:@{
+            @"kind":         @(e.isClassMethod ? 5 : 4),
+            @"className":    className ?: @"",
+            @"name":         e.selectorName ?: @"",
+            @"typeEncoding": e.typeEncoding ?: @"",
+        }];
+    }
+    if (drafts.count == 0) return;
+
+    [self _exitSelectMode];
+
+    // 动态调用 +[FLEXingRuleBridge batchAddRuleDrafts:fromViewController:]，
+    // 避免在未链接该类的 Manager 目标里产生未定义符号。
+    Class bridgeClass = NSClassFromString(@"FLEXingRuleBridge");
+    SEL batchSel = NSSelectorFromString(@"batchAddRuleDrafts:fromViewController:");
+    if (bridgeClass && [bridgeClass respondsToSelector:batchSel]) {
+        ((void(*)(id, SEL, NSArray *, UIViewController *))
+            [bridgeClass methodForSelector:batchSel])(bridgeClass, batchSel, drafts, self);
+    }
+}
+
 - (void)_segChanged {
+    // 切换段时退出多选（实例/类方法的选择互不相干）
+    if (self.tableView.isEditing) [self _exitSelectMode];
     // 切换段时清空搜索并重载
     _searchController.searchBar.text = @"";
     [self _reloadMethods];
@@ -277,6 +361,8 @@
         _filteredMethods = [_allMethods filteredArrayUsingPredicate:pred];
     }
     [self.tableView reloadData];
+    // 过滤会清空勾选，同步按钮计数
+    if (self.tableView.isEditing) [self _updateAddButton];
 }
 
 // ─── UITableViewDataSource / Delegate ────────────────────────────────────────
@@ -321,6 +407,11 @@
 }
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    // 多选模式下只切换勾选，不推入确认页
+    if (tv.isEditing) {
+        [self _updateAddButton];
+        return;
+    }
     [tv deselectRowAtIndexPath:ip animated:YES];
     if (_filteredMethods.count == 0) return;
 
@@ -342,6 +433,12 @@
     }
 
     [self _pushConfirmWithEntry:e];
+}
+
+- (void)tableView:(UITableView *)tv didDeselectRowAtIndexPath:(NSIndexPath *)ip {
+    if (tv.isEditing) {
+        [self _updateAddButton];
+    }
 }
 
 - (void)_pushConfirmWithEntry:(_FLEXingMethodEntry *)e {

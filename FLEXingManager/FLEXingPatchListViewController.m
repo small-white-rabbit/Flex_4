@@ -787,28 +787,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
         ? [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"]
         : (rule.className ?: @"?");
 
-    cell.textLabel.text = rule.name.length > 0 ? rule.name : target;
+    // 值类型以括号前缀展示在主标题前，如 (void)xxx、(BOOL)xxx、(对象)xxx
+    NSString *baseName = rule.name.length > 0 ? rule.name : target;
+    cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
+                           FLEXingRuleValueTypeDisplayName(rule.valueType), baseName];
     cell.textLabel.numberOfLines = 1;
     cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
 
     NSString *failure = rule.installStatus ?: @"";
     BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"];
 
-    // 方法规则显示值类型与默认值（如 BOOL=YES、整数=0），让用户一眼看出
-    // 这条规则覆盖返回值时会写入什么；元素规则没有返回值，不展示。
-    NSString *valueText = nil;
-    if (rule.layer == FLEXingRuleLayerL1 && rule.valueType != FLEXingRuleValueTypeVoid) {
-        NSString *literal = rule.value.length > 0 ? rule.value : FLEXingRuleDefaultValueForValueType(rule.valueType);
-        valueText = [NSString stringWithFormat:@"%@=%@",
-                     FLEXingRuleValueTypeDisplayName(rule.valueType), literal];
-    }
-
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (rule.name.length == 0) {
         [parts addObject:FLEXingRuleActionDisplayName(rule.action)];
     }
     [parts addObject:target];
-    if (valueText.length > 0) [parts addObject:valueText];
     [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (failed) [parts addObject:failure];
 
