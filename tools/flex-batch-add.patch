@@ -1,29 +1,14 @@
-﻿From f2242220ee9b7920400d37bbcae22822a6718dbe Mon Sep 17 00:00:00 2001
-From: FlexPatch <flexpatch@dev.local>
-Date: Wed, 2 Dec 2026 18:04:16 +0800
-Subject: [PATCH] =?UTF-8?q?feat(flexpatch):=20=E5=85=83=E7=B4=A0=E8=AF=A6?=
- =?UTF-8?q?=E6=83=85=E9=A1=B5=E6=89=B9=E9=87=8F=E9=80=89=E5=8F=96=E6=9D=A1?=
- =?UTF-8?q?=E7=9B=AE=E6=B7=BB=E5=8A=A0=E5=88=B0=E8=A7=84=E5=88=99?=
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
-
----
- .../FLEXObjectExplorerViewController.m        | 166 +++++++++++++++++-
- .../Sections/FLEXMetadataSection.h            |   4 +
- .../Sections/FLEXMetadataSection.m            |   4 +
- 3 files changed, 173 insertions(+), 1 deletion(-)
-
-diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-index d94ada0..84dfbcb 100644
+﻿diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
+index d94ada0..f06ad1a 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-@@ -26,15 +26,25 @@
+@@ -26,15 +26,29 @@
  #import "FLEXShortcutsSection.h"
  #import "NSUserDefaults+FLEX.h"
  #import <objc/runtime.h>
 +// FlexPatch：批量添加到规则
 +#import "FLEXingRuleBridge.h"
++#import "FLEXShortcutsSection.h"
  
  #pragma mark - Private properties
  @interface FLEXObjectExplorerViewController () <UIGestureRecognizerDelegate>
@@ -41,11 +26,14 @@ index d94ada0..84dfbcb 100644
 +@property (nonatomic, assign) BOOL flexpatchPanIsSelecting;
 +// 记录多选状态下划过的 indexPath 集合，避免重复 select/deselect
 +@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *flexpatchVisitedDuringPan;
++// auto-scroll timer
++@property (nonatomic, strong) NSTimer *flexpatchAutoScrollTimer;
++@property (nonatomic, assign) CGFloat flexpatchAutoScrollSpeed; // pt/fire, negative=up, positive=down
 +
  @end
  
  @implementation FLEXObjectExplorerViewController
-@@ -110,6 +120,9 @@
+@@ -110,6 +124,9 @@
          flex_itemWithImage:FLEXResources.moreIcon target:self action:@selector(moreButtonPressed:)
      ]]];
  
@@ -55,7 +43,7 @@ index d94ada0..84dfbcb 100644
      // Swipe gestures to swipe between classes in the hierarchy
      UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
          initWithTarget:self action:@selector(handleSwipeGesture:)
-@@ -390,4 +403,155 @@
+@@ -390,4 +407,260 @@
      }
  }
  
@@ -87,6 +75,7 @@ index d94ada0..84dfbcb 100644
 +    // 连续滑动多选手势
 +    self.flexpatchPanGesture = [[UIPanGestureRecognizer alloc]
 +        initWithTarget:self action:@selector(flexpatchHandlePan:)];
++    self.flexpatchPanGesture.delegate = (id<UIGestureRecognizerDelegate>)self;
 +    self.flexpatchPanGesture.enabled = NO;
 +    [self.tableView addGestureRecognizer:self.flexpatchPanGesture];
 +}
@@ -109,10 +98,10 @@ index d94ada0..84dfbcb 100644
 +- (void)flexpatchExitSelectMode {
 +    [self.tableView setEditing:NO animated:YES];
 +    self.flexpatchPanGesture.enabled = NO;
++    [self.flexpatchAutoScrollTimer invalidate];
++    self.flexpatchAutoScrollTimer = nil;
 +
 +    NSMutableArray *items = [self.navigationItem.rightBarButtonItems mutableCopy] ?: [NSMutableArray array];
-+    // 恢复：把 Done 换回 "选择" + 其他已有按钮
-+    // 重新 setup 保证幂等
 +    [items removeObject:self.flexpatchDoneButton];
 +    if (![items containsObject:self.flexpatchSelectButton]) {
 +        [items addObject:self.flexpatchSelectButton];
@@ -132,11 +121,11 @@ index d94ada0..84dfbcb 100644
 +- (void)flexpatchHandlePan:(UIPanGestureRecognizer *)pan {
 +    CGPoint pt = [pan locationInView:self.tableView];
 +    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
-+    if (!ip) return;
 +
 +    switch (pan.state) {
 +        case UIGestureRecognizerStateBegan: {
 +            self.flexpatchVisitedDuringPan = [NSMutableSet set];
++            if (!ip) return;
 +            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
 +            self.flexpatchPanIsSelecting = ![selected containsObject:ip];
 +            if (self.flexpatchPanIsSelecting) {
@@ -149,16 +138,27 @@ index d94ada0..84dfbcb 100644
 +            break;
 +        }
 +        case UIGestureRecognizerStateChanged: {
-+            if ([self.flexpatchVisitedDuringPan containsObject:ip]) break;
-+            [self.flexpatchVisitedDuringPan addObject:ip];
-+            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-+            if (self.flexpatchPanIsSelecting && ![selected containsObject:ip]) {
-+                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-+                [self flexpatchUpdateAddButton];
-+            } else if (!self.flexpatchPanIsSelecting && [selected containsObject:ip]) {
-+                [self.tableView deselectRowAtIndexPath:ip animated:NO];
-+                [self flexpatchUpdateAddButton];
++            // 1. 更新划过的 cell 选中态
++            if (ip && ![self.flexpatchVisitedDuringPan containsObject:ip]) {
++                [self.flexpatchVisitedDuringPan addObject:ip];
++                NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
++                if (self.flexpatchPanIsSelecting && ![selected containsObject:ip]) {
++                    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
++                    [self flexpatchUpdateAddButton];
++                } else if (!self.flexpatchPanIsSelecting && [selected containsObject:ip]) {
++                    [self.tableView deselectRowAtIndexPath:ip animated:NO];
++                    [self flexpatchUpdateAddButton];
++                }
 +            }
++            // 2. 边缘自动滚动：手指距顶/底 60pt 内触发
++            [self flexpatchUpdateAutoScrollForPanLocation:[pan locationInView:self.view]];
++            break;
++        }
++        case UIGestureRecognizerStateEnded:
++        case UIGestureRecognizerStateCancelled:
++        case UIGestureRecognizerStateFailed: {
++            [self.flexpatchAutoScrollTimer invalidate];
++            self.flexpatchAutoScrollTimer = nil;
 +            break;
 +        }
 +        default:
@@ -166,42 +166,135 @@ index d94ada0..84dfbcb 100644
 +    }
 +}
 +
++- (void)flexpatchUpdateAutoScrollForPanLocation:(CGPoint)locationInView {
++    CGFloat viewHeight = self.view.bounds.size.height;
++    CGFloat edgeZone = 60.0;
++    CGFloat speed = 0;
++
++    if (locationInView.y < edgeZone) {
++        // 越靠近顶部速度越快
++        speed = -((edgeZone - locationInView.y) / edgeZone) * 8.0;
++    } else if (locationInView.y > viewHeight - edgeZone) {
++        speed = ((locationInView.y - (viewHeight - edgeZone)) / edgeZone) * 8.0;
++    }
++
++    self.flexpatchAutoScrollSpeed = speed;
++    if (fabs(speed) > 0.1) {
++        if (!self.flexpatchAutoScrollTimer) {
++            self.flexpatchAutoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0
++                                                                             target:self
++                                                                           selector:@selector(flexpatchAutoScrollFire)
++                                                                           userInfo:nil
++                                                                            repeats:YES];
++        }
++    } else {
++        [self.flexpatchAutoScrollTimer invalidate];
++        self.flexpatchAutoScrollTimer = nil;
++    }
++}
++
++- (void)flexpatchAutoScrollFire {
++    UIScrollView *sv = self.tableView;
++    CGFloat maxY = sv.contentSize.height - sv.bounds.size.height + sv.contentInset.bottom;
++    CGFloat newY = sv.contentOffset.y + self.flexpatchAutoScrollSpeed;
++    newY = MAX(-sv.contentInset.top, MIN(newY, maxY));
++    sv.contentOffset = CGPointMake(sv.contentOffset.x, newY);
++}
++
++// 让自定义 pan 和 tableView 滚动 pan 并发识别（不互相 cancel）
++- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
++shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
++    if (g1 == self.flexpatchPanGesture || g2 == self.flexpatchPanGesture) {
++        return YES;
++    }
++    // 保留父类已有的 swipe 手势逻辑（不影响左右滑动换层级）
++    return NO;
++}
++
++// 编辑模式下拦截 didSelect/didDeselect，不执行 FLEX 默认的"推入详情页"行为
++- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
++    if (tableView.isEditing) {
++        [self flexpatchUpdateAddButton];
++        return;
++    }
++    [super tableView:tableView didSelectRowAtIndexPath:indexPath];
++}
++
++- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
++    if (tableView.isEditing) {
++        [self flexpatchUpdateAddButton];
++        return;
++    }
++}
++
 +- (void)flexpatchAddSelected {
 +    NSArray<NSIndexPath *> *selectedPaths = self.tableView.indexPathsForSelectedRows;
 +    if (selectedPaths.count == 0) return;
 +
-+    // 把选中行的 FLEXMetadataSection 条目转换成规则草稿
 +    NSMutableArray<NSDictionary *> *drafts = [NSMutableArray array];
 +    NSArray<FLEXTableViewSection *> *sections = self.filterDelegate.sections;
 +
 +    for (NSIndexPath *ip in selectedPaths) {
 +        if (ip.section >= (NSInteger)sections.count) continue;
 +        FLEXTableViewSection *section = sections[(NSUInteger)ip.section];
-+        if (![section isKindOfClass:NSClassFromString(@"FLEXMetadataSection")]) continue;
 +
-+        FLEXMetadataSection *metaSection = (FLEXMetadataSection *)section;
-+        NSArray<id<FLEXRuntimeMetadata>> *metadata = metaSection.filteredMetadata;
-+        if (ip.row >= (NSInteger)metadata.count) continue;
++        // ── MetadataSection（Properties / Ivars / Methods）──────────────────
++        if ([section isKindOfClass:[FLEXMetadataSection class]]) {
++            FLEXMetadataSection *metaSection = (FLEXMetadataSection *)section;
++            NSArray<id<FLEXRuntimeMetadata>> *metadata = metaSection.filteredMetadata;
++            if (ip.row >= (NSInteger)metadata.count) continue;
 +
-+        id<FLEXRuntimeMetadata> item = metadata[(NSUInteger)ip.row];
-+        NSString *explorerClass = NSStringFromClass([metaSection.flexExplorer.object class]);
-+        if (!explorerClass) continue;
++            id<FLEXRuntimeMetadata> item = metadata[(NSUInteger)ip.row];
++            NSString *explorerClass = NSStringFromClass([metaSection.flexExplorer.object class]);
++            if (!explorerClass) continue;
 +
-+        // 记录 kind / class / name 供 RuleBridge 生成草稿
-+        FLEXMetadataKind kind = metaSection.metadataKind;
-+        [drafts addObject:@{
-+            @"kind": @(kind),
-+            @"className": explorerClass,
-+            @"name": item.name ?: item.description ?: @"",
-+            @"description": item.description ?: @"",
-+        }];
++            FLEXMetadataKind kind = metaSection.metadataKind;
++            [drafts addObject:@{
++                @"kind":        @(kind),
++                @"className":   explorerClass,
++                @"name":        item.name ?: item.description ?: @"",
++                @"description": item.description ?: @"",
++            }];
++            continue;
++        }
++
++        // ── ShortcutsSection（快捷方式行）──────────────────────────────────
++        if ([section isKindOfClass:[FLEXShortcutsSection class]]) {
++            FLEXShortcutsSection *shortcut = (FLEXShortcutsSection *)section;
++            NSArray<NSString *> *titles = shortcut.rowTitles;
++            if (ip.row >= (NSInteger)titles.count) continue;
++
++            NSString *explorerClass = NSStringFromClass([shortcut.object class]);
++            if (!explorerClass) continue;
++
++            NSString *title = titles[(NSUInteger)ip.row];
++            if (title.length == 0) continue;
++
++            // Shortcuts 通常是属性名或简短描述，按 L2 元素规则草稿处理
++            [drafts addObject:@{
++                @"kind":        @(FLEXMetadataKindProperties), // 视为 property，生成 L2 草稿
++                @"className":   explorerClass,
++                @"name":        title,
++                @"description": title,
++            }];
++            continue;
++        }
++        // 其他 section 类型（Description、ObjectGraph 等）跳过
 +    }
 +
-+    if (drafts.count == 0) return;
++    if (drafts.count == 0) {
++        // 给用户明确反馈：选中的行不支持生成规则（比如只选了 Description / ObjectGraph）
++        UIAlertController *alert = [UIAlertController
++            alertControllerWithTitle:@"无法添加"
++                             message:@"选中的条目不属于 Properties / Ivars / Methods / Shortcuts，无法生成规则草稿。请选择属性、变量或方法行。"
++                      preferredStyle:UIAlertControllerStyleAlert];
++        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
++        [self presentViewController:alert animated:YES completion:nil];
++        return;
++    }
 +
 +    [self flexpatchExitSelectMode];
 +
-+    // 委托 FLEXingRuleBridge 批量处理（它知道当前 bundle、hook 引擎策略等）
 +    Class bridgeClass = NSClassFromString(@"FLEXingRuleBridge");
 +    SEL batchSel = NSSelectorFromString(@"batchAddRuleDrafts:fromViewController:");
 +    if (bridgeClass && [bridgeClass respondsToSelector:batchSel]) {
@@ -241,6 +334,31 @@ index d716015..8de4f9f 100644
  #pragma mark - Initialization
  
  + (instancetype)explorer:(FLEXObjectExplorer *)explorer kind:(FLEXMetadataKind)metadataKind {
--- 
-2.55.0.windows.2
-
+diff --git a/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.h b/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.h
+index 2bf690a..9dfca0b 100644
+--- a/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.h
++++ b/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.h
+@@ -79,6 +79,9 @@ NS_ASSUME_NONNULL_BEGIN
+ /// @return \c NO if initialized with \c forObject: or \c forObject:additionalRows:
+ @property (nonatomic, readonly) BOOL isNewSection;
+ 
++/// FlexPatch: row titles for batch-add (populated after reloadData)
++@property (nonatomic, readonly) NSArray<NSString *> *rowTitles;
++
+ @end
+ 
+ @class FLEXShortcutsFactory;
+diff --git a/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.m b/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.m
+index cc22741..3d0ef03 100644
+--- a/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.m
++++ b/Classes/ObjectExplorers/Sections/Shortcuts/FLEXShortcutsSection.m
+@@ -35,6 +35,9 @@
+ @implementation FLEXShortcutsSection
+ @synthesize isNewSection = _isNewSection;
+ 
++// FlexPatch: expose filtered titles for batch-add
++- (NSArray<NSString *> *)rowTitles { return self.titles ?: @[]; }
++
+ #pragma mark Initialization
+ 
+ + (instancetype)forObject:(id)objectOrClass rowTitles:(NSArray<NSString *> *)titles {
