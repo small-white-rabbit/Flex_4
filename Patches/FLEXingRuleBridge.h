@@ -42,6 +42,11 @@ NS_ASSUME_NONNULL_BEGIN
                          typeEncoding:(NSString *)typeEncoding
                              bundleID:(NSString *)bundleID;
 
+/// FlexPatch：从 FLEX 元素详情页批量选取条目并生成规则草稿列表，
+/// 推入预览确认页。drafts 格式见 FLEXObjectExplorerViewController 注释。
++ (void)batchAddRuleDrafts:(NSArray<NSDictionary *> *)drafts
+        fromViewController:(UIViewController *)host;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -567,4 +567,76 @@
     return rule;
 }
 
+// ─── FlexPatch 批量添加：从 FLEX 元素详情页选中的条目生成规则草稿列表 ─────────
+
++ (void)batchAddRuleDrafts:(NSArray<NSDictionary *> *)drafts
+        fromViewController:(UIViewController *)host {
+    if (drafts.count == 0 || !host) return;
+
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    FLEXingRuleBridge *bridge = [FLEXingRuleBridge sharedBridge];
+
+    NSMutableArray<FLEXingRule *> *rules = [NSMutableArray array];
+    for (NSDictionary *draft in drafts) {
+        NSUInteger kind = [draft[@"kind"] unsignedIntegerValue];
+        NSString *className = draft[@"className"] ?: @"";
+        NSString *name = draft[@"name"] ?: @"";
+        if (className.length == 0 || name.length == 0) continue;
+
+        FLEXingRule *rule = nil;
+        // FLEXMetadataKindMethods = 4, FLEXMetadataKindClassMethods = 5
+        if (kind == 4 || kind == 5) {
+            // L1 方法 Hook：name 是方法描述，尝试从中解析出实际 selector
+            // FLEXMethod.description 格式通常是 "-methodName:" 或 "+methodName:"
+            NSString *sel = name;
+            BOOL isClass = kind == 5;
+            if ([sel hasPrefix:@"-"] || [sel hasPrefix:@"+"]) {
+                isClass = [sel hasPrefix:@"+"];
+                sel = [sel substringFromIndex:1];
+                // 去除开头空格
+                while ([sel hasPrefix:@" "]) sel = [sel substringFromIndex:1];
+            }
+            rule = [bridge draftL1RuleFromClass:className
+                                       selector:sel
+                                  isClassMethod:isClass
+                                   typeEncoding:@""
+                                       bundleID:bundleID];
+        } else {
+            // L2 属性/Ivar/Shortcuts：生成元素规则，默认 hidden
+            rule = [FLEXingRule newLocalRuleForBundle:bundleID];
+            rule.layer     = FLEXingRuleLayerL2;
+            rule.className = className;
+            rule.selector  = name;
+            rule.action    = FLEXingRuleActionHidden;
+            rule.name      = [NSString stringWithFormat:@"隐藏 %@.%@", className, name];
+        }
+        if (rule) [rules addObject:rule];
+    }
+
+    if (rules.count == 0) return;
+
+    // 推入 FLEXingImportPreviewViewController（若存在），否则直接保存并提示
+    Class previewClass = NSClassFromString(@"FLEXingImportPreviewViewController");
+    SEL initSel = NSSelectorFromString(@"initWithRules:sourceName:skippedCount:");
+    if (previewClass && [previewClass instancesRespondToSelector:initSel]) {
+        id preview = ((id(*)(id,SEL,NSArray *,NSString *,NSUInteger))
+            [[previewClass alloc] methodForSelector:initSel])(
+                [previewClass alloc], initSel, rules, @"FLEX 元素批量选取", 0);
+        [host.navigationController pushViewController:preview animated:YES];
+        return;
+    }
+
+    // 兜底：直接保存并弹窗提示
+    NSUInteger saved = 0;
+    for (FLEXingRule *rule in rules) {
+        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) saved++;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"已添加到规则"
+                         message:[NSString stringWithFormat:@"成功添加 %lu 条规则，重启目标 App 后生效。", (unsigned long)saved]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [host presentViewController:alert animated:YES completion:nil];
+}
+
 @end

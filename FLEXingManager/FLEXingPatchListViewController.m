@@ -47,6 +47,12 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, strong) UISegmentedControl *categoryControl;
 @property (nonatomic, assign) NSInteger categoryFilterIndex;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
+// 多选编辑模式
+@property (nonatomic, strong) UIBarButtonItem *selectBarButton;
+@property (nonatomic, strong) UIBarButtonItem *doneBarButton;
+@property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
+@property (nonatomic, strong) UIPanGestureRecognizer *panSelectGesture;
+@property (nonatomic, assign) BOOL panIsSelecting; // YES=划过时勾选 NO=划过时取消
 
 - (void)setupHeaderView;
 - (void)categoryChanged:(UISegmentedControl *)sender;
@@ -85,6 +91,29 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
                action:@selector(subscriptionsTapped)];
     self.navigationItem.leftBarButtonItem.accessibilityLabel = @"订阅与导入";
 
+    // 多选编辑模式：右上角"选择"/"完成"互换，底部工具栏批量删除
+    self.selectBarButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"选择" style:UIBarButtonItemStylePlain
+               target:self action:@selector(enterSelectMode)];
+    self.doneBarButton = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self action:@selector(exitSelectMode)];
+    self.deleteSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"删除" style:UIBarButtonItemStylePlain
+               target:self action:@selector(deleteSelectedRules)];
+    self.deleteSelectedButton.tintColor = UIColor.systemRedColor;
+
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                      target:self action:@selector(addTapped)],
+        self.selectBarButton,
+    ];
+
+    // 连续滑动多选：手指滑过 cell 时自动切换选中态
+    self.panSelectGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanSelect:)];
+    self.panSelectGesture.enabled = NO; // 只在编辑模式下激活
+    [self.tableView addGestureRecognizer:self.panSelectGesture];
+
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
 
@@ -102,6 +131,122 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
+
+#pragma mark - 多选编辑模式
+
+- (void)enterSelectMode {
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    [self.tableView setEditing:YES animated:YES];
+    self.panSelectGesture.enabled = YES;
+
+    self.navigationItem.rightBarButtonItems = @[self.doneBarButton];
+    self.navigationItem.leftBarButtonItem = nil;
+
+    self.toolbarItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+        self.deleteSelectedButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+    ];
+    [self.navigationController setToolbarHidden:NO animated:YES];
+    [self updateDeleteButtonTitle];
+}
+
+- (void)exitSelectMode {
+    [self.tableView setEditing:NO animated:YES];
+    self.panSelectGesture.enabled = NO;
+
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                      target:self action:@selector(addTapped)],
+        self.selectBarButton,
+    ];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"arrow.down.circle"]
+                style:UIBarButtonItemStylePlain
+               target:self action:@selector(subscriptionsTapped)];
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"订阅与导入";
+    [self.navigationController setToolbarHidden:YES animated:YES];
+}
+
+- (void)updateDeleteButtonTitle {
+    NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+    if (selected.count == 0) {
+        self.deleteSelectedButton.title = @"删除";
+        self.deleteSelectedButton.enabled = NO;
+    } else {
+        self.deleteSelectedButton.title = [NSString stringWithFormat:@"删除（%lu）", (unsigned long)selected.count];
+        self.deleteSelectedButton.enabled = YES;
+    }
+}
+
+- (void)deleteSelectedRules {
+    NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;
+    if (selected.count == 0) return;
+
+    NSMutableArray<FLEXingRule *> *toDelete = [NSMutableArray array];
+    for (NSIndexPath *ip in selected) {
+        if (ip.section >= (NSInteger)self.sections.count) continue;
+        NSArray<FLEXingRule *> *rules = self.sections[(NSUInteger)ip.section][FLEXingRulesKey];
+        if (ip.row < (NSInteger)rules.count) {
+            [toDelete addObject:rules[(NSUInteger)ip.row]];
+        }
+    }
+
+    NSString *msg = [NSString stringWithFormat:@"确认删除 %lu 条规则？此操作不可撤销。", (unsigned long)toDelete.count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"批量删除"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        for (FLEXingRule *rule in toDelete) {
+            [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+        }
+        [strongSelf exitSelectMode];
+        [strongSelf reloadRules];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+/// 连续滑动多选：手指按下时记录首个 cell 的选中状态作为基准方向（选/取消），
+/// 滑过其他 cell 时保持相同操作，实现 iOS Mail 式的连划多选。
+- (void)handlePanSelect:(UIPanGestureRecognizer *)pan {
+    CGPoint location = [pan locationInView:self.tableView];
+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:location];
+
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            if (!ip) return;
+            NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+            // 首个 cell 决定本次滑动是"选择"还是"取消"
+            self.panIsSelecting = ![selected containsObject:ip];
+            if (self.panIsSelecting) {
+                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+            } else {
+                [self.tableView deselectRowAtIndexPath:ip animated:NO];
+            }
+            [self updateDeleteButtonTitle];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!ip) return;
+            NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+            BOOL alreadySelected = [selected containsObject:ip];
+            if (self.panIsSelecting && !alreadySelected) {
+                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+                [self updateDeleteButtonTitle];
+            } else if (!self.panIsSelecting && alreadySelected) {
+                [self.tableView deselectRowAtIndexPath:ip animated:NO];
+                [self updateDeleteButtonTitle];
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 
 /// 顶部固定为“统计 + 用途筛选”。筛选只改数据源，不做分区局部动画，
 /// 避免 insetGrouped 在搜索/键盘弹出期间重排导致卡顿。
@@ -470,13 +615,24 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     toggle.ruleUUID = rule.ruleUUID;
     toggle.on = rule.enabled;
     [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    cell.accessoryView = toggle;
-    cell.accessoryType = UITableViewCellAccessoryNone;
+
+    if (tableView.isEditing) {
+        // 编辑（多选）模式下隐藏开关，让 checkmark 有地方显示
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    } else {
+        cell.accessoryView = toggle;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    }
 
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) {
+        [self updateDeleteButtonTitle];
+        return;
+    }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (self.sections.count == 0) {
         if ([self hasActiveFilter]) return;
@@ -499,8 +655,24 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     [self.navigationController pushViewController:detail animated:YES];
 }
 
+- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) {
+        [self updateDeleteButtonTitle];
+    }
+}
+
+// 单行左滑（swipe-to-delete）不应触发多选工具栏，只在 allowsMultipleSelectionDuringEditing 路径下显示
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing && tableView.allowsMultipleSelectionDuringEditing) {
+        return UITableViewCellEditingStyleDelete; // checkmark 实际由 allowsMultipleSelection 决定，这里保持 Delete 让系统绘 checkmark
+    }
+    return UITableViewCellEditingStyleDelete;
+}
+
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 编辑（多选）模式下禁用 swipe，避免与 checkmark 混用
+    if (tableView.isEditing) return [UISwipeActionsConfiguration configurationWithActions:@[]];
     if (self.sections.count == 0) return nil;
     NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
     NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];

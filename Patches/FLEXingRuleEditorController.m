@@ -309,12 +309,14 @@
             FLEXingHookEngine eng = FLEXingGetHookEngine(bid);
             cell.textLabel.text = @"Hook 引擎策略";
             cell.detailTextLabel.text = FLEXingHookEngineName(eng);
+            cell.accessoryView = nil;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
             // row == 3: ExplorerLoadTrigger
             FLEXingExplorerLoadTrigger trig = FLEXingGetExplorerLoadTrigger(bid);
             cell.textLabel.text = @"FLEX UI 加载时机";
             cell.detailTextLabel.text = FLEXingExplorerLoadTriggerName(trig);
+            cell.accessoryView = nil;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
