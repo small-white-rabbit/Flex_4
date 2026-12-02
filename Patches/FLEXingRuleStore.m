@@ -35,9 +35,12 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 @property (nonatomic, strong) NSLock *lock;
 + (NSString *)processLocalRulesPath;
 + (NSString *)processDiagnosticPath;
++ (void)relaxProcessLocalRuleFilePermissions;
 + (void)appendProcessDiagnostic:(NSString *)text;
 + (NSString *)_describeCandidates:(NSArray<NSString *> *)candidates;
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path;
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path
+                                          readError:(NSError *__autoreleasing *)readError;
 - (NSMutableArray<FLEXingRule *> *)_loadNewestRulesFromCandidates:(NSArray<NSString *> *)candidates;
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates
                                                   localPath:(NSString *)localPath;
@@ -64,6 +67,9 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
     _lock = [NSLock new];
     _localRules = [NSMutableArray array];
     _subscribedRules = [NSMutableArray array];
+    // 注入进程启动即放开旧镜像文件的权限，manager 才能跨容器导入；
+    // manager 侧此调用是空操作。
+    [FLEXingRuleStore relaxProcessLocalRuleFilePermissions];
     [self reloadFromDisk];
     return self;
 }
@@ -218,6 +224,7 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSArray<FLEXingRule *> *before = [merged copy];
 
     NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
+    NSMutableArray<NSString *> *readFailures = [NSMutableArray array];
     NSUInteger foundFiles = 0;
     NSUInteger importedCount = 0;
 
@@ -227,7 +234,15 @@ static NSString * const FLEXingContainerRulesRelativePath =
         }
         foundFiles++;
 
-        NSArray<FLEXingRule *> *rules = [store _loadRulesFromPath:path];
+        NSError *readError = nil;
+        NSArray<FLEXingRule *> *rules = [store _loadRulesFromPath:path readError:&readError];
+        if (readError) {
+            // 之前这里被静默吞掉：读取失败 → 空数组 → continue，用户只看到
+            // “找到 1 份文件，导入 0 条”，不知道是权限问题。现在把原因带回报告。
+            [readFailures addObject:[NSString stringWithFormat:@"%@\n  ⇞ %@",
+                                     path, readError.localizedDescription ?: @"未知错误"]];
+            continue;
+        }
         if (rules.count == 0) {
             continue;
         }
@@ -244,12 +259,17 @@ static NSString * const FLEXingContainerRulesRelativePath =
             if (index != NSNotFound) {
                 // 同一目标以注入端版本为准，但保留共享列表里的 UUID，
                 // 避免同步后规则“换 id”导致目标 App 侧重复安装。
-                rule.ruleUUID = merged[index].ruleUUID;
+                NSDictionary *beforeDict = [merged[index] toDictionary];
+                NSString *keptUUID = merged[index].ruleUUID;
+                rule.ruleUUID = keptUUID;
                 merged[index] = rule;
+                if (![beforeDict isEqualToDictionary:[rule toDictionary]]) {
+                    importedCount++;
+                }
             } else {
                 [merged addObject:rule];
+                importedCount++;
             }
-            importedCount++;
         }
         [importedPaths addObject:path];
     }
@@ -258,8 +278,13 @@ static NSString * const FLEXingContainerRulesRelativePath =
     report[@"containers"] = @(containerPaths.count);
     report[@"files"] = @(foundFiles);
     report[@"imported"] = @(importedCount);
+    if (readFailures.count > 0) {
+        report[@"readFailures"] = [readFailures copy];
+    }
 
     if (importedCount == 0) {
+        // 只有读取失败时保留容器副本并提示；规则完全一致的情况也算导入完成
+        // （镜像清理不了没关系，下一轮会因内容相同而收敛为 0）。
         return report;
     }
 
@@ -323,6 +348,30 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
     if (library.length == 0) return @"";
     return [library stringByAppendingPathComponent:@"Preferences/com.roothide.flexpatch.rules.json"];
+#endif
+}
+
+// 注入进程每次启动时把本进程容器里的旧镜像文件权限放开。升级到本版之前写出的
+// 镜像是 0600（root 注入进程时 manager 完全读不到），不重新保存一次规则的话
+// manager 永远导入不了。属主是自己，chmod 一定成功；manager 侧没有这个权限。
++ (void)relaxProcessLocalRuleFilePermissions {
+#ifdef FLEXING_MANAGER_APP
+    // manager 不执行：它读的不是自己的容器，chmod 别人的文件必然失败。
+#else
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *preferencesDir = [[NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject]
+        stringByAppendingPathComponent:@"Preferences"];
+    if (preferencesDir.length == 0) return;
+    chmod(preferencesDir.fileSystemRepresentation, 0777);
+
+    NSArray<NSString *> *targets = @[
+        [self processLocalRulesPath],
+        [self processDiagnosticPath],
+    ];
+    for (NSString *path in targets) {
+        if (path.length == 0 || ![fm fileExistsAtPath:path]) continue;
+        chmod(path.fileSystemRepresentation, 0666);
+    }
 #endif
 }
 
@@ -393,6 +442,13 @@ static NSString * const FLEXingContainerRulesRelativePath =
 }
 
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path {
+    return [self _loadRulesFromPath:path readError:NULL];
+}
+
+// 读取失败（权限/不存在）与“读到了但解析不出”必须分开上报：
+// 前者说明容器镜像 chmod 还没生效或属主仍不对，导入时要把原因带进诊断。
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path
+                                          readError:(NSError *__autoreleasing *)readError {
     NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
     if (path.length == 0) return result;
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return result;
@@ -401,12 +457,19 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&err];
     if (!data) {
         NSLog(@"[FlexPatch] 读取规则文件失败：%@ — %@", path.lastPathComponent, err.localizedDescription);
+        if (readError) *readError = err;
         return result;
     }
 
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
     if (![obj isKindOfClass:NSArray.class]) {
         NSLog(@"[FlexPatch] 规则文件格式错误（非 JSON 数组）：%@", path.lastPathComponent);
+        if (readError) {
+            *readError = [NSError errorWithDomain:@"com.roothide.flexpatch.rulestore" code:2
+                                          userInfo:@{NSLocalizedDescriptionKey:
+              [NSString stringWithFormat:@"JSON 解析失败：非数组（%@）",
+                                               err.localizedDescription ?: @"未知"]}];
+        }
         return result;
     }
 
@@ -517,6 +580,15 @@ static NSString * const FLEXingContainerRulesRelativePath =
         }
     }
 
+    // 关键：writeToFile:atomically: 的临时文件默认 0600，rename 后保留。
+    // 注入进程（尤其以 root 运行的系统 App）写出的容器镜像会成为 root:0600，
+    // mobile uid 的 manager 就会 stat 到 3604 bytes 却 open() EACCES——正是
+    // “容器规则文件自检读取失败”的根因。这里显式放开读权限，让 manager
+    // 无论以什么属主都能把沙盒镜像导入共享列表；目录也放开，保证导入后
+    // 能把镜像清理掉、不至于每次都重复导入。
+    chmod(path.fileSystemRepresentation, 0666);
+    chmod(directory.fileSystemRepresentation, 0777);
+
     // Darwin 通知：让 tweak 侧热重载
     CFNotificationCenterPostNotification(
         CFNotificationCenterGetDarwinNotifyCenter(),
@@ -613,7 +685,11 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
         if (merged.length > 60000) {
             merged = [merged substringFromIndex:merged.length - 60000];
         }
-        [merged writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if ([merged writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+            // 与规则镜像同理：默认 0600 + 属主差异会让 manager 读不到这份诊断，
+            // 上一版“未找到 diag.txt”的假阴性就是这么来的。
+            chmod(path.fileSystemRepresentation, 0666);
+        }
     }
 }
 
@@ -719,10 +795,24 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     for (NSString *rulePath in [self applicationContainerRulePaths]) {
         NSString *container = [rulePath stringByDeletingLastPathComponent]; // .../Library/Preferences
         NSString *diagPath = [container stringByAppendingPathComponent:@"com.roothide.flexpatch.diag.txt"];
+        if (![fm fileExistsAtPath:diagPath]) continue;
+
+        NSError *readError = nil;
         NSString *content = [NSString stringWithContentsOfFile:diagPath
-                                                     encoding:NSUTF8StringEncoding
-                                                        error:nil];
-        if (content.length == 0) continue;
+                                                      encoding:NSUTF8StringEncoding
+                                                         error:&readError];
+        if (content.length == 0) {
+            // 区分“没写”与“写了但读不到”（和规则镜像同一个权限问题）。
+            NSDictionary *attrs = [fm attributesOfItemAtPath:diagPath error:nil];
+            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+            [results addObject:@{
+                @"path": diagPath,
+                @"content": [NSString stringWithFormat:@"（存在 %@ bytes，但读取失败：%@）",
+                             @(size), readError.localizedDescription ?: @"权限不足"],
+                @"modified": attrs[NSFileModificationDate] ?: [NSDate date],
+            }];
+            continue;
+        }
 
         NSDictionary *attrs = [fm attributesOfItemAtPath:diagPath error:nil];
         [results addObject:@{
@@ -746,10 +836,22 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
         NSMutableDictionary<NSString *, id> *item = [NSMutableDictionary dictionary];
         item[@"path"] = path;
 
+        // stat 阶段就能看出属主/权限：open() EACCES 但 stat 成功时，
+        // 十有八九是镜像文件 0600 + 属主与 manager 不同（root 注入进程写出的）。
+        struct stat st;
+        if (stat(path.fileSystemRepresentation, &st) == 0) {
+            item[@"stat"] = [NSString stringWithFormat:@"uid=%u gid=%u mode=%04o mtime=%lld",
+                             (unsigned)st.st_uid, (unsigned)st.st_gid,
+                             (unsigned)(st.st_mode & 07777), (long long)st.st_mtimespec.tv_sec];
+            item[@"bytes"] = @(st.st_size);
+        } else {
+            item[@"bytes"] = @"?";
+        }
+
         NSError *err = nil;
         NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&err];
         if (!data) {
-            item[@"bytes"] = @0;
+            // 保留 stat 得到的真实大小；只把读取错误补上。
             item[@"error"] = err.localizedDescription ?: @"读取失败（权限？）";
             [results addObject:item];
             continue;

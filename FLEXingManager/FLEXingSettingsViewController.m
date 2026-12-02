@@ -68,6 +68,9 @@
             [lines addObject:@""];
             [lines addObject:[NSString stringWithFormat:@"--- %@ ---", probe[@"path"]]];
             [lines addObject:[NSString stringWithFormat:@"大小：%@ bytes", probe[@"bytes"] ?: @"?"]];
+            if (probe[@"stat"]) {
+                [lines addObject:[NSString stringWithFormat:@"属性：%@", probe[@"stat"]]];
+            }
             if (probe[@"error"]) {
                 [lines addObject:[NSString stringWithFormat:@"错误：%@", probe[@"error"]]];
             }
@@ -90,6 +93,15 @@
     [lines addObject:[NSString stringWithFormat:@"找到规则文件：%@ 份", importReport[@"files"] ?: @"0"]];
     [lines addObject:[NSString stringWithFormat:@"导入规则：%@ 条", importReport[@"imported"] ?: @"0"]];
     [lines addObject:[NSString stringWithFormat:@"写入共享文件：%@", importReport[@"persisted"] ?: @"未写（无新增）"]];
+    NSArray<NSString *> *readFailures = importReport[@"readFailures"];
+    if ([readFailures isKindOfClass:NSArray.class] && readFailures.count > 0) {
+        [lines addObject:@""];
+        [lines addObject:[NSString stringWithFormat:@"读取失败：%@ 份（升级 tweak 后在目标 App 里再保存一次规则即可修复）",
+                          @(readFailures.count)]];
+        for (NSString *failure in readFailures) {
+            [lines addObject:failure];
+        }
+    }
     [lines addObject:[NSString stringWithFormat:@"导入后内存规则数：%lu 条",
                       (unsigned long)[[FLEXingRuleStore sharedStore] allLocalRules].count]];
 
@@ -228,7 +240,12 @@
 
     NSString *message = [NSString stringWithFormat:@"检查 %lu 个应用容器，找到 %lu 份规则文件，导入 %lu 条。",
                          (unsigned long)containers, (unsigned long)files, (unsigned long)imported];
-    if (imported == 0) {
+    NSArray<NSString *> *readFailures = report[@"readFailures"];
+    if ([readFailures isKindOfClass:NSArray.class] && readFailures.count > 0) {
+        message = [message stringByAppendingFormat:@"\n\n%@ 份规则文件读取失败（权限）：\n%@",
+                   @(readFailures.count), [readFailures componentsJoinedByString:@"\n"]];
+        message = [message stringByAppendingString:@"\n\n请升级目标 App 内的 tweak 并在其中重新保存一次规则，再回到这里导入。"];
+    } else if (imported == 0) {
         message = [message stringByAppendingString:@"\n\n若为 0：请先在目标 App 内的 FLEX 菜单里新建一条规则，再回到这里重试。"];
     }
     [self showAlert:@"导入结果" message:message];
