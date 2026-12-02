@@ -36,7 +36,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     return order;
 }
 
-@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate>
+@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate, UIGestureRecognizerDelegate>
 
 @property (nonatomic, strong) UISearchController *searchController;
 @property (nonatomic, copy) NSString *query;
@@ -53,7 +53,9 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
 @property (nonatomic, strong) UIPanGestureRecognizer *panSelectGesture;
-@property (nonatomic, assign) BOOL panIsSelecting; // YES=划过时勾选 NO=划过时取消
+@property (nonatomic, assign) BOOL panIsSelecting;
+@property (nonatomic, strong) NSTimer *panAutoScrollTimer;
+@property (nonatomic, assign) CGFloat panAutoScrollSpeed;
 
 - (void)setupHeaderView;
 - (void)categoryChanged:(UISegmentedControl *)sender;
@@ -119,6 +121,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 
     // 连续滑动多选：手指滑过 cell 时自动切换选中态
     self.panSelectGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanSelect:)];
+    self.panSelectGesture.delegate = self;
     self.panSelectGesture.enabled = NO; // 只在编辑模式下激活
     [self.tableView addGestureRecognizer:self.panSelectGesture];
 
@@ -162,6 +165,8 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 - (void)exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
     self.panSelectGesture.enabled = NO;
+    [self.panAutoScrollTimer invalidate];
+    self.panAutoScrollTimer = nil;
 
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
@@ -333,7 +338,6 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
         case UIGestureRecognizerStateBegan: {
             if (!ip) return;
             NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-            // 首个 cell 决定本次滑动是"选择"还是"取消"
             self.panIsSelecting = ![selected containsObject:ip];
             if (self.panIsSelecting) {
                 [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
@@ -344,21 +348,68 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
             break;
         }
         case UIGestureRecognizerStateChanged: {
-            if (!ip) return;
-            NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-            BOOL alreadySelected = [selected containsObject:ip];
-            if (self.panIsSelecting && !alreadySelected) {
-                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-                [self updateDeleteButtonTitle];
-            } else if (!self.panIsSelecting && alreadySelected) {
-                [self.tableView deselectRowAtIndexPath:ip animated:NO];
-                [self updateDeleteButtonTitle];
+            if (ip) {
+                NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+                BOOL alreadySelected = [selected containsObject:ip];
+                if (self.panIsSelecting && !alreadySelected) {
+                    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+                    [self updateDeleteButtonTitle];
+                } else if (!self.panIsSelecting && alreadySelected) {
+                    [self.tableView deselectRowAtIndexPath:ip animated:NO];
+                    [self updateDeleteButtonTitle];
+                }
             }
+            [self updateAutoScrollForPanLocation:[pan locationInView:self.view]];
             break;
         }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self.panAutoScrollTimer invalidate];
+            self.panAutoScrollTimer = nil;
+            break;
         default:
             break;
     }
+}
+
+- (void)updateAutoScrollForPanLocation:(CGPoint)pt {
+    CGFloat h = self.view.bounds.size.height;
+    CGFloat edge = 60.0;
+    CGFloat speed = 0;
+    if (pt.y < edge) {
+        speed = -((edge - pt.y) / edge) * 8.0;
+    } else if (pt.y > h - edge) {
+        speed = ((pt.y - (h - edge)) / edge) * 8.0;
+    }
+    self.panAutoScrollSpeed = speed;
+    if (fabs(speed) > 0.1) {
+        if (!self.panAutoScrollTimer) {
+            self.panAutoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0
+                                                                       target:self
+                                                                     selector:@selector(autoScrollFire)
+                                                                     userInfo:nil
+                                                                      repeats:YES];
+        }
+    } else {
+        [self.panAutoScrollTimer invalidate];
+        self.panAutoScrollTimer = nil;
+    }
+}
+
+- (void)autoScrollFire {
+    UIScrollView *sv = self.tableView;
+    CGFloat maxY = sv.contentSize.height - sv.bounds.size.height + sv.contentInset.bottom;
+    CGFloat newY = sv.contentOffset.y + self.panAutoScrollSpeed;
+    newY = MAX(-sv.contentInset.top, MIN(newY, maxY));
+    sv.contentOffset = CGPointMake(sv.contentOffset.x, newY);
+}
+
+// 让自定义 pan-to-select 和 tableView 自身的滚动 pan 并发识别，不互相 cancel。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
+    if (g1 == self.panSelectGesture || g2 == self.panSelectGesture) return YES;
+    return NO;
 }
 
 
@@ -827,9 +878,9 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 
 // 单行左滑（swipe-to-delete）不应触发多选工具栏，只在 allowsMultipleSelectionDuringEditing 路径下显示
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (tableView.isEditing && tableView.allowsMultipleSelectionDuringEditing) {
-        return UITableViewCellEditingStyleDelete; // checkmark 实际由 allowsMultipleSelection 决定，这里保持 Delete 让系统绘 checkmark
-    }
+    // allowsMultipleSelectionDuringEditing = YES 时系统自动用 checkmark，
+    // 这个返回值在多选编辑模式下实际被忽略；但需要返回 Delete 以防止系统
+    // 在进入 setEditing: 时因为 None 而不显示任何编辑控件。
     return UITableViewCellEditingStyleDelete;
 }
 
