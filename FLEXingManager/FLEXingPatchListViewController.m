@@ -51,6 +51,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, strong) UIBarButtonItem *selectBarButton;
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
+@property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
 @property (nonatomic, strong) UIPanGestureRecognizer *panSelectGesture;
 @property (nonatomic, assign) BOOL panIsSelecting; // YES=划过时勾选 NO=划过时取消
 
@@ -105,6 +106,11 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
                target:self action:@selector(deleteSelectedRules)];
     self.deleteSelectedButton.tintColor = UIColor.systemRedColor;
 
+    self.setActionSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"设置动作" style:UIBarButtonItemStylePlain
+               target:self action:@selector(setActionForSelectedRules)];
+    self.setActionSelectedButton.enabled = NO;
+
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                       target:self action:@selector(addTapped)],
@@ -145,9 +151,9 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.navigationItem.leftBarButtonItem = nil;
 
     self.toolbarItems = @[
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
         self.deleteSelectedButton,
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+        self.setActionSelectedButton,
     ];
     [self.navigationController setToolbarHidden:NO animated:YES];
     [self updateDeleteButtonTitle];
@@ -175,9 +181,11 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     if (selected.count == 0) {
         self.deleteSelectedButton.title = @"删除";
         self.deleteSelectedButton.enabled = NO;
+        self.setActionSelectedButton.enabled = NO;
     } else {
         self.deleteSelectedButton.title = [NSString stringWithFormat:@"删除（%lu）", (unsigned long)selected.count];
         self.deleteSelectedButton.enabled = YES;
+        self.setActionSelectedButton.enabled = YES;
     }
 }
 
@@ -209,6 +217,110 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)setActionForSelectedRules {
+    NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;
+    if (selected.count == 0) return;
+
+    // 收集选中规则
+    NSMutableArray<FLEXingRule *> *targets = [NSMutableArray array];
+    for (NSIndexPath *ip in selected) {
+        if (ip.section >= (NSInteger)self.sections.count) continue;
+        NSArray<FLEXingRule *> *rules = self.sections[(NSUInteger)ip.section][FLEXingRulesKey];
+        if (ip.row < (NSInteger)rules.count) {
+            [targets addObject:rules[(NSUInteger)ip.row]];
+        }
+    }
+    if (targets.count == 0) return;
+
+    // 与单条编辑保持一致的选项列表（同 FLEXingRuleDetailController._pickAction）
+    // 每项：@[ action_number, display_title, required_layer ]
+    // required_layer: 0=L1, 1=L2, 2=L3
+    NSArray<NSArray *> *options = @[
+        @[@(FLEXingRuleActionHidden),              @"隐藏元素（保留占位）",        @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionAlphaZero),           @"透明并禁用交互",              @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionDisableInteraction),  @"禁用元素交互",               @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionRemoveFromSuperview), @"从父视图移除（高风险）",      @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionFinishCountdown),     @"结束倒计时（启动）",          @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionActivateControl),     @"触发跳过控件（启动）",        @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionReclaimConstraints),  @"约束归零（布局回收）",        @(FLEXingRuleLayerL3)],
+        @[@(FLEXingRuleActionReclaimFrame),        @"frame 归零（布局回收）",      @(FLEXingRuleLayerL3)],
+        @[@(FLEXingRuleActionReclaimRowHeight),    @"行高归零（布局回收）",        @(FLEXingRuleLayerL3)],
+        @[@(FLEXingRuleActionSkip),                @"跳过方法（L1）",             @(FLEXingRuleLayerL1)],
+        @[@(FLEXingRuleActionReturnValue),         @"覆盖返回值（L1）",           @(FLEXingRuleLayerL1)],
+        @[@(FLEXingRuleActionSetArgument),         @"修改参数（L1）",             @(FLEXingRuleLayerL1)],
+        @[@(FLEXingRuleActionCallOrigThenOverride),@"调用后覆盖（L1）",           @(FLEXingRuleLayerL1)],
+    ];
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"批量设置动作（%lu 条）", (unsigned long)targets.count]
+                         message:@"不兼容当前规则 layer 的动作将自动跳过"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSArray *option in options) {
+        FLEXingRuleAction newAction = (FLEXingRuleAction)[option[0] integerValue];
+        NSString *title = option[1];
+        FLEXingRuleLayer requiredLayer = (FLEXingRuleLayer)[option[2] integerValue];
+
+        // 预计算本动作能覆盖几条规则，把数字加到标题里供参考
+        NSUInteger eligible = 0;
+        for (FLEXingRule *rule in targets) {
+            if (rule.layer == requiredLayer) eligible++;
+        }
+        NSString *fullTitle = eligible == targets.count
+            ? title
+            : [NSString stringWithFormat:@"%@ · 仅 %lu/%lu 条兼容", title, (unsigned long)eligible, (unsigned long)targets.count];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:fullTitle
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *a) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf applyAction:newAction requiredLayer:requiredLayer toRules:targets];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    // iPad popover 锚定到工具栏按钮
+    sheet.popoverPresentationController.barButtonItem = self.setActionSelectedButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+/// 对 `rules` 里 layer 匹配的条目批量设置 action，不匹配的跳过并汇报。
+- (void)applyAction:(FLEXingRuleAction)newAction
+      requiredLayer:(FLEXingRuleLayer)requiredLayer
+            toRules:(NSArray<FLEXingRule *> *)rules {
+    NSUInteger applied = 0, skipped = 0;
+    for (FLEXingRule *rule in rules) {
+        if (rule.layer != requiredLayer) {
+            skipped++;
+            continue;
+        }
+        rule.action = newAction;
+        [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+        applied++;
+    }
+
+    [self exitSelectMode];
+    [self reloadRules];
+
+    NSString *actionName = FLEXingRuleActionDisplayName(newAction);
+    NSMutableString *msg = [NSMutableString stringWithFormat:
+        @"已将 %lu 条规则的动作改为「%@」。", (unsigned long)applied, actionName];
+    if (skipped > 0) {
+        NSString *expectedLayerName = requiredLayer == FLEXingRuleLayerL1 ? @"L1 方法"
+                                    : requiredLayer == FLEXingRuleLayerL2 ? @"L2 元素" : @"L3 布局";
+        [msg appendFormat:@"\n\n跳过 %lu 条（规则 layer 不是 %@，动作不兼容）。",
+            (unsigned long)skipped, expectedLayerName];
+    }
+
+    UIAlertController *result = [UIAlertController
+        alertControllerWithTitle:@"批量修改完成"
+                         message:msg
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [result addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:result animated:YES completion:nil];
 }
 
 /// 连续滑动多选：手指按下时记录首个 cell 的选中状态作为基准方向（选/取消），
