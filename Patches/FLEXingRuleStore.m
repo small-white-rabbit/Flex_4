@@ -30,13 +30,18 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *localRules;
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *subscribedRules;
 @property (nonatomic, strong) NSLock *lock;
++ (NSString *)processLocalRulesPath;
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path;
-- (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates;
+- (NSMutableArray<FLEXingRule *> *)_loadNewestRulesFromCandidates:(NSArray<NSString *> *)candidates;
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates
+                                                  localPath:(NSString *)localPath;
 - (NSData *)_jsonDataForRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error;
 - (BOOL)_writeRules:(NSArray<FLEXingRule *> *)rules
       toCandidates:(NSArray<NSString *> *)candidates
              error:(NSError *__autoreleasing *)error;
 - (BOOL)_writeData:(NSData *)data toPath:(NSString *)path error:(NSError *__autoreleasing *)error;
+- (BOOL)_upsertProcessLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error;
+- (BOOL)_removeProcessLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error;
 @end
 
 @implementation FLEXingRuleStore
@@ -114,18 +119,66 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     return FLEXingRulePathCandidates([self subscribedRulesPath]);
 }
 
+// 注入到目标 App 的进程只有自己沙盒容器的写权限：共享的 Preferences 目录会被沙盒
+// 拒绝（这也是 FLEX 面板里保存规则报“没有权限写入 preferences”的原因）。因此给注入
+// 进程额外准备一份“进程本地规则文件”，面板内新建/修改的规则先写这里并立即生效。
+// 独立 App 不返回本地路径：它必须写共享目录，规则才能对所有应用生效。
++ (NSString *)processLocalRulesPath {
+#ifdef FLEXING_MANAGER_APP
+    return @"";
+#else
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+    if (library.length == 0) return @"";
+    return [library stringByAppendingPathComponent:@"Preferences/com.roothide.flexpatch.rules.json"];
+#endif
+}
+
 // ─── 读取 ─────────────────────────────────────────────────────────────────────
 
 - (void)reloadFromDisk {
     [_lock lock];
-    _localRules      = [self _loadRulesFromCandidates:[FLEXingRuleStore localRulesPathCandidates]];
-    _subscribedRules = [self _loadRulesFromCandidates:[FLEXingRuleStore subscribedRulesPathCandidates]];
+    _localRules      = [self _loadRulesFromCandidates:[FLEXingRuleStore localRulesPathCandidates]
+                                           localPath:[FLEXingRuleStore processLocalRulesPath]];
+    _subscribedRules = [self _loadRulesFromCandidates:[FLEXingRuleStore subscribedRulesPathCandidates]
+                                           localPath:@""];
     [_lock unlock];
+}
+
+// 共享规则 + 进程本地规则合并：本地文件里同 UUID 的规则覆盖共享版本，
+// 其余共享规则保持可见，保证独立 App 里新建的规则在目标 App 内同样生效。
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates
+                                                  localPath:(NSString *)localPath {
+    NSMutableArray<NSString *> *sharedCandidates = [candidates mutableCopy];
+    if (localPath.length > 0) {
+        [sharedCandidates removeObject:localPath];
+    }
+
+    NSMutableArray<FLEXingRule *> *result = [self _loadNewestRulesFromCandidates:sharedCandidates];
+    if (localPath.length == 0) {
+        return result;
+    }
+
+    NSMutableArray<FLEXingRule *> *localRules = [self _loadRulesFromPath:localPath];
+    for (FLEXingRule *localRule in localRules) {
+        NSUInteger index = NSNotFound;
+        for (NSUInteger i = 0; i < result.count; i++) {
+            if ([result[i].ruleUUID isEqualToString:localRule.ruleUUID]) {
+                index = i;
+                break;
+            }
+        }
+        if (index != NSNotFound) {
+            result[index] = localRule;
+        } else {
+            [result addObject:localRule];
+        }
+    }
+    return result;
 }
 
 // 多个候选同时存在时（历史遗留的 jbroot 副本 + 新写入的真实路径副本），
 // 取修改时间最新的那份，保证 App 与注入侧读到同一份规则。
-- (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates {
+- (NSMutableArray<FLEXingRule *> *)_loadNewestRulesFromCandidates:(NSArray<NSString *> *)candidates {
     NSFileManager *fileManager = [NSFileManager defaultManager];
     NSString *newestPath = nil;
     NSDate *newestDate = nil;
@@ -280,6 +333,50 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     return YES;
 }
 
+// 注入进程的兜底写入：只 upsert 当前这条规则，避免把共享规则整份复制成“本地副本”，
+// 否则独立 App 之后修改共享规则会被本地旧副本盖住。
+- (BOOL)_upsertProcessLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error {
+    NSString *path = [FLEXingRuleStore processLocalRulesPath];
+    if (path.length == 0) return NO;
+
+    NSMutableArray<FLEXingRule *> *rules = [self _loadRulesFromPath:path];
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < rules.count; i++) {
+        if ([rules[i].ruleUUID isEqualToString:rule.ruleUUID]) {
+            index = i;
+            break;
+        }
+    }
+    if (index != NSNotFound) {
+        rules[index] = rule;
+    } else {
+        [rules addObject:rule];
+    }
+    return [self _writeRules:rules toCandidates:@[path] error:error];
+}
+
+- (BOOL)_removeProcessLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error {
+    NSString *path = [FLEXingRuleStore processLocalRulesPath];
+    if (path.length == 0 || uuid.length == 0) return NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return NO;
+
+    NSMutableArray<FLEXingRule *> *rules = [self _loadRulesFromPath:path];
+    NSUInteger before = rules.count;
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < rules.count; i++) {
+        if ([rules[i].ruleUUID isEqualToString:uuid]) {
+            index = i;
+            break;
+        }
+    }
+    if (index == NSNotFound) return NO;
+
+    [rules removeObjectAtIndex:index];
+    NSLog(@"[FlexPatch] 从本进程沙盒删除规则：%@（%lu → %lu）",
+          uuid, (unsigned long)before, (unsigned long)rules.count);
+    return [self _writeRules:rules toCandidates:@[path] error:error];
+}
+
 // ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
 
 - (NSArray<FLEXingRule *> *)allLocalRules {
@@ -314,7 +411,21 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     }
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
-    return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
+
+    NSError *sharedError = nil;
+    if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
+        return YES;
+    }
+
+    // 注入进程写不了共享目录时，退回自己的沙盒文件：规则立刻在本 App 内生效。
+    NSError *localError = nil;
+    if ([self _upsertProcessLocalRule:rule error:&localError]) {
+        NSLog(@"[FlexPatch] 共享目录不可写，规则已保存到本进程沙盒：%@", [FLEXingRuleStore processLocalRulesPath]);
+        return YES;
+    }
+
+    if (error) *error = sharedError ?: localError;
+    return NO;
 }
 
 - (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
@@ -330,7 +441,21 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     [_localRules filterUsingPredicate:[NSPredicate predicateWithFormat:@"ruleUUID != %@", uuid]];
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
-    return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
+
+    NSError *sharedError = nil;
+    if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
+        return YES;
+    }
+
+    // 规则如果只存在于本进程沙盒（面板内新建的），删掉本地副本即可；
+    // 共享规则删不掉时保持报错，避免“看起来删了、重启又回来”。
+    NSError *localError = nil;
+    if ([self _removeProcessLocalRuleWithUUID:uuid error:&localError]) {
+        return YES;
+    }
+
+    if (error) *error = sharedError ?: localError;
+    return NO;
 }
 
 // ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
