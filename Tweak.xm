@@ -1145,6 +1145,17 @@ static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
     //    必须在 libFLEX 载入之后安装，Logos 的 %hook 此时才找得到 FLEX 的类。
     FLEXingInstallExplorerQuickAddHook();
 
+    // 6. 独立 App 发起的「在目标 App 中选取元素」：自动打开 FLEX 选取器
+    if (FLEXingConsumeElementPickRequestForBundle(bundleID)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (flexManager && show) {
+                [flexManager performSelector:show];
+                HBLogInfo(@"[FlexPatch] 已按选取请求自动打开 FLEX");
+            }
+        });
+    }
+
     HBLogInfo(@"[FlexPatch] ✓ 新模块启动完成（%@）", bundleID);
 }
 

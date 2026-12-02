@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingQuickRuleViewController.h"
+#import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
@@ -24,6 +25,7 @@ typedef NS_ENUM(NSInteger, FLEXingQuickSection) {
     FLEXingQuickSectionApp = 0,
     FLEXingQuickSectionTarget,
     FLEXingQuickSectionType,
+    FLEXingQuickSectionAppConfig,
     FLEXingQuickSectionSave,
 };
 
@@ -225,7 +227,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
@@ -233,12 +235,16 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
         case FLEXingQuickSectionTarget: return @"② 目标元素";
         case FLEXingQuickSectionType:
             return self.ruleType == FLEXingQuickRuleTypeNone ? @"③ 补丁类型（必选）" : @"③ 补丁类型";
+        case FLEXingQuickSectionAppConfig: return @"④ 应用配置";
         case FLEXingQuickSectionSave: return nil;
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == FLEXingQuickSectionApp) {
+        return @"不知道元素类名？点「在目标 App 中选取元素」，目标 App 会自动打开 FLEX，选中元素后点右上角「＋ 添加到规则」，回到本 App 规则会自动导入。";
+    }
     if (section == FLEXingQuickSectionTarget) {
         if (self.ruleType == FLEXingQuickRuleTypeSkipMethod) {
             return @"方法规则需要填写 selector 与 typeEncoding。typeEncoding 可在目标 App 的 FLEX 面板 → FlexPatch 规则 → 从 Explorer 选取方法时自动填入；默认 v16@0:8 表示无返回值、无参数的方法。";
@@ -251,6 +257,9 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
         }
         return @"类型决定这条规则对上面的目标元素执行什么动作。";
     }
+    if (section == FLEXingQuickSectionAppConfig) {
+        return @"这些是目标应用内部的执行配置，和补丁一起保存。改动后需要重启目标应用生效。";
+    }
     if (section == FLEXingQuickSectionSave) {
         return @"保存后需从后台彻底退出目标应用并重新打开才会生效。";
     }
@@ -259,10 +268,13 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case FLEXingQuickSectionApp: return 1;
+        // 应用 + 「在目标 App 中选取元素」
+        case FLEXingQuickSectionApp: return 2;
         // 固定 4 行，行数不随类型变化，避免选择类型时动态改行数。
         case FLEXingQuickSectionTarget: return 4;
         case FLEXingQuickSectionType: return 5;
+        // Hook 引擎策略 + FLEX UI 加载时机
+        case FLEXingQuickSectionAppConfig: return 2;
         case FLEXingQuickSectionSave: return 1;
         default: return 0;
     }
@@ -271,8 +283,31 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == FLEXingQuickSectionApp) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        if (indexPath.row == 1) {
+            cell.textLabel.text = @"在目标 App 中选取元素";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.detailTextLabel.text = @"自动打开 FLEX，选中元素后点「＋ 添加到规则」";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
         cell.textLabel.text = self.appDisplayName.length ? self.appDisplayName : @"选择应用";
         cell.detailTextLabel.text = self.bundleIdentifier.length ? self.bundleIdentifier : @"必须指定补丁生效的应用";
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    if (indexPath.section == FLEXingQuickSectionAppConfig) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        BOOL hasBundle = self.bundleIdentifier.length > 0;
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"Hook 引擎策略";
+            cell.detailTextLabel.text = hasBundle ? FLEXingHookEngineName(FLEXingGetHookEngine(self.bundleIdentifier)) : @"先选应用";
+        } else {
+            cell.textLabel.text = @"FLEX UI 加载时机";
+            cell.detailTextLabel.text = hasBundle ? FLEXingExplorerLoadTriggerName(FLEXingGetExplorerLoadTrigger(self.bundleIdentifier)) : @"先选应用";
+        }
         cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
@@ -346,6 +381,10 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
     if (indexPath.section == FLEXingQuickSectionApp) {
+        if (indexPath.row == 1) {
+            [self startElementPick];
+            return;
+        }
         FLEXingRuleAppPickerViewController *picker = [[FLEXingRuleAppPickerViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         __weak typeof(self) weakSelf = self;
         picker.onPick = ^(NSString *bundleIdentifier, NSString *displayName) {
@@ -356,6 +395,19 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
             [strongSelf.tableView reloadData];
         };
         [self.navigationController pushViewController:picker animated:YES];
+        return;
+    }
+
+    if (indexPath.section == FLEXingQuickSectionAppConfig) {
+        if (self.bundleIdentifier.length == 0) {
+            [self showAlert:@"请先选择目标应用" message:@"应用配置是按 App 保存的，请先在上面选择要打补丁的应用。"];
+            return;
+        }
+        if (indexPath.row == 0) {
+            [self pickHookEngine];
+        } else {
+            [self pickLoadTrigger];
+        }
         return;
     }
 
@@ -371,6 +423,103 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     if (indexPath.section == FLEXingQuickSectionSave) {
         [self saveTapped];
     }
+}
+
+#pragma mark - 应用配置 / 在目标 App 中选取元素
+
+- (void)pickHookEngine {
+    NSString *bundleID = self.bundleIdentifier;
+    FLEXingHookEngine current = FLEXingGetHookEngine(bundleID);
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Hook 引擎策略"
+                         message:@"决定补丁规则的执行方式"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    for (NSInteger index = 0; index <= 2; index++) {
+        FLEXingHookEngine engine = (FLEXingHookEngine)index;
+        NSString *name = FLEXingHookEngineName(engine);
+        NSString *title = current == engine ? [NSString stringWithFormat:@"✓ %@", name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            FLEXingSaveHookEngine(bundleID, engine);
+            [self.tableView reloadData];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)pickLoadTrigger {
+    NSString *bundleID = self.bundleIdentifier;
+    FLEXingExplorerLoadTrigger current = FLEXingGetExplorerLoadTrigger(bundleID);
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"FLEX UI 加载时机"
+                         message:@"决定目标应用里 FLEX 面板何时加载"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    for (NSInteger index = 0; index <= 1; index++) {
+        FLEXingExplorerLoadTrigger trigger = (FLEXingExplorerLoadTrigger)index;
+        NSString *name = FLEXingExplorerLoadTriggerName(trigger);
+        NSString *title = current == trigger ? [NSString stringWithFormat:@"✓ %@", name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            FLEXingSaveExplorerLoadTrigger(bundleID, trigger);
+            [self.tableView reloadData];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// 独立 App 看不到目标 App 的视图层级，只能把“去选取”的意图写进共享偏好，
+// 由目标 App 启动时的 tweak 读取并自动打开 FLEX 选取器。
+- (void)startElementPick {
+    if (self.bundleIdentifier.length == 0) {
+        [self showAlert:@"请先选择目标应用" message:@"选取元素必须在目标应用内进行，请先选择要打补丁的应用。"];
+        return;
+    }
+
+    // 选取依赖目标 App 内加载 FLEX UI，这里顺手启用（不自动弹出）。
+    NSString *adjustments = FLEXingSettingsForBundle(self.bundleIdentifier)[@"Adjustments"] ?: @"";
+    FLEXingSaveSettingsForBundle(self.bundleIdentifier, YES, NO, adjustments);
+
+    if (!FLEXingRequestElementPick(self.bundleIdentifier)) {
+        [self showAlert:@"无法写入选取请求" message:@"共享偏好目录不可写，请确认本 App 的越狱权限（entitlements）是否生效。"];
+        return;
+    }
+
+    NSString *name = self.appDisplayName.length ? self.appDisplayName : self.bundleIdentifier;
+    if ([self openApplicationWithBundleID:self.bundleIdentifier]) {
+        [self showAlert:@"已发送选取请求"
+                message:[NSString stringWithFormat:@"正在打开「%@」。在目标应用里选中元素，点右上角「＋ 添加到规则」；回到本 App 后规则会自动出现在列表里。", name]];
+    } else {
+        [self showAlert:@"已准备就绪"
+                message:[NSString stringWithFormat:@"请在 5 分钟内手动打开「%@」，FLEX 会自动进入选取模式；选完点「＋ 添加到规则」，回到本 App 规则会自动导入。", name]];
+    }
+}
+
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID {
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    if (!workspaceClass) return NO;
+
+    id workspace = [workspaceClass performSelector:@selector(defaultWorkspace)];
+    SEL openSelector = NSSelectorFromString(@"openApplicationWithBundleID:");
+    if (!workspace || ![workspace respondsToSelector:openSelector]) return NO;
+
+    BOOL (*openFunction)(id, SEL, id) = (BOOL (*)(id, SEL, id))[workspace methodForSelector:openSelector];
+    return openFunction(workspace, openSelector, bundleID);
 }
 
 #pragma mark - Save

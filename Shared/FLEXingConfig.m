@@ -315,6 +315,62 @@ BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL
     return saved;
 }
 
+// ─── “在目标 App 中选取元素”请求 ─────────────────────────────────────────────
+// 独立 App 与目标 App 是两个进程，App 看不到对方的视图层级，只能把“去选取”的
+// 意图写进共享偏好：目标 App 启动时 tweak 读到就自动打开 FLEX 选取器。
+
+static NSString * const FLEXingElementPickRequestKey = @"ElementPickRequest";
+
+BOOL FLEXingRequestElementPick(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) {
+        return NO;
+    }
+
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+    preferences[FLEXingElementPickRequestKey] = @{
+        @"bundleID": bundleIdentifier,
+        @"createdAt": @([[NSDate date] timeIntervalSince1970]),
+    };
+
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+
+    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (saved) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
+    }
+    return saved;
+}
+
+BOOL FLEXingConsumeElementPickRequestForBundle(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) {
+        return NO;
+    }
+
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSDictionary *request = preferences[FLEXingElementPickRequestKey];
+    if (![request isKindOfClass:NSDictionary.class]) {
+        return NO;
+    }
+
+    NSString *target = request[@"bundleID"];
+    NSNumber *createdAt = request[@"createdAt"];
+    if (![target isKindOfClass:NSString.class] || ![target isEqualToString:bundleIdentifier]) {
+        return NO;
+    }
+
+    double age = [[NSDate date] timeIntervalSince1970] - createdAt.doubleValue;
+    if (age < 0 || age > 300.0) {
+        return NO;
+    }
+
+    // 一次性请求；注入进程可能没有写权限，失败也不影响本次选取。
+    NSMutableDictionary *mutable = FLEXingLoadMutablePreferences();
+    [mutable removeObjectForKey:FLEXingElementPickRequestKey];
+    [mutable writeToFile:FLEXingPreferencesPath() atomically:YES];
+    return YES;
+}
+
 #ifdef FLEXING_MANAGER_APP
 #import <dlfcn.h>
 

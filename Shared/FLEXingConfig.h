@@ -55,6 +55,12 @@ BOOL FLEXingNetworkMonitoringEnabled(void);
 NSString *FLEXingAdjustmentsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL autoShow, NSString *adjustments);
 
+/// 独立 App 发起的“在目标 App 中选取元素”请求：写入共享偏好，目标 App 启动时
+/// 由 tweak 读取并自动打开 FLEX 选取器（有效期 5 分钟）。
+BOOL FLEXingRequestElementPick(NSString *bundleIdentifier);
+/// tweak 侧读取并消费该请求（是否为本 bundle、是否未过期）。
+BOOL FLEXingConsumeElementPickRequestForBundle(NSString *bundleIdentifier);
+
 // ─── FlexPatch 新增（FLEXingAppConfig 的桥接声明，实现在 FLEXingAppConfig.m） ──
 // 独立 App / tweak 共用入口；完整定义见 Shared/FLEXingAppConfig.h。
 // 设置项已合并进 FLEXingManager.app，不再有单独编译的设置页 bundle。
