@@ -33,6 +33,9 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *subscribedRules;
 @property (nonatomic, strong) NSLock *lock;
 + (NSString *)processLocalRulesPath;
++ (NSString *)processDiagnosticPath;
++ (void)appendProcessDiagnostic:(NSString *)text;
++ (NSString *)_describeCandidates:(NSArray<NSString *> *)candidates;
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path;
 - (NSMutableArray<FLEXingRule *> *)_loadNewestRulesFromCandidates:(NSArray<NSString *> *)candidates;
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates
@@ -566,14 +569,64 @@ static NSString * const FLEXingContainerRulesRelativePath =
     return [self _writeRules:rules toCandidates:@[path] error:error];
 }
 
-// ─── 诊断 dump：把两侧所有候选路径、存在与否、规则数量全部 log 出来 ──
-// 目标：一眼看出「FLEX 菜单保存的规则到底落到了哪条路径」，以及「manager 侧
-// 到底扫没扫到」。一轮实机 NSLog 就不用再猜路径关系。
-+ (void)diagnosticDump {
+// ─── 诊断：把两侧所有候选路径、存在与否、写入结果全部落成文本 ──
+// 目标：不依赖 Xcode/Console。注入侧把诊断写进自己容器的
+// Library/Preferences/com.roothide.flexpatch.diag.txt，manager 侧扫描容器时
+// 读回来显示在「设置 → 数据与诊断 → 路径诊断」页面里。
+
+static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.flexpatch.diag.txt";
+
++ (NSString *)processDiagnosticPath {
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+    if (library.length == 0) return @"";
+    return [library stringByAppendingPathComponent:FLEXingDiagnosticFileName];
+}
+
+// 追加写入并限制大小，避免诊断文件无限增长。
++ (void)appendProcessDiagnostic:(NSString *)text {
+    NSString *path = [self processDiagnosticPath];
+    if (path.length == 0 || text.length == 0) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *existing = [NSString stringWithContentsOfFile:path
+                                                   encoding:NSUTF8StringEncoding
+                                                      error:nil] ?: @"";
+    NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate date]
+                                                    dateStyle:NSDateFormatterNoStyle
+                                                    timeStyle:NSDateFormatterMediumStyle];
+    NSString *merged = [existing stringByAppendingFormat:@"\n===== %@ =====\n%@", stamp, text];
+    if (merged.length > 60000) {
+        merged = [merged substringFromIndex:merged.length - 60000];
+    }
+    [merged writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// 把候选路径的「是否存在 / 大小 / 修改时间」压成多行文本，用于对比写入前后。
++ (NSString *)_describeCandidates:(NSArray<NSString *> *)candidates {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSString *p in candidates) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+        if (!attrs) {
+            [lines addObject:[NSString stringWithFormat:@"    ✗ %@", p]];
+            continue;
+        }
+        unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+        NSDate *modified = attrs[NSFileModificationDate];
+        [lines addObject:[NSString stringWithFormat:@"    ✓ %@ (%llu bytes, %@)", p, size,
+                          modified ? [NSString stringWithFormat:@"%.0f", modified.timeIntervalSince1970] : @"-"]];
+    }
+    return lines.count > 0 ? [lines componentsJoinedByString:@"\n"] : @"    (无候选)";
+}
+
++ (NSString *)diagnosticReport {
     NSFileManager *fm = [NSFileManager defaultManager];
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    [lines addObject:@"\n========== FlexPatch 规则路径诊断 =========="];
+    [lines addObject:@"========== FlexPatch 规则路径诊断 =========="];
 
 #ifdef FLEXING_MANAGER_APP
     [lines addObject:@"[构建] MANAGER_APP（独立 App）"];
@@ -586,50 +639,68 @@ static NSString * const FLEXingContainerRulesRelativePath =
     // 1. 共享规则文件候选
     NSArray<NSString *> *shared = [self localRulesPathCandidates];
     [lines addObject:[NSString stringWithFormat:@"[共享候选] 共 %lu 条", (unsigned long)shared.count]];
-    for (NSString *p in shared) {
-        BOOL exists = [fm fileExistsAtPath:p];
-        unsigned long long size = 0;
-        if (exists) {
-            NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
-            size = [attrs[NSFileSize] unsignedLongLongValue];
-        }
-        [lines addObject:[NSString stringWithFormat:@"  %c %@ (%llu bytes)", exists ? '✓' : '✗', p, size]];
-    }
+    [lines addObject:[self _describeCandidates:shared]];
 
     // 2. 进程本地路径（注入侧独有）
     NSString *local = [self processLocalRulesPath];
     if (local.length > 0) {
-        BOOL exists = [fm fileExistsAtPath:local];
-        unsigned long long size = 0;
-        if (exists) {
-            NSDictionary *attrs = [fm attributesOfItemAtPath:local error:nil];
-            size = [attrs[NSFileSize] unsignedLongLongValue];
-        }
-        [lines addObject:[NSString stringWithFormat:@"[进程本地] %c %@ (%llu bytes)", exists ? '✓' : '✗', local, size]];
+        [lines addObject:@"[进程本地]"];
+        [lines addObject:[self _describeCandidates:@[local]]];
     } else {
         [lines addObject:@"[进程本地] (manager 不使用)"];
     }
 
-    // 3. 导入侧视角：容器规则文件
+    // 3. 容器规则文件
     NSArray<NSString *> *containers = [self applicationContainerRulePaths];
-    NSUInteger fileCount = 0;
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
     for (NSString *p in containers) {
-        if ([fm fileExistsAtPath:p]) {
-            fileCount++;
-            NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
-            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
-            [lines addObject:[NSString stringWithFormat:@"[容器] ✓ %@ (%llu bytes)", p, size]];
-        }
+        if ([fm fileExistsAtPath:p]) [found addObject:p];
     }
     [lines addObject:[NSString stringWithFormat:@"[容器汇总] 检查 %lu 个路径，找到 %lu 份规则文件",
-                      (unsigned long)containers.count, (unsigned long)fileCount]];
+                      (unsigned long)containers.count, (unsigned long)found.count]];
+    if (found.count > 0) {
+        [lines addObject:[self _describeCandidates:found]];
+    }
 
     // 4. 当前 store 内存里有多少条
-    [lines addObject:[NSString stringWithFormat:@"[内存] 当前 localRules 共 %lu 条",
+    [lines addObject:[NSString stringWithFormat:@"[内存] localRules 共 %lu 条",
                       (unsigned long)[[self sharedStore] allLocalRules].count]];
 
-    [lines addObject:@"============================================\n"];
-    NSLog(@"%@", [lines componentsJoinedByString:@"\n"]);
+    [lines addObject:@"==========================================="];
+    return [lines componentsJoinedByString:@"\n"];
+}
+
++ (void)diagnosticDump {
+    NSString *report = [self diagnosticReport];
+    NSLog(@"%@", report);
+#ifndef FLEXING_MANAGER_APP
+    // 注入侧没有可用的日志查看工具，把报告落到自己容器里，manager 侧会读走。
+    [self appendProcessDiagnostic:report];
+#endif
+}
+
+// manager 侧：读取所有目标 App 容器里的诊断文件。
+// 返回 @{@"path": 容器内诊断文件路径, @"content": 内容, @"modified": 修改时间}
++ (NSArray<NSDictionary<NSString *, id> *> *)collectContainerDiagnostics {
+    NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (NSString *rulePath in [self applicationContainerRulePaths]) {
+        NSString *container = [rulePath stringByDeletingLastPathComponent]; // .../Library/Preferences
+        NSString *diagPath = [container stringByAppendingPathComponent:@"com.roothide.flexpatch.diag.txt"];
+        NSString *content = [NSString stringWithContentsOfFile:diagPath
+                                                     encoding:NSUTF8StringEncoding
+                                                        error:nil];
+        if (content.length == 0) continue;
+
+        NSDictionary *attrs = [fm attributesOfItemAtPath:diagPath error:nil];
+        [results addObject:@{
+            @"path": diagPath,
+            @"content": content,
+            @"modified": attrs[NSFileModificationDate] ?: [NSDate date],
+        }];
+    }
+    return results;
 }
 
 // ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
@@ -672,11 +743,30 @@ static NSString * const FLEXingContainerRulesRelativePath =
     // manager 侧扫描每个 App 容器来发现规则（绕开 jbroot 前缀匹配问题），
     // 如果容器里没文件就永远读不到。删掉旧的单条 upsert——这里直接写完整快照，
     // 让容器文件与共享文件始终一致，manager 合并时也不会冲突。
-    [self _writeRules:snapshot toCandidates:@[[FLEXingRuleStore processLocalRulesPath]] error:nil];
+    NSError *mirrorError = nil;
+    BOOL mirrorOK = [self _writeRules:snapshot
+                        toCandidates:@[[FLEXingRuleStore processLocalRulesPath]]
+                               error:&mirrorError];
 #endif
 
     NSError *sharedError = nil;
-    if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
+    BOOL sharedOK = [self _writeRules:snapshot
+                        toCandidates:[FLEXingRuleStore localRulesPathCandidates]
+                               error:&sharedError];
+
+#ifndef FLEXING_MANAGER_APP
+    // 关键诊断：把「这条规则写到哪了」落盘，manager 侧在「路径诊断」里直接可见。
+    [FLEXingRuleStore appendProcessDiagnostic:[NSString stringWithFormat:
+        @"[saveLocalRule] bundle=%@\n  uuid=%@\n  共享写入=%@\n  共享候选:\n%@\n  容器镜像=%@ (%@)\n%@",
+        rule.bundleIdentifier ?: @"", rule.ruleUUID ?: @"",
+        sharedOK ? @"成功" : [NSString stringWithFormat:@"失败：%@", sharedError.localizedDescription ?: @"未知"],
+        [FLEXingRuleStore _describeCandidates:[FLEXingRuleStore localRulesPathCandidates]],
+        mirrorOK ? @"成功" : [NSString stringWithFormat:@"失败：%@", mirrorError.localizedDescription ?: @"未知"],
+        [FLEXingRuleStore processLocalRulesPath],
+        [FLEXingRuleStore _describeCandidates:@[[FLEXingRuleStore processLocalRulesPath]]]]];
+#endif
+
+    if (sharedOK) {
         return YES;
     }
 

@@ -9,6 +9,90 @@
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
 
+#pragma mark - 路径诊断页
+// 没有 Xcode/Console 时的替代方案：
+//   · 本页展示 manager 自己的路径解析结果；
+//   · 并读取各目标 App 容器里注入侧写下的 diag.txt，还原「FLEX 菜单保存到了哪」。
+// 页面提供「复制全文」，方便直接贴出来排查。
+
+@interface FLEXingDiagnosticsViewController : UIViewController
+@end
+
+@implementation FLEXingDiagnosticsViewController {
+    UITextView *_textView;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"路径诊断";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                      target:self action:@selector(reloadReport)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                                                      target:self action:@selector(shareReport)],
+    ];
+
+    _textView = [[UITextView alloc] initWithFrame:self.view.bounds];
+    _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _textView.editable = NO;
+    _textView.alwaysBounceVertical = YES;
+    _textView.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
+    _textView.textContainerInset = UIEdgeInsetsMake(12, 12, 24, 12);
+    [self.view addSubview:_textView];
+
+    [self reloadReport];
+}
+
+- (NSString *)buildReport {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+
+    [lines addObject:@"########## 本 App（FLEXingManager） ##########"];
+    [lines addObject:[FLEXingRuleStore diagnosticReport]];
+
+    NSArray<NSDictionary<NSString *, id> *> *containerDiagnostics =
+        [FLEXingRuleStore collectContainerDiagnostics];
+
+    [lines addObject:@""];
+    [lines addObject:[NSString stringWithFormat:@"########## 目标 App 容器诊断（找到 %lu 份） ##########",
+                      (unsigned long)containerDiagnostics.count]];
+
+    if (containerDiagnostics.count == 0) {
+        [lines addObject:@"未找到。"];
+        [lines addObject:@""];
+        [lines addObject:@"获取方法："];
+        [lines addObject:@"1. 打开目标 App，等 FLEX 出现；"];
+        [lines addObject:@"2. FLEX → FlexPatch 规则 → 新建/修改一条规则并保存；"];
+        [lines addObject:@"3. 回到本 App，点右上角刷新。"];
+    } else {
+        for (NSDictionary *item in containerDiagnostics) {
+            [lines addObject:@""];
+            [lines addObject:[NSString stringWithFormat:@"--- %@ ---", item[@"path"]]];
+            [lines addObject:[NSString stringWithFormat:@"修改时间：%@", item[@"modified"]]];
+            [lines addObject:item[@"content"] ?: @""];
+        }
+    }
+
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)reloadReport {
+    _textView.text = [self buildReport];
+}
+
+- (void)shareReport {
+    UIActivityViewController *activity =
+        [[UIActivityViewController alloc] initWithActivityItems:@[_textView.text ?: @""]
+                                         applicationActivities:nil];
+    activity.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
+    [self presentViewController:activity animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - 设置页
+
 @implementation FLEXingSettingsViewController
 
 - (void)viewDidLoad {
@@ -128,7 +212,7 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return 2;
-        case 1: return 5;
+        case 1: return 6;
         case 2: return 2;
         default: return 0;
     }
@@ -179,11 +263,18 @@
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
             case 2:
+                cell.textLabel.text = @"路径诊断";
+                cell.detailTextLabel.text = @"查看规则实际落盘位置";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
+            case 3:
                 cell.textLabel.text = @"本地规则文件";
                 cell.detailTextLabel.text = [FLEXingRuleStore localRulesPath];
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
-            case 3:
+            case 4:
                 cell.textLabel.text = @"偏好设置文件";
                 cell.detailTextLabel.text = FLEXingPreferencesPath();
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -215,9 +306,13 @@
 
     if (indexPath.section == 1) {
         if (indexPath.row == 1) [self importFromApplications];
-        else if (indexPath.row == 2) [self copyPath:[FLEXingRuleStore localRulesPath]];
-        else if (indexPath.row == 3) [self copyPath:FLEXingPreferencesPath()];
-        else if (indexPath.row == 4) {
+        else if (indexPath.row == 2) {
+            [self.navigationController pushViewController:[[FLEXingDiagnosticsViewController alloc] init]
+                                                 animated:YES];
+        }
+        else if (indexPath.row == 3) [self copyPath:[FLEXingRuleStore localRulesPath]];
+        else if (indexPath.row == 4) [self copyPath:FLEXingPreferencesPath()];
+        else if (indexPath.row == 5) {
             [self.navigationController pushViewController:
                 [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
                                              animated:YES];

@@ -103,6 +103,13 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 「FLEX 菜单保存的规则到底落到了哪条路径」。
 + (void)diagnosticDump;
 
+/// 诊断文本（与 diagnosticDump 内容一致），供 App 内页面直接展示。
++ (NSString *)diagnosticReport;
+
+/// 独立 App：读取所有目标 App 容器里的 com.roothide.flexpatch.diag.txt。
+/// 注入侧没有日志查看工具，会把保存路径/结果写进这个文件带回来。
++ (NSArray<NSDictionary<NSString *, id> *> *)collectContainerDiagnostics;
+
 @end
 
 NS_ASSUME_NONNULL_END
