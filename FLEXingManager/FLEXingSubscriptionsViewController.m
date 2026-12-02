@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingSubscriptionsViewController.h"
+#import "FLEXingImportPreviewViewController.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingSubscriptionManager.h"
@@ -26,7 +27,7 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = @"订阅";
+    self.title = @"订阅与导入";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
 
@@ -233,50 +234,12 @@
         return;
     }
 
-    NSUInteger added = 0;
-    NSUInteger updated = 0;
-    NSMutableArray<FLEXingRule *> *merged = [[[FLEXingRuleStore sharedStore] allLocalRules] mutableCopy] ?: [NSMutableArray array];
-
-    for (FLEXingRule *rule in imported) {
-        NSInteger existingIndex = [self indexOfMatchingRule:rule inRules:merged];
-        if (existingIndex >= 0) {
-            FLEXingRule *existing = merged[(NSUInteger)existingIndex];
-            // 同一 UUID 或同一目标（bundle + 去重键）视为更新，保留原 UUID/名称。
-            rule.ruleUUID = existing.ruleUUID;
-            if (rule.name.length == 0) rule.name = existing.name;
-            merged[(NSUInteger)existingIndex] = rule;
-            updated++;
-        } else {
-            [merged addObject:rule];
-            added++;
-        }
-    }
-
-    NSError *saveError = nil;
-    BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRules:merged error:&saveError];
-    if (!saved) {
-        [self showAlert:@"导入失败" message:saveError.localizedDescription ?: @"规则文件写入失败。"];
-        return;
-    }
-
-    [self reloadData];
-    [self showAlert:@"导入完成"
-             message:[NSString stringWithFormat:@"新增 %lu 条，更新 %lu 条，跳过 %lu 条。\n重新打开目标 App 后生效。",
-                      (unsigned long)added, (unsigned long)updated, (unsigned long)skipped]];
-}
-
-- (NSInteger)indexOfMatchingRule:(FLEXingRule *)rule inRules:(NSArray<FLEXingRule *> *)rules {
-    for (NSUInteger index = 0; index < rules.count; index++) {
-        FLEXingRule *existing = rules[index];
-        if (existing.ruleUUID.length && [existing.ruleUUID isEqualToString:rule.ruleUUID]) {
-            return (NSInteger)index;
-        }
-        if ([existing.bundleIdentifier isEqualToString:rule.bundleIdentifier] &&
-            [[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
-            return (NSInteger)index;
-        }
-    }
-    return -1;
+    // 先进入预览页逐条确认，再由预览页统一合并写入，避免导入即覆盖。
+    FLEXingImportPreviewViewController *preview =
+        [[FLEXingImportPreviewViewController alloc] initWithRules:imported
+                                                       sourceName:sourceName
+                                                     skippedCount:skipped];
+    [self.navigationController pushViewController:preview animated:YES];
 }
 
 - (void)exportRulesTapped {
@@ -323,7 +286,7 @@
         return @"订阅源必须是 HTTPS。执行时本地规则优先，订阅规则按 className+selector 去重后合并。App 回到前台时会自动刷新超过 24 小时的订阅。";
     }
     if (section == 2) {
-        return @"导入的规则会合并进本地规则：同 UUID 或同目标自动覆盖，不会产生重复条目。";
+        return @"导入前会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标覆盖，不会产生重复条目。";
     }
     return nil;
 }

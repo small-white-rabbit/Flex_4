@@ -292,3 +292,75 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
 }
 
 @end
+
+// ─── 用途分类与展示名 ────────────────────────────────────────────────────────
+
+FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action) {
+    switch (action) {
+        case FLEXingRuleActionSkip:
+        case FLEXingRuleActionReturnValue:
+        case FLEXingRuleActionSetArgument:
+        case FLEXingRuleActionCallOrigThenOverride:
+            return FLEXingRuleCategoryMethod;
+
+        case FLEXingRuleActionHidden:
+        case FLEXingRuleActionAlphaZero:
+        case FLEXingRuleActionDisableInteraction:
+        case FLEXingRuleActionRemoveFromSuperview:
+            return FLEXingRuleCategoryElement;
+
+        case FLEXingRuleActionReclaimConstraints:
+        case FLEXingRuleActionReclaimFrame:
+        case FLEXingRuleActionReclaimRowHeight:
+            return FLEXingRuleCategoryLayout;
+
+        case FLEXingRuleActionFinishCountdown:
+        case FLEXingRuleActionActivateControl:
+            return FLEXingRuleCategoryLaunch;
+
+        default:
+            return FLEXingRuleCategoryElement;
+    }
+}
+
+NSInteger FLEXingIndexOfMatchingRule(FLEXingRule *rule, NSArray<FLEXingRule *> *rules) {
+    for (NSUInteger index = 0; index < rules.count; index++) {
+        FLEXingRule *existing = rules[index];
+        if (existing.ruleUUID.length && [existing.ruleUUID isEqualToString:rule.ruleUUID]) {
+            return (NSInteger)index;
+        }
+        if ([existing.bundleIdentifier isEqualToString:rule.bundleIdentifier] &&
+            [[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
+            return (NSInteger)index;
+        }
+    }
+    return -1;
+}
+
+NSString *FLEXingRuleActionDisplayName(FLEXingRuleAction action) {
+    switch (action) {
+        case FLEXingRuleActionSkip:                return @"跳过方法";
+        case FLEXingRuleActionReturnValue:         return @"覆盖返回值";
+        case FLEXingRuleActionSetArgument:         return @"修改参数";
+        case FLEXingRuleActionCallOrigThenOverride:return @"调用后覆盖";
+        case FLEXingRuleActionHidden:              return @"隐藏元素";
+        case FLEXingRuleActionAlphaZero:           return @"透明元素";
+        case FLEXingRuleActionDisableInteraction:  return @"禁用交互";
+        case FLEXingRuleActionRemoveFromSuperview: return @"移除视图";
+        case FLEXingRuleActionFinishCountdown:     return @"结束倒计时";
+        case FLEXingRuleActionActivateControl:     return @"触发跳过控件";
+        case FLEXingRuleActionReclaimConstraints:  return @"约束归零";
+        case FLEXingRuleActionReclaimFrame:        return @"frame 归零";
+        case FLEXingRuleActionReclaimRowHeight:    return @"行高归零";
+        default:                                   return @"未知动作";
+    }
+}
+
+NSString *FLEXingRuleLayerShortName(FLEXingRuleLayer layer) {
+    switch (layer) {
+        case FLEXingRuleLayerL1: return @"L1";
+        case FLEXingRuleLayerL2: return @"L2";
+        case FLEXingRuleLayerL3: return @"L3";
+        default:                 return @"—";
+    }
+}

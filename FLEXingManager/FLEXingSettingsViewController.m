@@ -5,6 +5,7 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingAppsViewController.h"
+#import "FLEXingSubscriptionsViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
@@ -130,7 +131,7 @@
         return @"这里只影响没有单独配置的应用；单个应用的配置可在「应用管理 → 应用详情」中覆盖。";
     }
     if (section == 2) {
-        return @"路径由 roothide jbroot 运行时解析，与注入侧读写同一份文件。点击可复制。";
+        return @"路径由 roothide jbroot 运行时解析，与注入侧读写同一份文件。点击可复制。订阅源、导入与导出也在这里进入。";
     }
     return nil;
 }
@@ -139,7 +140,7 @@
     switch (section) {
         case 0: return 1;
         case 1: return 2;
-        case 2: return 3;
+        case 2: return 4;
         case 3: return 2;
         default: return 0;
     }
@@ -194,11 +195,16 @@
                                          (unsigned long)localCount, (unsigned long)subscribedCount];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (indexPath.row == 1) {
-            cell.textLabel.text = @"本地补丁文件";
+            cell.textLabel.text = @"本地规则文件";
             cell.detailTextLabel.text = [FLEXingRuleStore localRulesPath];
-        } else {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"偏好设置文件";
             cell.detailTextLabel.text = FLEXingPreferencesPath();
+        } else {
+            cell.textLabel.text = @"订阅与导入";
+            cell.detailTextLabel.text = @"管理 HTTPS 订阅源，导入或导出规则";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
     }
@@ -234,15 +240,20 @@
     if (indexPath.section == 2) {
         if (indexPath.row == 1) [self copyPath:[FLEXingRuleStore localRulesPath]];
         else if (indexPath.row == 2) [self copyPath:FLEXingPreferencesPath()];
+        else if (indexPath.row == 3) {
+            [self.navigationController pushViewController:
+                [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
+                                             animated:YES];
+        }
         return;
     }
 
     if (indexPath.row == 1) {
         [self showAlert:@"使用说明"
-                 message:@"1. 在「设置 → 应用管理」勾选需要加载 FLEX 的应用。\n"
+                 message:@"1. 在「首页 → 选择目标应用」勾选需要加载 FLEX 的应用。\n"
                          @"2. 从后台彻底退出目标应用并重新打开。\n"
                          @"3. 启动后 FLEX 工具栏会自动显示；若未显示，三指长按屏幕约 0.5 秒呼出。\n"
-                         @"4. 「补丁」页的规则会在目标应用下次启动时加载，修改后需要重启目标应用。\n"
+                         @"4. 「规则」页的规则会在目标应用下次启动时加载，修改后需要重启目标应用。\n"
                          @"5. 订阅源与导入的规则会自动合并，本地规则优先。"];
     }
 }

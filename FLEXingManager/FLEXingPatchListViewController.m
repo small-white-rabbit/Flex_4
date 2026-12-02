@@ -5,6 +5,7 @@
 
 #import "FLEXingPatchListViewController.h"
 #import "FLEXingQuickRuleViewController.h"
+#import "FLEXingSubscriptionsViewController.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
@@ -22,32 +23,17 @@ static NSString * const FLEXingRulesKey = @"rules";
 @implementation FLEXingRuleSwitch
 @end
 
-static NSString *FLEXingLayerName(FLEXingRuleLayer layer) {
-    switch (layer) {
-        case FLEXingRuleLayerL1: return @"L1 方法";
-        case FLEXingRuleLayerL2: return @"L2 元素";
-        case FLEXingRuleLayerL3: return @"L3 布局";
-        default: return @"未知";
-    }
-}
-
-static NSString *FLEXingActionName(FLEXingRuleAction action) {
-    switch (action) {
-        case FLEXingRuleActionSkip: return @"跳过方法";
-        case FLEXingRuleActionReturnValue: return @"覆盖返回值";
-        case FLEXingRuleActionSetArgument: return @"修改参数";
-        case FLEXingRuleActionCallOrigThenOverride: return @"调用后覆盖";
-        case FLEXingRuleActionHidden: return @"隐藏元素";
-        case FLEXingRuleActionAlphaZero: return @"透明元素";
-        case FLEXingRuleActionDisableInteraction: return @"禁用交互";
-        case FLEXingRuleActionRemoveFromSuperview: return @"移除视图";
-        case FLEXingRuleActionFinishCountdown: return @"结束倒计时";
-        case FLEXingRuleActionActivateControl: return @"触发跳过控件";
-        case FLEXingRuleActionReclaimConstraints: return @"约束归零";
-        case FLEXingRuleActionReclaimFrame: return @"frame 归零";
-        case FLEXingRuleActionReclaimRowHeight: return @"行高归零";
-        default: return @"未知动作";
-    }
+// 筛选顺序即界面分段顺序（「全部」由 selectedSegmentIndex == 0 表示）。
+static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
+    static NSArray<NSNumber *> *order;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        order = @[@(FLEXingRuleCategoryElement),
+                  @(FLEXingRuleCategoryLayout),
+                  @(FLEXingRuleCategoryMethod),
+                  @(FLEXingRuleCategoryLaunch)];
+    });
+    return order;
 }
 
 @interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate>
@@ -58,7 +44,14 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 @property (nonatomic, copy) NSArray<NSDictionary *> *sections;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appNames;
 @property (nonatomic, strong) UILabel *summaryLabel;
+@property (nonatomic, strong) UISegmentedControl *categoryControl;
+@property (nonatomic, assign) NSInteger categoryFilterIndex;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
+
+- (void)setupHeaderView;
+- (void)categoryChanged:(UISegmentedControl *)sender;
+- (void)subscriptionsTapped;
+- (BOOL)hasActiveFilter;
 
 @end
 
@@ -67,14 +60,14 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = @"补丁";
+    self.title = @"规则";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
     self.searchController.obscuresBackgroundDuringPresentation = NO;
-    self.searchController.searchBar.placeholder = @"搜索补丁、类名或应用";
+    self.searchController.searchBar.placeholder = @"搜索规则、类名或应用";
     self.searchController.searchBar.delegate = self;
     self.navigationItem.searchController = self.searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
@@ -84,12 +77,53 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
         initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                              target:self
                              action:@selector(addTapped)];
+    // 订阅与导入属于规则工作流，放到左上角，避免底部再占用一个 Tab。
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"arrow.down.circle"]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(subscriptionsTapped)];
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"订阅与导入";
 
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
 
+    [self setupHeaderView];
     [self reloadRules];
     [self loadAppNames];
+}
+
+/// 顶部固定为“统计 + 用途筛选”。筛选只改数据源，不做分区局部动画，
+/// 避免 insetGrouped 在搜索/键盘弹出期间重排导致卡顿。
+- (void)setupHeaderView {
+    CGFloat width = self.tableView.bounds.size.width;
+    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 92)];
+
+    self.summaryLabel = [[UILabel alloc] initWithFrame:CGRectMake(20.0, 4.0, width - 40.0, 40.0)];
+    self.summaryLabel.numberOfLines = 2;
+    self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.summaryLabel.textColor = UIColor.secondaryLabelColor;
+    [container addSubview:self.summaryLabel];
+
+    self.categoryControl = [[UISegmentedControl alloc] initWithItems:@[@"全部", @"元素", @"布局", @"方法", @"启动"]];
+    self.categoryControl.selectedSegmentIndex = 0;
+    self.categoryControl.frame = CGRectMake(20.0, 48.0, width - 40.0, 32.0);
+    [self.categoryControl addTarget:self action:@selector(categoryChanged:)
+                   forControlEvents:UIControlEventValueChanged];
+    [container addSubview:self.categoryControl];
+
+    self.tableView.tableHeaderView = container;
+}
+
+- (void)categoryChanged:(UISegmentedControl *)sender {
+    self.categoryFilterIndex = sender.selectedSegmentIndex;
+    [self rebuildSections];
+}
+
+- (void)subscriptionsTapped {
+    [self.navigationController pushViewController:
+        [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
+                                         animated:YES];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -139,9 +173,17 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 - (void)rebuildSections {
     NSString *needle = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
 
+    NSArray<NSNumber *> *categoryOrder = FLEXingCategoryFilterOrder();
+    BOOL filterByCategory = self.categoryFilterIndex > 0 && self.categoryFilterIndex <= (NSInteger)categoryOrder.count;
+    FLEXingRuleCategory selectedCategory = FLEXingRuleCategoryElement;
+    if (filterByCategory) {
+        selectedCategory = (FLEXingRuleCategory)[categoryOrder[(NSUInteger)self.categoryFilterIndex - 1] integerValue];
+    }
+
     NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *groups = [NSMutableDictionary dictionary];
     for (FLEXingRule *rule in self.allRules) {
         NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (filterByCategory && FLEXingRuleCategoryForAction(rule.action) != selectedCategory) continue;
         if (needle.length > 0) {
             NSString *haystack = [NSString stringWithFormat:@"%@ %@ %@ %@ %@",
                                   rule.name ?: @"", rule.className ?: @"", rule.selector ?: @"",
@@ -210,16 +252,13 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
         if (rule.bundleIdentifier.length) [bundles addObject:rule.bundleIdentifier];
     }
 
-    if (!self.summaryLabel) {
-        self.summaryLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 56)];
-        self.summaryLabel.numberOfLines = 2;
-        self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        self.summaryLabel.textColor = UIColor.secondaryLabelColor;
-        self.summaryLabel.textAlignment = NSTextAlignmentLeft;
-        self.tableView.tableHeaderView = self.summaryLabel;
-    }
-    self.summaryLabel.text = [NSString stringWithFormat:@"  %lu 条补丁 · 已启用 %lu 条\n  覆盖 %lu 个应用 · 在目标 App 下次启动时生效",
+    self.summaryLabel.text = [NSString stringWithFormat:@"  %lu 条规则 · 已启用 %lu 条\n  覆盖 %lu 个应用 · 在目标 App 下次启动时生效",
                               (unsigned long)self.allRules.count, (unsigned long)enabled, (unsigned long)bundles.count];
+}
+
+/// 搜索词或用途筛选任一开启时，空列表提示应指向“筛选”而不是“没有规则”。
+- (BOOL)hasActiveFilter {
+    return self.query.length > 0 || self.categoryFilterIndex > 0;
 }
 
 - (void)updateQuery:(NSString *)query {
@@ -344,7 +383,7 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (self.sections.count == 0) return self.query.length > 0 ? @"没有匹配的补丁" : @"当前补丁";
+    if (self.sections.count == 0) return [self hasActiveFilter] ? @"没有匹配的规则" : @"当前规则";
     NSDictionary *group = self.sections[(NSUInteger)section];
     NSArray *rules = group[FLEXingRulesKey];
     NSUInteger enabled = [self enabledCountInRules:rules];
@@ -355,11 +394,11 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (self.sections.count == 0 || section == (NSInteger)self.sections.count - 1) {
         if (self.sections.count == 0) {
-            return self.query.length > 0
-                ? @"换个关键词，或清空搜索查看全部补丁。"
-                : @"还没有补丁。点右上角 + 选择应用并填写类名即可新建元素规则。";
+            return [self hasActiveFilter]
+                ? @"换个关键词，或把用途筛选切回「全部」查看所有规则。"
+                : @"还没有规则。点右上角 + 按用途快速新建元素或方法规则。";
         }
-        return @"右侧开关即时启停补丁；点击行编辑，左滑可复制或删除。修改后需重启目标 App 才生效；若目标 App 尚未加载 FLEX，请到「设置 → 应用管理」启用。";
+        return @"右侧开关即时启停；点击行编辑，左滑可复制或删除。修改后需重启目标 App 才生效；若目标 App 尚未加载 FLEX，请到「首页 → 选择目标应用」启用。";
     }
     return nil;
 }
@@ -370,13 +409,14 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EmptyCell"];
         }
-        cell.textLabel.text = self.query.length > 0 ? @"没有匹配的补丁" : @"新建第一条补丁";
+        BOOL filtered = [self hasActiveFilter];
+        cell.textLabel.text = filtered ? @"没有匹配的规则" : @"新建第一条规则";
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.text = self.query.length > 0 ? @"尝试搜索类名或应用名" : @"点击右上角 + 快速新建";
+        cell.detailTextLabel.text = filtered ? @"尝试搜索类名、应用名，或切换「全部」" : @"点击右上角 + 按用途快速新建";
         cell.detailTextLabel.textColor = UIColor.tertiaryLabelColor;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryType = filtered ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
         cell.accessoryView = nil;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.selectionStyle = filtered ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
         return cell;
     }
 
@@ -399,11 +439,12 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 
     NSString *failure = rule.installStatus ?: @"";
     BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"];
+    // 用途放在最前，L1/L2/L3 技术层级退到末尾作为辅助信息。
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@",
                                  rule.enabled ? @"" : @"已禁用 · ",
-                                 FLEXingLayerName(rule.layer),
-                                 FLEXingActionName(rule.action),
-                                 target];
+                                 FLEXingRuleActionDisplayName(rule.action),
+                                 target,
+                                 FLEXingRuleLayerShortName(rule.layer)];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
     cell.detailTextLabel.numberOfLines = 2;
 
@@ -420,6 +461,7 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (self.sections.count == 0) {
+        if ([self hasActiveFilter]) return;
         [self addTapped];
         return;
     }
@@ -482,21 +524,21 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
                                                     actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         UIAction *toggle = [UIAction
-            actionWithTitle:(rule.enabled ? @"禁用补丁" : @"启用补丁")
+            actionWithTitle:(rule.enabled ? @"禁用规则" : @"启用规则")
                       image:[UIImage systemImageNamed:(rule.enabled ? @"pause.circle" : @"play.circle")]
                  identifier:nil
                     handler:^(UIAction *action) {
             [strongSelf setRule:rule enabled:!rule.enabled];
         }];
         UIAction *duplicate = [UIAction
-            actionWithTitle:@"复制补丁"
+            actionWithTitle:@"复制规则"
                       image:[UIImage systemImageNamed:@"doc.on.doc"]
                  identifier:nil
                     handler:^(UIAction *action) {
             [strongSelf duplicateRule:rule];
         }];
         UIAction *remove = [UIAction
-            actionWithTitle:@"删除补丁"
+            actionWithTitle:@"删除规则"
                       image:[UIImage systemImageNamed:@"trash"]
                  identifier:nil
                     handler:^(UIAction *action) {

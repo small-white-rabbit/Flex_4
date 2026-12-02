@@ -57,6 +57,27 @@ typedef NS_ENUM(NSInteger, FLEXingRuleSource) {
     FLEXingRuleSourceSubscribed,    // 来自订阅源
 };
 
+// ─── 用途分类（仅用于 UI 展示与筛选，不参与持久化）────────────────────────────
+// 用户先看到“这条规则想做什么”，L1/L2/L3 技术层级退到辅助信息。
+
+@class FLEXingRule;
+
+typedef NS_ENUM(NSInteger, FLEXingRuleCategory) {
+    FLEXingRuleCategoryMethod = 0,  // 方法层：跳过 / 改返回值 / 改参数
+    FLEXingRuleCategoryElement,     // 视图元素：隐藏 / 透明 / 禁用交互 / 移除
+    FLEXingRuleCategoryLayout,      // 布局回收：约束 / frame / 行高归零
+    FLEXingRuleCategoryLaunch,      // 启动相关：倒计时 / 跳过控件
+};
+
+FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action);
+/// 在给定规则数组中查找同一 UUID 或同一目标（bundle + 去重键）的位置，未找到返回 -1。
+NSInteger FLEXingIndexOfMatchingRule(FLEXingRule *rule, NSArray<FLEXingRule *> *rules);
+/// 面向用户展示的动作名称，例如「隐藏元素」「跳过方法」
+NSString *FLEXingRuleActionDisplayName(FLEXingRuleAction action);
+/// 技术层级短名（L1 / L2 / L3），仅作辅助信息
+NSString *FLEXingRuleLayerShortName(FLEXingRuleLayer layer);
+
+
 // ─── L3 回收目标记录 ────────────────────────────────────────────────────────
 
 @interface FLEXingReclaimTarget : NSObject <NSSecureCoding>

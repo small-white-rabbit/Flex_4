@@ -571,7 +571,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case RuleDetailSectionInfo:    return @"基本信息";
-        case RuleDetailSectionL1:      return @"L1 目标方法（方法层 Hook）";
+        case RuleDetailSectionL1:      return @"目标方法（高级）";
         case RuleDetailSectionAction:  return @"动作";
         case RuleDetailSectionControl: return @"控制";
         default: return nil;
@@ -725,19 +725,25 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 - (void)_pickAction {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择动作"
                                     message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSDictionary<NSNumber *, NSString *> *options = @{
-        @(FLEXingRuleActionSkip):               @"skip — 跳过原实现",
-        @(FLEXingRuleActionReturnValue):        @"returnValue — 覆盖返回值",
-        @(FLEXingRuleActionSetArgument):        @"setArgument — 修改参数",
-        @(FLEXingRuleActionCallOrigThenOverride): @"callOrigThenOverride — 调原实现后覆盖",
-        @(FLEXingRuleActionHidden):             @"hidden — 视图隐藏（L2）",
-        @(FLEXingRuleActionAlphaZero):          @"alphaZero — 透明（L2）",
-        @(FLEXingRuleActionRemoveFromSuperview):@"removeFromSuperview — 移除视图（L2）",
-        @(FLEXingRuleActionReclaimConstraints): @"reclaimConstraints — 约束归零（L3）",
-        @(FLEXingRuleActionReclaimFrame):       @"reclaimFrame — frame 归零（L3）",
-    };
-    for (NSNumber *key in options) {
-        NSString *title = options[key];
+    // 按用途分组排列：元素 → 布局回收 → 启动 → 方法（高级）。
+    NSArray<NSArray *> *options = @[
+        @[@(FLEXingRuleActionHidden),              @"隐藏元素（保留占位）"],
+        @[@(FLEXingRuleActionAlphaZero),           @"透明并禁用交互"],
+        @[@(FLEXingRuleActionDisableInteraction),  @"禁用元素交互"],
+        @[@(FLEXingRuleActionRemoveFromSuperview), @"从父视图移除（高风险）"],
+        @[@(FLEXingRuleActionReclaimConstraints),  @"约束归零（布局回收）"],
+        @[@(FLEXingRuleActionReclaimFrame),        @"frame 归零（布局回收）"],
+        @[@(FLEXingRuleActionReclaimRowHeight),    @"行高归零（布局回收）"],
+        @[@(FLEXingRuleActionFinishCountdown),     @"结束倒计时（启动）"],
+        @[@(FLEXingRuleActionActivateControl),     @"触发跳过控件（启动）"],
+        @[@(FLEXingRuleActionSkip),                @"跳过方法（高级）"],
+        @[@(FLEXingRuleActionReturnValue),         @"覆盖返回值（高级）"],
+        @[@(FLEXingRuleActionSetArgument),         @"修改参数（高级）"],
+        @[@(FLEXingRuleActionCallOrigThenOverride),@"调用后覆盖（高级）"],
+    ];
+    for (NSArray *option in options) {
+        NSNumber *key = option[0];
+        NSString *title = option[1];
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *a) {
                 self->_rule.action = (FLEXingRuleAction)key.integerValue;
@@ -870,22 +876,10 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 }
 
 - (NSString *)_actionName:(FLEXingRuleAction)action {
-    NSDictionary *m = @{
-        @(FLEXingRuleActionSkip):               @"skip",
-        @(FLEXingRuleActionReturnValue):        @"returnValue",
-        @(FLEXingRuleActionSetArgument):        @"setArgument",
-        @(FLEXingRuleActionCallOrigThenOverride): @"callOrigThenOverride",
-        @(FLEXingRuleActionHidden):             @"hidden（L2）",
-        @(FLEXingRuleActionAlphaZero):          @"alphaZero（L2）",
-        @(FLEXingRuleActionDisableInteraction): @"disableInteraction（L2）",
-        @(FLEXingRuleActionRemoveFromSuperview):@"removeFromSuperview（L2）",
-        @(FLEXingRuleActionFinishCountdown):    @"finishCountdown（L2）",
-        @(FLEXingRuleActionActivateControl):    @"activateControl（L2）",
-        @(FLEXingRuleActionReclaimConstraints): @"reclaimConstraints（L3）",
-        @(FLEXingRuleActionReclaimFrame):       @"reclaimFrame（L3）",
-        @(FLEXingRuleActionReclaimRowHeight):   @"reclaimRowHeight（L3）",
-    };
-    return m[@(action)] ?: @"unknown";
+    // 用户先看到动作的目的，层级（L1/L2/L3）只作为末尾辅助信息。
+    return [NSString stringWithFormat:@"%@ · %@",
+            FLEXingRuleActionDisplayName(action),
+            FLEXingRuleLayerShortName(_rule.layer)];
 }
 
 - (NSString *)_valueTypeName:(FLEXingRuleValueType)vt {

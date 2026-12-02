@@ -20,7 +20,7 @@ typedef NS_ENUM(NSInteger, FLEXingQuickRuleType) {
     FLEXingQuickRuleTypeCustom,
 };
 
-// 顺序即操作顺序：目标应用 → 目标元素 → 补丁类型 → 保存。
+// 顺序即操作顺序：目标应用 → 目标元素 → 规则用途 → 保存。
 typedef NS_ENUM(NSInteger, FLEXingQuickSection) {
     FLEXingQuickSectionApp = 0,
     FLEXingQuickSectionTarget,
@@ -191,7 +191,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"快速新建补丁";
+    self.title = @"快速新建规则";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
 
@@ -234,7 +234,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
         case FLEXingQuickSectionApp: return @"① 目标应用";
         case FLEXingQuickSectionTarget: return @"② 目标元素";
         case FLEXingQuickSectionType:
-            return self.ruleType == FLEXingQuickRuleTypeNone ? @"③ 补丁类型（必选）" : @"③ 补丁类型";
+            return self.ruleType == FLEXingQuickRuleTypeNone ? @"③ 规则用途（必选）" : @"③ 规则用途";
         case FLEXingQuickSectionAppConfig: return @"④ 应用配置";
         case FLEXingQuickSectionSave: return nil;
         default: return nil;
@@ -255,10 +255,10 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
         if (self.ruleType == FLEXingQuickRuleTypeNone) {
             return @"元素填好后再选择要对它做什么：隐藏、透明、禁用交互，或跳过某个方法。";
         }
-        return @"类型决定这条规则对上面的目标元素执行什么动作。";
+        return @"用途决定这条规则对上面的目标元素执行什么动作。";
     }
     if (section == FLEXingQuickSectionAppConfig) {
-        return @"这些是目标应用内部的执行配置，和补丁一起保存。改动后需要重启目标应用生效。";
+        return @"这些是目标应用内部的执行配置，和规则一起保存。改动后需要重启目标应用生效。";
     }
     if (section == FLEXingQuickSectionSave) {
         return @"保存后需从后台彻底退出目标应用并重新打开才会生效。";
@@ -292,7 +292,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
             return cell;
         }
         cell.textLabel.text = self.appDisplayName.length ? self.appDisplayName : @"选择应用";
-        cell.detailTextLabel.text = self.bundleIdentifier.length ? self.bundleIdentifier : @"必须指定补丁生效的应用";
+        cell.detailTextLabel.text = self.bundleIdentifier.length ? self.bundleIdentifier : @"必须指定规则生效的应用";
         cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
@@ -341,13 +341,13 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
     if (indexPath.section == FLEXingQuickSectionSave) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-        cell.textLabel.text = self.ruleType == FLEXingQuickRuleTypeCustom ? @"继续完整编辑" : @"保存补丁";
+        cell.textLabel.text = self.ruleType == FLEXingQuickRuleTypeCustom ? @"继续完整编辑" : @"保存规则";
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.textLabel.textColor = UIColor.systemBlueColor;
         return cell;
     }
 
-    // Target：固定 4 行，保证行数不随补丁类型变化。
+    // Target：固定 4 行，保证行数不随规则用途变化。
     if (indexPath.row == 0) {
         self.classNameField.placeholder = @"例如 UIView";
         return [self textFieldCellWithTitle:@"类名" field:self.classNameField];
@@ -400,7 +400,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
     if (indexPath.section == FLEXingQuickSectionAppConfig) {
         if (self.bundleIdentifier.length == 0) {
-            [self showAlert:@"请先选择目标应用" message:@"应用配置是按 App 保存的，请先在上面选择要打补丁的应用。"];
+            [self showAlert:@"请先选择目标应用" message:@"应用配置是按 App 保存的，请先在上面选择要应用规则的应用。"];
             return;
         }
         if (indexPath.row == 0) {
@@ -433,7 +433,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:@"Hook 引擎策略"
-                         message:@"决定补丁规则的执行方式"
+                         message:@"决定规则的执行方式"
                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     for (NSInteger index = 0; index <= 2; index++) {
@@ -487,7 +487,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 // 由目标 App 启动时的 tweak 读取并自动打开 FLEX 选取器。
 - (void)startElementPick {
     if (self.bundleIdentifier.length == 0) {
-        [self showAlert:@"请先选择目标应用" message:@"选取元素必须在目标应用内进行，请先选择要打补丁的应用。"];
+        [self showAlert:@"请先选择目标应用" message:@"选取元素必须在目标应用内进行，请先选择要应用规则的应用。"];
         return;
     }
 
@@ -526,7 +526,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
 - (void)saveTapped {
     if (self.bundleIdentifier.length == 0) {
-        [self showAlert:@"请选择目标应用" message:@"补丁必须绑定一个应用，保存后才会在该应用启动时加载。"];
+        [self showAlert:@"请选择目标应用" message:@"规则必须绑定一个应用，保存后才会在该应用启动时加载。"];
         return;
     }
 
@@ -537,7 +537,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     }
 
     if (self.ruleType == FLEXingQuickRuleTypeNone) {
-        [self showAlert:@"请选择补丁类型" message:@"向下滚动到「③ 补丁类型」，选择这条规则要对目标元素做什么。"];
+        [self showAlert:@"请选择规则用途" message:@"向下滚动到「③ 规则用途」，选择这条规则要对目标元素做什么。"];
         return;
     }
 
@@ -607,7 +607,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
             break;
     }
 
-    // 同目标（bundle + 去重键）已存在时复用原 UUID，避免主页出现重复补丁。
+    // 同目标（bundle + 去重键）已存在时复用原 UUID，避免主页出现重复规则。
     for (FLEXingRule *existing in [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleIdentifier]) {
         if ([[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
             rule.ruleUUID = existing.ruleUUID;
@@ -630,11 +630,11 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     if (self.onSaved) self.onSaved(rule);
 
     NSString *message = FLEXingIsBundleEnabled(self.bundleIdentifier)
-        ? @"需要从后台彻底退出目标应用并重新打开，补丁才会加载。"
-        : @"补丁已保存，但该应用还未启用 FLEX。请到「设置 → 应用管理」勾选该应用，再从后台彻底退出并重新打开。";
+        ? @"需要从后台彻底退出目标应用并重新打开，规则才会加载。"
+        : @"规则已保存，但该应用还未启用 FLEX。请到「首页 → 选择目标应用」勾选该应用，再从后台彻底退出并重新打开。";
     __weak typeof(self) weakSelf = self;
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"补丁已保存"
+        alertControllerWithTitle:@"规则已保存"
                          message:message
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {

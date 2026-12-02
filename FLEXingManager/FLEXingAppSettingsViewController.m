@@ -8,11 +8,21 @@
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleEditorController.h"
+#import "../Patches/FLEXingRuleStore.h"
 #import "FLEXingQuickRuleViewController.h"
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
 static NSString * const FLEXingAppPathKey = @"path";
+
+// 按任务分区：先确认应用，再做基本控制，然后管理规则，最后才是启动/识别与备注。
+typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
+    FLEXingAppSettingsSectionInfo = 0,
+    FLEXingAppSettingsSectionControl,
+    FLEXingAppSettingsSectionRules,
+    FLEXingAppSettingsSectionLaunch,
+    FLEXingAppSettingsSectionNotes,
+};
 
 @interface FLEXingAppSettingsViewController ()
 @property (nonatomic, copy) NSDictionary *applicationInfo;
@@ -38,8 +48,9 @@ static NSString * const FLEXingAppPathKey = @"path";
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = self.applicationInfo[FLEXingAppNameKey] ?: @"App";
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSave target:self action:@selector(saveSettings)];
+    self.title = self.applicationInfo[FLEXingAppNameKey] ?: @"应用";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"保存" style:UIBarButtonItemStyleDone target:self action:@selector(saveSettings)];
 
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
 
@@ -64,15 +75,22 @@ static NSString * const FLEXingAppPathKey = @"path";
     self.adjustmentsTextView.scrollEnabled = YES;
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 从规则编辑器返回后刷新“管理规则”里的条数。
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    [self.tableView reloadData];
+}
+
 - (void)saveSettings {
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
     BOOL saved = FLEXingSaveSettingsForBundle(bundleIdentifier, self.enabledSwitch.isOn, self.autoShowSwitch.isOn, self.adjustmentsTextView.text ?: @"");
 
-    NSString *title = saved ? @"Saved" : @"Could Not Save";
-    NSString *message = saved ? @"Restart the target app to load this FLEXing profile." : @"The preferences file could not be written.";
+    NSString *title = saved ? @"已保存" : @"无法保存";
+    NSString *message = saved ? @"请重启目标应用以加载此配置。" : @"无法写入偏好设置文件，请检查文件权限。";
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         if (saved) {
             [self.navigationController popViewControllerAnimated:YES];
         }
@@ -84,52 +102,55 @@ static NSString * const FLEXingAppPathKey = @"path";
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 5; // Application / FLEX launch / FlexPatch 配置 / Saved adjustments / FlexPatch 规则
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 3;
-        case 1: return 2;
-        case 2: return 4;
-        case 3: return 1;
-        case 4: return 2;
+        case FLEXingAppSettingsSectionInfo:    return 3;
+        case FLEXingAppSettingsSectionControl: return 2;
+        case FLEXingAppSettingsSectionRules:   return 3;
+        case FLEXingAppSettingsSectionLaunch:  return 3;
+        case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case 0: return @"Application";
-        case 1: return @"FLEX launch";
-        case 2: return @"FlexPatch 配置";
-        case 3: return @"Saved adjustments";
-        case 4: return @"FlexPatch 规则";
+        case FLEXingAppSettingsSectionInfo:    return @"应用信息";
+        case FLEXingAppSettingsSectionControl: return @"基本控制";
+        case FLEXingAppSettingsSectionRules:   return @"规则";
+        case FLEXingAppSettingsSectionLaunch:  return @"启动与识别";
+        case FLEXingAppSettingsSectionNotes:   return @"备注";
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 1) {
-        return @"Enabled apps load FLEX on next launch. Auto Show opens the FLEX browser automatically instead of only installing gestures.";
+    switch (section) {
+        case FLEXingAppSettingsSectionInfo:
+            return @"用于确认目标应用；名称、Bundle ID 与路径由系统安装信息读取。";
+        case FLEXingAppSettingsSectionControl:
+            return @"启用后目标 App 下次启动会加载 FLEX；「自动打开 FLEX」会直接进入浏览器，否则只安装三指长按手势。";
+        case FLEXingAppSettingsSectionRules:
+            return @"去广告 / Hook 规则可独立于 FLEX UI 开关。规则保存在共享配置中，目标 App 重启后生效。";
+        case FLEXingAppSettingsSectionLaunch:
+            return @"FLEX UI 识别控制是否允许选择元素；Hook 引擎和加载时机未单独设置时，跟随「设置」页的全局默认值。";
+        case FLEXingAppSettingsSectionNotes:
+            return @"备注保存在共享偏好中，下次打开此页面仍可查看。";
+        default:
+            return nil;
     }
-    if (section == 2) {
-        return @"去广告规则与 FLEX UI 识别可独立于 FLEX 加载开关。Hook 引擎和加载时机不设置时跟随「设置」页的全局默认值。";
-    }
-    if (section == 3) {
-        return @"Use this field to store notes, selectors, class names, offsets, or adjustment details you want available next time this app starts.";
-    }
-    if (section == 4) {
-        return @"在此管理针对该 App 的去广告 / Hook 规则，规则写入共享配置，目标 App 重启后生效。";
-    }
-    return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSString *identifier = indexPath.section == 3 ? @"TextViewCell" : @"SettingsCell";
+    BOOL isNotes = indexPath.section == FLEXingAppSettingsSectionNotes;
+    NSString *identifier = isNotes ? @"TextViewCell" : @"SettingsCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
     if (!cell) {
-        UITableViewCellStyle style = indexPath.section == 0 ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
+        UITableViewCellStyle style = indexPath.section == FLEXingAppSettingsSectionInfo
+            ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
         cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
     }
 
@@ -141,45 +162,67 @@ static NSString * const FLEXingAppPathKey = @"path";
     cell.textLabel.numberOfLines = 1;
     cell.detailTextLabel.numberOfLines = 2;
 
-    if (indexPath.section == 0) {
+    if (indexPath.section == FLEXingAppSettingsSectionInfo) {
         if (indexPath.row == 0) {
-            cell.textLabel.text = self.applicationInfo[FLEXingAppNameKey] ?: @"Unknown";
+            cell.textLabel.text = self.applicationInfo[FLEXingAppNameKey] ?: @"未知应用";
             cell.detailTextLabel.text = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
         } else if (indexPath.row == 1) {
-            cell.textLabel.text = self.running ? @"Running" : @"Not running";
-            cell.detailTextLabel.text = self.running ? @"Detected in process list" : @"Enable then restart app";
+            cell.textLabel.text = self.running ? @"运行中" : @"未运行";
+            cell.textLabel.textColor = self.running ? UIColor.systemGreenColor : UIColor.labelColor;
+            cell.detailTextLabel.text = self.running ? @"已在进程列表中检测到" : @"启用后需重启目标 App";
         } else {
             NSString *path = self.applicationInfo[FLEXingAppPathKey];
-            cell.textLabel.text = @"Path";
+            cell.textLabel.text = @"安装路径";
             cell.detailTextLabel.text = path.length ? path : @"—";
         }
         return cell;
     }
 
-    if (indexPath.section == 1) {
+    if (indexPath.section == FLEXingAppSettingsSectionControl) {
         if (indexPath.row == 0) {
-            cell.textLabel.text = @"Enable FLEX";
+            cell.textLabel.text = @"启用 FLEX";
             cell.detailTextLabel.text = @"";
             cell.accessoryView = self.enabledSwitch;
         } else {
-            cell.textLabel.text = @"Auto Show FLEX";
+            cell.textLabel.text = @"自动打开 FLEX";
             cell.detailTextLabel.text = @"";
             cell.accessoryView = self.autoShowSwitch;
         }
         return cell;
     }
 
-    if (indexPath.section == 2) {
+    if (indexPath.section == FLEXingAppSettingsSectionRules) {
         NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
         if (indexPath.row == 0) {
             cell.textLabel.text = @"去广告 / Hook 规则";
             cell.detailTextLabel.text = @"";
             cell.accessoryView = self.patchesSwitch;
         } else if (indexPath.row == 1) {
+            NSUInteger count = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID].count;
+            cell.textLabel.text = @"管理规则";
+            cell.detailTextLabel.text = count > 0
+                ? [NSString stringWithFormat:@"共 %lu 条 · 查看、编辑或启停", (unsigned long)count]
+                : @"暂无规则 · 进入后可新建";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else {
+            cell.textLabel.text = @"新建规则";
+            cell.detailTextLabel.text = @"按用途快速创建元素或方法规则";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+        return cell;
+    }
+
+    if (indexPath.section == FLEXingAppSettingsSectionLaunch) {
+        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+        if (indexPath.row == 0) {
             cell.textLabel.text = @"FLEX UI 识别";
             cell.detailTextLabel.text = @"";
             cell.accessoryView = self.explorerSwitch;
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"Hook 引擎策略";
             cell.detailTextLabel.text = FLEXingHookEngineName(FLEXingGetHookEngine(bundleID));
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -195,15 +238,6 @@ static NSString * const FLEXingAppPathKey = @"path";
 
     for (UIView *subview in cell.contentView.subviews) {
         [subview removeFromSuperview];
-    }
-
-    if (indexPath.section == 4) {
-        cell.textLabel.text = indexPath.row == 0 ? @"管理规则 →" : @"新建补丁 →";
-        cell.detailTextLabel.text = indexPath.row == 0 ? @"查看 / 编辑该应用的全部规则" : @"快速新建元素或方法规则";
-        cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
     }
 
     self.adjustmentsTextView.frame = CGRectInset(cell.contentView.bounds, 12.0, 8.0);
@@ -226,25 +260,22 @@ static NSString * const FLEXingAppPathKey = @"path";
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
 
-    if (indexPath.section == 2 && indexPath.row == 2) {
-        [self pickHookEngine];
-        return;
-    }
-    if (indexPath.section == 2 && indexPath.row == 3) {
-        [self pickLoadTrigger];
-        return;
-    }
-
-    if (indexPath.section == 4) {
-        if (indexPath.row == 0) {
+    if (indexPath.section == FLEXingAppSettingsSectionRules) {
+        if (indexPath.row == 1) {
             FLEXingRuleEditorController *editor =
                 [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
             [self.navigationController pushViewController:editor animated:YES];
-        } else {
+        } else if (indexPath.row == 2) {
             FLEXingQuickRuleViewController *quick =
                 [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:bundleID];
             [self.navigationController pushViewController:quick animated:YES];
         }
+        return;
+    }
+
+    if (indexPath.section == FLEXingAppSettingsSectionLaunch) {
+        if (indexPath.row == 1) [self pickHookEngine];
+        else if (indexPath.row == 2) [self pickLoadTrigger];
     }
 }
 
@@ -262,8 +293,7 @@ static NSString * const FLEXingAppPathKey = @"path";
         NSString *title = current == engine ? [NSString stringWithFormat:@"✓ %@", name] : name;
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             FLEXingSaveHookEngine(bundleID, engine);
-            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
-                         withRowAnimation:UITableViewRowAnimationAutomatic];
+            [self.tableView reloadData];
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -288,8 +318,7 @@ static NSString * const FLEXingAppPathKey = @"path";
         NSString *title = current == trigger ? [NSString stringWithFormat:@"✓ %@", name] : name;
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             FLEXingSaveExplorerLoadTrigger(bundleID, trigger);
-            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
-                         withRowAnimation:UITableViewRowAnimationAutomatic];
+            [self.tableView reloadData];
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -299,14 +328,14 @@ static NSString * const FLEXingAppPathKey = @"path";
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 3) {
+    if (indexPath.section == FLEXingAppSettingsSectionNotes) {
         return 180.0;
     }
-    if (indexPath.section == 0 && indexPath.row == 2) {
+    if (indexPath.section == FLEXingAppSettingsSectionInfo && indexPath.row == 2) {
         return 74.0;
     }
-    if (indexPath.section == 4) {
-        return 62.0;
+    if (indexPath.section == FLEXingAppSettingsSectionRules && indexPath.row > 0) {
+        return 58.0;
     }
     return 52.0;
 }

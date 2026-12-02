@@ -4,8 +4,8 @@
 //
 
 #import "FLEXingTabBarController.h"
+#import "FLEXingHomeViewController.h"
 #import "FLEXingPatchListViewController.h"
-#import "FLEXingSubscriptionsViewController.h"
 #import "FLEXingSettingsViewController.h"
 
 @implementation FLEXingTabBarController
@@ -20,20 +20,21 @@
         self.tabBar.scrollEdgeAppearance = appearance;
     }
 
+    FLEXingHomeViewController *home =
+        [[FLEXingHomeViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     FLEXingPatchListViewController *patches =
         [[FLEXingPatchListViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    FLEXingSubscriptionsViewController *subscriptions =
-        [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     FLEXingSettingsViewController *settings =
         [[FLEXingSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
 
+    // 首页承载状态与常用入口；订阅与导入收进规则/首页的二级页面，避免底部四页过于分散。
     self.viewControllers = @[
+        [self navigationControllerWithRoot:home
+                                     title:@"首页"
+                                 imageName:@"house"],
         [self navigationControllerWithRoot:patches
-                                     title:@"补丁"
+                                     title:@"规则"
                                  imageName:@"square.stack.3d.up"],
-        [self navigationControllerWithRoot:subscriptions
-                                     title:@"订阅"
-                                 imageName:@"arrow.down.circle"],
         [self navigationControllerWithRoot:settings
                                      title:@"设置"
                                  imageName:@"gearshape"],

@@ -2,7 +2,7 @@
 //  FLEXingQuickRuleViewController.h
 //  FLEXingManager
 //
-//  快速新建补丁：选择应用 → 选择模板 → 填写类名/方法 → 保存，
+//  快速新建规则：选择应用 → 选择模板 → 填写类名/方法 → 保存，
 //  把原来「多级弹窗 + 手动逐项编辑」压缩到一屏完成。
 //
 
@@ -15,7 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithDefaultBundleID:(nullable NSString *)bundleID;
 
-/// 保存成功后回调（用于刷新补丁列表）
+/// 保存成功后回调（用于刷新规则列表）
 @property (nonatomic, copy, nullable) void (^onSaved)(FLEXingRule *rule);
 
 @end
