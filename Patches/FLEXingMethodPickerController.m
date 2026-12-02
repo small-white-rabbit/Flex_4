@@ -177,7 +177,7 @@
 
 // ─── FLEXingMethodListController（方法列表页）────────────────────────────────
 
-@interface FLEXingMethodListController () <UISearchResultsUpdating>
+@interface FLEXingMethodListController () <UISearchResultsUpdating, UIGestureRecognizerDelegate>
 @property (nonatomic, assign) Class       targetClass;
 @property (nonatomic, copy)   NSString   *bundleID;
 @property (nonatomic, strong) NSArray<_FLEXingMethodEntry *> *allMethods;
@@ -190,6 +190,13 @@
 @property (nonatomic, strong) UIBarButtonItem *doneButton;
 @property (nonatomic, strong) UIBarButtonItem *addButton;
 @property (nonatomic, assign) BOOL bridgeAvailable;
+// 长按进入 / 全选 / 滑动连选
+@property (nonatomic, strong) UILongPressGestureRecognizer *longPress;
+@property (nonatomic, strong) UIPanGestureRecognizer *panGesture;
+@property (nonatomic, assign) BOOL panIsSelecting;
+@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *visitedDuringPan;
+@property (nonatomic, strong) UIBarButtonItem *selectAllButton;
+@property (nonatomic, assign) BOOL allSelected;
 @end
 
 @implementation FLEXingMethodListController
@@ -241,6 +248,24 @@
                 target:self action:@selector(_addSelected)];
     self.addButton.enabled = NO;
 
+    // 全选 / 全不选
+    self.selectAllButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"全选" style:UIBarButtonItemStylePlain
+               target:self action:@selector(_toggleSelectAll)];
+
+    // 长按任意行直接进入多选并选中该行（单击仍是单条添加）
+    self.longPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_handleLongPress:)];
+    self.longPress.minimumPressDuration = 0.5;
+    [self.tableView addGestureRecognizer:self.longPress];
+
+    // 滑动连选（仅多选模式启用）
+    self.panGesture = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_handlePan:)];
+    self.panGesture.delegate = self;
+    self.panGesture.enabled = NO;
+    [self.tableView addGestureRecognizer:self.panGesture];
+
     [self _reloadMethods];
 }
 
@@ -249,8 +274,12 @@
 - (void)_enterSelectMode {
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:YES];
+    self.panGesture.enabled = YES;
     self.navigationItem.rightBarButtonItem = self.doneButton;
+    self.allSelected = NO;
+    self.selectAllButton.title = @"全选";
     self.toolbarItems = @[
+        self.selectAllButton,
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
         self.addButton,
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
@@ -261,8 +290,82 @@
 
 - (void)_exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
+    self.panGesture.enabled = NO;
+    self.allSelected = NO;
+    self.selectAllButton.title = @"全选";
     self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
     [self.navigationController setToolbarHidden:YES animated:YES];
+}
+
+- (void)_handleLongPress:(UILongPressGestureRecognizer *)lp {
+    if (lp.state != UIGestureRecognizerStateBegan) return;
+    if (self.tableView.isEditing) return; // 已在多选，交给勾选逻辑
+    CGPoint pt = [lp locationInView:self.tableView];
+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
+    if (!ip || ip.row >= (NSInteger)_filteredMethods.count) return; // 排除占位行
+    [self _enterSelectMode];
+    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+    [self _updateAddButton];
+}
+
+- (void)_toggleSelectAll {
+    BOOL selectAll = !self.allSelected;
+    self.allSelected = selectAll;
+    self.selectAllButton.title = selectAll ? @"全不选" : @"全选";
+    NSInteger rows = (NSInteger)_filteredMethods.count;
+    for (NSInteger r = 0; r < rows; r++) {
+        NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:0];
+        if (selectAll) {
+            [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+        } else {
+            [self.tableView deselectRowAtIndexPath:ip animated:NO];
+        }
+    }
+    [self _updateAddButton];
+}
+
+- (void)_handlePan:(UIPanGestureRecognizer *)pan {
+    CGPoint pt = [pan locationInView:self.tableView];
+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            self.visitedDuringPan = [NSMutableSet set];
+            if (!ip) return;
+            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+            self.panIsSelecting = ![selected containsObject:ip];
+            if (self.panIsSelecting) {
+                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+            } else {
+                [self.tableView deselectRowAtIndexPath:ip animated:NO];
+            }
+            [self.visitedDuringPan addObject:ip];
+            [self _updateAddButton];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (ip && ![self.visitedDuringPan containsObject:ip]) {
+                [self.visitedDuringPan addObject:ip];
+                NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+                if (self.panIsSelecting && ![selected containsObject:ip]) {
+                    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+                    [self _updateAddButton];
+                } else if (!self.panIsSelecting && [selected containsObject:ip]) {
+                    [self.tableView deselectRowAtIndexPath:ip animated:NO];
+                    [self _updateAddButton];
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// 让连选 pan 与列表滚动并发识别（不互相 cancel）
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
+    if (g1 == self.panGesture || g2 == self.panGesture) return YES;
+    return NO;
 }
 
 - (void)_updateAddButton {

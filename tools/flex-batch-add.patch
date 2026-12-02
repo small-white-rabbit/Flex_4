@@ -1,8 +1,8 @@
-﻿diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-index d94ada0..d350eb3 100644
+diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
+index d94ada0..4541992 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-@@ -26,15 +26,29 @@
+@@ -26,15 +26,33 @@
  #import "FLEXShortcutsSection.h"
  #import "NSUserDefaults+FLEX.h"
  #import <objc/runtime.h>
@@ -29,11 +29,15 @@ index d94ada0..d350eb3 100644
 +// auto-scroll timer
 +@property (nonatomic, strong) NSTimer *flexpatchAutoScrollTimer;
 +@property (nonatomic, assign) CGFloat flexpatchAutoScrollSpeed; // pt/fire, negative=up, positive=down
++// 长按进入多选 + 全选
++@property (nonatomic, strong) UILongPressGestureRecognizer *flexpatchLongPress;
++@property (nonatomic, strong) UIBarButtonItem *flexpatchSelectAllButton;
++@property (nonatomic, assign) BOOL flexpatchAllSelected;
 +
  @end
  
  @implementation FLEXObjectExplorerViewController
-@@ -110,6 +124,9 @@
+@@ -110,6 +128,9 @@
          flex_itemWithImage:FLEXResources.moreIcon target:self action:@selector(moreButtonPressed:)
      ]]];
  
@@ -43,7 +47,7 @@ index d94ada0..d350eb3 100644
      // Swipe gestures to swipe between classes in the hierarchy
      UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
          initWithTarget:self action:@selector(handleSwipeGesture:)
-@@ -390,4 +407,271 @@
+@@ -390,4 +411,317 @@
      }
  }
  
@@ -78,6 +82,47 @@ index d94ada0..d350eb3 100644
 +    self.flexpatchPanGesture.delegate = (id<UIGestureRecognizerDelegate>)self;
 +    self.flexpatchPanGesture.enabled = NO;
 +    [self.tableView addGestureRecognizer:self.flexpatchPanGesture];
++
++    // 长按任意行直接进入多选并选中该行（单击仍是默认行为）
++    self.flexpatchLongPress = [[UILongPressGestureRecognizer alloc]
++        initWithTarget:self action:@selector(flexpatchHandleLongPress:)];
++    self.flexpatchLongPress.minimumPressDuration = 0.5;
++    [self.tableView addGestureRecognizer:self.flexpatchLongPress];
++
++    // 全选 / 全不选
++    self.flexpatchSelectAllButton = [[UIBarButtonItem alloc]
++        initWithTitle:@"全选" style:UIBarButtonItemStylePlain
++               target:self action:@selector(flexpatchToggleSelectAll)];
++}
++
++- (void)flexpatchHandleLongPress:(UILongPressGestureRecognizer *)lp {
++    if (lp.state != UIGestureRecognizerStateBegan) return;
++    if (self.tableView.isEditing) return; // 已在多选模式，交给勾选逻辑
++    CGPoint pt = [lp locationInView:self.tableView];
++    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
++    if (!ip) return;
++    [self flexpatchEnterSelectMode];
++    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
++    [self flexpatchUpdateAddButton];
++}
++
++- (void)flexpatchToggleSelectAll {
++    BOOL selectAll = !self.flexpatchAllSelected;
++    self.flexpatchAllSelected = selectAll;
++    self.flexpatchSelectAllButton.title = selectAll ? @"全不选" : @"全选";
++    NSInteger sections = [self.tableView numberOfSections];
++    for (NSInteger s = 0; s < sections; s++) {
++        NSInteger rows = [self.tableView numberOfRowsInSection:s];
++        for (NSInteger r = 0; r < rows; r++) {
++            NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
++            if (selectAll) {
++                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
++            } else {
++                [self.tableView deselectRowAtIndexPath:ip animated:NO];
++            }
++        }
++    }
++    [self flexpatchUpdateAddButton];
 +}
 +
 +- (void)flexpatchEnterSelectMode {
@@ -87,7 +132,10 @@ index d94ada0..d350eb3 100644
 +
 +    self.navigationItem.rightBarButtonItems = @[self.flexpatchDoneButton];
 +
++    self.flexpatchAllSelected = NO;
++    self.flexpatchSelectAllButton.title = @"全选";
 +    self.toolbarItems = @[
++        self.flexpatchSelectAllButton,
 +        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
 +        self.flexpatchAddButton,
 +        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
@@ -98,6 +146,8 @@ index d94ada0..d350eb3 100644
 +- (void)flexpatchExitSelectMode {
 +    [self.tableView setEditing:NO animated:YES];
 +    self.flexpatchPanGesture.enabled = NO;
++    self.flexpatchAllSelected = NO;
++    self.flexpatchSelectAllButton.title = @"全选";
 +    [self.flexpatchAutoScrollTimer invalidate];
 +    self.flexpatchAutoScrollTimer = nil;
 +
