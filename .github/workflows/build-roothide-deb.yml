@@ -179,7 +179,8 @@ jobs:
             FLEX4BetaImmediateDefaultsPatchMarker \
             FLEXingFastVisualGlobalSearchPatchMarker \
             FLEX4BetaForceOpenAppsPatchMarker \
-            FLEX4BetaForceOpenLogsPatchMarker ; do
+            FLEX4BetaForceOpenLogsPatchMarker \
+            FLEX4BetaResolveInProcessFLEXManagerIfPossible ; do
             if ! grep -q "$marker" Tweak.xm; then
               echo "::error::Build-time patch marker missing from Tweak.xm: $marker"
               exit 1
