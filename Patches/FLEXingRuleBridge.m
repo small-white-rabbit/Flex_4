@@ -121,6 +121,10 @@
 - (void)registerFLEXEntryIfNeeded:(id)flexManager {
     if (self.entryRegistered || !flexManager) return;
 
+    // 实机诊断：注入侧启动时把自己解析的所有路径 dump 出来，
+    // 与 manager 侧启动 dump 对比，一轮就知道规则写到哪、manager 能读到哪。
+    [FLEXingRuleStore diagnosticDump];
+
     // 优先尝试新 API（带 ViewController block）
     SEL newSel = NSSelectorFromString(@"registerGlobalEntryWithName:viewControllerFutureBlock:");
     SEL oldSel = NSSelectorFromString(@"registerGlobalEntryWithName:action:");

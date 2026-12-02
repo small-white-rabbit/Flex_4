@@ -99,6 +99,10 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// persisted = 是否成功写入共享文件。用于「设置 → 数据与诊断」手动排查。
 + (NSDictionary<NSString *, id> *)importRulesFromApplicationContainersDetailed;
 
+/// 把两侧所有候选路径、存在与否、规则数量一次性 log 出来，用于实机定位
+/// 「FLEX 菜单保存的规则到底落到了哪条路径」。
++ (void)diagnosticDump;
+
 @end
 
 NS_ASSUME_NONNULL_END

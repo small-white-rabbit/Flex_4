@@ -48,6 +48,10 @@ static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
                                     (__bridge CFStringRef)FLEXingRulesChangedNotification,
                                     NULL,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
+
+    // 启动即 dump，便于和注入侧日志对比定位规则落点。
+    [FLEXingRuleStore importRulesFromApplicationContainers];
+    [FLEXingRuleStore diagnosticDump];
     return YES;
 }
 

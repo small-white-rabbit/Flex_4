@@ -566,6 +566,72 @@ static NSString * const FLEXingContainerRulesRelativePath =
     return [self _writeRules:rules toCandidates:@[path] error:error];
 }
 
+// ─── 诊断 dump：把两侧所有候选路径、存在与否、规则数量全部 log 出来 ──
+// 目标：一眼看出「FLEX 菜单保存的规则到底落到了哪条路径」，以及「manager 侧
+// 到底扫没扫到」。一轮实机 NSLog 就不用再猜路径关系。
++ (void)diagnosticDump {
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:@"\n========== FlexPatch 规则路径诊断 =========="];
+
+#ifdef FLEXING_MANAGER_APP
+    [lines addObject:@"[构建] MANAGER_APP（独立 App）"];
+#else
+    [lines addObject:@"[构建] INJECTED（目标 App 内 tweak）"];
+#endif
+    [lines addObject:[NSString stringWithFormat:@"[进程] %@", NSBundle.mainBundle.bundleIdentifier ?: @""]];
+    [lines addObject:[NSString stringWithFormat:@"[Home] %@", NSHomeDirectory()]];
+
+    // 1. 共享规则文件候选
+    NSArray<NSString *> *shared = [self localRulesPathCandidates];
+    [lines addObject:[NSString stringWithFormat:@"[共享候选] 共 %lu 条", (unsigned long)shared.count]];
+    for (NSString *p in shared) {
+        BOOL exists = [fm fileExistsAtPath:p];
+        unsigned long long size = 0;
+        if (exists) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+            size = [attrs[NSFileSize] unsignedLongLongValue];
+        }
+        [lines addObject:[NSString stringWithFormat:@"  %c %@ (%llu bytes)", exists ? '✓' : '✗', p, size]];
+    }
+
+    // 2. 进程本地路径（注入侧独有）
+    NSString *local = [self processLocalRulesPath];
+    if (local.length > 0) {
+        BOOL exists = [fm fileExistsAtPath:local];
+        unsigned long long size = 0;
+        if (exists) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:local error:nil];
+            size = [attrs[NSFileSize] unsignedLongLongValue];
+        }
+        [lines addObject:[NSString stringWithFormat:@"[进程本地] %c %@ (%llu bytes)", exists ? '✓' : '✗', local, size]];
+    } else {
+        [lines addObject:@"[进程本地] (manager 不使用)"];
+    }
+
+    // 3. 导入侧视角：容器规则文件
+    NSArray<NSString *> *containers = [self applicationContainerRulePaths];
+    NSUInteger fileCount = 0;
+    for (NSString *p in containers) {
+        if ([fm fileExistsAtPath:p]) {
+            fileCount++;
+            NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+            [lines addObject:[NSString stringWithFormat:@"[容器] ✓ %@ (%llu bytes)", p, size]];
+        }
+    }
+    [lines addObject:[NSString stringWithFormat:@"[容器汇总] 检查 %lu 个路径，找到 %lu 份规则文件",
+                      (unsigned long)containers.count, (unsigned long)fileCount]];
+
+    // 4. 当前 store 内存里有多少条
+    [lines addObject:[NSString stringWithFormat:@"[内存] 当前 localRules 共 %lu 条",
+                      (unsigned long)[[self sharedStore] allLocalRules].count]];
+
+    [lines addObject:@"============================================\n"];
+    NSLog(@"%@", [lines componentsJoinedByString:@"\n"]);
+}
+
 // ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
 
 - (NSArray<FLEXingRule *> *)allLocalRules {
