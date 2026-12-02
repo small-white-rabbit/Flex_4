@@ -49,6 +49,9 @@ static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
                                     NULL,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
 
+    // 先建立共享规则文件：目标 App 容器受沙盒保护读不了，只能靠这份文件同步。
+    [FLEXingRuleStore prepareSharedRuleStorage];
+
     // 启动即 dump，便于和注入侧日志对比定位规则落点。
     [FLEXingRuleStore importRulesFromApplicationContainers];
     [FLEXingRuleStore diagnosticDump];

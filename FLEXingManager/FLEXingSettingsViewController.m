@@ -51,6 +51,11 @@
     [lines addObject:@"########## 本 App（FLEXingManager） ##########"];
     [lines addObject:[FLEXingRuleStore diagnosticReport]];
 
+    // 写测试：确认 manager 到底能把共享文件写在哪条路径。
+    [lines addObject:@""];
+    [lines addObject:@"########## 共享路径写测试 ##########"];
+    [lines addObject:[FLEXingRuleStore writeTestReport]];
+
     // 容器里的规则文件逐个读取 + 解析：区分「读不到」和「解析不出」。
     [lines addObject:@""];
     NSArray<NSDictionary<NSString *, id> *> *probes = [FLEXingRuleStore probeContainerRuleFiles];

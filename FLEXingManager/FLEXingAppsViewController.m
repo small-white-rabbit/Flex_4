@@ -262,21 +262,19 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 - (void)setEnabled:(BOOL)enabled forBundleIdentifier:(NSString *)bundleIdentifier {
     if (bundleIdentifier.length == 0) return;
 
-    BOOL hasRules = [self.bundlesWithRules containsObject:bundleIdentifier];
-    if (hasRules) {
-        // 有规则时，列表开关只控制「去广告 / Hook 规则」；FLEX 面板保持原状态。
-        // 这样关闭开关 = 停用补丁，而不是把 FLEX 和补丁一起关掉。
+    // 内部已有规则：开关只切换「去广告 / Hook 规则」，不再连带开关 FLEX。
+    if ([self.bundlesWithRules containsObject:bundleIdentifier]) {
         [self writeSnapshotPatches:enabled forBundleIdentifier:bundleIdentifier];
         [self persistPreferences];
         [self applyFilter];
         return;
     }
 
+    // 没有规则：开关仍是「选择应用 + 启用 FLEX」，并同步补丁开关，
+    // 保证之后在目标 App 里新建的规则可以直接生效。
     BOOL autoShow = [self settingsForBundle:bundleIdentifier].count > 0
         ? [self shouldAutoShowBundle:bundleIdentifier] : YES;
     [self writeSnapshotForBundle:bundleIdentifier enabled:enabled autoShow:autoShow];
-    // 没有规则的应用：开启时一并打开补丁（让之后新建的规则可直接生效），
-    // 关闭时补丁也关闭。
     [self writeSnapshotPatches:enabled forBundleIdentifier:bundleIdentifier];
     [self persistPreferences];
 
@@ -623,12 +621,12 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     cell.textLabel.textColor = UIColor.labelColor;
     cell.textLabel.numberOfLines = 1;
 
-    // 开关语义：有规则时跟随「去广告 / Hook 规则」，没规则时才是 FLEX 选择开关。
-    // 这样关掉 FLEX 面板不会让补丁一起失效。
+    // 开关语义按用户要求：内部有规则时跟随「去广告 / Hook 规则」，
+    // 没有规则时才是「选择应用 + 启用 FLEX」。
     NSString *stateText;
     if (hasRules) {
         stateText = patches ? @" · 补丁已开启" : @" · 补丁已关闭";
-        if (enabled) stateText = [stateText stringByAppendingString:@" · FLEX 开启"];
+        stateText = [stateText stringByAppendingString:enabled ? @" · FLEX 开启" : @" · FLEX 关闭"];
     } else {
         stateText = enabled
             ? (autoShow ? @" · FLEX 已启用" : @" · FLEX 已启用（不自动显示）")

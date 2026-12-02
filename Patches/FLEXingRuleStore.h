@@ -114,6 +114,13 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 「读不到文件」与「读到了但解析不出规则」。
 + (NSArray<NSDictionary<NSString *, id> *> *)probeContainerRuleFiles;
 
+/// 独立 App：预先创建 jbroot 内的共享规则文件并放开权限。
+/// 目标 App 容器受沙盒保护读不了，只能靠这份共享文件做双向同步。
++ (BOOL)prepareSharedRuleStorage;
+
+/// 独立 App：对每条候选路径做建目录/写文件实测，输出结果文本。
++ (NSString *)writeTestReport;
+
 @end
 
 NS_ASSUME_NONNULL_END

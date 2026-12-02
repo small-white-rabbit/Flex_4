@@ -5,6 +5,7 @@
 
 #import "FLEXingRuleStore.h"
 #import "Shared/FLEXingConfig.h"
+#import <sys/stat.h>
 
 #ifndef FLEXING_MANAGER_APP
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
@@ -583,25 +584,37 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 }
 
 // 追加写入并限制大小，避免诊断文件无限增长。
+// 同时写两份：本进程容器（一定可写）+ 共享目录（manager 能直接读，不依赖容器权限）。
 + (void)appendProcessDiagnostic:(NSString *)text {
-    NSString *path = [self processDiagnosticPath];
-    if (path.length == 0 || text.length == 0) return;
+    if (text.length == 0) return;
 
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-  withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableArray<NSString *> *targets = [NSMutableArray array];
+    NSString *containerPath = [self processDiagnosticPath];
+    if (containerPath.length > 0) [targets addObject:containerPath];
+    NSString *sharedRulePath = [self localRulesPathCandidates].firstObject;
+    if (sharedRulePath.length > 0) {
+        [targets addObject:[[sharedRulePath stringByDeletingLastPathComponent]
+                            stringByAppendingPathComponent:@"com.roothide.flexpatch.diag.txt"]];
+    }
 
-    NSString *existing = [NSString stringWithContentsOfFile:path
-                                                   encoding:NSUTF8StringEncoding
-                                                      error:nil] ?: @"";
     NSString *stamp = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                     dateStyle:NSDateFormatterNoStyle
                                                     timeStyle:NSDateFormatterMediumStyle];
-    NSString *merged = [existing stringByAppendingFormat:@"\n===== %@ =====\n%@", stamp, text];
-    if (merged.length > 60000) {
-        merged = [merged substringFromIndex:merged.length - 60000];
+
+    for (NSString *path in targets) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+      withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSString *existing = [NSString stringWithContentsOfFile:path
+                                                       encoding:NSUTF8StringEncoding
+                                                          error:nil] ?: @"";
+        NSString *merged = [existing stringByAppendingFormat:@"\n===== %@ =====\n%@", stamp, text];
+        if (merged.length > 60000) {
+            merged = [merged substringFromIndex:merged.length - 60000];
+        }
+        [merged writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
-    [merged writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 // 把候选路径的「是否存在 / 大小 / 修改时间」压成多行文本，用于对比写入前后。
@@ -679,12 +692,30 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 #endif
 }
 
-// manager 侧：读取所有目标 App 容器里的诊断文件。
-// 返回 @{@"path": 容器内诊断文件路径, @"content": 内容, @"modified": 修改时间}
+// manager 侧：读取诊断文件。先读共享目录（不依赖容器权限），再读各容器副本。
+// 返回 @{@"path": 路径, @"content": 内容, @"modified": 修改时间}
 + (NSArray<NSDictionary<NSString *, id> *> *)collectContainerDiagnostics {
     NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
     NSFileManager *fm = [NSFileManager defaultManager];
 
+    // 1. 共享目录：注入侧会额外写一份到这里，manager 一定读得到。
+    for (NSString *rulePath in [self localRulesPathCandidates]) {
+        NSString *diagPath = [[rulePath stringByDeletingLastPathComponent]
+                              stringByAppendingPathComponent:@"com.roothide.flexpatch.diag.txt"];
+        NSString *content = [NSString stringWithContentsOfFile:diagPath
+                                                     encoding:NSUTF8StringEncoding
+                                                        error:nil];
+        if (content.length == 0) continue;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:diagPath error:nil];
+        [results addObject:@{
+            @"path": diagPath,
+            @"content": content,
+            @"modified": attrs[NSFileModificationDate] ?: [NSDate date],
+        }];
+        break; // 三份候选通常指向同一目录，取第一份即可
+    }
+
+    // 2. 各目标 App 容器（沙盒允许时才能读到）。
     for (NSString *rulePath in [self applicationContainerRulePaths]) {
         NSString *container = [rulePath stringByDeletingLastPathComponent]; // .../Library/Preferences
         NSString *diagPath = [container stringByAppendingPathComponent:@"com.roothide.flexpatch.diag.txt"];
@@ -757,6 +788,70 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
         [results addObject:item];
     }
     return results;
+}
+
+// manager 侧：预先创建共享规则文件，并放开目录权限。
+// 现状是目标 App 容器里的规则文件 manager 读不了（沙盒拒绝），只能让双方
+// 读写同一份 jbroot 内的文件：注入侧的 ROOT_PATH_NS 恰好指向这里。
+// 注入侧之前写失败，是因为对应目录不存在/不可写；manager 先建好并 chmod 0777 即可。
++ (BOOL)prepareSharedRuleStorage {
+#ifdef FLEXING_MANAGER_APP
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *candidates = [self localRulesPathCandidates];
+
+    for (NSString *path in candidates) {
+        if ([fm fileExistsAtPath:path]) return YES;
+    }
+
+    for (NSString *path in candidates) {
+        NSString *directory = [path stringByDeletingLastPathComponent];
+        NSError *error = nil;
+        if (![fm createDirectoryAtPath:directory
+           withIntermediateDirectories:YES
+                            attributes:@{NSFilePosixPermissions: @0777}
+                                 error:&error]) {
+            continue;
+        }
+        chmod(directory.fileSystemRepresentation, 0777);
+
+        if ([@"[]" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+            chmod(path.fileSystemRepresentation, 0666);
+            NSLog(@"[FlexPatch] 已创建共享规则文件：%@", path);
+            return YES;
+        }
+    }
+#endif
+    return NO;
+}
+
+// 诊断：对每个候选路径做一次「父目录能否创建 / 文件能否写入」的实测，
+// 用来看清 manager 到底能写哪条路径。
++ (NSString *)writeTestReport {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (NSString *path in [self localRulesPathCandidates]) {
+        NSString *directory = [path stringByDeletingLastPathComponent];
+        NSMutableString *line = [NSMutableString stringWithFormat:@"  %@\n", path];
+
+        NSError *error = nil;
+        BOOL dirOK = [fm createDirectoryAtPath:directory
+                   withIntermediateDirectories:YES
+                                    attributes:nil
+                                         error:&error];
+        [line appendFormat:@"    建目录：%@%@\n", dirOK ? @"成功" : @"失败",
+         dirOK ? @"" : [NSString stringWithFormat:@"（%@）", error.localizedDescription ?: @"未知"]];
+
+        NSString *probe = [directory stringByAppendingPathComponent:@".write_test"];
+        NSError *writeError = nil;
+        BOOL writeOK = [@"x" writeToFile:probe atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
+        [line appendFormat:@"    写文件：%@%@", writeOK ? @"成功" : @"失败",
+         writeOK ? @"" : [NSString stringWithFormat:@"（%@）", writeError.localizedDescription ?: @"未知"]];
+        if (writeOK) [fm removeItemAtPath:probe error:nil];
+
+        [lines addObject:line];
+    }
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 // ─── 本地规则 CRUD ────────────────────────────────────────────────────────────
