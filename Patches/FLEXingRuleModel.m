@@ -374,3 +374,59 @@ NSString *FLEXingRuleLayerShortName(FLEXingRuleLayer layer) {
         default:                 return @"—";
     }
 }
+
+// ─── 值类型 ───────────────────────────────────────────────────────────────────
+
+FLEXingRuleValueType FLEXingRuleValueTypeForTypeEncoding(NSString *encoding) {
+    if (encoding.length == 0) return FLEXingRuleValueTypeVoid;
+
+    unichar c = [encoding characterAtIndex:0];
+    // 属性编码形如 T@"NSString",&,N,V_name：跳过 T 取真实类型
+    if (c == 'T' && encoding.length > 1) {
+        c = [encoding characterAtIndex:1];
+    }
+    switch (c) {
+        case 'v': return FLEXingRuleValueTypeVoid;
+        case 'B': case 'c': case 'C': return FLEXingRuleValueTypeBoolean;
+        case 'i': case 'I': case 's': case 'S':
+        case 'l': case 'L': case 'q': case 'Q': return FLEXingRuleValueTypeInteger;
+        case 'f': case 'd': return FLEXingRuleValueTypeFloating;
+        case '@': return FLEXingRuleValueTypeObject;
+        case '*': case '#': case ':': return FLEXingRuleValueTypeString;
+        default:  return FLEXingRuleValueTypeVoid;
+    }
+}
+
+NSString *FLEXingRuleValueTypeDisplayName(FLEXingRuleValueType type) {
+    switch (type) {
+        case FLEXingRuleValueTypeVoid:     return @"void";
+        case FLEXingRuleValueTypeObject:   return @"对象";
+        case FLEXingRuleValueTypeBoolean:  return @"BOOL";
+        case FLEXingRuleValueTypeInteger:  return @"整数";
+        case FLEXingRuleValueTypeFloating: return @"小数";
+        case FLEXingRuleValueTypeString:   return @"字符串";
+        case FLEXingRuleValueTypeNull:     return @"nil";
+        default:                           return @"void";
+    }
+}
+
+NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type) {
+    switch (type) {
+        case FLEXingRuleValueTypeVoid:     return @"";
+        case FLEXingRuleValueTypeObject:   return @"nil";
+        case FLEXingRuleValueTypeBoolean:  return @"YES";
+        case FLEXingRuleValueTypeInteger:  return @"0";
+        case FLEXingRuleValueTypeFloating: return @"0";
+        case FLEXingRuleValueTypeString:   return @"";
+        case FLEXingRuleValueTypeNull:     return @"nil";
+        default:                           return @"";
+    }
+}
+
+NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType type) {
+    switch (type) {
+        case FLEXingRuleValueTypeBoolean: return @[@"YES", @"NO"];
+        case FLEXingRuleValueTypeNull:    return @[@"nil"];
+        default:                          return @[];
+    }
+}

@@ -248,16 +248,29 @@ static NSString * const FLEXingContainerRulesRelativePath =
         }
 
         for (FLEXingRule *rule in rules) {
-            NSString *key = [rule deduplicationKey];
+            // 以 ruleUUID 合并：不同 UUID 的规则一律保留。
+            // 旧实现按 deduplicationKey 合并，同类的多条元素规则（例如同一页面
+            // 批量添加多个 UIButton）去重键相同，会互相覆盖，表现为“规则添加
+            // 多了以后有些条目在列表里消失”。UUID 才是规则的身份标识。
             NSUInteger index = NSNotFound;
-            for (NSUInteger i = 0; i < merged.count; i++) {
-                if (key.length > 0 && [[merged[i] deduplicationKey] isEqualToString:key]) {
-                    index = i;
-                    break;
+            if (rule.ruleUUID.length > 0) {
+                for (NSUInteger i = 0; i < merged.count; i++) {
+                    if ([merged[i].ruleUUID isEqualToString:rule.ruleUUID]) {
+                        index = i;
+                        break;
+                    }
+                }
+            } else {
+                // 极旧数据没有 UUID：退回去重键，避免每轮导入重复追加同一目标。
+                for (NSUInteger i = 0; i < merged.count; i++) {
+                    if ([[merged[i] deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
+                        index = i;
+                        break;
+                    }
                 }
             }
             if (index != NSNotFound) {
-                // 同一目标以注入端版本为准，但保留共享列表里的 UUID，
+                // 同一 UUID 以注入端版本为准，但保留共享列表里的 UUID，
                 // 避免同步后规则“换 id”导致目标 App 侧重复安装。
                 NSDictionary *beforeDict = [merged[index] toDictionary];
                 NSString *keptUUID = merged[index].ruleUUID;

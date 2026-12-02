@@ -545,6 +545,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
     }
 
     NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *groups = [NSMutableDictionary dictionary];
+    // 分组顺序按规则首次出现的顺序，避免字典无序导致每次刷新 section 位置跳动
+    NSMutableArray<NSString *> *bundleOrder = [NSMutableArray array];
     for (FLEXingRule *rule in self.allRules) {
         NSString *bundleID = rule.bundleIdentifier ?: @"";
         if (filterByCategory && FLEXingRuleCategoryForAction(rule.action) != selectedCategory) continue;
@@ -559,32 +561,20 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
         if (!rules) {
             rules = [NSMutableArray array];
             groups[bundleID] = rules;
+            [bundleOrder addObject:bundleID];
         }
         [rules addObject:rule];
     }
 
     NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
-    for (NSString *bundleID in groups) {
-        NSMutableArray<FLEXingRule *> *rules = groups[bundleID];
-        [rules sortUsingComparator:^NSComparisonResult(FLEXingRule *left, FLEXingRule *right) {
-            if (left.enabled != right.enabled) return left.enabled ? NSOrderedAscending : NSOrderedDescending;
-            if (left.layer != right.layer) return left.layer < right.layer ? NSOrderedAscending : NSOrderedDescending;
-            return [(left.name ?: left.className ?: left.ruleUUID ?: @"")
-                    caseInsensitiveCompare:(right.name ?: right.className ?: right.ruleUUID ?: @"")];
-        }];
+    // 规则行保持添加顺序：不按启用状态 / 名称重排，开关只改变状态不改变位置。
+    for (NSString *bundleID in bundleOrder) {
         [sections addObject:@{
             FLEXingBundleIDKey: bundleID,
             FLEXingAppNameKey: [self displayNameForBundle:bundleID],
-            FLEXingRulesKey: [rules copy]
+            FLEXingRulesKey: [groups[bundleID] copy]
         }];
     }
-
-    [sections sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
-        NSUInteger leftEnabled = [self enabledCountInRules:left[FLEXingRulesKey]];
-        NSUInteger rightEnabled = [self enabledCountInRules:right[FLEXingRulesKey]];
-        if (leftEnabled != rightEnabled) return leftEnabled > rightEnabled ? NSOrderedAscending : NSOrderedDescending;
-        return [left[FLEXingAppNameKey] caseInsensitiveCompare:right[FLEXingAppNameKey]];
-    }];
 
     self.sections = sections;
     [self.tableView reloadData];
@@ -804,25 +794,25 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
     NSString *failure = rule.installStatus ?: @"";
     BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"];
 
-    // 单行 detail：用途 + layer，失败时附错误摘要；name 存在时省略 target（避免重复）。
-    NSString *detail;
-    if (failed) {
-        detail = [NSString stringWithFormat:@"%@ · %@ · %@",
-                  FLEXingRuleActionDisplayName(rule.action),
-                  FLEXingRuleLayerShortName(rule.layer),
-                  failure];
-    } else if (rule.name.length > 0) {
-        // name 已在 textLabel，detail 只展示 target + layer 作为技术摘要
-        detail = [NSString stringWithFormat:@"%@ · %@",
-                  target,
-                  FLEXingRuleLayerShortName(rule.layer)];
-    } else {
-        // 没有 name：target 已在 textLabel，detail 展示用途 + layer
-        detail = [NSString stringWithFormat:@"%@ · %@",
-                  FLEXingRuleActionDisplayName(rule.action),
-                  FLEXingRuleLayerShortName(rule.layer)];
+    // 方法规则显示值类型与默认值（如 BOOL=YES、整数=0），让用户一眼看出
+    // 这条规则覆盖返回值时会写入什么；元素规则没有返回值，不展示。
+    NSString *valueText = nil;
+    if (rule.layer == FLEXingRuleLayerL1 && rule.valueType != FLEXingRuleValueTypeVoid) {
+        NSString *literal = rule.value.length > 0 ? rule.value : FLEXingRuleDefaultValueForValueType(rule.valueType);
+        valueText = [NSString stringWithFormat:@"%@=%@",
+                     FLEXingRuleValueTypeDisplayName(rule.valueType), literal];
     }
-    cell.detailTextLabel.text = detail;
+
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (rule.name.length == 0) {
+        [parts addObject:FLEXingRuleActionDisplayName(rule.action)];
+    }
+    [parts addObject:target];
+    if (valueText.length > 0) [parts addObject:valueText];
+    [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
+    if (failed) [parts addObject:failure];
+
+    cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
     cell.detailTextLabel.numberOfLines = 1;
 

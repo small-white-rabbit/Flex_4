@@ -666,7 +666,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
                 cell.textLabel.text = @"返回值";
-                cell.detailTextLabel.text = _rule.value ?: @"nil";
+                cell.detailTextLabel.text = _rule.value.length > 0 ? _rule.value : @"(未设置)";
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             }
             break;
@@ -732,12 +732,17 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         return;
     }
 
-    // 返回值编辑
+    // 返回值编辑：BOOL / nil 这类有限取值直接给选项，其余类型用文本输入
     if (indexPath.section == RuleDetailSectionAction && indexPath.row == 2) {
-        [self _promptEditText:@"返回值（字面量）" current:_rule.value handler:^(NSString *text) {
-            self->_rule.value = text;
-            [self.tableView reloadData];
-        }];
+        NSArray<NSString *> *presets = FLEXingRulePresetValuesForValueType(_rule.valueType);
+        if (presets.count > 0) {
+            [self _pickPresetValue:presets];
+        } else {
+            [self _promptEditText:@"返回值（字面量）" current:_rule.value handler:^(NSString *text) {
+                self->_rule.value = text;
+                [self.tableView reloadData];
+            }];
+        }
         return;
     }
 
@@ -800,13 +805,39 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @(FLEXingRuleValueTypeObject):  @"id/object",
         @(FLEXingRuleValueTypeBoolean): @"BOOL",
         @(FLEXingRuleValueTypeInteger): @"int/NSInteger",
+        @(FLEXingRuleValueTypeFloating):@"float/double",
         @(FLEXingRuleValueTypeNull):    @"null/nil",
         @(FLEXingRuleValueTypeString):  @"NSString 字面量",
     };
     for (NSNumber *key in opts) {
         [sheet addAction:[UIAlertAction actionWithTitle:opts[key] style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *a) {
-                self->_rule.valueType = (FLEXingRuleValueType)key.integerValue;
+                FLEXingRuleValueType next = (FLEXingRuleValueType)key.integerValue;
+                if (next != self->_rule.valueType) {
+                    self->_rule.valueType = next;
+                    // 类型切换后旧字面量可能不再合法（例如 BOOL 里留着 "foo"），
+                    // 统一重置为该类型的默认值。
+                    self->_rule.value = FLEXingRuleDefaultValueForValueType(next);
+                }
+                [self.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+/// BOOL / nil 的可选值。存储值保持 YES/NO/nil，展示时补中文说明。
+- (void)_pickPresetValue:(NSArray<NSString *> *)presets {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择返回值"
+                                    message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *value in presets) {
+        NSString *title = value;
+        if ([value isEqualToString:@"YES"])      title = @"真 (YES)";
+        else if ([value isEqualToString:@"NO"])  title = @"假 (NO)";
+        if ([_rule.value isEqualToString:value]) title = [@"✓ " stringByAppendingString:title];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                self->_rule.value = value;
                 [self.tableView reloadData];
             }]];
     }

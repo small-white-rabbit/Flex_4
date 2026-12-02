@@ -554,7 +554,10 @@
     rule.isClassMethod = isClassMethod;
     rule.typeEncoding  = typeEncoding;
     rule.action        = FLEXingRuleActionSkip;    // 默认 skip，用户可改
-    rule.valueType     = FLEXingRuleValueTypeVoid;
+    // 值类型跟随方法真实签名，而不是一律 void：用户改成「覆盖返回值」时
+    // 直接得到 BOOL/整数等正确的输入形式与默认值。
+    rule.valueType     = FLEXingRuleValueTypeForTypeEncoding(typeEncoding);
+    rule.value         = FLEXingRuleDefaultValueForValueType(rule.valueType);
     rule.name          = [NSString stringWithFormat:@"%@ %@", isClassMethod ? @"+" : @"-", selector];
 
     // 阶段1：自动检查签名是否支持
@@ -599,7 +602,7 @@
             rule = [bridge draftL1RuleFromClass:className
                                        selector:sel
                                   isClassMethod:isClass
-                                   typeEncoding:@""
+                                   typeEncoding:draft[@"typeEncoding"] ?: @""
                                        bundleID:bundleID];
         } else {
             // L2 属性/Ivar/Shortcuts：生成元素规则，默认 hidden

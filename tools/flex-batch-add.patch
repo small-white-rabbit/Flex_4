@@ -1,5 +1,5 @@
 ﻿diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-index d94ada0..f06ad1a 100644
+index d94ada0..d350eb3 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 @@ -26,15 +26,29 @@
@@ -43,7 +43,7 @@ index d94ada0..f06ad1a 100644
      // Swipe gestures to swipe between classes in the hierarchy
      UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
          initWithTarget:self action:@selector(handleSwipeGesture:)
-@@ -390,4 +407,260 @@
+@@ -390,4 +407,271 @@
      }
  }
  
@@ -249,11 +249,22 @@ index d94ada0..f06ad1a 100644
 +            if (!explorerClass) continue;
 +
 +            FLEXMetadataKind kind = metaSection.metadataKind;
++            // 方法行带上真实 typeEncoding：生成规则时据此推断返回值类型
++            // （BOOL / 整数 / 对象），而不是一律 void。
++            NSString *itemTypeEncoding = @"";
++            if ((kind == FLEXMetadataKindMethods || kind == FLEXMetadataKindClassMethods) &&
++                [item respondsToSelector:@selector(typeEncoding)]) {
++                id encoding = [(id)item typeEncoding];
++                if ([encoding isKindOfClass:[NSString class]]) {
++                    itemTypeEncoding = encoding;
++                }
++            }
 +            [drafts addObject:@{
 +                @"kind":        @(kind),
 +                @"className":   explorerClass,
 +                @"name":        item.name ?: item.description ?: @"",
 +                @"description": item.description ?: @"",
++                @"typeEncoding": itemTypeEncoding,
 +            }];
 +            continue;
 +        }
