@@ -12,5 +12,19 @@
 	<true/>
 	<key>com.apple.private.security.no-sandbox</key>
 	<true/>
+	<!--
+	  roothide 官方文档要求的两个额外 entitlement（entitlements.md）：
+	  · AppDataContainers：允许读取其他 App 的
+	    /var/mobile/Containers/Data/Application/<UUID>/ 目录，
+	    这正是注入侧把规则镜像写到自己沙盒后 manager 能跨容器读取的前提。
+	    没有它时 open() 返回 EACCES，即使 POSIX mode=0666、uid 一致也无效
+	    ——那是 Sandbox.kext path-based 拦截，独立于文件权限位。
+	  · AppBundles：允许读取其他 App 的 Bundle 容器，访问 LSApplicationWorkspace
+	    枚举的应用路径时不被拦截（防御性加入，部分 iOS 版本枚举时会触碰 Bundle 路径）。
+	-->
+	<key>com.apple.private.security.storage.AppBundles</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key>
+	<true/>
 </dict>
 </plist>
