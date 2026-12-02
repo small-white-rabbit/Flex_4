@@ -10,12 +10,25 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      CCACHE_DIR: ${{ runner.home }}/.ccache
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 2G
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: flexpatch-${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            flexpatch-${{ runner.os }}-ccache-
 
       - uses: waruhachi/theos-action@v2.4.6
         with:
@@ -30,8 +43,23 @@ jobs:
           altlist-src: 'opa334/AltList'
           altlist-branch: 'main'
 
+      - name: Install ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+          ccache --version
+
       - name: Build rootless package
-        run: make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless \
+            TARGET_CC="ccache $(command -v clang)" TARGET_CXX="ccache $(command -v clang++)"
+          ccache --show-stats
 
       - name: Upload DEB artifacts
         uses: actions/upload-artifact@v4

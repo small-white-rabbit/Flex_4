@@ -23,6 +23,10 @@ jobs:
       CI: 1
       THEOS: ${{ github.workspace }}/.theos
       THEOS_PACKAGE_SCHEME: rootless
+      CCACHE_DIR: ${{ runner.home }}/.ccache
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 2G
 
     steps:
       - name: Check out repository
@@ -30,22 +34,36 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: flexpatch-${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            flexpatch-${{ runner.os }}-ccache-
+
       - name: Install Theos
         shell: bash
         run: |
           set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y bash curl sudo build-essential fakeroot rsync perl zip git libxml2 libtinfo6 xz-utils ca-certificates
+          sudo apt-get install -y bash curl sudo build-essential fakeroot rsync perl zip git libxml2 libtinfo6 xz-utils ca-certificates ccache
           bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
           test -d "$THEOS"
           test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+          ccache --version
           ls -la "$THEOS/sdks"
 
       - name: Build package
         shell: bash
         run: |
           set -euxo pipefail
-          sh tools/build-deb.sh
+          target_cc="$THEOS/toolchain/linux/iphone/bin/clang"
+          target_cxx="$THEOS/toolchain/linux/iphone/bin/clang++"
+          ccache --zero-stats
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64 \
+            TARGET_CC="ccache $target_cc" TARGET_CXX="ccache $target_cxx"
+          ccache --show-stats
           ls -la packages
           dpkg-deb -I packages/*.deb
 
