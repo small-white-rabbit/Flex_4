@@ -36,6 +36,13 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 清除所有已注册的延迟规则（热重载前调用）
 - (void)unregisterAllDeferredRules;
 
+/// 当前是否有待匹配的 L2/L3 规则（用于 UIView 热路径的廉价短路）
+@property (nonatomic, readonly) BOOL hasDeferredRules;
+
+/// 视图进入父视图时调用：匹配 className 并应用动作。
+/// 由 Tweak 侧 hook UIView -didMoveToSuperview 触发；同一视图对同一规则只应用一次。
+- (void)applyDeferredRulesToView:(UIView *)view;
+
 @end
 
 NS_ASSUME_NONNULL_END

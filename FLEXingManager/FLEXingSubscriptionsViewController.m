@@ -1,0 +1,487 @@
+//
+//  FLEXingSubscriptionsViewController.m
+//  FLEXingManager
+//
+
+#import "FLEXingSubscriptionsViewController.h"
+#import "../Patches/FLEXingRuleModel.h"
+#import "../Patches/FLEXingRuleStore.h"
+#import "../Patches/FLEXingSubscriptionManager.h"
+
+@interface FLEXingSubscriptionSwitch : UISwitch
+@property (nonatomic, copy) NSString *subscriptionUUID;
+@end
+
+@implementation FLEXingSubscriptionSwitch
+@end
+
+@interface FLEXingSubscriptionsViewController () <UIDocumentPickerDelegate>
+
+@property (nonatomic, copy) NSArray<FLEXingSubscription *> *subscriptions;
+
+@end
+
+@implementation FLEXingSubscriptionsViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    self.title = @"订阅";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                             target:self
+                             action:@selector(addSubscriptionTapped)];
+
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadData];
+}
+
+- (void)pullToRefresh {
+    [self reloadData];
+    [self.refreshControl endRefreshing];
+}
+
+- (void)reloadData {
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    self.subscriptions = [[FLEXingSubscriptionManager sharedManager] allSubscriptions] ?: @[];
+    [self.tableView reloadData];
+}
+
+#pragma mark - Overview
+
+- (void)refreshAllTapped {
+    if (self.subscriptions.count == 0) {
+        [self showAlert:@"没有订阅源" message:@"先点击右上角 + 添加一个 HTTPS 规则源。"];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [[FLEXingSubscriptionManager sharedManager] fetchAllEnabledWithCompletion:^(NSInteger total, NSInteger failed) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf reloadData];
+        NSString *message = [NSString stringWithFormat:@"本次拉取到 %ld 条规则%@。",
+                             (long)total,
+                             failed > 0 ? [NSString stringWithFormat:@"，%ld 个订阅源失败", (long)failed] : @""];
+        [strongSelf showAlert:@"订阅刷新完成" message:message];
+    }];
+}
+
+#pragma mark - Subscriptions
+
+- (void)addSubscriptionTapped {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"添加订阅源"
+                         message:@"请输入 HTTPS 规则源 URL 和显示名称"
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"https://example.com/rules.json";
+        textField.keyboardType = UIKeyboardTypeURL;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"订阅源名称（可选）";
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        NSString *url = [alert.textFields[0].text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *name = [alert.textFields[1].text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (![url hasPrefix:@"https://"]) {
+            [strongSelf showAlert:@"URL 无效" message:@"订阅源必须使用 HTTPS。"];
+            return;
+        }
+        if (name.length == 0) name = url.lastPathComponent;
+
+        FLEXingSubscription *subscription = [FLEXingSubscription subscriptionWithName:name url:url];
+        [[FLEXingSubscriptionManager sharedManager] addSubscription:subscription];
+        [strongSelf reloadData];
+
+        [[FLEXingSubscriptionManager sharedManager] fetchSubscription:subscription
+                                                           completion:^(NSInteger count, NSError *error) {
+            __strong typeof(weakSelf) innerSelf = weakSelf;
+            [innerSelf reloadData];
+            if (error) {
+                [innerSelf showAlert:@"拉取失败" message:error.localizedDescription];
+            }
+        }];
+    }]];
+
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)refreshSubscription:(FLEXingSubscription *)subscription {
+    __weak typeof(self) weakSelf = self;
+    [[FLEXingSubscriptionManager sharedManager] fetchSubscription:subscription
+                                                       completion:^(NSInteger count, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf reloadData];
+        if (error) [strongSelf showAlert:@"拉取失败" message:error.localizedDescription];
+    }];
+}
+
+- (void)deleteSubscription:(FLEXingSubscription *)subscription {
+    [[FLEXingSubscriptionManager sharedManager] removeSubscriptionWithUUID:subscription.subscriptionUUID];
+    [self reloadData];
+}
+
+- (void)toggleSubscription:(FLEXingSubscriptionSwitch *)sender {
+    for (FLEXingSubscription *subscription in self.subscriptions) {
+        if (![subscription.subscriptionUUID isEqualToString:sender.subscriptionUUID]) continue;
+        FLEXingSubscription *updated = [subscription copy];
+        updated.enabled = sender.isOn;
+        [[FLEXingSubscriptionManager sharedManager] updateSubscription:updated];
+        break;
+    }
+}
+
+#pragma mark - Import / Export
+
+- (void)importFromPasteboardTapped {
+    NSString *text = UIPasteboard.generalPasteboard.string;
+    if (text.length == 0) {
+        [self showAlert:@"剪贴板为空" message:@"先复制规则 JSON（数组或 {\"rules\": [...]}）再试。"];
+        return;
+    }
+    [self importJSONData:[text dataUsingEncoding:NSUTF8StringEncoding] sourceName:@"剪贴板"];
+}
+
+- (void)importFromFileTapped {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initWithDocumentTypes:@[@"public.json", @"public.text", @"public.data"]
+                       inMode:UIDocumentPickerModeImport];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+
+    BOOL accessing = [url startAccessingSecurityScopedResource];
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (accessing) [url stopAccessingSecurityScopedResource];
+
+    if (!data) {
+        [self showAlert:@"读取失败" message:@"无法读取所选文件。"];
+        return;
+    }
+    [self importJSONData:data sourceName:url.lastPathComponent ?: @"文件"];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    // 用户取消，无需提示。
+}
+
+- (void)importJSONData:(NSData *)data sourceName:(NSString *)sourceName {
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (!json) {
+        [self showAlert:@"JSON 解析失败" message:error.localizedDescription ?: @"内容不是合法 JSON。"];
+        return;
+    }
+
+    NSArray *rawRules = nil;
+    if ([json isKindOfClass:NSArray.class]) {
+        rawRules = json;
+    } else if ([json isKindOfClass:NSDictionary.class] && [json[@"rules"] isKindOfClass:NSArray.class]) {
+        rawRules = json[@"rules"];
+    } else if ([json isKindOfClass:NSDictionary.class]) {
+        rawRules = @[json];
+    }
+
+    if (!rawRules) {
+        [self showAlert:@"格式不支持" message:@"需要规则数组、单个规则对象，或 {\"rules\": [...]}。"];
+        return;
+    }
+
+    NSMutableArray<FLEXingRule *> *imported = [NSMutableArray array];
+    NSUInteger skipped = 0;
+    for (id item in rawRules) {
+        if (![item isKindOfClass:NSDictionary.class]) {
+            skipped++;
+            continue;
+        }
+        FLEXingRule *rule = [FLEXingRule fromDictionary:item];
+        if (!rule || rule.bundleIdentifier.length == 0) {
+            skipped++;
+            continue;
+        }
+        rule.source = FLEXingRuleSourceLocal;
+        rule.subscriptionUUID = nil;
+        [imported addObject:rule];
+    }
+
+    if (imported.count == 0) {
+        [self showAlert:@"没有可导入的规则"
+                 message:[NSString stringWithFormat:@"%@ 中没有包含 bundleIdentifier 的规则（跳过 %lu 条）。",
+                          sourceName, (unsigned long)skipped]];
+        return;
+    }
+
+    NSUInteger added = 0;
+    NSUInteger updated = 0;
+    NSMutableArray<FLEXingRule *> *merged = [[[FLEXingRuleStore sharedStore] allLocalRules] mutableCopy] ?: [NSMutableArray array];
+
+    for (FLEXingRule *rule in imported) {
+        NSInteger existingIndex = [self indexOfMatchingRule:rule inRules:merged];
+        if (existingIndex >= 0) {
+            FLEXingRule *existing = merged[(NSUInteger)existingIndex];
+            // 同一 UUID 或同一目标（bundle + 去重键）视为更新，保留原 UUID/名称。
+            rule.ruleUUID = existing.ruleUUID;
+            if (rule.name.length == 0) rule.name = existing.name;
+            merged[(NSUInteger)existingIndex] = rule;
+            updated++;
+        } else {
+            [merged addObject:rule];
+            added++;
+        }
+    }
+
+    NSError *saveError = nil;
+    BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRules:merged error:&saveError];
+    if (!saved) {
+        [self showAlert:@"导入失败" message:saveError.localizedDescription ?: @"规则文件写入失败。"];
+        return;
+    }
+
+    [self reloadData];
+    [self showAlert:@"导入完成"
+             message:[NSString stringWithFormat:@"新增 %lu 条，更新 %lu 条，跳过 %lu 条。\n重新打开目标 App 后生效。",
+                      (unsigned long)added, (unsigned long)updated, (unsigned long)skipped]];
+}
+
+- (NSInteger)indexOfMatchingRule:(FLEXingRule *)rule inRules:(NSArray<FLEXingRule *> *)rules {
+    for (NSUInteger index = 0; index < rules.count; index++) {
+        FLEXingRule *existing = rules[index];
+        if (existing.ruleUUID.length && [existing.ruleUUID isEqualToString:rule.ruleUUID]) {
+            return (NSInteger)index;
+        }
+        if ([existing.bundleIdentifier isEqualToString:rule.bundleIdentifier] &&
+            [[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
+            return (NSInteger)index;
+        }
+    }
+    return -1;
+}
+
+- (void)exportRulesTapped {
+    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    if (rules.count == 0) {
+        [self showAlert:@"没有规则" message:@"当前没有可导出的本地规则。"];
+        return;
+    }
+
+    NSMutableArray *dictionaries = [NSMutableArray arrayWithCapacity:rules.count];
+    for (FLEXingRule *rule in rules) {
+        [dictionaries addObject:[rule toDictionary]];
+    }
+
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dictionaries
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:&error];
+    if (!data) {
+        [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
+        return;
+    }
+
+    UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    [self showAlert:@"已复制到剪贴板"
+             message:[NSString stringWithFormat:@"已导出 %lu 条本地规则，可粘贴保存或分享。", (unsigned long)rules.count]];
+}
+
+#pragma mark - Table
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return @"概览";
+        case 1: return @"订阅源";
+        case 2: return @"导入与导出";
+        default: return nil;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 1) {
+        return @"订阅源必须是 HTTPS。执行时本地规则优先，订阅规则按 className+selector 去重后合并。App 回到前台时会自动刷新超过 24 小时的订阅。";
+    }
+    if (section == 2) {
+        return @"导入的规则会合并进本地规则：同 UUID 或同目标自动覆盖，不会产生重复条目。";
+    }
+    return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 2;
+    if (section == 1) return self.subscriptions.count > 0 ? (NSInteger)self.subscriptions.count : 1;
+    return 3;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"SubscriptionCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"SubscriptionCell"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.textLabel.numberOfLines = 1;
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 0) {
+            NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+            NSArray<FLEXingRule *> *subscribedRules = [[FLEXingRuleStore sharedStore] allSubscribedRules] ?: @[];
+            cell.textLabel.text = @"规则统计";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条 · 订阅缓存 %lu 条 · 执行时自动合并去重",
+                                         (unsigned long)localRules.count, (unsigned long)subscribedRules.count];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            cell.textLabel.text = @"刷新全部订阅源";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.detailTextLabel.text = @"逐个拉取已启用的订阅源";
+        }
+        return cell;
+    }
+
+    if (indexPath.section == 1) {
+        if (self.subscriptions.count == 0) {
+            cell.textLabel.text = @"暂无订阅源";
+            cell.detailTextLabel.text = @"点击右上角 + 添加 HTTPS 规则源";
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            return cell;
+        }
+
+        FLEXingSubscription *subscription = self.subscriptions[(NSUInteger)indexPath.row];
+        cell.textLabel.text = subscription.name;
+
+        NSString *fetchState = subscription.lastFetchedAt.length > 0
+            ? [NSString stringWithFormat:@"更新于 %@", subscription.lastFetchedAt]
+            : @"未拉取";
+        NSString *errorPart = subscription.lastError.length > 0
+            ? [NSString stringWithFormat:@" · ⚠ %@", subscription.lastError] : @"";
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %ld 条规则 · %@%@",
+                                     subscription.urlString, (long)subscription.ruleCount, fetchState, errorPart];
+        cell.detailTextLabel.textColor = subscription.lastError.length > 0
+            ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+
+        FLEXingSubscriptionSwitch *toggle = [[FLEXingSubscriptionSwitch alloc] init];
+        toggle.subscriptionUUID = subscription.subscriptionUUID;
+        toggle.on = subscription.enabled;
+        [toggle addTarget:self action:@selector(toggleSubscription:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
+    cell.detailTextLabel.text = nil;
+    cell.textLabel.textColor = UIColor.systemBlueColor;
+    if (indexPath.row == 0) {
+        cell.textLabel.text = @"从剪贴板导入规则";
+        cell.detailTextLabel.text = @"支持数组、单条规则或 {\"rules\": [...]}";
+    } else if (indexPath.row == 1) {
+        cell.textLabel.text = @"从文件导入规则";
+        cell.detailTextLabel.text = @"选择 .json / .txt 规则文件";
+    } else {
+        cell.textLabel.text = @"导出全部本地规则";
+        cell.detailTextLabel.text = @"复制 JSON 到剪贴板";
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 1) [self refreshAllTapped];
+        return;
+    }
+
+    if (indexPath.section == 1) {
+        if (self.subscriptions.count == 0) return;
+        FLEXingSubscription *subscription = self.subscriptions[(NSUInteger)indexPath.row];
+        [self presentSubscriptionActions:subscription];
+        return;
+    }
+
+    if (indexPath.row == 0) [self importFromPasteboardTapped];
+    else if (indexPath.row == 1) [self importFromFileTapped];
+    else [self exportRulesTapped];
+}
+
+- (void)presentSubscriptionActions:(FLEXingSubscription *)subscription {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:subscription.name
+                         message:subscription.urlString
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"刷新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf refreshSubscription:subscription];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"删除订阅源" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [weakSelf deleteSubscription:subscription];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != 1 || self.subscriptions.count == 0) return nil;
+
+    FLEXingSubscription *subscription = self.subscriptions[(NSUInteger)indexPath.row];
+
+    UIContextualAction *deleteAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+                            title:@"删除"
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+        [self deleteSubscription:subscription];
+        completionHandler(YES);
+    }];
+
+    UIContextualAction *refreshAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+                            title:@"刷新"
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+        [self refreshSubscription:subscription];
+        completionHandler(YES);
+    }];
+    refreshAction.backgroundColor = UIColor.systemBlueColor;
+
+    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, refreshAction]];
+}
+
+#pragma mark - Utilities
+
+- (void)showAlert:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end

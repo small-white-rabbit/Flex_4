@@ -1,12 +1,10 @@
 //
 //  FLEXingAppEnumerator.m
-//  FLEXingPrefs
+//  FlexPatch
 //
 
 #import "FLEXingAppEnumerator.h"
-
-#define DISABLE_ROOTLESS_COMPAT_WARNING 1
-#import <rootless.h>
+#import "FLEXingConfig.h"
 
 @implementation FLEXingAppInfo
 
@@ -25,8 +23,8 @@
     NSFileManager *fileManager = NSFileManager.defaultManager;
 
     // Everything below touches jailbreak paths and private API. An uncaught
-    // exception here propagates into the Settings run loop and kills the whole
-    // Settings app, so partial results are always preferable to a crash.
+    // exception must never escape: the app would terminate, so partial results
+    // are always preferable to a crash.
     @try {
         for (NSDictionary<NSString *, id> *root in [self searchRoots]) {
             NSString *path = root[@"path"];
@@ -46,7 +44,7 @@
 
         [self mergeWorkspaceApplicationsInto:byIdentifier];
     } @catch (NSException *exception) {
-        NSLog(@"[FLEXingPrefs] application enumeration aborted: %@", exception.reason);
+        NSLog(@"[FlexPatch] application enumeration aborted: %@", exception.reason);
     }
 
     NSArray<FLEXingAppInfo *> *applications = byIdentifier.allValues;
@@ -113,10 +111,11 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
     // SpringBoard.app lives here, so the status bar host can be whitelisted too.
     addRoot(@"/System/Library/CoreServices", 0);
 
-    // Jailbreak-installed applications. On roothide this resolves through jbroot()
-    // to the randomized jailbreak root; on rootless it becomes /var/jb/Applications.
-    addRoot(ROOT_PATH_NS(@"/Applications"), 0);
-    addRoot(ROOT_PATH_NS(@"/var/containers/Bundle/Application"), 2);
+    // Jailbreak-installed applications. On roothide this resolves through
+    // jbroot() to the randomized jailbreak root; on rootless it becomes
+    // /var/jb/Applications.
+    addRoot(FLEXING_ROOT_PATH_NS(@"/Applications"), 0);
+    addRoot(FLEXING_ROOT_PATH_NS(@"/var/containers/Bundle/Application"), 2);
 
     return roots;
 }
@@ -175,6 +174,8 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
     application.displayName = displayName;
     application.bundleIdentifier = bundleIdentifier;
     application.systemApplication = [bundleIdentifier hasPrefix:@"com.apple."];
+    NSString *executable = info[@"CFBundleExecutable"];
+    application.executableName = [executable isKindOfClass:NSString.class] ? executable : fileName;
     return application;
 }
 
@@ -187,10 +188,10 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
 
 + (void)mergeWorkspaceApplicationsInto:(NSMutableDictionary<NSString *, FLEXingAppInfo *> *)results {
-    // LSApplicationWorkspace needs entitlements the Settings process may not
-    // grant to a preference bundle. Any exception must stay contained here.
+    // LSApplicationWorkspace needs entitlements an app sandbox may not grant.
+    // Any exception must stay contained here.
     @try {
-        // Resolved at runtime so this bundle carries no link-time dependency on
+        // Resolved at runtime so this target carries no link-time dependency on
         // the private MobileCoreServices class.
         Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
         if (!workspaceClass) {
@@ -243,7 +244,7 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
             results[bundleIdentifier] = application;
         }
     } @catch (NSException *exception) {
-        NSLog(@"[FLEXingPrefs] LSApplicationWorkspace fallback skipped: %@", exception.reason);
+        NSLog(@"[FlexPatch] LSApplicationWorkspace fallback skipped: %@", exception.reason);
     }
 }
 

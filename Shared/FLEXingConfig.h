@@ -39,15 +39,21 @@ NSDictionary *FLEXingSettingsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingHasSettingsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingIsBundleEnabled(NSString *bundleIdentifier);
 BOOL FLEXingShouldAutoShowBundle(NSString *bundleIdentifier);
+BOOL FLEX4BetaGlobalAutoShowEnabled(void);
+BOOL FLEX4BetaSaveGlobalAutoShowEnabled(BOOL enabled);
+NSArray<NSString *> *FLEX4BetaForceOpenBundleIdentifiers(void);
+BOOL FLEX4BetaIsForceOpenBundle(NSString *bundleIdentifier);
+BOOL FLEX4BetaSetForceOpenBundle(NSString *bundleIdentifier, BOOL enabled);
+NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void);
+BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail);
+BOOL FLEX4BetaClearForceOpenLaunchLogs(void);
 BOOL FLEXingNetworkMonitoringEnabled(void);
 NSString *FLEXingAdjustmentsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL autoShow, NSString *adjustments);
 
 // ─── FlexPatch 新增（FLEXingAppConfig 的桥接声明，实现在 FLEXingAppConfig.m） ──
-// 以下函数声明于此是为了让设置页 bundle（单独编译，不链接 Patches/）可以 include
-// FLEXingConfig.h 后访问这些 API。实现在 Shared/FLEXingAppConfig.m。
-// （若设置页不需要这四个函数，可从此处移除，改为只在 FLEXingAppConfig.h 声明）
-// 见 Shared/FLEXingAppConfig.h 中的完整定义。
+// 独立 App / tweak 共用入口；完整定义见 Shared/FLEXingAppConfig.h。
+// 设置项已合并进 FLEXingManager.app，不再有单独编译的设置页 bundle。
 
 #ifdef __cplusplus
 }

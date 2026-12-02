@@ -15,6 +15,8 @@ static NSString * const kExplorerEnabled       = @"ExplorerEnabled";
 static NSString * const kHookEngine            = @"HookEngine";
 static NSString * const kExplorerLoadTrigger   = @"ExplorerLoadTrigger";
 static NSString * const kApplicationsKey       = @"Applications";
+static NSString * const kDefaultHookEngine     = @"DefaultHookEngine";
+static NSString * const kDefaultLoadTrigger    = @"DefaultExplorerLoadTrigger";
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────────
 
@@ -57,6 +59,30 @@ static BOOL _saveBundleKey(NSString *bundleID, NSString *key, id value) {
     return ok;
 }
 
+static BOOL _saveRootKey(NSString *key, id value) {
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    prefs[key] = value;
+
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:&err];
+    if (!data) {
+        NSLog(@"[FlexPatch] AppConfig 写入失败（序列化）：%@", err.localizedDescription);
+        return NO;
+    }
+    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (ok) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
+            NULL, NULL, YES
+        );
+    }
+    return ok;
+}
+
 // ─── 读取 ─────────────────────────────────────────────────────────────────────
 
 BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier) {
@@ -75,13 +101,27 @@ BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier) {
 FLEXingHookEngine FLEXingGetHookEngine(NSString *bundleIdentifier) {
     NSDictionary *app = _appDict(bundleIdentifier);
     if (app[kHookEngine]) return (FLEXingHookEngine)[app[kHookEngine] integerValue];
-    return FLEXingHookEngineAll; // 默认全部
+    return FLEXingGetDefaultHookEngine();
 }
 
 FLEXingExplorerLoadTrigger FLEXingGetExplorerLoadTrigger(NSString *bundleIdentifier) {
     NSDictionary *app = _appDict(bundleIdentifier);
     if (app[kExplorerLoadTrigger]) return (FLEXingExplorerLoadTrigger)[app[kExplorerLoadTrigger] integerValue];
-    return FLEXingExplorerLoadTriggerWindowReady; // 默认方案A
+    return FLEXingGetDefaultExplorerLoadTrigger();
+}
+
+FLEXingHookEngine FLEXingGetDefaultHookEngine(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *value = preferences[kDefaultHookEngine];
+    return [value respondsToSelector:@selector(integerValue)]
+        ? (FLEXingHookEngine)value.integerValue : FLEXingHookEngineAll;
+}
+
+FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *value = preferences[kDefaultLoadTrigger];
+    return [value respondsToSelector:@selector(integerValue)]
+        ? (FLEXingExplorerLoadTrigger)value.integerValue : FLEXingExplorerLoadTriggerWindowReady;
 }
 
 // ─── 写入 ─────────────────────────────────────────────────────────────────────
@@ -100,6 +140,14 @@ BOOL FLEXingSaveHookEngine(NSString *bundleIdentifier, FLEXingHookEngine engine)
 
 BOOL FLEXingSaveExplorerLoadTrigger(NSString *bundleIdentifier, FLEXingExplorerLoadTrigger trigger) {
     return _saveBundleKey(bundleIdentifier, kExplorerLoadTrigger, @(trigger));
+}
+
+BOOL FLEXingSaveDefaultHookEngine(FLEXingHookEngine engine) {
+    return _saveRootKey(kDefaultHookEngine, @(engine));
+}
+
+BOOL FLEXingSaveDefaultExplorerLoadTrigger(FLEXingExplorerLoadTrigger trigger) {
+    return _saveRootKey(kDefaultLoadTrigger, @(trigger));
 }
 
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────

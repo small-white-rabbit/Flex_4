@@ -24,6 +24,9 @@ static NSString * const FLEXingAutoShowKey = @"AutoShow";
 static NSString * const FLEXingAdjustmentsKey = @"Adjustments";
 static NSString * const FLEXingUpdatedKey = @"Updated";
 static NSString * const FLEXingNetworkMonitoringKey = @"NetworkMonitoring";
+static NSString * const FLEX4BetaGlobalAutoShowKey = @"GlobalAutoShow";
+static NSString * const FLEX4BetaForceOpenApplicationsKey = @"ForceOpenApplications";
+static NSString * const FLEX4BetaForceOpenLaunchLogsKey = @"ForceOpenLaunchLogs";
 
 NSString *FLEXingPreferencesPath(void) {
     // Must stay ROOT_PATH_NS-based: a hardcoded /var/mobile path is only valid on
@@ -53,6 +56,10 @@ NSMutableDictionary *FLEXingLoadMutablePreferences(void) {
 
     if (!mutablePreferences[FLEXingNetworkMonitoringKey]) {
         mutablePreferences[FLEXingNetworkMonitoringKey] = @YES;
+    }
+
+    if (!mutablePreferences[FLEX4BetaGlobalAutoShowKey]) {
+        mutablePreferences[FLEX4BetaGlobalAutoShowKey] = @YES;
     }
 
     return mutablePreferences;
@@ -86,15 +93,178 @@ BOOL FLEXingIsBundleEnabled(NSString *bundleIdentifier) {
     NSDictionary *settings = FLEXingSettingsForBundle(bundleIdentifier);
     NSNumber *enabled = settings[FLEXingEnabledKey];
     // Opt-in by default: an app runs FLEX only after it is explicitly selected in
-    // Settings -> FLEX 4 Beta. Treating "no entry" as enabled is what made the
-    // tweak run inside every UIKit process.
+    // the standalone app (Settings -> 应用管理). Treating "no entry" as enabled is
+    // what made the tweak run inside every UIKit process.
     return [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : NO;
 }
 
 BOOL FLEXingShouldAutoShowBundle(NSString *bundleIdentifier) {
     NSDictionary *settings = FLEXingSettingsForBundle(bundleIdentifier);
     NSNumber *autoShow = settings[FLEXingAutoShowKey];
-    return [autoShow respondsToSelector:@selector(boolValue)] ? autoShow.boolValue : YES;
+    if ([autoShow respondsToSelector:@selector(boolValue)]) {
+        return autoShow.boolValue;
+    }
+    return FLEX4BetaGlobalAutoShowEnabled();
+}
+
+BOOL FLEX4BetaGlobalAutoShowEnabled(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *enabled = preferences[FLEX4BetaGlobalAutoShowKey];
+    return [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : YES;
+}
+
+BOOL FLEX4BetaSaveGlobalAutoShowEnabled(BOOL enabled) {
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+    preferences[FLEX4BetaGlobalAutoShowKey] = @(enabled);
+
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+
+    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (saved) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
+    }
+    return saved;
+}
+
+NSArray<NSString *> *FLEX4BetaForceOpenBundleIdentifiers(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSArray *bundleIdentifiers = preferences[FLEX4BetaForceOpenApplicationsKey];
+    if (![bundleIdentifiers isKindOfClass:NSArray.class]) {
+        return @[];
+    }
+
+    NSMutableArray<NSString *> *validBundleIdentifiers = [NSMutableArray array];
+    for (id value in bundleIdentifiers) {
+        if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) {
+            [validBundleIdentifiers addObject:value];
+        }
+    }
+    return validBundleIdentifiers;
+}
+
+BOOL FLEX4BetaIsForceOpenBundle(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) {
+        return NO;
+    }
+    return [FLEX4BetaForceOpenBundleIdentifiers() containsObject:bundleIdentifier];
+}
+
+BOOL FLEX4BetaSetForceOpenBundle(NSString *bundleIdentifier, BOOL enabled) {
+    if (bundleIdentifier.length == 0) {
+        return NO;
+    }
+
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+    NSMutableArray<NSString *> *forceOpenApplications = [preferences[FLEX4BetaForceOpenApplicationsKey] mutableCopy];
+    if (!forceOpenApplications) {
+        forceOpenApplications = [NSMutableArray array];
+    }
+
+    if (enabled) {
+        if (![forceOpenApplications containsObject:bundleIdentifier]) {
+            [forceOpenApplications addObject:bundleIdentifier];
+        }
+
+        NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy];
+        if (!applications) {
+            applications = [NSMutableDictionary dictionary];
+        }
+
+        NSDictionary *existingSettings = [applications[bundleIdentifier] isKindOfClass:NSDictionary.class] ? applications[bundleIdentifier] : @{};
+        NSString *adjustments = [existingSettings[FLEXingAdjustmentsKey] isKindOfClass:NSString.class] ? existingSettings[FLEXingAdjustmentsKey] : @"Force Open";
+        applications[bundleIdentifier] = @{
+            FLEXingEnabledKey: @YES,
+            FLEXingAutoShowKey: @YES,
+            FLEXingAdjustmentsKey: adjustments.length ? adjustments : @"Force Open",
+            FLEXingUpdatedKey: @([[NSDate date] timeIntervalSince1970])
+        };
+        preferences[FLEXingApplicationsKey] = applications;
+    } else {
+        [forceOpenApplications removeObject:bundleIdentifier];
+    }
+
+    preferences[FLEX4BetaForceOpenApplicationsKey] = forceOpenApplications;
+
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+
+    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (saved) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
+    }
+    return saved;
+}
+
+static NSString *FLEX4BetaLogSafeString(id value) {
+    if ([value isKindOfClass:NSString.class]) {
+        return (NSString *)value;
+    }
+    if ([value respondsToSelector:@selector(description)]) {
+        return [value description] ?: @"";
+    }
+    return @"";
+}
+
+NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSArray *logs = preferences[FLEX4BetaForceOpenLaunchLogsKey];
+    if (![logs isKindOfClass:NSArray.class]) {
+        return @[];
+    }
+
+    NSMutableArray<NSDictionary *> *validLogs = [NSMutableArray array];
+    for (id entry in logs) {
+        if ([entry isKindOfClass:NSDictionary.class]) {
+            [validLogs addObject:entry];
+        }
+    }
+    return validLogs;
+}
+
+BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail) {
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+    NSMutableArray<NSDictionary *> *logs = [preferences[FLEX4BetaForceOpenLaunchLogsKey] mutableCopy];
+    if (!logs) {
+        logs = [NSMutableArray array];
+    }
+
+    NSDictionary *entry = @{
+        @"Time": @([[NSDate date] timeIntervalSince1970]),
+        @"Bundle": FLEX4BetaLogSafeString(bundleIdentifier),
+        @"App": FLEX4BetaLogSafeString(appName),
+        @"Event": FLEX4BetaLogSafeString(event),
+        @"Detail": FLEX4BetaLogSafeString(detail)
+    };
+
+    [logs insertObject:entry atIndex:0];
+    while (logs.count > 120) {
+        [logs removeLastObject];
+    }
+    preferences[FLEX4BetaForceOpenLaunchLogsKey] = logs;
+
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+
+    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (saved) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
+    }
+    return saved;
+}
+
+BOOL FLEX4BetaClearForceOpenLaunchLogs(void) {
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+    [preferences removeObjectForKey:FLEX4BetaForceOpenLaunchLogsKey];
+
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+
+    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (saved) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
+    }
+    return saved;
 }
 
 BOOL FLEXingNetworkMonitoringEnabled(void) {
@@ -120,12 +290,17 @@ BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL
         applications = [NSMutableDictionary dictionary];
     }
 
-    applications[bundleIdentifier] = @{
-        FLEXingEnabledKey: @(enabled),
-        FLEXingAutoShowKey: @(autoShow),
-        FLEXingAdjustmentsKey: adjustments ?: @"",
-        FLEXingUpdatedKey: @([[NSDate date] timeIntervalSince1970])
-    };
+    // 合并写入而不是整块替换：PatchesEnabled / ExplorerEnabled / HookEngine /
+    // ExplorerLoadTrigger 等 FlexPatch 字段也存放在同一个 App 字典里，直接替换会
+    // 把这些配置抹掉。
+    id existingSettings = applications[bundleIdentifier];
+    NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
+        ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
+    settings[FLEXingEnabledKey] = @(enabled);
+    settings[FLEXingAutoShowKey] = @(autoShow);
+    settings[FLEXingAdjustmentsKey] = adjustments ?: @"";
+    settings[FLEXingUpdatedKey] = @([[NSDate date] timeIntervalSince1970]);
+    applications[bundleIdentifier] = settings;
 
     preferences[FLEXingApplicationsKey] = applications;
 

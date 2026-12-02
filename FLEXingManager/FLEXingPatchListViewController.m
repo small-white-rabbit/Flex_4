@@ -1,0 +1,540 @@
+//
+//  FLEXingPatchListViewController.m
+//  FLEXingManager
+//
+
+#import "FLEXingPatchListViewController.h"
+#import "FLEXingQuickRuleViewController.h"
+#import "../Shared/FLEXingAppEnumerator.h"
+#import "../Patches/FLEXingRuleModel.h"
+#import "../Patches/FLEXingRuleStore.h"
+#import "../Patches/FLEXingRuleEditorController.h"
+
+static NSString * const FLEXingBundleIDKey = @"bundleID";
+static NSString * const FLEXingAppNameKey = @"appName";
+static NSString * const FLEXingRulesKey = @"rules";
+
+/// 开关记录 ruleUUID，避免按 row 定位在排序/刷新后错位。
+@interface FLEXingRuleSwitch : UISwitch
+@property (nonatomic, copy) NSString *ruleUUID;
+@end
+
+@implementation FLEXingRuleSwitch
+@end
+
+static NSString *FLEXingLayerName(FLEXingRuleLayer layer) {
+    switch (layer) {
+        case FLEXingRuleLayerL1: return @"L1 方法";
+        case FLEXingRuleLayerL2: return @"L2 元素";
+        case FLEXingRuleLayerL3: return @"L3 布局";
+        default: return @"未知";
+    }
+}
+
+static NSString *FLEXingActionName(FLEXingRuleAction action) {
+    switch (action) {
+        case FLEXingRuleActionSkip: return @"跳过方法";
+        case FLEXingRuleActionReturnValue: return @"覆盖返回值";
+        case FLEXingRuleActionSetArgument: return @"修改参数";
+        case FLEXingRuleActionCallOrigThenOverride: return @"调用后覆盖";
+        case FLEXingRuleActionHidden: return @"隐藏元素";
+        case FLEXingRuleActionAlphaZero: return @"透明元素";
+        case FLEXingRuleActionDisableInteraction: return @"禁用交互";
+        case FLEXingRuleActionRemoveFromSuperview: return @"移除视图";
+        case FLEXingRuleActionFinishCountdown: return @"结束倒计时";
+        case FLEXingRuleActionActivateControl: return @"触发跳过控件";
+        case FLEXingRuleActionReclaimConstraints: return @"约束归零";
+        case FLEXingRuleActionReclaimFrame: return @"frame 归零";
+        case FLEXingRuleActionReclaimRowHeight: return @"行高归零";
+        default: return @"未知动作";
+    }
+}
+
+@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate>
+
+@property (nonatomic, strong) UISearchController *searchController;
+@property (nonatomic, copy) NSString *query;
+@property (nonatomic, copy) NSArray<FLEXingRule *> *allRules;
+@property (nonatomic, copy) NSArray<NSDictionary *> *sections;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appNames;
+@property (nonatomic, strong) UILabel *summaryLabel;
+@property (nonatomic, assign) NSUInteger reloadGeneration;
+
+@end
+
+@implementation FLEXingPatchListViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    self.title = @"补丁";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+
+    self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+    self.searchController.searchResultsUpdater = self;
+    self.searchController.obscuresBackgroundDuringPresentation = NO;
+    self.searchController.searchBar.placeholder = @"搜索补丁、类名或应用";
+    self.searchController.searchBar.delegate = self;
+    self.navigationItem.searchController = self.searchController;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                             target:self
+                             action:@selector(addTapped)];
+
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
+
+    [self reloadRules];
+    [self loadAppNames];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadRules];
+}
+
+- (void)pullToRefresh {
+    [self loadAppNames];
+    [self reloadRules];
+    [self.refreshControl endRefreshing];
+}
+
+#pragma mark - Data
+
+- (void)loadAppNames {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSArray<FLEXingAppInfo *> *applications = [FLEXingAppEnumerator installedApplications] ?: @[];
+        NSMutableDictionary<NSString *, NSString *> *names = [NSMutableDictionary dictionary];
+        for (FLEXingAppInfo *application in applications) {
+            if (application.bundleIdentifier.length) {
+                names[application.bundleIdentifier] = application.displayName ?: application.bundleIdentifier;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.appNames = names;
+            [strongSelf rebuildSections];
+        });
+    });
+}
+
+- (void)reloadRules {
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    self.allRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    [self rebuildSections];
+}
+
+- (void)rebuildSections {
+    NSString *needle = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+
+    NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *groups = [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in self.allRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (needle.length > 0) {
+            NSString *haystack = [NSString stringWithFormat:@"%@ %@ %@ %@ %@",
+                                  rule.name ?: @"", rule.className ?: @"", rule.selector ?: @"",
+                                  bundleID, [self displayNameForBundle:bundleID]].lowercaseString;
+            if (![haystack containsString:needle]) continue;
+        }
+
+        NSMutableArray *rules = groups[bundleID];
+        if (!rules) {
+            rules = [NSMutableArray array];
+            groups[bundleID] = rules;
+        }
+        [rules addObject:rule];
+    }
+
+    NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
+    for (NSString *bundleID in groups) {
+        NSMutableArray<FLEXingRule *> *rules = groups[bundleID];
+        [rules sortUsingComparator:^NSComparisonResult(FLEXingRule *left, FLEXingRule *right) {
+            if (left.enabled != right.enabled) return left.enabled ? NSOrderedAscending : NSOrderedDescending;
+            if (left.layer != right.layer) return left.layer < right.layer ? NSOrderedAscending : NSOrderedDescending;
+            return [(left.name ?: left.className ?: left.ruleUUID ?: @"")
+                    caseInsensitiveCompare:(right.name ?: right.className ?: right.ruleUUID ?: @"")];
+        }];
+        [sections addObject:@{
+            FLEXingBundleIDKey: bundleID,
+            FLEXingAppNameKey: [self displayNameForBundle:bundleID],
+            FLEXingRulesKey: [rules copy]
+        }];
+    }
+
+    [sections sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+        NSUInteger leftEnabled = [self enabledCountInRules:left[FLEXingRulesKey]];
+        NSUInteger rightEnabled = [self enabledCountInRules:right[FLEXingRulesKey]];
+        if (leftEnabled != rightEnabled) return leftEnabled > rightEnabled ? NSOrderedAscending : NSOrderedDescending;
+        return [left[FLEXingAppNameKey] caseInsensitiveCompare:right[FLEXingAppNameKey]];
+    }];
+
+    self.sections = sections;
+    [self.tableView reloadData];
+    [self updateSummary];
+}
+
+- (NSUInteger)enabledCountInRules:(NSArray<FLEXingRule *> *)rules {
+    NSUInteger count = 0;
+    for (FLEXingRule *rule in rules) {
+        if (rule.enabled) count += 1;
+    }
+    return count;
+}
+
+- (NSString *)displayNameForBundle:(NSString *)bundleID {
+    if (bundleID.length == 0) return @"未知应用";
+    NSString *name = self.appNames[bundleID];
+    if (name.length > 0) return name;
+    // 常见系统进程没有可枚举的 .app bundle，给一个可读的兜底名。
+    if ([bundleID isEqualToString:@"com.apple.springboard"]) return @"SpringBoard";
+    return bundleID;
+}
+
+- (void)updateSummary {
+    NSUInteger enabled = 0;
+    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+    for (FLEXingRule *rule in self.allRules) {
+        if (rule.enabled) enabled += 1;
+        if (rule.bundleIdentifier.length) [bundles addObject:rule.bundleIdentifier];
+    }
+
+    if (!self.summaryLabel) {
+        self.summaryLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 56)];
+        self.summaryLabel.numberOfLines = 2;
+        self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        self.summaryLabel.textColor = UIColor.secondaryLabelColor;
+        self.summaryLabel.textAlignment = NSTextAlignmentLeft;
+        self.tableView.tableHeaderView = self.summaryLabel;
+    }
+    self.summaryLabel.text = [NSString stringWithFormat:@"  %lu 条补丁 · 已启用 %lu 条\n  覆盖 %lu 个应用 · 在目标 App 下次启动时生效",
+                              (unsigned long)self.allRules.count, (unsigned long)enabled, (unsigned long)bundles.count];
+}
+
+- (void)updateQuery:(NSString *)query {
+    NSString *next = query ?: @"";
+    if ([self.query isEqualToString:next]) return;
+    self.query = next;
+    [self rebuildSections];
+}
+
+- (void)scheduleReload {
+    NSUInteger generation = ++self.reloadGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.reloadGeneration) return;
+        [strongSelf rebuildSections];
+    });
+}
+
+- (FLEXingRule *)ruleForUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    for (FLEXingRule *rule in self.allRules) {
+        if ([rule.ruleUUID isEqualToString:uuid]) return rule;
+    }
+    return nil;
+}
+
+#pragma mark - Actions
+
+- (void)addTapped {
+    FLEXingQuickRuleViewController *quick =
+        [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:nil];
+    __weak typeof(self) weakSelf = self;
+    quick.onSaved = ^(FLEXingRule *rule) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf reloadRules];
+    };
+    [self.navigationController pushViewController:quick animated:YES];
+}
+
+- (void)ruleSwitchChanged:(FLEXingRuleSwitch *)sender {
+    FLEXingRule *rule = [self ruleForUUID:sender.ruleUUID];
+    if (!rule) return;
+
+    rule.enabled = sender.isOn;
+    NSError *error = nil;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
+    if (error) {
+        NSLog(@"[FlexPatch] 保存规则开关失败：%@", error.localizedDescription);
+    }
+    [self updateSummary];
+    [self scheduleReload];
+}
+
+- (void)duplicateRule:(FLEXingRule *)rule {
+    if (!rule) return;
+
+    FLEXingRule *copy = [rule copy];
+    copy.ruleUUID = [[NSUUID UUID] UUIDString];
+    copy.name = [NSString stringWithFormat:@"%@ 副本", rule.name.length ? rule.name : (rule.className ?: @"规则")];
+
+    NSError *error = nil;
+    BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRule:copy error:&error];
+    if (!saved) {
+        [self showAlert:@"复制失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
+        return;
+    }
+    [self reloadRules];
+}
+
+- (void)deleteRule:(FLEXingRule *)rule {
+    if (!rule) return;
+    [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+    [self reloadRules];
+}
+
+- (void)setRule:(FLEXingRule *)rule enabled:(BOOL)enabled {
+    if (!rule) return;
+    rule.enabled = enabled;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+    [self reloadRules];
+}
+
+- (void)showAlert:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - UISearchResultsUpdating / UISearchBarDelegate
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    [self updateQuery:searchController.searchBar.text];
+}
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+    [self updateQuery:searchText];
+}
+
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    searchBar.text = @"";
+    [self updateQuery:@""];
+    [searchBar resignFirstResponder];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [searchBar resignFirstResponder];
+}
+
+#pragma mark - Table view
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return self.sections.count > 0 ? (NSInteger)self.sections.count : 1;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (self.sections.count == 0) return 1;
+    NSArray *rules = self.sections[(NSUInteger)section][FLEXingRulesKey];
+    return (NSInteger)rules.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (self.sections.count == 0) return self.query.length > 0 ? @"没有匹配的补丁" : @"当前补丁";
+    NSDictionary *group = self.sections[(NSUInteger)section];
+    NSArray *rules = group[FLEXingRulesKey];
+    NSUInteger enabled = [self enabledCountInRules:rules];
+    return [NSString stringWithFormat:@"%@ · %lu/%lu 启用",
+            group[FLEXingAppNameKey], (unsigned long)enabled, (unsigned long)rules.count];
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (self.sections.count == 0 || section == (NSInteger)self.sections.count - 1) {
+        if (self.sections.count == 0) {
+            return self.query.length > 0
+                ? @"换个关键词，或清空搜索查看全部补丁。"
+                : @"还没有补丁。点右上角 + 选择应用并填写类名即可新建元素规则。";
+        }
+        return @"右侧开关即时启停补丁；点击行编辑，左滑可复制或删除。修改后需重启目标 App 才生效；若目标 App 尚未加载 FLEX，请到「设置 → 应用管理」启用。";
+    }
+    return nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.sections.count == 0) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"EmptyCell"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EmptyCell"];
+        }
+        cell.textLabel.text = self.query.length > 0 ? @"没有匹配的补丁" : @"新建第一条补丁";
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.text = self.query.length > 0 ? @"尝试搜索类名或应用名" : @"点击右上角 + 快速新建";
+        cell.detailTextLabel.textColor = UIColor.tertiaryLabelColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryView = nil;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        return cell;
+    }
+
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RuleCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RuleCell"];
+    }
+
+    NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
+    NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
+    FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+
+    NSString *target = rule.layer == FLEXingRuleLayerL1
+        ? [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"]
+        : (rule.className ?: @"?");
+
+    cell.textLabel.text = rule.name.length > 0 ? rule.name : target;
+    cell.textLabel.numberOfLines = 1;
+    cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.secondaryLabelColor;
+
+    NSString *failure = rule.installStatus ?: @"";
+    BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@",
+                                 rule.enabled ? @"" : @"已禁用 · ",
+                                 FLEXingLayerName(rule.layer),
+                                 FLEXingActionName(rule.action),
+                                 target];
+    cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+    cell.detailTextLabel.numberOfLines = 2;
+
+    FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];
+    toggle.ruleUUID = rule.ruleUUID;
+    toggle.on = rule.enabled;
+    [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (self.sections.count == 0) {
+        [self addTapped];
+        return;
+    }
+
+    NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
+    NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
+    if (indexPath.row >= (NSInteger)rules.count) return;
+
+    FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+    FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+        initWithRule:rule bundleID:rule.bundleIdentifier isNew:NO];
+    __weak typeof(self) weakSelf = self;
+    detail.onSaved = ^(FLEXingRule *savedRule) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf reloadRules];
+    };
+    [self.navigationController pushViewController:detail animated:YES];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.sections.count == 0) return nil;
+    NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
+    NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
+    if (indexPath.row >= (NSInteger)rules.count) return nil;
+    FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+
+    UIContextualAction *deleteAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+                            title:@"删除"
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+        [self deleteRule:rule];
+        completionHandler(YES);
+    }];
+
+    UIContextualAction *copyAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+                            title:@"复制"
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+        [self duplicateRule:rule];
+        completionHandler(YES);
+    }];
+    copyAction.backgroundColor = UIColor.systemBlueColor;
+
+    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, copyAction]];
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                        point:(CGPoint)point {
+    if (self.sections.count == 0) return nil;
+    NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
+    NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
+    if (indexPath.row >= (NSInteger)rules.count) return nil;
+    FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil
+                                                   previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        UIAction *toggle = [UIAction
+            actionWithTitle:(rule.enabled ? @"禁用补丁" : @"启用补丁")
+                      image:[UIImage systemImageNamed:(rule.enabled ? @"pause.circle" : @"play.circle")]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [strongSelf setRule:rule enabled:!rule.enabled];
+        }];
+        UIAction *duplicate = [UIAction
+            actionWithTitle:@"复制补丁"
+                      image:[UIImage systemImageNamed:@"doc.on.doc"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [strongSelf duplicateRule:rule];
+        }];
+        UIAction *remove = [UIAction
+            actionWithTitle:@"删除补丁"
+                      image:[UIImage systemImageNamed:@"trash"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [strongSelf deleteRule:rule];
+        }];
+        remove.attributes = UIMenuElementAttributesDestructive;
+
+        NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:toggle, duplicate, remove, nil];
+        if (rule.layer == FLEXingRuleLayerL2) {
+            NSString *hideTitle = rule.action == FLEXingRuleActionHidden ? @"✓ 改为隐藏" : @"改为隐藏";
+            NSString *alphaTitle = rule.action == FLEXingRuleActionAlphaZero ? @"✓ 改为透明" : @"改为透明";
+            NSString *interactionTitle = rule.action == FLEXingRuleActionDisableInteraction ? @"✓ 禁用交互" : @"禁用交互";
+
+            UIAction *hide = [UIAction actionWithTitle:hideTitle
+                                                 image:[UIImage systemImageNamed:@"eye.slash"]
+                                            identifier:nil
+                                               handler:^(UIAction *action) {
+                [strongSelf setRule:rule action:FLEXingRuleActionHidden];
+            }];
+            UIAction *alpha = [UIAction actionWithTitle:alphaTitle
+                                                  image:[UIImage systemImageNamed:@"circle.lefthalf.filled"]
+                                             identifier:nil
+                                                handler:^(UIAction *action) {
+                [strongSelf setRule:rule action:FLEXingRuleActionAlphaZero];
+            }];
+            UIAction *interaction = [UIAction actionWithTitle:interactionTitle
+                                                        image:[UIImage systemImageNamed:@"hand.raised.slash"]
+                                                   identifier:nil
+                                                      handler:^(UIAction *action) {
+                [strongSelf setRule:rule action:FLEXingRuleActionDisableInteraction];
+            }];
+            UIMenu *quick = [UIMenu menuWithTitle:@"快速修改元素"
+                                         children:@[hide, alpha, interaction]];
+            [children insertObject:quick atIndex:1];
+        }
+        return [UIMenu menuWithTitle:@"" children:children];
+    }];
+}
+
+- (void)setRule:(FLEXingRule *)rule action:(FLEXingRuleAction)action {
+    if (!rule || rule.action == action) return;
+    rule.action = action;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+    [self reloadRules];
+}
+
+@end

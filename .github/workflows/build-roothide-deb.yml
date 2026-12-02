@@ -44,12 +44,8 @@ permissions:
 
 jobs:
   build:
-    # The Settings app is an arm64e platform binary using the versioned ptrauth
-    # ABI on iOS 14+. A PreferenceLoader bundle with an OLD-ABI arm64e slice
-    # passes dlopen_preflight but aborts the whole Settings app when dyld loads
-    # it. Linux clang 11 (the only stable L1ghtmann toolchain) emits the old
-    # ABI; Xcode clang (clang 12+) on macOS emits the versioned ABI. The strict
-    # ABI assertion below rejects any old-ABI build, so macOS is the default.
+    # 设置项已合并进独立 App，构建不再产出 PreferenceLoader bundle；仍保留
+    # macOS runner 以复用现有 Xcode 工具链与打包缓存，避免迁移构建环境的回归。
     #
     # `macos-latest` is an arm64 runner. Run #13 was cancelled after 15 minutes
     # without executing a single step: "The job was not acquired by Runner of
@@ -162,10 +158,8 @@ jobs:
           set -euxo pipefail
           # Both Makefiles default the scheme to rootless via ?=, so this command-line
           # assignment selects roothide and is inherited by sub-makes via MAKEFLAGS.
-          # ARCHS=arm64 keeps the injected dylib arm64; FLEXingPrefs/Makefile uses
-          # `override ARCHS := arm64 arm64e` so the Settings bundle also gets an
-          # arm64e slice. On macOS that slice is built by Xcode clang with the
-          # versioned ptrauth ABI, which iOS 14+ Settings requires.
+          # ARCHS=arm64 keeps the injected dylib arm64; the standalone FLEXingManager
+          # app is built from the same root Makefile and needs no Settings bundle.
           make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64
           ls -la packages
           for deb in packages/*.deb; do
@@ -239,15 +233,12 @@ jobs:
           head -40 "$RUNNER_TEMP/deb-contents.txt"
           echo "libFLEX.dylib entries in package:"
           grep -c "libFLEX.dylib" "$RUNNER_TEMP/deb-contents.txt" || true
-          # The Settings pane and its PreferenceLoader entry must ship in the same
-          # deb; without them the per-app allowlist cannot be edited on device.
+          # 设置项已合并进独立 App：包内必须包含 FLEXingManager.app，且不得再
+          # 携带旧的 PreferenceBundles/PreferenceLoader 面板。
           for required in \
-            'Library/PreferenceBundles/FLEXingPrefs.bundle/' \
-            'Library/PreferenceBundles/FLEXingPrefs.bundle/Info.plist' \
-            'Library/PreferenceBundles/FLEXingPrefs.bundle/icon.png' \
-            'Library/PreferenceBundles/FLEXingPrefs.bundle/icon@2x.png' \
-            'Library/PreferenceBundles/FLEXingPrefs.bundle/icon@3x.png' \
-            'Library/PreferenceLoader/Preferences/FLEXingPrefs.plist' ; do
+            'Applications/FLEXingManager.app/' \
+            'Applications/FLEXingManager.app/Info.plist' \
+            'Applications/FLEXingManager.app/FLEXingManager' ; do
             if ! grep -q "$required" "$RUNNER_TEMP/deb-contents.txt"; then
               echo "::error::deb is missing $required"
               exit 1
@@ -260,26 +251,29 @@ jobs:
             echo "deb_version=$ver"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify settings bundle ABI and resources
+      - name: Verify standalone app and removed Settings pane
         shell: bash
         run: |
           set -euxo pipefail
           root="$RUNNER_TEMP/deb-root"
           rm -rf "$root"; mkdir -p "$root"
           dpkg-deb -x packages/*.deb "$root"
-          bundle="$root/Library/PreferenceBundles/FLEXingPrefs.bundle"
-          test -f "$bundle/FLEXingPrefs" \
-            || { echo "::error::FLEXingPrefs bundle binary is missing"; exit 1; }
-          # Hard failure on the OLD arm64e ABI: with clang 11 the slice is
-          # accepted by dlopen_preflight but aborts the whole Settings app when
-          # dyld loads it into the versioned-ABI arm64e process on iOS 14+.
-          python3 .github/scripts/check_bundle_arch.py --require-versioned-abi "$bundle/FLEXingPrefs"
-          # iOS Settings icons are 29pt (29/58/87 px). 60/120/180 are home-screen
-          # app icon sizes and render the Settings row roughly twice as large.
-          # Also assert Info.plist resolves CFBundleExecutable / NSPrincipalClass
-          # and that the Settings row label is exactly "FLEX 4 Beta" (no 「设置」).
-          python3 .github/scripts/check_settings_resources.py "$bundle" \
-            "$root/Library/PreferenceLoader/Preferences/FLEXingPrefs.plist"
+
+          app="$root/Applications/FLEXingManager.app"
+          test -x "$app/FLEXingManager" \
+            || { echo "::error::FLEXingManager.app binary is missing or not executable"; exit 1; }
+          python3 -c 'import plistlib,sys; info=plistlib.load(open(sys.argv[1],"rb")); assert info.get("CFBundleExecutable")=="FLEXingManager", info.get("CFBundleExecutable"); assert info.get("CFBundleIdentifier")=="com.github.devnoname120.flexing.manager"; print("FLEXingManager.app Info.plist OK:", info.get("CFBundleShortVersionString"))' "$app/Info.plist"
+
+          # 旧的设置面板必须彻底消失，避免「设置」里出现重复入口。
+          for legacy in \
+            'Library/PreferenceBundles/FLEXingPrefs.bundle' \
+            'Library/PreferenceLoader/Preferences/FLEXingPrefs.plist' ; do
+            if [ -e "$root/$legacy" ]; then
+              echo "::error::legacy Settings pane still packaged: $legacy"
+              exit 1
+            fi
+          done
+          echo "OK: Settings pane removed"
 
       - name: Generate checksums
         shell: bash
@@ -334,8 +328,8 @@ jobs:
             apt install ./com.roothide.flexpatch_..._iphoneos-arm64e.deb
             ```
 
-            安装后 respring。打开「设置 → FlexPatch Beta」勾选需要加载的应用，然后从后台彻底退出并重新打开目标应用。
-            在 FLEX 面板中选择「FlexPatch 规则」可管理去广告 Hook 规则和订阅源。
+            安装后 respring。打开桌面上的「FLEXing」独立 App：在「补丁」页新建/启停规则，在「订阅」页添加订阅源或导入规则，在「设置 → 应用管理」勾选需要加载 FLEX 的应用，然后从后台彻底退出并重新打开目标应用。
+            在目标应用的 FLEX 面板中选择「FlexPatch 规则」也可管理该应用的 Hook 规则和订阅源。
 
             安装前请用 `SHA256SUMS` 校验下载文件。
           make_latest: true

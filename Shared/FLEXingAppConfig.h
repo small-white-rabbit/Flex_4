@@ -46,12 +46,18 @@ FLEXingHookEngine FLEXingGetHookEngine(NSString *bundleIdentifier);
 /// FLEX UI加载时机（默认：FLEXingExplorerLoadTriggerWindowReady）
 FLEXingExplorerLoadTrigger FLEXingGetExplorerLoadTrigger(NSString *bundleIdentifier);
 
+/// 全局默认 Hook 引擎策略（App 未单独配置时使用）
+FLEXingHookEngine FLEXingGetDefaultHookEngine(void);
+FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void);
+
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingSaveExplorerEnabled(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingSaveHookEngine(NSString *bundleIdentifier, FLEXingHookEngine engine);
 BOOL FLEXingSaveExplorerLoadTrigger(NSString *bundleIdentifier, FLEXingExplorerLoadTrigger trigger);
+BOOL FLEXingSaveDefaultHookEngine(FLEXingHookEngine engine);
+BOOL FLEXingSaveDefaultExplorerLoadTrigger(FLEXingExplorerLoadTrigger trigger);
 
 // ─── 可读描述（供 UI 展示） ───────────────────────────────────────────────────
 

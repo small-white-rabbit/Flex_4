@@ -6,7 +6,9 @@
 #import "FLEXingAppSettingsViewController.h"
 #import <UIKit/UIKit.h>
 #import "../Shared/FLEXingConfig.h"
+#import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleEditorController.h"
+#import "FLEXingQuickRuleViewController.h"
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
@@ -17,6 +19,8 @@ static NSString * const FLEXingAppPathKey = @"path";
 @property (nonatomic, assign) BOOL running;
 @property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic, strong) UISwitch *autoShowSwitch;
+@property (nonatomic, strong) UISwitch *patchesSwitch;
+@property (nonatomic, strong) UISwitch *explorerSwitch;
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @end
 
@@ -45,6 +49,14 @@ static NSString * const FLEXingAppPathKey = @"path";
     self.autoShowSwitch = [[UISwitch alloc] init];
     self.autoShowSwitch.on = FLEXingShouldAutoShowBundle(bundleIdentifier);
 
+    self.patchesSwitch = [[UISwitch alloc] init];
+    self.patchesSwitch.on = FLEXingIsPatchesEnabled(bundleIdentifier);
+    [self.patchesSwitch addTarget:self action:@selector(patchesSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    self.explorerSwitch = [[UISwitch alloc] init];
+    self.explorerSwitch.on = FLEXingIsExplorerEnabled(bundleIdentifier);
+    [self.explorerSwitch addTarget:self action:@selector(explorerSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
     self.adjustmentsTextView = [[UITextView alloc] initWithFrame:CGRectZero];
     self.adjustmentsTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.adjustmentsTextView.text = FLEXingAdjustmentsForBundle(bundleIdentifier);
@@ -72,24 +84,29 @@ static NSString * const FLEXingAppPathKey = @"path";
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4; // Application / FLEX launch / Saved adjustments / FlexPatch 规则
+    return 5; // Application / FLEX launch / FlexPatch 配置 / Saved adjustments / FlexPatch 规则
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 3 : (section == 1 ? 2 : (section == 2 ? 1 : 1));
+    switch (section) {
+        case 0: return 3;
+        case 1: return 2;
+        case 2: return 4;
+        case 3: return 1;
+        case 4: return 2;
+        default: return 0;
+    }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"Application";
+    switch (section) {
+        case 0: return @"Application";
+        case 1: return @"FLEX launch";
+        case 2: return @"FlexPatch 配置";
+        case 3: return @"Saved adjustments";
+        case 4: return @"FlexPatch 规则";
+        default: return nil;
     }
-    if (section == 1) {
-        return @"FLEX launch";
-    }
-    if (section == 2) {
-        return @"Saved adjustments";
-    }
-    return @"FlexPatch 规则";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -97,16 +114,19 @@ static NSString * const FLEXingAppPathKey = @"path";
         return @"Enabled apps load FLEX on next launch. Auto Show opens the FLEX browser automatically instead of only installing gestures.";
     }
     if (section == 2) {
-        return @"Use this field to store notes, selectors, class names, offsets, or adjustment details you want available next time this app starts.";
+        return @"去广告规则与 FLEX UI 识别可独立于 FLEX 加载开关。Hook 引擎和加载时机不设置时跟随「设置」页的全局默认值。";
     }
     if (section == 3) {
-        return @"在此管理针对该 App 的去广告 / Hook 规则和订阅源，规则写入共享配置，目标 App 重启后生效。";
+        return @"Use this field to store notes, selectors, class names, offsets, or adjustment details you want available next time this app starts.";
+    }
+    if (section == 4) {
+        return @"在此管理针对该 App 的去广告 / Hook 规则，规则写入共享配置，目标 App 重启后生效。";
     }
     return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSString *identifier = indexPath.section == 2 ? @"TextViewCell" : @"SettingsCell";
+    NSString *identifier = indexPath.section == 3 ? @"TextViewCell" : @"SettingsCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
     if (!cell) {
         UITableViewCellStyle style = indexPath.section == 0 ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
@@ -115,6 +135,9 @@ static NSString * const FLEXingAppPathKey = @"path";
 
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.textLabel.numberOfLines = 1;
     cell.detailTextLabel.numberOfLines = 2;
 
@@ -126,8 +149,9 @@ static NSString * const FLEXingAppPathKey = @"path";
             cell.textLabel.text = self.running ? @"Running" : @"Not running";
             cell.detailTextLabel.text = self.running ? @"Detected in process list" : @"Enable then restart app";
         } else {
+            NSString *path = self.applicationInfo[FLEXingAppPathKey];
             cell.textLabel.text = @"Path";
-            cell.detailTextLabel.text = self.applicationInfo[FLEXingAppPathKey] ?: @"";
+            cell.detailTextLabel.text = path.length ? path : @"—";
         }
         return cell;
     }
@@ -145,12 +169,37 @@ static NSString * const FLEXingAppPathKey = @"path";
         return cell;
     }
 
+    if (indexPath.section == 2) {
+        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"去广告 / Hook 规则";
+            cell.detailTextLabel.text = @"";
+            cell.accessoryView = self.patchesSwitch;
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = @"FLEX UI 识别";
+            cell.detailTextLabel.text = @"";
+            cell.accessoryView = self.explorerSwitch;
+        } else if (indexPath.row == 2) {
+            cell.textLabel.text = @"Hook 引擎策略";
+            cell.detailTextLabel.text = FLEXingHookEngineName(FLEXingGetHookEngine(bundleID));
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else {
+            cell.textLabel.text = @"FLEX UI 加载时机";
+            cell.detailTextLabel.text = FLEXingExplorerLoadTriggerName(FLEXingGetExplorerLoadTrigger(bundleID));
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+        return cell;
+    }
+
     for (UIView *subview in cell.contentView.subviews) {
         [subview removeFromSuperview];
     }
 
-    if (indexPath.section == 3) {
-        cell.textLabel.text = @"管理规则与订阅源 →";
+    if (indexPath.section == 4) {
+        cell.textLabel.text = indexPath.row == 0 ? @"管理规则 →" : @"新建补丁 →";
+        cell.detailTextLabel.text = indexPath.row == 0 ? @"查看 / 编辑该应用的全部规则" : @"快速新建元素或方法规则";
         cell.textLabel.textColor = UIColor.systemBlueColor;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -163,26 +212,101 @@ static NSString * const FLEXingAppPathKey = @"path";
     return cell;
 }
 
-// section 3: FlexPatch 规则入口 cell（在 cellForRowAtIndexPath 末尾逻辑外单独处理）
-// 注：section 3 的 cell 渲染在 cellForRowAtIndexPath 里的 identifier 分支里无法正常 dequeue，
-// 直接在此方法之后通过 didSelectRow 处理跳转即可；cell 本身用默认样式显示箭头。
+- (void)patchesSwitchChanged:(UISwitch *)sender {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    FLEXingSavePatchesEnabled(bundleID, sender.isOn);
+}
+
+- (void)explorerSwitchChanged:(UISwitch *)sender {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    FLEXingSaveExplorerEnabled(bundleID, sender.isOn);
+}
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 3) {
-        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-        FLEXingRuleEditorController *editor =
-            [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
-        [self.navigationController pushViewController:editor animated:YES];
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+
+    if (indexPath.section == 2 && indexPath.row == 2) {
+        [self pickHookEngine];
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 3) {
+        [self pickLoadTrigger];
+        return;
+    }
+
+    if (indexPath.section == 4) {
+        if (indexPath.row == 0) {
+            FLEXingRuleEditorController *editor =
+                [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
+            [self.navigationController pushViewController:editor animated:YES];
+        } else {
+            FLEXingQuickRuleViewController *quick =
+                [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:bundleID];
+            [self.navigationController pushViewController:quick animated:YES];
+        }
     }
 }
 
+- (void)pickHookEngine {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    FLEXingHookEngine current = FLEXingGetHookEngine(bundleID);
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Hook 引擎策略"
+                         message:@"选择此应用的去广告规则执行方式"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSInteger index = 0; index <= 2; index++) {
+        FLEXingHookEngine engine = (FLEXingHookEngine)index;
+        NSString *name = FLEXingHookEngineName(engine);
+        NSString *title = current == engine ? [NSString stringWithFormat:@"✓ %@", name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            FLEXingSaveHookEngine(bundleID, engine);
+            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                         withRowAnimation:UITableViewRowAnimationAutomatic];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)pickLoadTrigger {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    FLEXingExplorerLoadTrigger current = FLEXingGetExplorerLoadTrigger(bundleID);
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"FLEX UI 加载时机"
+                         message:@"方案A：UIWindow 就绪时加载（默认）\n方案B：首次手势触发时懒加载（节省内存）"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *options = @[@(FLEXingExplorerLoadTriggerWindowReady),
+                                     @(FLEXingExplorerLoadTriggerGesture)];
+    for (NSNumber *key in options) {
+        FLEXingExplorerLoadTrigger trigger = (FLEXingExplorerLoadTrigger)key.integerValue;
+        NSString *name = FLEXingExplorerLoadTriggerName(trigger);
+        NSString *title = current == trigger ? [NSString stringWithFormat:@"✓ %@", name] : name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            FLEXingSaveExplorerLoadTrigger(bundleID, trigger);
+            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                         withRowAnimation:UITableViewRowAnimationAutomatic];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         return 180.0;
     }
     if (indexPath.section == 0 && indexPath.row == 2) {
         return 74.0;
+    }
+    if (indexPath.section == 4) {
+        return 62.0;
     }
     return 52.0;
 }

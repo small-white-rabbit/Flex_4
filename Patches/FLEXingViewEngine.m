@@ -7,6 +7,9 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+/// 记录某个视图已经应用过哪些规则，避免重复触发（例如 removeFromSuperview 后重插）
+static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
+
 @interface FLEXingViewEngine ()
 /// ruleUUID → 归档原值（用于 L3 恢复）
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<FLEXingReclaimTarget *> *> *archivedTargets;
@@ -278,6 +281,47 @@
     [_lock lock];
     [_deferredRules removeAllObjects];
     [_lock unlock];
+}
+
+- (BOOL)hasDeferredRules {
+    [_lock lock];
+    BOOL has = _deferredRules.count > 0;
+    [_lock unlock];
+    return has;
+}
+
+- (void)applyDeferredRulesToView:(UIView *)view {
+    if (!view) return;
+
+    [_lock lock];
+    NSArray<FLEXingRule *> *rules = [_deferredRules copy];
+    [_lock unlock];
+    if (rules.count == 0) return;
+
+    NSString *className = NSStringFromClass(view.class);
+    if (className.length == 0) return;
+
+    NSMutableSet<NSString *> *appliedUUIDs = objc_getAssociatedObject(view, kFLEXingAppliedRuleUUIDsKey);
+
+    for (FLEXingRule *rule in rules) {
+        if (rule.layer == FLEXingRuleLayerL1 || !rule.enabled) continue;
+        if (rule.className.length == 0 || ![rule.className isEqualToString:className]) continue;
+
+        NSString *uuid = rule.ruleUUID ?: @"";
+        if (uuid.length == 0) continue;
+        if ([appliedUUIDs containsObject:uuid]) continue;
+
+        FLEXingViewApplyResult result = [self applyRule:rule toView:view];
+        if (result == FLEXingViewApplyResultSuccess ||
+            result == FLEXingViewApplyResultUnrecoverable) {
+            if (!appliedUUIDs) {
+                appliedUUIDs = [NSMutableSet set];
+                objc_setAssociatedObject(view, kFLEXingAppliedRuleUUIDsKey,
+                                         appliedUUIDs, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            [appliedUUIDs addObject:uuid];
+        }
+    }
 }
 
 @end

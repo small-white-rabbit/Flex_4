@@ -7,11 +7,22 @@
 #import <UIKit/UIKit.h>
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
+#if FLEXING_MANAGER_APP
+#import "../FLEXingManager/FLEXingQuickRuleViewController.h"
+#endif
 #import "FLEXingUnitEngine.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingSubscriptionManager.h"
 #import "FLEXingMethodPickerController.h"
 #import "Shared/FLEXingAppConfig.h"
+
+/// 规则行开关：记录 ruleUUID，避免重排/刷新后按 row 定位出错。
+@interface FLEXingRuleListSwitch : UISwitch
+@property (nonatomic, copy) NSString *ruleUUID;
+@end
+
+@implementation FLEXingRuleListSwitch
+@end
 
 // ─── 规则列表页（嵌入 Tab） ───────────────────────────────────────────────────
 
@@ -54,10 +65,15 @@
     self.view.backgroundColor = UIColor.systemBackgroundColor;
 
     // 顶部分段控件：规则列表 / 订阅源
+    // 独立 App 已有全局「订阅」页，这里只保留规则列表，避免两处重复。
+#if FLEXING_MANAGER_APP
+    self.title = @"FlexPatch 规则";
+#else
     _segControl = [[UISegmentedControl alloc] initWithItems:@[@"规则列表", @"订阅源"]];
     _segControl.selectedSegmentIndex = 0;
     [_segControl addTarget:self action:@selector(_segChanged) forControlEvents:UIControlEventValueChanged];
     self.navigationItem.titleView = _segControl;
+#endif
 
     // 添加按钮
     UIBarButtonItem *addBtn = [[UIBarButtonItem alloc]
@@ -106,6 +122,22 @@
 
         __weak typeof(self) weak = self;
 
+#if FLEXING_MANAGER_APP
+        // 独立 App 不在目标进程内，Explorer 类列表没有意义；
+        // 改为打开一屏式快速新建（元素/方法模板）。
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:@"快速新建（推荐）"
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                FLEXingQuickRuleViewController *quick =
+                    [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:weak.bundleID];
+                quick.onSaved = ^(FLEXingRule *rule) {
+                    __strong typeof(weak) strongSelf = weak;
+                    [strongSelf.ruleListVC reload];
+                };
+                [weak.navigationController pushViewController:quick animated:YES];
+            }]];
+#else
         // 方案A：从 Explorer 选取方法（运行时读取，typeEncoding 自动填入）
         [sheet addAction:[UIAlertAction
             actionWithTitle:@"从 Explorer 选取方法"
@@ -122,6 +154,7 @@
                 nav.modalPresentationStyle = UIModalPresentationFormSheet;
                 [weak presentViewController:nav animated:YES completion:nil];
             }]];
+#endif
 
         // 方案B：手动填写（适用于未运行的 App 或离线填写）
         [sheet addAction:[UIAlertAction
@@ -262,11 +295,13 @@
 
     // ── section 1：规则列表（原逻辑）────────────────────────────────────────
     UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"RuleCell" forIndexPath:indexPath];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
 
     if (self.rules.count == 0) {
         cell.textLabel.text = @"暂无规则";
-        cell.detailTextLabel.text = nil;
+        cell.detailTextLabel.text = @"点击右上角 + 快速新建";
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
@@ -291,7 +326,23 @@
         cell.textLabel.textColor = UIColor.systemRedColor;
     }
 
+    // 行内开关：不进入详情页即可启停，满足「快速修改」。
+    FLEXingRuleListSwitch *toggle = [[FLEXingRuleListSwitch alloc] init];
+    toggle.ruleUUID = rule.ruleUUID;
+    toggle.on = rule.enabled;
+    [toggle addTarget:self action:@selector(_ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+
     return cell;
+}
+
+- (void)_ruleSwitchChanged:(FLEXingRuleListSwitch *)sender {
+    for (FLEXingRule *rule in self.rules) {
+        if (![rule.ruleUUID isEqualToString:sender.ruleUUID]) continue;
+        rule.enabled = sender.isOn;
+        [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+        break;
+    }
 }
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

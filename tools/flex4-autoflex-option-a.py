@@ -219,6 +219,10 @@ new_ctor = '''    BOOL likelyUIProcess = isLikelyUIProcess();
 '''
 if new_ctor in text:
     print('Early non-app process skip already present')
+elif 'likelyUIProcess = isLikelyUIProcess()' in text:
+    # 后续脚本（Force Open）会在这段守卫里插入 currentBundleForceOpen，
+    # 导致 new_ctor 整体不再匹配；只要缓存变量已经存在就视为已打过补丁。
+    print('Early non-app process skip already present (post Force Open patch)')
 elif old_ctor in text:
     text = text.replace(old_ctor, new_ctor, 1)
     changed = True
@@ -230,6 +234,8 @@ old_dlopen_gate = '        if (isLikelyUIProcess() && !isSnapchatApp() && curren
 new_dlopen_gate = '        if (likelyUIProcess && !isSnapchatApp() && currentBundleAllowsFLEX) {'
 if new_dlopen_gate in text:
     print('libFLEX load gate already uses cached likelyUIProcess')
+elif 'likelyUIProcess && !isSnapchatApp()' in text or 'likelyUIProcess && !snapchatApp' in text:
+    print('libFLEX load gate already uses cached likelyUIProcess (post Force Open patch)')
 elif old_dlopen_gate in text:
     text = text.replace(old_dlopen_gate, new_dlopen_gate, 1)
     changed = True

@@ -99,10 +99,16 @@ APPLICATION_NAME = FLEXingManager
 FLEXingManager_FILES = \
 	FLEXingManager/main.m \
 	FLEXingManager/FLEXingAppDelegate.m \
-	FLEXingManager/FLEXingRootViewController.m \
+	FLEXingManager/FLEXingTabBarController.m \
+	FLEXingManager/FLEXingPatchListViewController.m \
+	FLEXingManager/FLEXingQuickRuleViewController.m \
+	FLEXingManager/FLEXingSubscriptionsViewController.m \
+	FLEXingManager/FLEXingSettingsViewController.m \
+	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
+	Shared/FLEXingAppEnumerator.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
@@ -133,11 +139,8 @@ include $(THEOS_MAKE_PATH)/application.mk
 before-stage::
 	find . -name ".DS_Store" -delete
 
-# PreferenceLoader reads pane definitions from its own directory, so the entry
-# plist cannot live inside the bundle and has to be staged explicitly.
-after-stage::
-	mkdir -p "$(THEOS_STAGING_DIR)/Library/PreferenceLoader/Preferences"
-	cp FLEXingPrefs/entry.plist "$(THEOS_STAGING_DIR)/Library/PreferenceLoader/Preferences/FLEXingPrefs.plist"
+# 设置项已合并进 FLEXingManager.app，不再安装 PreferenceLoader 面板
+# （FLEXingPrefs.bundle 与 /Library/PreferenceLoader/Preferences/FLEXingPrefs.plist）。
 
 # 防回归：独立 App 二进制绝不能硬链 libroothide（install_name 指向沙盒内不存在的
 # @loader_path/.jbroot/...，会致 dyld 启动阶段 abort）。检出则构建失败。
@@ -150,5 +153,5 @@ before-package::
 # For printing variables from the makefile
 print-%  : ; @echo $* = $($*)
 
-SUBPROJECTS += libflex FLEXingPrefs
+SUBPROJECTS += libflex
 include $(THEOS_MAKE_PATH)/aggregate.mk

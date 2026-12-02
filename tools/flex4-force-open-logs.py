@@ -349,7 +349,9 @@ def patch_tweak(text):
 '''
     text = replace_optional(text, old_no_lib, new_no_lib, 'force open missing libFLEX logging')
 
-    old_guard = '''        if (isLikelyUIProcess() && !isSnapchatApp() && currentBundleAllowsFLEX) {
+    # AutoFLEX Option A 会先把 isLikelyUIProcess() 缓存成 likelyUIProcess，
+    # 因此这里以「已缓存」的版本为准；首次运行与已生成状态都能幂等匹配。
+    old_guard = '''        if (likelyUIProcess && !isSnapchatApp() && currentBundleAllowsFLEX) {
             handle = dlopen(libflex.UTF8String, RTLD_LAZY);
             
             if (libreflex) {
@@ -358,8 +360,7 @@ def patch_tweak(text):
 
             HBLogInfo(@"FLEXing: Initialized for %@", currentBundleIdentifier);
 '''
-    new_guard = '''        BOOL likelyUIProcess = isLikelyUIProcess();
-        BOOL snapchatApp = isSnapchatApp();
+    new_guard = '''        BOOL snapchatApp = isSnapchatApp();
         if (currentBundleForceOpen && !likelyUIProcess) {
             NSString *detail = [NSString stringWithFormat:@"Runtime guard rejected this process. executable=%@ bundlePath=%@", NSProcessInfo.processInfo.arguments.firstObject ?: @"", NSBundle.mainBundle.bundlePath ?: @""];
             FLEX4BetaLogForceOpenLaunch(@"Blocked - Runtime Guard", detail);
