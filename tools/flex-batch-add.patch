@@ -1,8 +1,8 @@
 diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-index d94ada0..52d9c4d 100644
+index d94ada0..e045fc1 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-@@ -26,15 +26,35 @@
+@@ -26,15 +26,31 @@
  #import "FLEXShortcutsSection.h"
  #import "NSUserDefaults+FLEX.h"
  #import <objc/runtime.h>
@@ -22,10 +22,6 @@ index d94ada0..52d9c4d 100644
 +@property (nonatomic, strong) UIBarButtonItem *flexpatchSelectButton;
 +@property (nonatomic, strong) UIBarButtonItem *flexpatchDoneButton;
 +@property (nonatomic, strong) UIBarButtonItem *flexpatchAddButton;
-+@property (nonatomic, strong) UIPanGestureRecognizer *flexpatchPanGesture;
-+@property (nonatomic, assign) BOOL flexpatchPanIsSelecting;
-+// 记录多选状态下划过的 indexPath 集合，避免重复 select/deselect
-+@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *flexpatchVisitedDuringPan;
 +// 多选操作条直接固定在当前页面，避免 FLEX 导航控制器覆盖 toolbarItems
 +@property (nonatomic, strong) UIToolbar *flexpatchBatchToolbar;
 +@property (nonatomic, assign) UIEdgeInsets flexpatchContentInsetBeforeBatch;
@@ -39,7 +35,7 @@ index d94ada0..52d9c4d 100644
  @end
  
  @implementation FLEXObjectExplorerViewController
-@@ -110,6 +130,9 @@
+@@ -110,6 +126,9 @@
          flex_itemWithImage:FLEXResources.moreIcon target:self action:@selector(moreButtonPressed:)
      ]]];
  
@@ -49,7 +45,7 @@ index d94ada0..52d9c4d 100644
      // Swipe gestures to swipe between classes in the hierarchy
      UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
          initWithTarget:self action:@selector(handleSwipeGesture:)
-@@ -138,6 +161,10 @@
+@@ -138,6 +157,10 @@
      }
  }
  
@@ -60,40 +56,16 @@ index d94ada0..52d9c4d 100644
  - (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView {
      [self.navigationController setToolbarHidden:NO animated:YES];
      return YES;
-@@ -285,13 +312,26 @@
-     return YES;
- }
- 
--- (BOOL)gestureRecognizerShouldBegin:(UISwipeGestureRecognizer *)gesture {
--    // Don't allow swiping from the carousel
--    CGPoint location = [gesture locationInView:self.tableView];
--    if ([self.carousel hitTest:location withEvent:nil]) {
--        return NO;
-+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
-+    if (gesture == self.flexpatchPanGesture) {
-+        if (!self.tableView.isEditing) return NO;
-+
-+        CGPoint location = [gesture locationInView:self.tableView];
-+        if (location.x < 0 || location.x > 70.0) return NO;
-+        if (![self.tableView indexPathForRowAtPoint:location]) return NO;
-+
-+        CGPoint velocity = [self.flexpatchPanGesture velocityInView:self.tableView];
-+        return ABS(velocity.y) > ABS(velocity.x);
+@@ -291,7 +314,7 @@
+     if ([self.carousel hitTest:location withEvent:nil]) {
+         return NO;
      }
 -    
-+
-+    // 保留 FLEX 原有逻辑：不要在顶部 class carousel 上触发左右切换。
-+    if ([gesture isKindOfClass:[UISwipeGestureRecognizer class]]) {
-+        CGPoint location = [gesture locationInView:self.tableView];
-+        if ([self.carousel hitTest:location withEvent:nil]) {
-+            return NO;
-+        }
-+    }
 +
      return YES;
  }
      
-@@ -390,4 +430,292 @@
+@@ -390,4 +413,250 @@
      }
  }
  
@@ -103,6 +75,7 @@ index d94ada0..52d9c4d 100644
 +    // 仅在注入侧展示（FLEXingRuleBridge 只在 tweak 编译时存在）
 +    // 用 respondsToSelector 避免 manager App 编译时找不到类
 +    if (!NSClassFromString(@"FLEXingRuleBridge")) return;
++    self.tableView.allowsMultipleSelectionDuringEditing = YES;
 +
 +    self.flexpatchSelectButton = [[UIBarButtonItem alloc]
 +        initWithTitle:@"+ 规则" style:UIBarButtonItemStylePlain
@@ -145,14 +118,6 @@ index d94ada0..52d9c4d 100644
 +        [self.flexpatchBatchToolbar.bottomAnchor constraintEqualToAnchor:toolbarHost.safeAreaLayoutGuide.bottomAnchor],
 +        [self.flexpatchBatchToolbar.heightAnchor constraintEqualToConstant:52.0],
 +    ]];
-+
-+    // 仅左侧 70pt 的竖向拖动用于连选；其余区域始终交给列表滚动。
-+    self.flexpatchPanGesture = [[UIPanGestureRecognizer alloc]
-+        initWithTarget:self action:@selector(flexpatchHandlePan:)];
-+    self.flexpatchPanGesture.delegate = (id<UIGestureRecognizerDelegate>)self;
-+    self.flexpatchPanGesture.enabled = NO;
-+    [self.tableView addGestureRecognizer:self.flexpatchPanGesture];
-+    [self.tableView.panGestureRecognizer requireGestureRecognizerToFail:self.flexpatchPanGesture];
 +}
 +
 +- (void)flexpatchToggleSelectAll {
@@ -175,9 +140,7 @@ index d94ada0..52d9c4d 100644
 +}
 +
 +- (void)flexpatchEnterSelectMode {
-+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
 +    [self.tableView setEditing:YES animated:YES];
-+    self.flexpatchPanGesture.enabled = YES;
 +
 +    self.navigationItem.rightBarButtonItems = @[self.flexpatchDoneButton];
 +
@@ -205,7 +168,6 @@ index d94ada0..52d9c4d 100644
 +
 +- (void)flexpatchExitSelectMode {
 +    [self.tableView setEditing:NO animated:YES];
-+    self.flexpatchPanGesture.enabled = NO;
 +    self.flexpatchAllSelected = NO;
 +    self.flexpatchSelectAllButton.title = @"全选";
 +    self.flexpatchBatchToolbar.hidden = YES;
@@ -233,53 +195,21 @@ index d94ada0..52d9c4d 100644
 +        : @"添加到规则";
 +}
 +
-+- (void)flexpatchHandlePan:(UIPanGestureRecognizer *)pan {
-+    CGPoint pt = [pan locationInView:self.tableView];
-+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
++// iOS 13+ 原生两指拖选；单指滚动与点击不再经过任何自定义手势仲裁。
++- (BOOL)tableView:(UITableView *)tableView
++shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
++    return NSClassFromString(@"FLEXingRuleBridge") != Nil;
++}
 +
-+    switch (pan.state) {
-+        case UIGestureRecognizerStateBegan: {
-+            self.flexpatchVisitedDuringPan = [NSMutableSet set];
-+            if (!ip) return;
-+            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-+            self.flexpatchPanIsSelecting = ![selected containsObject:ip];
-+            if (self.flexpatchPanIsSelecting) {
-+                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-+            } else {
-+                [self.tableView deselectRowAtIndexPath:ip animated:NO];
-+            }
-+            [self.flexpatchVisitedDuringPan addObject:ip];
-+            [self flexpatchUpdateAddButton];
-+            break;
-+        }
-+        case UIGestureRecognizerStateChanged: {
-+            if (ip && ![self.flexpatchVisitedDuringPan containsObject:ip]) {
-+                [self.flexpatchVisitedDuringPan addObject:ip];
-+                NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-+                if (self.flexpatchPanIsSelecting && ![selected containsObject:ip]) {
-+                    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-+                    [self flexpatchUpdateAddButton];
-+                } else if (!self.flexpatchPanIsSelecting && [selected containsObject:ip]) {
-+                    [self.tableView deselectRowAtIndexPath:ip animated:NO];
-+                    [self flexpatchUpdateAddButton];
-+                }
-+            }
-+            break;
-+        }
-+        case UIGestureRecognizerStateEnded:
-+        case UIGestureRecognizerStateCancelled:
-+        case UIGestureRecognizerStateFailed:
-+            self.flexpatchVisitedDuringPan = nil;
-+            break;
-+        default:
-+            break;
++- (void)tableView:(UITableView *)tableView
++didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
++    if (self.flexpatchBatchToolbar.hidden) {
++        [self flexpatchEnterSelectMode];
 +    }
 +}
 +
-+// 左侧连选与列表滚动互斥；单击不触发 pan，由系统多选框处理选中/取消。
-+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
-+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
-+    return NO;
++- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
++    [self flexpatchUpdateAddButton];
 +}
 +
 +// 编辑模式下拦截 didSelect/didDeselect，不执行 FLEX 默认的"推入详情页"行为

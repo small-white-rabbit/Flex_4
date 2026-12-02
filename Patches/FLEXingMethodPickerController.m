@@ -177,7 +177,7 @@
 
 // ─── FLEXingMethodListController（方法列表页）────────────────────────────────
 
-@interface FLEXingMethodListController () <UISearchResultsUpdating, UIGestureRecognizerDelegate>
+@interface FLEXingMethodListController () <UISearchResultsUpdating>
 @property (nonatomic, assign) Class       targetClass;
 @property (nonatomic, copy)   NSString   *bundleID;
 @property (nonatomic, strong) NSArray<_FLEXingMethodEntry *> *allMethods;
@@ -190,10 +190,7 @@
 @property (nonatomic, strong) UIBarButtonItem *doneButton;
 @property (nonatomic, strong) UIBarButtonItem *addButton;
 @property (nonatomic, assign) BOOL bridgeAvailable;
-// 全选 / 左侧区域滑动连选
-@property (nonatomic, strong) UIPanGestureRecognizer *panGesture;
-@property (nonatomic, assign) BOOL panIsSelecting;
-@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *visitedDuringPan;
+// 全选 / 系统两指拖选
 @property (nonatomic, strong) UIBarButtonItem *selectAllButton;
 @property (nonatomic, assign) BOOL allSelected;
 // 固定在页面底部的多选操作条，避免模态页面的 navigation toolbar 触摸失效
@@ -217,6 +214,7 @@
 
     self.title = [NSString stringWithFormat:@"%s", class_getName(_targetClass)];
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
     // 不用 registerClass，直接在 cellForRow 里创建 Subtitle 样式的 cell
 
     _segControl = [[UISegmentedControl alloc]
@@ -276,14 +274,6 @@
         [self.batchToolbar.heightAnchor constraintEqualToConstant:52.0],
     ]];
 
-    // 仅左侧 70pt 的竖向拖动用于连选；其余区域始终交给列表滚动。
-    self.panGesture = [[UIPanGestureRecognizer alloc]
-        initWithTarget:self action:@selector(_handlePan:)];
-    self.panGesture.delegate = self;
-    self.panGesture.enabled = NO;
-    [self.tableView addGestureRecognizer:self.panGesture];
-    [self.tableView.panGestureRecognizer requireGestureRecognizerToFail:self.panGesture];
-
     [self _reloadMethods];
 }
 
@@ -294,9 +284,7 @@
 // ─── 批量多选模式 ─────────────────────────────────────────────────────────────
 
 - (void)_enterSelectMode {
-    self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:YES];
-    self.panGesture.enabled = YES;
     self.navigationItem.rightBarButtonItem = self.doneButton;
     self.allSelected = NO;
     self.selectAllButton.title = @"全选";
@@ -319,7 +307,6 @@
 
 - (void)_exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
-    self.panGesture.enabled = NO;
     self.allSelected = NO;
     self.selectAllButton.title = @"全选";
     self.batchToolbar.hidden = YES;
@@ -347,64 +334,21 @@
     [self _updateAddButton];
 }
 
-- (void)_handlePan:(UIPanGestureRecognizer *)pan {
-    CGPoint pt = [pan locationInView:self.tableView];
-    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
-    switch (pan.state) {
-        case UIGestureRecognizerStateBegan: {
-            self.visitedDuringPan = [NSMutableSet set];
-            if (!ip) return;
-            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-            self.panIsSelecting = ![selected containsObject:ip];
-            if (self.panIsSelecting) {
-                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-            } else {
-                [self.tableView deselectRowAtIndexPath:ip animated:NO];
-            }
-            [self.visitedDuringPan addObject:ip];
-            [self _updateAddButton];
-            break;
-        }
-        case UIGestureRecognizerStateChanged: {
-            if (ip && ![self.visitedDuringPan containsObject:ip]) {
-                [self.visitedDuringPan addObject:ip];
-                NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-                if (self.panIsSelecting && ![selected containsObject:ip]) {
-                    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-                    [self _updateAddButton];
-                } else if (!self.panIsSelecting && [selected containsObject:ip]) {
-                    [self.tableView deselectRowAtIndexPath:ip animated:NO];
-                    [self _updateAddButton];
-                }
-            }
-            break;
-        }
-        case UIGestureRecognizerStateEnded:
-        case UIGestureRecognizerStateCancelled:
-        case UIGestureRecognizerStateFailed:
-            self.visitedDuringPan = nil;
-            break;
-        default:
-            break;
+// iOS 13+ 原生两指拖选：开始时进入现有多选模式，单指始终只负责滚动或点选。
+- (BOOL)tableView:(UITableView *)tableView
+shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    return self.bridgeAvailable && _filteredMethods.count > 0;
+}
+
+- (void)tableView:(UITableView *)tableView
+didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.batchToolbar.hidden) {
+        [self _enterSelectMode];
     }
 }
 
-// 空间分离比多个手势互相抢占更稳定：左 70pt 竖滑连选，其余区域只滚动。
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (gestureRecognizer != self.panGesture) return YES;
-    if (!self.tableView.isEditing) return NO;
-
-    CGPoint location = [gestureRecognizer locationInView:self.tableView];
-    if (location.x < 0 || location.x > 70.0) return NO;
-    if (![self.tableView indexPathForRowAtPoint:location]) return NO;
-
-    CGPoint velocity = [self.panGesture velocityInView:self.tableView];
-    return ABS(velocity.y) > ABS(velocity.x);
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
-    return NO;
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
+    [self _updateAddButton];
 }
 
 - (void)_updateAddButton {
