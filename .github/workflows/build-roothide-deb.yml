@@ -159,7 +159,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v ccache >/dev/null 2>&1; then
-            if [ "$RUNNER_OS" = "Darwin" ]; then
+            if [ "$RUNNER_OS" = "macOS" ]; then
               brew install ccache
             else
               sudo apt-get update
