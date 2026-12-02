@@ -74,8 +74,14 @@ extern NSString * const FLEXingRulesChangedNotification;
 
 // ─── 路径 ─────────────────────────────────────────────────────────────────────
 
+/// 主路径（jbroot 内）。仅用于展示，不一定可写。
 + (NSString *)localRulesPath;
 + (NSString *)subscribedRulesPath;
+
+/// 实际读写的候选路径：jbroot 路径 + 未重写的真实 /var/mobile 路径。
+/// 读取取修改时间最新的那份，写入取第一个可写的目录。
++ (NSArray<NSString *> *)localRulesPathCandidates;
++ (NSArray<NSString *> *)subscribedRulesPathCandidates;
 
 @end
 

@@ -30,6 +30,13 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *localRules;
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *subscribedRules;
 @property (nonatomic, strong) NSLock *lock;
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path;
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates;
+- (NSData *)_jsonDataForRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error;
+- (BOOL)_writeRules:(NSArray<FLEXingRule *> *)rules
+      toCandidates:(NSArray<NSString *> *)candidates
+             error:(NSError *__autoreleasing *)error;
+- (BOOL)_writeData:(NSData *)data toPath:(NSString *)path error:(NSError *__autoreleasing *)error;
 @end
 
 @implementation FLEXingRuleStore
@@ -60,17 +67,71 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscribed-rules.json");
 }
 
+// roothide 的 jbroot() 只在“文件已经存在于 jbroot 内”时才重写路径；对尚未创建的
+// 规则文件会原样返回 /var/mobile/...。只认 jbroot 路径会同时踩两个坑：
+//   · 独立 App 写 jbroot 目录被拒（目录常常是 root 所有）；
+//   · 注入侧与 App 侧解析出不同路径，规则互相看不见。
+// 因此每条规则路径都登记两份候选：jbroot 路径 + 未重写的真实路径。
+static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (resolvedPath.length == 0) {
+        return candidates;
+    }
+    [candidates addObject:resolvedPath];
+
+    NSRange range = [resolvedPath rangeOfString:@"/var/mobile/Library/Preferences/"];
+    if (range.location != NSNotFound) {
+        NSString *realPath = [resolvedPath substringFromIndex:range.location];
+        if (![realPath isEqualToString:resolvedPath]) {
+            [candidates addObject:realPath];
+        }
+    }
+    return candidates;
+}
+
++ (NSArray<NSString *> *)localRulesPathCandidates {
+    return FLEXingRulePathCandidates([self localRulesPath]);
+}
+
++ (NSArray<NSString *> *)subscribedRulesPathCandidates {
+    return FLEXingRulePathCandidates([self subscribedRulesPath]);
+}
+
 // ─── 读取 ─────────────────────────────────────────────────────────────────────
 
 - (void)reloadFromDisk {
     [_lock lock];
-    _localRules     = [self _loadRulesFromPath:[FLEXingRuleStore localRulesPath]];
-    _subscribedRules = [self _loadRulesFromPath:[FLEXingRuleStore subscribedRulesPath]];
+    _localRules      = [self _loadRulesFromCandidates:[FLEXingRuleStore localRulesPathCandidates]];
+    _subscribedRules = [self _loadRulesFromCandidates:[FLEXingRuleStore subscribedRulesPathCandidates]];
     [_lock unlock];
+}
+
+// 多个候选同时存在时（历史遗留的 jbroot 副本 + 新写入的真实路径副本），
+// 取修改时间最新的那份，保证 App 与注入侧读到同一份规则。
+- (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *newestPath = nil;
+    NSDate *newestDate = nil;
+
+    for (NSString *path in candidates) {
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:path error:nil];
+        if (!attributes) continue;
+        NSDate *modified = attributes[NSFileModificationDate] ?: [NSDate distantPast];
+        if (newestPath == nil || [modified compare:newestDate] == NSOrderedDescending) {
+            newestPath = path;
+            newestDate = modified;
+        }
+    }
+
+    if (newestPath.length == 0) {
+        return [NSMutableArray array];
+    }
+    return [self _loadRulesFromPath:newestPath];
 }
 
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path {
     NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    if (path.length == 0) return result;
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return result;
 
     NSError *err = nil;
@@ -103,7 +164,7 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
 
 // ─── 写入（原子写：先写 .tmp，再 rename） ────────────────────────────────────
 
-- (BOOL)_writeRules:(NSArray<FLEXingRule *> *)rules toPath:(NSString *)path error:(NSError *__autoreleasing *)error {
+- (NSData *)_jsonDataForRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
     NSMutableArray *dicts = [NSMutableArray arrayWithCapacity:rules.count];
     for (FLEXingRule *r in rules) {
         [dicts addObject:[r toDictionary]];
@@ -116,9 +177,41 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     if (!data) {
         if (error) *error = jsonErr;
         NSLog(@"[FlexPatch] 序列化规则失败：%@", jsonErr.localizedDescription);
+    }
+    return data;
+}
+
+// 依次尝试候选路径：第一个能写成功的就是本次落盘位置。
+// 失败通常是沙盒拒绝（真实 /var/mobile）或目录属于 root（jbroot），两种都会报
+// “没有权限写入 preferences”，只能靠逐个试来区分。
+- (BOOL)_writeRules:(NSArray<FLEXingRule *> *)rules
+      toCandidates:(NSArray<NSString *> *)candidates
+             error:(NSError *__autoreleasing *)error {
+    NSError *jsonErr = nil;
+    NSData *data = [self _jsonDataForRules:rules error:&jsonErr];
+    if (!data) {
+        if (error) *error = jsonErr;
         return NO;
     }
 
+    NSError *lastError = nil;
+    for (NSString *path in candidates) {
+        NSError *pathError = nil;
+        if ([self _writeData:data toPath:path error:&pathError]) {
+            if (candidates.count > 1 && ![path isEqualToString:candidates.firstObject]) {
+                NSLog(@"[FlexPatch] 主路径不可写，规则已写入备选路径：%@", path);
+            }
+            return YES;
+        }
+        lastError = pathError;
+        NSLog(@"[FlexPatch] 规则写入失败（%@）：%@", path, pathError.localizedDescription);
+    }
+
+    if (error) *error = lastError;
+    return NO;
+}
+
+- (BOOL)_writeData:(NSData *)data toPath:(NSString *)path error:(NSError *__autoreleasing *)error {
     NSString *tmpPath = [path stringByAppendingString:@".tmp"];
     NSFileManager *fileManager = [NSFileManager defaultManager];
 
@@ -139,7 +232,6 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     NSError *writeErr = nil;
     if (![data writeToFile:tmpPath options:NSDataWritingAtomic error:&writeErr]) {
         if (error) *error = writeErr;
-        NSLog(@"[FlexPatch] 规则写入失败（tmp）：%@ — %@", tmpPath, writeErr.localizedDescription);
         return NO;
     }
 
@@ -149,7 +241,6 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         if (![[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:path error:&moveErr]) {
             if (error) *error = moveErr;
-            NSLog(@"[FlexPatch] 规则 rename 失败：%@ — %@", path, moveErr.localizedDescription);
             return NO;
         }
     }
@@ -197,7 +288,7 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     }
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
-    return [self _writeRules:snapshot toPath:[FLEXingRuleStore localRulesPath] error:error];
+    return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
 }
 
 - (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
@@ -205,7 +296,7 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     _localRules = [rules mutableCopy] ?: [NSMutableArray array];
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
-    return [self _writeRules:snapshot toPath:[FLEXingRuleStore localRulesPath] error:error];
+    return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
 }
 
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error {
@@ -213,7 +304,7 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     [_localRules filterUsingPredicate:[NSPredicate predicateWithFormat:@"ruleUUID != %@", uuid]];
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
-    return [self _writeRules:snapshot toPath:[FLEXingRuleStore localRulesPath] error:error];
+    return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
 }
 
 // ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
@@ -223,7 +314,7 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     _subscribedRules = [rules mutableCopy] ?: [NSMutableArray array];
     NSArray *snapshot = [_subscribedRules copy];
     [_lock unlock];
-    return [self _writeRules:snapshot toPath:[FLEXingRuleStore subscribedRulesPath] error:error];
+    return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore subscribedRulesPathCandidates] error:error];
 }
 
 - (NSArray<FLEXingRule *> *)allSubscribedRules {

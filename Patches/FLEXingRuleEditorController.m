@@ -831,9 +831,9 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     if (err) {
         // 附上实际写入路径：jbroot 解析错误与沙盒拒绝的表现都是“没有权限写入 preferences”，
         // 只有路径能区分二者。
-        NSString *message = [NSString stringWithFormat:@"%@\n\n规则文件：%@",
+        NSString *message = [NSString stringWithFormat:@"%@\n\n已尝试写入：\n%@",
                              err.localizedDescription ?: @"规则文件写入失败。",
-                             [FLEXingRuleStore localRulesPath]];
+                             [[FLEXingRuleStore localRulesPathCandidates] componentsJoinedByString:@"\n"]];
         [self _showAlert:@"保存失败" message:message];
         return;
     }

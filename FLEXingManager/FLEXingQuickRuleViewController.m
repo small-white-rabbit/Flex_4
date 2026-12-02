@@ -469,10 +469,10 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     NSError *error = nil;
     BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
     if (!saved) {
-        // 附上实际写入路径，便于区分“jbroot 解析错误”和“沙盒拒绝写入”。
-        NSString *message = [NSString stringWithFormat:@"%@\n\n规则文件：%@",
+        // 附上实际尝试过的路径，便于区分“jbroot 解析错误”和“沙盒拒绝写入”。
+        NSString *message = [NSString stringWithFormat:@"%@\n\n已尝试写入：\n%@",
                              error.localizedDescription ?: @"规则文件写入失败，请检查越狱目录权限。",
-                             [FLEXingRuleStore localRulesPath]];
+                             [[FLEXingRuleStore localRulesPathCandidates] componentsJoinedByString:@"\n"]];
         [self showAlert:@"保存失败" message:message];
         return;
     }
