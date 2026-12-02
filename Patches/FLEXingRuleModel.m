@@ -412,6 +412,19 @@ NSString *FLEXingRuleValueTypeDisplayName(FLEXingRuleValueType type) {
     }
 }
 
+NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type) {
+    switch (type) {
+        case FLEXingRuleValueTypeVoid:     return @"void";
+        case FLEXingRuleValueTypeObject:   return @"id";
+        case FLEXingRuleValueTypeBoolean:  return @"BOOL";
+        case FLEXingRuleValueTypeInteger:  return @"int";
+        case FLEXingRuleValueTypeFloating: return @"double";
+        case FLEXingRuleValueTypeString:   return @"NSString";
+        case FLEXingRuleValueTypeNull:     return @"nil";
+        default:                           return @"void";
+    }
+}
+
 NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type) {
     switch (type) {
         case FLEXingRuleValueTypeVoid:     return @"";

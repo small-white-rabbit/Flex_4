@@ -191,12 +191,14 @@
 @property (nonatomic, strong) UIBarButtonItem *addButton;
 @property (nonatomic, assign) BOOL bridgeAvailable;
 // 长按进入 / 全选 / 滑动连选
-@property (nonatomic, strong) UILongPressGestureRecognizer *longPress;
 @property (nonatomic, strong) UIPanGestureRecognizer *panGesture;
 @property (nonatomic, assign) BOOL panIsSelecting;
 @property (nonatomic, strong) NSMutableSet<NSIndexPath *> *visitedDuringPan;
 @property (nonatomic, strong) UIBarButtonItem *selectAllButton;
 @property (nonatomic, assign) BOOL allSelected;
+// 边缘自动滚动
+@property (nonatomic, strong) NSTimer *autoScrollTimer;
+@property (nonatomic, assign) CGFloat autoScrollSpeed;
 @end
 
 @implementation FLEXingMethodListController
@@ -253,12 +255,6 @@
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
                target:self action:@selector(_toggleSelectAll)];
 
-    // 长按任意行直接进入多选并选中该行（单击仍是单条添加）
-    self.longPress = [[UILongPressGestureRecognizer alloc]
-        initWithTarget:self action:@selector(_handleLongPress:)];
-    self.longPress.minimumPressDuration = 0.5;
-    [self.tableView addGestureRecognizer:self.longPress];
-
     // 滑动连选（仅多选模式启用）
     self.panGesture = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(_handlePan:)];
@@ -275,6 +271,8 @@
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:YES];
     self.panGesture.enabled = YES;
+    // 相册式仲裁：连选 pan 优先于列表滚动；非多选时本手势 enabled=NO 立即失败，滚动恢复
+    [self.tableView.panGestureRecognizer requireGestureRecognizerToFail:self.panGesture];
     self.navigationItem.rightBarButtonItem = self.doneButton;
     self.allSelected = NO;
     self.selectAllButton.title = @"全选";
@@ -293,19 +291,10 @@
     self.panGesture.enabled = NO;
     self.allSelected = NO;
     self.selectAllButton.title = @"全选";
+    [self.autoScrollTimer invalidate];
+    self.autoScrollTimer = nil;
     self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
     [self.navigationController setToolbarHidden:YES animated:YES];
-}
-
-- (void)_handleLongPress:(UILongPressGestureRecognizer *)lp {
-    if (lp.state != UIGestureRecognizerStateBegan) return;
-    if (self.tableView.isEditing) return; // 已在多选，交给勾选逻辑
-    CGPoint pt = [lp locationInView:self.tableView];
-    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
-    if (!ip || ip.row >= (NSInteger)_filteredMethods.count) return; // 排除占位行
-    [self _enterSelectMode];
-    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-    [self _updateAddButton];
 }
 
 - (void)_toggleSelectAll {
@@ -354,17 +343,70 @@
                     [self _updateAddButton];
                 }
             }
+            // 边缘自动滚动：手指距顶/底 60pt 内触发
+            [self _updateAutoScrollForLocation:[pan locationInView:self.view]];
             break;
         }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self.autoScrollTimer invalidate];
+            self.autoScrollTimer = nil;
+            break;
         default:
             break;
     }
 }
 
-// 让连选 pan 与列表滚动并发识别（不互相 cancel）
+- (void)_updateAutoScrollForLocation:(CGPoint)locationInView {
+    CGFloat viewHeight = self.view.bounds.size.height;
+    CGFloat edgeZone = 60.0;
+    CGFloat speed = 0;
+    if (locationInView.y < edgeZone) {
+        speed = -((edgeZone - locationInView.y) / edgeZone) * 8.0;
+    } else if (locationInView.y > viewHeight - edgeZone) {
+        speed = ((locationInView.y - (viewHeight - edgeZone)) / edgeZone) * 8.0;
+    }
+    self.autoScrollSpeed = speed;
+    if (speed != 0) {
+        if (!self.autoScrollTimer) {
+            self.autoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0
+                                                                   target:self
+                                                                 selector:@selector(_autoScrollFire)
+                                                                 userInfo:nil repeats:YES];
+        }
+    } else {
+        [self.autoScrollTimer invalidate];
+        self.autoScrollTimer = nil;
+    }
+}
+
+- (void)_autoScrollFire {
+    UIScrollView *sv = self.tableView;
+    CGFloat newY = sv.contentOffset.y + self.autoScrollSpeed;
+    CGFloat maxY = sv.contentSize.height - sv.bounds.size.height;
+    if (maxY < 0) maxY = 0;
+    newY = MAX(0, MIN(newY, maxY));
+    sv.contentOffset = CGPointMake(sv.contentOffset.x, newY);
+    // 滚动过程中持续对当前手指位置的行做连选
+    CGPoint pt = [self.panGesture locationInView:self.tableView];
+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
+    if (ip && ![self.visitedDuringPan containsObject:ip] && ip.row < (NSInteger)_filteredMethods.count) {
+        [self.visitedDuringPan addObject:ip];
+        NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
+        if (self.panIsSelecting && ![selected containsObject:ip]) {
+            [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+            [self _updateAddButton];
+        } else if (!self.panIsSelecting && [selected containsObject:ip]) {
+            [self.tableView deselectRowAtIndexPath:ip animated:NO];
+            [self _updateAddButton];
+        }
+    }
+}
+
+// 连选 pan 与滚动互斥，由 requireGestureRecognizerToFail 仲裁优先级
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
-    if (g1 == self.panGesture || g2 == self.panGesture) return YES;
     return NO;
 }
 

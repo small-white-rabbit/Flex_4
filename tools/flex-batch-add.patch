@@ -1,8 +1,8 @@
 diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-index d94ada0..4541992 100644
+index d94ada0..08019dc 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-@@ -26,15 +26,33 @@
+@@ -26,15 +26,32 @@
  #import "FLEXShortcutsSection.h"
  #import "NSUserDefaults+FLEX.h"
  #import <objc/runtime.h>
@@ -29,15 +29,14 @@ index d94ada0..4541992 100644
 +// auto-scroll timer
 +@property (nonatomic, strong) NSTimer *flexpatchAutoScrollTimer;
 +@property (nonatomic, assign) CGFloat flexpatchAutoScrollSpeed; // pt/fire, negative=up, positive=down
-+// 长按进入多选 + 全选
-+@property (nonatomic, strong) UILongPressGestureRecognizer *flexpatchLongPress;
++// 全选
 +@property (nonatomic, strong) UIBarButtonItem *flexpatchSelectAllButton;
 +@property (nonatomic, assign) BOOL flexpatchAllSelected;
 +
  @end
  
  @implementation FLEXObjectExplorerViewController
-@@ -110,6 +128,9 @@
+@@ -110,6 +127,9 @@
          flex_itemWithImage:FLEXResources.moreIcon target:self action:@selector(moreButtonPressed:)
      ]]];
  
@@ -47,7 +46,7 @@ index d94ada0..4541992 100644
      // Swipe gestures to swipe between classes in the hierarchy
      UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
          initWithTarget:self action:@selector(handleSwipeGesture:)
-@@ -390,4 +411,317 @@
+@@ -390,4 +410,300 @@
      }
  }
  
@@ -83,27 +82,10 @@ index d94ada0..4541992 100644
 +    self.flexpatchPanGesture.enabled = NO;
 +    [self.tableView addGestureRecognizer:self.flexpatchPanGesture];
 +
-+    // 长按任意行直接进入多选并选中该行（单击仍是默认行为）
-+    self.flexpatchLongPress = [[UILongPressGestureRecognizer alloc]
-+        initWithTarget:self action:@selector(flexpatchHandleLongPress:)];
-+    self.flexpatchLongPress.minimumPressDuration = 0.5;
-+    [self.tableView addGestureRecognizer:self.flexpatchLongPress];
-+
 +    // 全选 / 全不选
 +    self.flexpatchSelectAllButton = [[UIBarButtonItem alloc]
 +        initWithTitle:@"全选" style:UIBarButtonItemStylePlain
 +               target:self action:@selector(flexpatchToggleSelectAll)];
-+}
-+
-+- (void)flexpatchHandleLongPress:(UILongPressGestureRecognizer *)lp {
-+    if (lp.state != UIGestureRecognizerStateBegan) return;
-+    if (self.tableView.isEditing) return; // 已在多选模式，交给勾选逻辑
-+    CGPoint pt = [lp locationInView:self.tableView];
-+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
-+    if (!ip) return;
-+    [self flexpatchEnterSelectMode];
-+    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-+    [self flexpatchUpdateAddButton];
 +}
 +
 +- (void)flexpatchToggleSelectAll {
@@ -129,6 +111,9 @@ index d94ada0..4541992 100644
 +    self.tableView.allowsMultipleSelectionDuringEditing = YES;
 +    [self.tableView setEditing:YES animated:YES];
 +    self.flexpatchPanGesture.enabled = YES;
++    // 相册式仲裁：连选 pan 优先于列表滚动。多选模式下单指拖动=连选（列表不滚动），
++    // 单击=切换勾选；非多选时本手势 enabled=NO 立即失败，滚动恢复正常。
++    [self.tableView.panGestureRecognizer requireGestureRecognizerToFail:self.flexpatchPanGesture];
 +
 +    self.navigationItem.rightBarButtonItems = @[self.flexpatchDoneButton];
 +
@@ -254,10 +239,7 @@ index d94ada0..4541992 100644
 +// 让自定义 pan 和 tableView 滚动 pan 并发识别（不互相 cancel）
 +- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
 +shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
-+    if (g1 == self.flexpatchPanGesture || g2 == self.flexpatchPanGesture) {
-+        return YES;
-+    }
-+    // 保留父类已有的 swipe 手势逻辑（不影响左右滑动换层级）
++    // 连选 pan 与滚动改为 requireGestureRecognizerToFail 互斥仲裁，不再同时识别
 +    return NO;
 +}
 +

@@ -1080,6 +1080,35 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 #endif
 }
 
+// 批量删除：与 deleteLocalRuleWithUUID 对称，但整批只做一次内存过滤 + 一次落盘，
+// 避免逐条删除时每条都触发完整 JSON 序列化 + 原子写盘（N 条 = 2N 次写盘）造成主线程卡顿。
+- (BOOL)deleteLocalRulesWithUUIDs:(NSArray<NSString *> *)uuids error:(NSError *__autoreleasing *)error {
+    if (uuids.count == 0) return YES;
+    NSSet<NSString *> *uuidSet = [NSSet setWithArray:uuids];
+    [_lock lock];
+    [_localRules filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(FLEXingRule *r, NSDictionary *bindings) {
+        return ![uuidSet containsObject:r.ruleUUID];
+    }]];
+    NSArray *snapshot = [_localRules copy];
+    [_lock unlock];
+
+#ifndef FLEXING_MANAGER_APP
+    [self _writeRules:snapshot toCandidates:@[[FLEXingRuleStore processLocalRulesPath]] error:nil];
+#endif
+
+    NSError *sharedError = nil;
+    if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
+        return YES;
+    }
+#ifdef FLEXING_MANAGER_APP
+    if (error) *error = sharedError;
+    return NO;
+#else
+    NSLog(@"[FlexPatch] 共享目录不可写，已批量移除 %lu 条规则", (unsigned long)uuids.count);
+    return YES;
+#endif
+}
+
 
 // ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
 

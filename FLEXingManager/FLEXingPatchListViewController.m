@@ -214,9 +214,12 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
+        // 批量删除：一次性内存过滤 + 一次落盘，避免逐条写盘造成卡顿
+        NSMutableArray<NSString *> *uuids = [NSMutableArray arrayWithCapacity:toDelete.count];
         for (FLEXingRule *rule in toDelete) {
-            [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+            if (rule.ruleUUID) [uuids addObject:rule.ruleUUID];
         }
+        [[FLEXingRuleStore sharedStore] deleteLocalRulesWithUUIDs:uuids error:nil];
         [strongSelf exitSelectMode];
         [strongSelf reloadRules];
     }]];
@@ -787,10 +790,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
         ? [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"]
         : (rule.className ?: @"?");
 
-    // 值类型以括号前缀展示在主标题前，如 (void)xxx、(BOOL)xxx、(对象)xxx
+    // 值类型以英文括号前缀展示在主标题前，如 (void)xxx、(BOOL)xxx、(id)xxx
     NSString *baseName = rule.name.length > 0 ? rule.name : target;
     cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
-                           FLEXingRuleValueTypeDisplayName(rule.valueType), baseName];
+                           FLEXingRuleValueTypeShortName(rule.valueType), baseName];
     cell.textLabel.numberOfLines = 1;
     cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
 

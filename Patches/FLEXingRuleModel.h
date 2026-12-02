@@ -81,6 +81,8 @@ NSString *FLEXingRuleLayerShortName(FLEXingRuleLayer layer);
 FLEXingRuleValueType FLEXingRuleValueTypeForTypeEncoding(NSString * _Nullable encoding);
 /// 值类型展示名，例如「BOOL」「整数」「字符串」。
 NSString *FLEXingRuleValueTypeDisplayName(FLEXingRuleValueType type);
+/// 值类型英文短名（列表前缀用）：void / id / BOOL / int / double / NSString / nil。
+NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type);
 /// 该类型的默认字面量：BOOL → YES，整数/小数 → 0，对象 → nil，字符串 → 空串。
 NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type);
 /// 可枚举取值（BOOL → YES/NO，Null → nil）；其他类型返回空数组，表示需要文本输入。

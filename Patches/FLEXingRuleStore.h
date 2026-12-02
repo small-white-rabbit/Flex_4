@@ -55,6 +55,8 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 
 /// 删除指定 ruleUUID 的本地规则
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing _Nullable *)error;
+/// 批量删除：一次内存过滤 + 一次落盘，避免逐条写盘导致卡顿。
+- (BOOL)deleteLocalRulesWithUUIDs:(NSArray<NSString *> *)uuids error:(NSError *__autoreleasing _Nullable *)error;
 
 // ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
 
