@@ -7,7 +7,9 @@
 #import <UIKit/UIKit.h>
 #import "FLEXingRuleEditorController.h"
 #import "FLEXingRuleInstaller.h"
+#import "FLEXingRuleStore.h"
 #import "FLEXingUnitEngine.h"
+#import "FLEXingViewEngine.h"
 #import <objc/runtime.h>
 
 @interface FLEXingRuleBridge ()
@@ -94,6 +96,103 @@
     }
 }
 
+// ─── 入口1 快捷版：选中视图 → 一步添加规则 ───────────────────────────────────
+
+- (void)presentQuickAddForView:(UIView *)view host:(UIViewController *)host {
+    if (!view || !host) return;
+    // 手势与按钮可能同时触发，避免重复弹窗。
+    if (host.presentedViewController) return;
+
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    FLEXingRule *draft = [self draftL2RuleFromView:view bundleID:bundleID];
+    NSString *className = draft.className ?: NSStringFromClass([view class]);
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:className
+                         message:@"添加到 FlexPatch 规则"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    void (^addAction)(NSString *, FLEXingRuleAction) = ^(NSString *title, FLEXingRuleAction action) {
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            draft.action = action;
+            [strongSelf _commitQuickRule:draft sourceView:view host:host];
+        }]];
+    };
+
+    addAction(@"隐藏这个元素", FLEXingRuleActionHidden);
+    addAction(@"设为透明（并禁用交互）", FLEXingRuleActionAlphaZero);
+    addAction(@"禁用交互", FLEXingRuleActionDisableInteraction);
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"完整编辑…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+            initWithRule:draft bundleID:bundleID isNew:YES];
+        detail.onSaved = ^(FLEXingRule *rule) {
+            [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+            [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:view];
+        };
+        UINavigationController *navigationController =
+            [[UINavigationController alloc] initWithRootViewController:detail];
+        [host presentViewController:navigationController animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    // iPad / 横屏下 ActionSheet 必须给出锚点，否则会崩。
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = host.view;
+        sheet.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
+    }
+    [host presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_commitQuickRule:(FLEXingRule *)rule sourceView:(UIView *)view host:(UIViewController *)host {
+    if (!rule) return;
+    rule.enabled = YES;
+
+    if (rule.name.length == 0) {
+        NSString *actionName = @"隐藏";
+        switch (rule.action) {
+            case FLEXingRuleActionAlphaZero: actionName = @"透明"; break;
+            case FLEXingRuleActionDisableInteraction: actionName = @"禁用交互"; break;
+            case FLEXingRuleActionRemoveFromSuperview: actionName = @"移除"; break;
+            default: break;
+        }
+        rule.name = [NSString stringWithFormat:@"%@ %@", actionName, rule.className ?: @""];
+    }
+
+    // 同目标（bundle + 去重键）已存在时复用 UUID，避免重复规则。
+    for (FLEXingRule *existing in [[FLEXingRuleStore sharedStore] localRulesForBundle:rule.bundleIdentifier]) {
+        if ([[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
+            rule.ruleUUID = existing.ruleUUID;
+            break;
+        }
+    }
+
+    NSError *error = nil;
+    if (![[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error]) {
+        [self _showAlert:(error.localizedDescription ?: @"规则保存失败") host:host];
+        return;
+    }
+
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    if (view) {
+        [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:view];
+    }
+
+    [self _showAlert:[NSString stringWithFormat:@"已添加：%@\n其它同类视图会在重新出现时生效。", rule.name ?: @"规则"]
+                host:host];
+}
+
 // ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────
 
 - (void)_presentDraftFromTopViewViaHost:(__kindof UITableViewController *)host {
@@ -146,12 +245,12 @@
     return view;
 }
 
-- (void)_showAlert:(NSString *)msg host:(__kindof UITableViewController *)host {
+- (void)_showAlert:(NSString *)msg host:(UIViewController *)host {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"FlexPatch" message:msg
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [(UIViewController *)host presentViewController:alert animated:YES completion:nil];
+    [host presentViewController:alert animated:YES completion:nil];
 }
 
 // ─── 入口1：视图选择器 → L2 规则草稿 ─────────────────────────────────────────

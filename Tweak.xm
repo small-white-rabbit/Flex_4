@@ -1118,6 +1118,8 @@ static void FLEXingOpenPanelMenu(__kindof UITableViewController *host) {
 }
 
 // ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次，不影响 py 脚本锚点）────
+static void FLEXingInstallExplorerQuickAddHook(void);
+
 static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
     // 1. 启动守卫检查 + 规则安装（installForCurrentBundle 内部处理守卫、安装、markStable）
     [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
@@ -1138,6 +1140,10 @@ static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
             FLEXingApplyDeferredRulesToViewTree(window);
         }
     });
+
+    // 5. FLEX 视图选择器：选中元素后显示「＋ 添加到规则」
+    //    必须在 libFLEX 载入之后安装，Logos 的 %hook 此时才找得到 FLEX 的类。
+    FLEXingInstallExplorerQuickAddHook();
 
     HBLogInfo(@"[FlexPatch] ✓ 新模块启动完成（%@）", bundleID);
 }
@@ -1480,3 +1486,131 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     [engine applyDeferredRulesToView:self];
 }
 %end
+
+// ─── FLEX 视图选择器：选中元素后一键添加规则 ─────────────────────────────────
+// FLEX 是在运行时 dlopen 进来的，Logos 的 %hook 在 tweak 加载时找不到
+// FLEXExplorerViewController，所以这里在 FLEX 载入之后用 runtime 动态挂 hook。
+// 只做前置声明 + KVC，避免与 FLEX 自己的类声明冲突。
+@class FLEXExplorerViewController;
+
+// 类名以 FLEXing 开头，会被 FLEX 的 skippedViewPredicate 排除，不会被当成可选元素。
+@interface FLEXingQuickAddButton : UIButton
+@end
+
+@implementation FLEXingQuickAddButton
+@end
+
+static const void *FLEXingQuickAddButtonKey = &FLEXingQuickAddButtonKey;
+
+static UIView *FLEXingExplorerSelectedView(id explorer) {
+    @try {
+        id value = [explorer valueForKey:@"selectedView"];
+        return [value isKindOfClass:[UIView class]] ? value : nil;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static void FLEXingLayoutQuickAddButton(UIView *hostView, UIButton *button) {
+    if (!hostView || !button || button.hidden) {
+        return;
+    }
+    CGFloat width = MAX([button sizeThatFits:CGSizeMake(CGFLOAT_MAX, 32.0)].width + 24.0, 112.0);
+    CGFloat top = hostView.safeAreaInsets.top + 10.0;
+    button.frame = CGRectMake(CGRectGetWidth(hostView.bounds) - width - 12.0, top, width, 32.0);
+}
+
+static void FLEXingRefreshQuickAddButton(id explorer) {
+    UIViewController *host = (UIViewController *)explorer;
+    UIView *hostView = [host view];
+    if (!hostView) {
+        return;
+    }
+
+    UIButton *button = objc_getAssociatedObject(explorer, FLEXingQuickAddButtonKey);
+    if (!FLEXingExplorerSelectedView(explorer)) {
+        button.hidden = YES;
+        return;
+    }
+
+    if (!button) {
+        button = [FLEXingQuickAddButton buttonWithType:UIButtonTypeSystem];
+        button.backgroundColor = [UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:0.92];
+        [button setTitle:@"＋ 添加到规则" forState:UIControlStateNormal];
+        [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        button.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        button.layer.cornerRadius = 16.0;
+        button.clipsToBounds = YES;
+        // 不自己接收点击：FLEX 的选中手势挂在 explorer.view 上，按钮接管会与手势
+        // 抢触摸。这里只做“视觉按钮”，点击由 handleSelectionTap: 的 hook 判断坐标处理。
+        button.userInteractionEnabled = NO;
+        // 旋转/尺寸变化时保持右上角，无需再 hook 布局方法。
+        button.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
+        objc_setAssociatedObject(explorer, FLEXingQuickAddButtonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [hostView addSubview:button];
+    }
+
+    button.hidden = NO;
+    [hostView bringSubviewToFront:button];
+    FLEXingLayoutQuickAddButton(hostView, button);
+}
+
+static IMP FLEXingOrigSetSelectedView = NULL;
+static IMP FLEXingOrigHandleSelectionTap = NULL;
+
+static void FLEXingSetSelectedViewHook(id self, SEL _cmd, id selectedView) {
+    if (FLEXingOrigSetSelectedView) {
+        ((void (*)(id, SEL, id))FLEXingOrigSetSelectedView)(self, _cmd, selectedView);
+    }
+    FLEXingRefreshQuickAddButton(self);
+}
+
+// 点击落在「＋ 添加到规则」上时，用当前选中元素直接弹快捷菜单，
+// 不再把这次点击当成“选择元素”。
+static void FLEXingHandleSelectionTapHook(id self, SEL _cmd, UITapGestureRecognizer *tapGR) {
+    UIViewController *host = (UIViewController *)self;
+    UIButton *button = objc_getAssociatedObject(self, FLEXingQuickAddButtonKey);
+
+    if (button && !button.hidden && tapGR.state == UIGestureRecognizerStateRecognized) {
+        CGPoint point = [tapGR locationInView:[host view]];
+        if (CGRectContainsPoint(button.frame, point)) {
+            UIView *selectedView = FLEXingExplorerSelectedView(self);
+            if (selectedView) {
+                [[FLEXingRuleBridge sharedBridge] presentQuickAddForView:selectedView host:host];
+            }
+            return;
+        }
+    }
+
+    if (FLEXingOrigHandleSelectionTap) {
+        ((void (*)(id, SEL, id))FLEXingOrigHandleSelectionTap)(self, _cmd, tapGR);
+    }
+}
+
+// 必须在 libFLEX.dylib 载入之后调用（见 FLEXingBootstrapNewModules）。
+static void FLEXingInstallExplorerQuickAddHook(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class explorerClass = objc_getClass("FLEXExplorerViewController");
+        if (!explorerClass) {
+            HBLogInfo(@"[FlexPatch] FLEXExplorerViewController 未找到，跳过快捷添加按钮");
+            return;
+        }
+
+        Method setter = class_getInstanceMethod(explorerClass, @selector(setSelectedView:));
+        if (setter) {
+            FLEXingOrigSetSelectedView = method_getImplementation(setter);
+            method_setImplementation(setter, (IMP)FLEXingSetSelectedViewHook);
+        }
+
+        Method tapHandler = class_getInstanceMethod(explorerClass, NSSelectorFromString(@"handleSelectionTap:"));
+        if (tapHandler) {
+            FLEXingOrigHandleSelectionTap = method_getImplementation(tapHandler);
+            method_setImplementation(tapHandler, (IMP)FLEXingHandleSelectionTapHook);
+        }
+
+        HBLogInfo(@"[FlexPatch] 已挂载 FLEX 视图选择器快捷添加按钮");
+    });
+}
+
+

@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 入口1：从 FLEX 视图选择器（UIView 实例）生成 L2 规则草稿
 - (FLEXingRule *)draftL2RuleFromView:(UIView *)view bundleID:(NSString *)bundleID;
 
+/// 入口1 的快捷版：选中视图后直接弹出动作菜单（隐藏/透明/禁用交互/完整编辑），
+/// 选完即落地保存。供 FLEX 视图选择器上的「＋规则」按钮调用。
+- (void)presentQuickAddForView:(UIView *)view host:(UIViewController *)host;
+
 /// 入口2：从 Heap Objects 实例 → 类 → 方法列表，让用户选择 selector，生成 L1 规则草稿
 /// 返回该实例所在类的方法列表（供 UI 展示），userInfo 含 className
 - (NSArray<NSDictionary *> *)methodListForObject:(id)object;
