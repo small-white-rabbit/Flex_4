@@ -36,7 +36,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     return order;
 }
 
-@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate, UIGestureRecognizerDelegate>
+@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate>
 
 @property (nonatomic, strong) UISearchController *searchController;
 @property (nonatomic, copy) NSString *query;
@@ -52,10 +52,6 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
-@property (nonatomic, strong) UIPanGestureRecognizer *panSelectGesture;
-@property (nonatomic, assign) BOOL panIsSelecting;
-@property (nonatomic, strong) NSTimer *panAutoScrollTimer;
-@property (nonatomic, assign) CGFloat panAutoScrollSpeed;
 
 - (void)setupHeaderView;
 - (void)categoryChanged:(UISegmentedControl *)sender;
@@ -74,6 +70,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 50;
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
@@ -119,12 +116,6 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
         self.selectBarButton,
     ];
 
-    // 连续滑动多选：手指滑过 cell 时自动切换选中态
-    self.panSelectGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanSelect:)];
-    self.panSelectGesture.delegate = self;
-    self.panSelectGesture.enabled = NO; // 只在编辑模式下激活
-    [self.tableView addGestureRecognizer:self.panSelectGesture];
-
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
 
@@ -146,9 +137,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 #pragma mark - 多选编辑模式
 
 - (void)enterSelectMode {
-    self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:YES];
-    self.panSelectGesture.enabled = YES;
 
     self.navigationItem.rightBarButtonItems = @[self.doneBarButton];
     self.navigationItem.leftBarButtonItem = nil;
@@ -164,9 +153,6 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 
 - (void)exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
-    self.panSelectGesture.enabled = NO;
-    [self.panAutoScrollTimer invalidate];
-    self.panAutoScrollTimer = nil;
 
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
@@ -331,88 +317,22 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     [self presentViewController:result animated:YES completion:nil];
 }
 
-/// 连续滑动多选：手指按下时记录首个 cell 的选中状态作为基准方向（选/取消），
-/// 滑过其他 cell 时保持相同操作，实现 iOS Mail 式的连划多选。
-- (void)handlePanSelect:(UIPanGestureRecognizer *)pan {
-    CGPoint location = [pan locationInView:self.tableView];
-    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:location];
+// 与 FLEX 入口一致：两指拖选自动进入多选；多选中也支持沿左侧勾选框单指滑选。
+// 单指在其余区域只负责滚动，不再与自定义手势同时识别。
+- (BOOL)tableView:(UITableView *)tableView
+shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    return self.sections.count > 0;
+}
 
-    switch (pan.state) {
-        case UIGestureRecognizerStateBegan: {
-            if (!ip) return;
-            NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-            self.panIsSelecting = ![selected containsObject:ip];
-            if (self.panIsSelecting) {
-                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-            } else {
-                [self.tableView deselectRowAtIndexPath:ip animated:NO];
-            }
-            [self updateDeleteButtonTitle];
-            break;
-        }
-        case UIGestureRecognizerStateChanged: {
-            if (ip) {
-                NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-                BOOL alreadySelected = [selected containsObject:ip];
-                if (self.panIsSelecting && !alreadySelected) {
-                    [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-                    [self updateDeleteButtonTitle];
-                } else if (!self.panIsSelecting && alreadySelected) {
-                    [self.tableView deselectRowAtIndexPath:ip animated:NO];
-                    [self updateDeleteButtonTitle];
-                }
-            }
-            [self updateAutoScrollForPanLocation:[pan locationInView:self.view]];
-            break;
-        }
-        case UIGestureRecognizerStateEnded:
-        case UIGestureRecognizerStateCancelled:
-        case UIGestureRecognizerStateFailed:
-            [self.panAutoScrollTimer invalidate];
-            self.panAutoScrollTimer = nil;
-            break;
-        default:
-            break;
+- (void)tableView:(UITableView *)tableView
+didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    if (![self.navigationItem.rightBarButtonItems containsObject:self.doneBarButton]) {
+        [self enterSelectMode];
     }
 }
 
-- (void)updateAutoScrollForPanLocation:(CGPoint)pt {
-    CGFloat h = self.view.bounds.size.height;
-    CGFloat edge = 60.0;
-    CGFloat speed = 0;
-    if (pt.y < edge) {
-        speed = -((edge - pt.y) / edge) * 8.0;
-    } else if (pt.y > h - edge) {
-        speed = ((pt.y - (h - edge)) / edge) * 8.0;
-    }
-    self.panAutoScrollSpeed = speed;
-    if (fabs(speed) > 0.1) {
-        if (!self.panAutoScrollTimer) {
-            self.panAutoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60.0
-                                                                       target:self
-                                                                     selector:@selector(autoScrollFire)
-                                                                     userInfo:nil
-                                                                      repeats:YES];
-        }
-    } else {
-        [self.panAutoScrollTimer invalidate];
-        self.panAutoScrollTimer = nil;
-    }
-}
-
-- (void)autoScrollFire {
-    UIScrollView *sv = self.tableView;
-    CGFloat maxY = sv.contentSize.height - sv.bounds.size.height + sv.contentInset.bottom;
-    CGFloat newY = sv.contentOffset.y + self.panAutoScrollSpeed;
-    newY = MAX(-sv.contentInset.top, MIN(newY, maxY));
-    sv.contentOffset = CGPointMake(sv.contentOffset.x, newY);
-}
-
-// 让自定义 pan-to-select 和 tableView 自身的滚动 pan 并发识别，不互相 cancel。
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
-    if (g1 == self.panSelectGesture || g2 == self.panSelectGesture) return YES;
-    return NO;
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
+    [self updateDeleteButtonTitle];
 }
 
 
