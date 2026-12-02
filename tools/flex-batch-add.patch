@@ -1,0 +1,246 @@
+﻿From f2242220ee9b7920400d37bbcae22822a6718dbe Mon Sep 17 00:00:00 2001
+From: FlexPatch <flexpatch@dev.local>
+Date: Wed, 2 Dec 2026 18:04:16 +0800
+Subject: [PATCH] =?UTF-8?q?feat(flexpatch):=20=E5=85=83=E7=B4=A0=E8=AF=A6?=
+ =?UTF-8?q?=E6=83=85=E9=A1=B5=E6=89=B9=E9=87=8F=E9=80=89=E5=8F=96=E6=9D=A1?=
+ =?UTF-8?q?=E7=9B=AE=E6=B7=BB=E5=8A=A0=E5=88=B0=E8=A7=84=E5=88=99?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../FLEXObjectExplorerViewController.m        | 166 +++++++++++++++++-
+ .../Sections/FLEXMetadataSection.h            |   4 +
+ .../Sections/FLEXMetadataSection.m            |   4 +
+ 3 files changed, 173 insertions(+), 1 deletion(-)
+
+diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
+index d94ada0..84dfbcb 100644
+--- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
++++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
+@@ -26,15 +26,25 @@
+ #import "FLEXShortcutsSection.h"
+ #import "NSUserDefaults+FLEX.h"
+ #import <objc/runtime.h>
++// FlexPatch：批量添加到规则
++#import "FLEXingRuleBridge.h"
+ 
+ #pragma mark - Private properties
+ @interface FLEXObjectExplorerViewController () <UIGestureRecognizerDelegate>
+ @property (nonatomic, readonly) FLEXSingleRowSection *descriptionSection;
+ @property (nonatomic, readonly) NSArray<FLEXTableViewSection *> *customSections;
+ @property (nonatomic) NSIndexSet *customSectionVisibleIndexes;
+-
+ @property (nonatomic, readonly) NSArray<NSString *> *observedNotifications;
+ 
++// FlexPatch：批量选取
++@property (nonatomic, strong) UIBarButtonItem *flexpatchSelectButton;
++@property (nonatomic, strong) UIBarButtonItem *flexpatchDoneButton;
++@property (nonatomic, strong) UIBarButtonItem *flexpatchAddButton;
++@property (nonatomic, strong) UIPanGestureRecognizer *flexpatchPanGesture;
++@property (nonatomic, assign) BOOL flexpatchPanIsSelecting;
++// 记录多选状态下划过的 indexPath 集合，避免重复 select/deselect
++@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *flexpatchVisitedDuringPan;
++
+ @end
+ 
+ @implementation FLEXObjectExplorerViewController
+@@ -110,6 +120,9 @@
+         flex_itemWithImage:FLEXResources.moreIcon target:self action:@selector(moreButtonPressed:)
+     ]]];
+ 
++    // FlexPatch：批量添加到规则按钮（仅注入侧有效；manager 侧 FLEXingRuleBridge 未初始化，按钮隐藏）
++    [self flexpatchSetupBatchAdd];
++
+     // Swipe gestures to swipe between classes in the hierarchy
+     UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
+         initWithTarget:self action:@selector(handleSwipeGesture:)
+@@ -390,4 +403,155 @@
+     }
+ }
+ 
++#pragma mark - FlexPatch 批量添加规则
++
++- (void)flexpatchSetupBatchAdd {
++    // 仅在注入侧展示（FLEXingRuleBridge 只在 tweak 编译时存在）
++    // 用 respondsToSelector 避免 manager App 编译时找不到类
++    if (!NSClassFromString(@"FLEXingRuleBridge")) return;
++
++    self.flexpatchSelectButton = [[UIBarButtonItem alloc]
++        initWithTitle:@"+ 规则" style:UIBarButtonItemStylePlain
++               target:self action:@selector(flexpatchEnterSelectMode)];
++    self.flexpatchSelectButton.tintColor = UIColor.systemGreenColor;
++
++    self.flexpatchDoneButton = [[UIBarButtonItem alloc]
++        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
++                             target:self action:@selector(flexpatchExitSelectMode)];
++    self.flexpatchAddButton = [[UIBarButtonItem alloc]
++        initWithTitle:@"添加到规则" style:UIBarButtonItemStyleDone
++               target:self action:@selector(flexpatchAddSelected)];
++    self.flexpatchAddButton.enabled = NO;
++
++    // 把"+ 规则"加到现有右侧 bar items 末尾
++    NSMutableArray *items = [self.navigationItem.rightBarButtonItems mutableCopy] ?: [NSMutableArray array];
++    [items addObject:self.flexpatchSelectButton];
++    self.navigationItem.rightBarButtonItems = items;
++
++    // 连续滑动多选手势
++    self.flexpatchPanGesture = [[UIPanGestureRecognizer alloc]
++        initWithTarget:self action:@selector(flexpatchHandlePan:)];
++    self.flexpatchPanGesture.enabled = NO;
++    [self.tableView addGestureRecognizer:self.flexpatchPanGesture];
++}
++
++- (void)flexpatchEnterSelectMode {
++    self.tableView.allowsMultipleSelectionDuringEditing = YES;
++    [self.tableView setEditing:YES animated:YES];
++    self.flexpatchPanGesture.enabled = YES;
++
++    self.navigationItem.rightBarButtonItems = @[self.flexpatchDoneButton];
++
++    self.toolbarItems = @[
++        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
++        self.flexpatchAddButton,
++        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
++    ];
++    [self.navigationController setToolbarHidden:NO animated:YES];
++}
++
++- (void)flexpatchExitSelectMode {
++    [self.tableView setEditing:NO animated:YES];
++    self.flexpatchPanGesture.enabled = NO;
++
++    NSMutableArray *items = [self.navigationItem.rightBarButtonItems mutableCopy] ?: [NSMutableArray array];
++    // 恢复：把 Done 换回 "选择" + 其他已有按钮
++    // 重新 setup 保证幂等
++    [items removeObject:self.flexpatchDoneButton];
++    if (![items containsObject:self.flexpatchSelectButton]) {
++        [items addObject:self.flexpatchSelectButton];
++    }
++    self.navigationItem.rightBarButtonItems = items;
++    [self.navigationController setToolbarHidden:YES animated:YES];
++}
++
++- (void)flexpatchUpdateAddButton {
++    NSUInteger count = self.tableView.indexPathsForSelectedRows.count;
++    self.flexpatchAddButton.enabled = count > 0;
++    self.flexpatchAddButton.title = count > 0
++        ? [NSString stringWithFormat:@"添加到规则（%lu）", (unsigned long)count]
++        : @"添加到规则";
++}
++
++- (void)flexpatchHandlePan:(UIPanGestureRecognizer *)pan {
++    CGPoint pt = [pan locationInView:self.tableView];
++    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
++    if (!ip) return;
++
++    switch (pan.state) {
++        case UIGestureRecognizerStateBegan: {
++            self.flexpatchVisitedDuringPan = [NSMutableSet set];
++            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
++            self.flexpatchPanIsSelecting = ![selected containsObject:ip];
++            if (self.flexpatchPanIsSelecting) {
++                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
++            } else {
++                [self.tableView deselectRowAtIndexPath:ip animated:NO];
++            }
++            [self.flexpatchVisitedDuringPan addObject:ip];
++            [self flexpatchUpdateAddButton];
++            break;
++        }
++        case UIGestureRecognizerStateChanged: {
++            if ([self.flexpatchVisitedDuringPan containsObject:ip]) break;
++            [self.flexpatchVisitedDuringPan addObject:ip];
++            NSArray *selected = self.tableView.indexPathsForSelectedRows ?: @[];
++            if (self.flexpatchPanIsSelecting && ![selected containsObject:ip]) {
++                [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
++                [self flexpatchUpdateAddButton];
++            } else if (!self.flexpatchPanIsSelecting && [selected containsObject:ip]) {
++                [self.tableView deselectRowAtIndexPath:ip animated:NO];
++                [self flexpatchUpdateAddButton];
++            }
++            break;
++        }
++        default:
++            break;
++    }
++}
++
++- (void)flexpatchAddSelected {
++    NSArray<NSIndexPath *> *selectedPaths = self.tableView.indexPathsForSelectedRows;
++    if (selectedPaths.count == 0) return;
++
++    // 把选中行的 FLEXMetadataSection 条目转换成规则草稿
++    NSMutableArray<NSDictionary *> *drafts = [NSMutableArray array];
++    NSArray<FLEXTableViewSection *> *sections = self.filterDelegate.sections;
++
++    for (NSIndexPath *ip in selectedPaths) {
++        if (ip.section >= (NSInteger)sections.count) continue;
++        FLEXTableViewSection *section = sections[(NSUInteger)ip.section];
++        if (![section isKindOfClass:NSClassFromString(@"FLEXMetadataSection")]) continue;
++
++        FLEXMetadataSection *metaSection = (FLEXMetadataSection *)section;
++        NSArray<id<FLEXRuntimeMetadata>> *metadata = metaSection.filteredMetadata;
++        if (ip.row >= (NSInteger)metadata.count) continue;
++
++        id<FLEXRuntimeMetadata> item = metadata[(NSUInteger)ip.row];
++        NSString *explorerClass = NSStringFromClass([metaSection.flexExplorer.object class]);
++        if (!explorerClass) continue;
++
++        // 记录 kind / class / name 供 RuleBridge 生成草稿
++        FLEXMetadataKind kind = metaSection.metadataKind;
++        [drafts addObject:@{
++            @"kind": @(kind),
++            @"className": explorerClass,
++            @"name": item.name ?: item.description ?: @"",
++            @"description": item.description ?: @"",
++        }];
++    }
++
++    if (drafts.count == 0) return;
++
++    [self flexpatchExitSelectMode];
++
++    // 委托 FLEXingRuleBridge 批量处理（它知道当前 bundle、hook 引擎策略等）
++    Class bridgeClass = NSClassFromString(@"FLEXingRuleBridge");
++    SEL batchSel = NSSelectorFromString(@"batchAddRuleDrafts:fromViewController:");
++    if (bridgeClass && [bridgeClass respondsToSelector:batchSel]) {
++        ((void(*)(id,SEL,NSArray *,UIViewController *))
++            [bridgeClass methodForSelector:batchSel])(bridgeClass, batchSel, drafts, self);
++    }
++}
++
+ @end
+diff --git a/Classes/ObjectExplorers/Sections/FLEXMetadataSection.h b/Classes/ObjectExplorers/Sections/FLEXMetadataSection.h
+index e96724f..fddb0ce 100644
+--- a/Classes/ObjectExplorers/Sections/FLEXMetadataSection.h
++++ b/Classes/ObjectExplorers/Sections/FLEXMetadataSection.h
+@@ -27,6 +27,10 @@ typedef NS_ENUM(NSUInteger, FLEXMetadataKind) {
+ + (instancetype)explorer:(FLEXObjectExplorer *)explorer kind:(FLEXMetadataKind)metadataKind;
+ 
+ @property (nonatomic, readonly) FLEXMetadataKind metadataKind;
++/// FlexPatch：批量选取时需要拿到具体条目（FLEXProperty/FLEXIvar/FLEXMethod 等）
++@property (nonatomic, readonly) NSArray<id<FLEXRuntimeMetadata>> *filteredMetadata;
++/// FlexPatch：批量选取时需要知道是哪个对象/类
++@property (nonatomic, readonly) FLEXObjectExplorer *flexExplorer;
+ 
+ /// The names of metadata to exclude. Useful if you wish to group specific
+ /// properties or methods together in their own section outside of this one.
+diff --git a/Classes/ObjectExplorers/Sections/FLEXMetadataSection.m b/Classes/ObjectExplorers/Sections/FLEXMetadataSection.m
+index d716015..8de4f9f 100644
+--- a/Classes/ObjectExplorers/Sections/FLEXMetadataSection.m
++++ b/Classes/ObjectExplorers/Sections/FLEXMetadataSection.m
+@@ -26,6 +26,10 @@
+ 
+ @implementation FLEXMetadataSection
+ 
++// FlexPatch public accessors for batch-add feature
++- (NSArray<id<FLEXRuntimeMetadata>> *)filteredMetadata { return self.metadata; }
++- (FLEXObjectExplorer *)flexExplorer { return self.explorer; }
++
+ #pragma mark - Initialization
+ 
+ + (instancetype)explorer:(FLEXObjectExplorer *)explorer kind:(FLEXMetadataKind)metadataKind {
+-- 
+2.55.0.windows.2
+

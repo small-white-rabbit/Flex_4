@@ -12,6 +12,14 @@ ifneq ($(wildcard tools/flex4-app-injection-fix.py),)
 $(shell python3 tools/flex4-app-injection-fix.py >/dev/null 2>&1 || true)
 endif
 
+# FLEX 子模块的本地改动（元素详情页批量选取条目）无法推到上游 FLEXTool/FLEX，
+# 子模块指针固定在上游可拉取的 dac6130，构建时用 patch 补回来。
+# --check 保证幂等：已应用过就跳过。
+FLEX_LOCAL_PATCH := $(CURDIR)/tools/flex-batch-add.patch
+ifneq ($(wildcard $(FLEX_LOCAL_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_LOCAL_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_LOCAL_PATCH) >/dev/null 2>&1 || true)
+endif
+
 ifneq ($(wildcard tools/flex4-autoflex-option-a.py),)
 $(shell python3 tools/flex4-autoflex-option-a.py >/dev/null 2>&1 || true)
 endif
