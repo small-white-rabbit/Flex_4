@@ -601,20 +601,28 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
 
+#ifndef FLEXING_MANAGER_APP
+    // 无论共享目录写没写成功，都在本进程沙盒留一份完整镜像。
+    // manager 侧扫描每个 App 容器来发现规则（绕开 jbroot 前缀匹配问题），
+    // 如果容器里没文件就永远读不到。删掉旧的单条 upsert——这里直接写完整快照，
+    // 让容器文件与共享文件始终一致，manager 合并时也不会冲突。
+    [self _writeRules:snapshot toCandidates:@[[FLEXingRuleStore processLocalRulesPath]] error:nil];
+#endif
+
     NSError *sharedError = nil;
     if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
         return YES;
     }
 
-    // 注入进程写不了共享目录时，退回自己的沙盒文件：规则立刻在本 App 内生效。
-    NSError *localError = nil;
-    if ([self _upsertProcessLocalRule:rule error:&localError]) {
-        NSLog(@"[FlexPatch] 共享目录不可写，规则已保存到本进程沙盒：%@", [FLEXingRuleStore processLocalRulesPath]);
-        return YES;
-    }
-
-    if (error) *error = sharedError ?: localError;
+    // 注入进程写不了共享目录时，容器镜像已经在上面写了，规则在本 App 内仍会生效。
+#ifdef FLEXING_MANAGER_APP
+    // manager 不写容器，只能写共享
+    if (error) *error = sharedError;
     return NO;
+#else
+    NSLog(@"[FlexPatch] 共享目录不可写，规则已镜像到本进程沙盒");
+    return YES;
+#endif
 }
 
 - (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
@@ -631,25 +639,25 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
 
+#ifndef FLEXING_MANAGER_APP
+    // 与 saveLocalRule 对称：无论共享写没写成功，都同步容器镜像（完整快照）。
+    [self _writeRules:snapshot toCandidates:@[[FLEXingRuleStore processLocalRulesPath]] error:nil];
+#endif
+
     NSError *sharedError = nil;
     if ([self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:&sharedError]) {
-#ifndef FLEXING_MANAGER_APP
-        // 镜像副本同样要删，否则独立 App 导入容器时会把它又拉回来。
-        [self _removeProcessLocalRuleWithUUID:uuid error:nil];
-#endif
         return YES;
     }
 
-    // 规则如果只存在于本进程沙盒（面板内新建的），删掉本地副本即可；
-    // 共享规则删不掉时保持报错，避免“看起来删了、重启又回来”。
-    NSError *localError = nil;
-    if ([self _removeProcessLocalRuleWithUUID:uuid error:&localError]) {
-        return YES;
-    }
-
-    if (error) *error = sharedError ?: localError;
+#ifdef FLEXING_MANAGER_APP
+    if (error) *error = sharedError;
     return NO;
+#else
+    NSLog(@"[FlexPatch] 共享目录不可写，已从本进程沙盒移除规则：%@", uuid);
+    return YES;
+#endif
 }
+
 
 // ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
 

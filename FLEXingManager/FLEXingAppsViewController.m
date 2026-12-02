@@ -8,6 +8,7 @@
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
+#import "../Shared/FLEXingAppConfig.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/sysctl.h>
 
@@ -250,6 +251,14 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     [self writeSnapshotForBundle:bundleIdentifier enabled:enabled autoShow:autoShow];
     [self persistPreferences];
 
+    // 首页开关与「去广告 / Hook 规则」联动：
+    //   开启 App → 补丁也开启（确保规则能生效）
+    //   关闭 App → 若该 App 已有规则，则保留补丁开启（补丁与 FLEX UI 解耦），
+    //             否则补丁随 FLEX 一起关
+    BOOL hasRules = [self.bundlesWithRules containsObject:bundleIdentifier];
+    BOOL patches = enabled || hasRules;
+    FLEXingSavePatchesEnabled(bundleIdentifier, patches);
+
     if (enabled) [self maybeShowRestartNotice];
 }
 
@@ -483,12 +492,15 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     [alert addAction:[UIAlertAction actionWithTitle:@"全部关闭" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         NSMutableDictionary *preferences = [self.preferencesSnapshot mutableCopy] ?: [NSMutableDictionary dictionary];
         NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSSet<NSString *> *hasRules = self.bundlesWithRules;
         for (NSString *bundleIdentifier in applications.allKeys) {
             id existingSettings = applications[bundleIdentifier];
-    NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
-        ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
+            NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
+                ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
             settings[FLEXingEnabledKey] = @NO;
             applications[bundleIdentifier] = settings;
+            // 关闭 FLEX 后，有规则的 App 保持补丁开启，让规则继续生效。
+            FLEXingSavePatchesEnabled(bundleIdentifier, [hasRules containsObject:bundleIdentifier]);
         }
         preferences[FLEXingApplicationsKey] = applications;
         self.preferencesSnapshot = preferences;
