@@ -59,7 +59,7 @@ jobs:
       THEOS_PACKAGE_SCHEME: roothide
       ARCHS: arm64
       FLEX_REF: ${{ inputs.flex_ref || 'pinned' }}
-      CCACHE_DIR: ${{ runner.home }}/.ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_NOHASHDIR: '1'
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 2G
@@ -75,7 +75,7 @@ jobs:
       - name: Restore compiler cache
         uses: actions/cache@v4
         with:
-          path: ~/.ccache
+          path: .ccache
           key: flexpatch-${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             flexpatch-${{ runner.os }}-ccache-
