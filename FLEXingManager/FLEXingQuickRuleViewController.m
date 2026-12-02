@@ -469,10 +469,11 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     NSError *error = nil;
     BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
     if (!saved) {
-        // 附上实际尝试过的路径，便于区分“jbroot 解析错误”和“沙盒拒绝写入”。
-        NSString *message = [NSString stringWithFormat:@"%@\n\n已尝试写入：\n%@",
-                             error.localizedDescription ?: @"规则文件写入失败，请检查越狱目录权限。",
-                             [[FLEXingRuleStore localRulesPathCandidates] componentsJoinedByString:@"\n"]];
+        // 错误描述里已经带上每条候选路径各自失败的原因。
+        NSString *message = error.localizedDescription ?: @"规则文件写入失败，请检查越狱目录权限。";
+        if ([error.domain isEqualToString:@"com.roothide.flexpatch.rulestore"]) {
+            message = [message stringByAppendingString:@"\n\n若两条路径都提示没有权限，说明当前进程访问不了越狱共享目录：请改在桌面「FLEXing」App 里新建规则，或把这段文字发给开发者。"];
+        }
         [self showAlert:@"保存失败" message:message];
         return;
     }

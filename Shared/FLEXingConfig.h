@@ -30,6 +30,10 @@ extern NSString * const FLEXingPreferencesChangedNotification;
 #ifdef FLEXING_MANAGER_APP
 // 运行时解析 jbroot 路径（仅独立 App 编译集需要，实现在 FLEXingConfig.m）。
 NSString *FLEXingResolveRootPath(NSString *path);
+// 由 App 安装位置（<jbroot>/Applications/FLEXingManager.app 上溯两级）推算的 jbroot。
+// 注意：jbroot() 对“尚不存在”的文件会原样返回真实路径，因此写共享文件时还需要这个
+// 不依赖文件是否存在的 jbroot 候选，否则 App 会去写真实 /var/mobile 并被沙盒拒绝。
+NSString *FLEXingBundleJBRootPath(void);
 #endif
 
 NSString *FLEXingPreferencesPath(void);

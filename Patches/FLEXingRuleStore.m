@@ -79,12 +79,29 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     }
     [candidates addObject:resolvedPath];
 
+    NSString *realPath = nil;
     NSRange range = [resolvedPath rangeOfString:@"/var/mobile/Library/Preferences/"];
     if (range.location != NSNotFound) {
-        NSString *realPath = [resolvedPath substringFromIndex:range.location];
-        if (![realPath isEqualToString:resolvedPath]) {
-            [candidates addObject:realPath];
+        realPath = [resolvedPath substringFromIndex:range.location];
+        // 上面这种切法只在 resolvedPath 比真实路径更长（带 jbroot 前缀）时才成立。
+        if ([realPath isEqualToString:resolvedPath]) realPath = nil;
+    }
+
+#ifdef FLEXING_MANAGER_APP
+    // 独立 App 内 jbroot() 对“还不存在”的规则文件会原样返回真实路径，而注入侧在文件
+    // 出现后会把它重定向回 jbroot。因此必须补上由安装位置推算的 jbroot 路径，
+    // 否则 App 只能写真实路径（沙盒拒绝），注入侧也永远读不到规则。
+    NSString *bundleRoot = FLEXingBundleJBRootPath();
+    if (bundleRoot.length > 0 && realPath.length > 0) {
+        NSString *jbrootPath = [bundleRoot stringByAppendingString:realPath];
+        if (![candidates containsObject:jbrootPath]) {
+            [candidates addObject:jbrootPath];
         }
+    }
+#endif
+
+    if (realPath.length > 0 && ![candidates containsObject:realPath]) {
+        [candidates addObject:realPath];
     }
     return candidates;
 }
@@ -194,7 +211,7 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
         return NO;
     }
 
-    NSError *lastError = nil;
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
     for (NSString *path in candidates) {
         NSError *pathError = nil;
         if ([self _writeData:data toPath:path error:&pathError]) {
@@ -203,11 +220,20 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
             }
             return YES;
         }
-        lastError = pathError;
         NSLog(@"[FlexPatch] 规则写入失败（%@）：%@", path, pathError.localizedDescription);
+        [failures addObject:[NSString stringWithFormat:@"%@\n⇒ %@",
+                             path, pathError.localizedDescription ?: @"未知错误"]];
     }
 
-    if (error) *error = lastError;
+    if (error) {
+        // 把每条候选路径各自失败的原因都带出去：真机上只看一条错误分不清
+        // “沙盒拒绝真实路径”和“jbroot 目录属于 root”。
+        NSString *description = [NSString stringWithFormat:@"规则文件写入失败：\n%@",
+                                 [failures componentsJoinedByString:@"\n"]];
+        *error = [NSError errorWithDomain:@"com.roothide.flexpatch.rulestore"
+                                     code:1
+                                 userInfo:@{NSLocalizedDescriptionKey: description}];
+    }
     return NO;
 }
 

@@ -157,6 +157,24 @@ before-package::
 		exit 1; \
 	fi
 
+# 兜底：若 roothide 修改版 Theos 没有把 CODESIGN_FLAGS 带进 App 的链接/签名步骤，
+# App 会以普通沙盒身份运行，写 jbroot 下 Preferences 必然失败。打包前再签一次，
+# 确保 platform-application / no-sandbox 一定写进二进制（CI 会用 ldid -e 校验）。
+before-package::
+	@binary="$(THEOS_STAGING_DIR)/Applications/FLEXingManager.app/FLEXingManager"; \
+	if [ -f "$$binary" ] && [ -f "$(CURDIR)/FLEXingManager.entitlements" ]; then \
+		LDID_BIN="$$(command -v ldid 2>/dev/null || true)"; \
+		if [ -z "$$LDID_BIN" ] && [ -x "$(THEOS)/toolchain/linux/iphone/bin/ldid" ]; then \
+			LDID_BIN="$(THEOS)/toolchain/linux/iphone/bin/ldid"; \
+		fi; \
+		if [ -n "$$LDID_BIN" ]; then \
+			"$$LDID_BIN" -S"$(CURDIR)/FLEXingManager.entitlements" "$$binary" \
+				&& echo "OK: FLEXingManager entitlements applied"; \
+		else \
+			echo "WARNING: ldid not found; skip FLEXingManager entitlement signing"; \
+		fi; \
+	fi
+
 # For printing variables from the makefile
 print-%  : ; @echo $* = $($*)
 

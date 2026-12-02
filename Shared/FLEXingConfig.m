@@ -363,4 +363,9 @@ NSString *FLEXingResolveRootPath(NSString *path) {
     if ([path hasPrefix:@"/"]) return [g_fallbackJBRoot stringByAppendingString:path];
     return [g_fallbackJBRoot stringByAppendingPathComponent:path];
 }
+
+NSString *FLEXingBundleJBRootPath(void) {
+    dispatch_once(&g_resolverOnce, ^{ FLEXingInitRootPathResolver(); });
+    return g_fallbackJBRoot ?: @"";
+}
 #endif

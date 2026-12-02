@@ -829,11 +829,11 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     NSError *err = nil;
     [[FLEXingRuleStore sharedStore] saveLocalRule:_rule error:&err];
     if (err) {
-        // 附上实际写入路径：jbroot 解析错误与沙盒拒绝的表现都是“没有权限写入 preferences”，
-        // 只有路径能区分二者。
-        NSString *message = [NSString stringWithFormat:@"%@\n\n已尝试写入：\n%@",
-                             err.localizedDescription ?: @"规则文件写入失败。",
-                             [[FLEXingRuleStore localRulesPathCandidates] componentsJoinedByString:@"\n"]];
+        // 错误描述里已经带上每条候选路径各自失败的原因。
+        NSString *message = err.localizedDescription ?: @"规则文件写入失败。";
+        if ([err.domain isEqualToString:@"com.roothide.flexpatch.rulestore"]) {
+            message = [message stringByAppendingString:@"\n\n若两条路径都提示没有权限，说明当前注入进程访问不了越狱共享目录：请改在桌面「FLEXing」App 里新建规则。"];
+        }
         [self _showAlert:@"保存失败" message:message];
         return;
     }
