@@ -69,6 +69,8 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.title = @"规则";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 50;
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
@@ -251,21 +253,38 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 /// 顶部固定为“统计 + 用途筛选”。筛选只改数据源，不做分区局部动画，
 /// 避免 insetGrouped 在搜索/键盘弹出期间重排导致卡顿。
 - (void)setupHeaderView {
-    CGFloat width = self.tableView.bounds.size.width;
-    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 92)];
+    // container 用 autoresizingMask 跟随宽度变化，不写死 width，
+    // 避免 viewDidLoad 时 bounds 未最终确定导致宽度偏差。
+    // 高度先给一个初始值，viewDidLayoutSubviews 会修正。
+    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 72)];
+    container.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 
-    self.summaryLabel = [[UILabel alloc] initWithFrame:CGRectMake(20.0, 4.0, width - 40.0, 40.0)];
+    self.summaryLabel = [[UILabel alloc] init];
+    self.summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.summaryLabel.numberOfLines = 2;
-    self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
     self.summaryLabel.textColor = UIColor.secondaryLabelColor;
     [container addSubview:self.summaryLabel];
 
     self.categoryControl = [[UISegmentedControl alloc] initWithItems:@[@"全部", @"元素", @"布局", @"方法", @"启动"]];
+    self.categoryControl.translatesAutoresizingMaskIntoConstraints = NO;
     self.categoryControl.selectedSegmentIndex = 0;
-    self.categoryControl.frame = CGRectMake(20.0, 48.0, width - 40.0, 32.0);
     [self.categoryControl addTarget:self action:@selector(categoryChanged:)
                    forControlEvents:UIControlEventValueChanged];
     [container addSubview:self.categoryControl];
+
+    // Auto Layout：label 顶部 6pt，segmented control 间距 6pt，底部 8pt
+    [NSLayoutConstraint activateConstraints:@[
+        [self.summaryLabel.topAnchor constraintEqualToAnchor:container.topAnchor constant:6],
+        [self.summaryLabel.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+        [self.summaryLabel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
+
+        [self.categoryControl.topAnchor constraintEqualToAnchor:self.summaryLabel.bottomAnchor constant:6],
+        [self.categoryControl.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+        [self.categoryControl.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
+        [self.categoryControl.heightAnchor constraintEqualToConstant:32],
+        [self.categoryControl.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
+    ]];
 
     self.tableView.tableHeaderView = container;
 }
@@ -284,6 +303,25 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self reloadRules];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // tableHeaderView 不跟随 Auto Layout 自动更新高度，需要手动 reassign。
+    // 这样无论字号/动态字体怎么变，header 都不会被裁切。
+    UIView *header = self.tableView.tableHeaderView;
+    if (!header) return;
+    CGFloat targetWidth = self.tableView.bounds.size.width;
+    // 用当前宽度算出正确 fitting size
+    CGSize fittingSize = [header systemLayoutSizeFittingSize:CGSizeMake(targetWidth, UILayoutFittingCompressedSize.height)
+                                     withHorizontalFittingPriority:UILayoutPriorityRequired
+                                           verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    if (fabs(header.frame.size.height - fittingSize.height) > 0.5) {
+        CGRect frame = header.frame;
+        frame.size.height = fittingSize.height;
+        header.frame = frame;
+        self.tableView.tableHeaderView = header; // 触发 tableView 更新布局
+    }
 }
 
 - (void)pullToRefresh {
@@ -598,18 +636,32 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 
     cell.textLabel.text = rule.name.length > 0 ? rule.name : target;
     cell.textLabel.numberOfLines = 1;
-    cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.secondaryLabelColor;
+    cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
 
     NSString *failure = rule.installStatus ?: @"";
     BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"];
-    // 用途放在最前，L1/L2/L3 技术层级退到末尾作为辅助信息。
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@",
-                                 rule.enabled ? @"" : @"已禁用 · ",
-                                 FLEXingRuleActionDisplayName(rule.action),
-                                 target,
-                                 FLEXingRuleLayerShortName(rule.layer)];
+
+    // 单行 detail：用途 + layer，失败时附错误摘要；name 存在时省略 target（避免重复）。
+    NSString *detail;
+    if (failed) {
+        detail = [NSString stringWithFormat:@"%@ · %@ · %@",
+                  FLEXingRuleActionDisplayName(rule.action),
+                  FLEXingRuleLayerShortName(rule.layer),
+                  failure];
+    } else if (rule.name.length > 0) {
+        // name 已在 textLabel，detail 只展示 target + layer 作为技术摘要
+        detail = [NSString stringWithFormat:@"%@ · %@",
+                  target,
+                  FLEXingRuleLayerShortName(rule.layer)];
+    } else {
+        // 没有 name：target 已在 textLabel，detail 展示用途 + layer
+        detail = [NSString stringWithFormat:@"%@ · %@",
+                  FLEXingRuleActionDisplayName(rule.action),
+                  FLEXingRuleLayerShortName(rule.layer)];
+    }
+    cell.detailTextLabel.text = detail;
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
-    cell.detailTextLabel.numberOfLines = 2;
+    cell.detailTextLabel.numberOfLines = 1;
 
     FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];
     toggle.ruleUUID = rule.ruleUUID;
