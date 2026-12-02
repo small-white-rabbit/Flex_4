@@ -119,6 +119,85 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     return FLEXingRulePathCandidates([self subscribedRulesPath]);
 }
 
+// 注入进程写不了共享目录，只能把规则写进目标 App 自己的沙盒；独立 App 有
+// no-sandbox 权限，可以反过来读取/清理这些容器，把规则并入共享列表。
+// 这样在目标 App 的 FLEX 面板里新建的规则，回到独立 App 就能看到并统一管理。
++ (NSUInteger)importRulesFromApplicationContainers {
+#ifdef FLEXING_MANAGER_APP
+    NSString *const containersRoot = @"/var/mobile/Containers/Data/Application";
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSArray<NSString *> *containers = [fileManager contentsOfDirectoryAtPath:containersRoot error:nil];
+    if (containers.count == 0) {
+        return 0;
+    }
+
+    FLEXingRuleStore *store = [self sharedStore];
+    [store.lock lock];
+    NSMutableArray<FLEXingRule *> *merged = [store.localRules mutableCopy] ?: [NSMutableArray array];
+    [store.lock unlock];
+
+    NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
+    NSUInteger importedCount = 0;
+
+    for (NSString *container in containers) {
+        NSString *path = [[containersRoot stringByAppendingPathComponent:container]
+            stringByAppendingPathComponent:@"Library/Preferences/com.roothide.flexpatch.rules.json"];
+        if (![fileManager fileExistsAtPath:path]) {
+            continue;
+        }
+
+        NSArray<FLEXingRule *> *rules = [store _loadRulesFromPath:path];
+        if (rules.count == 0) {
+            continue;
+        }
+
+        for (FLEXingRule *rule in rules) {
+            NSString *key = [rule deduplicationKey];
+            NSUInteger index = NSNotFound;
+            for (NSUInteger i = 0; i < merged.count; i++) {
+                if (key.length > 0 && [[merged[i] deduplicationKey] isEqualToString:key]) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index != NSNotFound) {
+                // 同一目标以注入端版本为准，但保留共享列表里的 UUID，
+                // 避免同步后规则“换 id”导致目标 App 侧重复安装。
+                rule.ruleUUID = merged[index].ruleUUID;
+                merged[index] = rule;
+            } else {
+                [merged addObject:rule];
+            }
+            importedCount++;
+        }
+        [importedPaths addObject:path];
+    }
+
+    if (importedCount == 0) {
+        return 0;
+    }
+
+    NSError *writeError = nil;
+    if (![store _writeRules:merged toCandidates:[self localRulesPathCandidates] error:&writeError]) {
+        NSLog(@"[FlexPatch] 导入目标 App 规则失败：%@", writeError.localizedDescription);
+        return 0;
+    }
+
+    [store.lock lock];
+    store.localRules = merged;
+    [store.lock unlock];
+
+    // 共享写成功后再清理沙盒副本，失败时宁可重复导入也不丢规则。
+    for (NSString *path in importedPaths) {
+        [fileManager removeItemAtPath:path error:nil];
+    }
+    NSLog(@"[FlexPatch] 已从目标 App 沙盒导入 %lu 条规则", (unsigned long)importedCount);
+    return importedCount;
+#else
+    return 0;
+#endif
+}
+
 // 注入到目标 App 的进程只有自己沙盒容器的写权限：共享的 Preferences 目录会被沙盒
 // 拒绝（这也是 FLEX 面板里保存规则报“没有权限写入 preferences”的原因）。因此给注入
 // 进程额外准备一份“进程本地规则文件”，面板内新建/修改的规则先写这里并立即生效。

@@ -83,6 +83,10 @@ extern NSString * const FLEXingRulesChangedNotification;
 + (NSArray<NSString *> *)localRulesPathCandidates;
 + (NSArray<NSString *> *)subscribedRulesPathCandidates;
 
+/// 独立 App：注入进程只能把规则写进目标 App 自己的沙盒，这里把这些沙盒规则
+/// 导入共享列表（按去重键合并），导入成功后删除沙盒副本。返回导入条数。
++ (NSUInteger)importRulesFromApplicationContainers;
+
 @end
 
 NS_ASSUME_NONNULL_END

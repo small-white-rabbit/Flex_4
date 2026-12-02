@@ -192,6 +192,32 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     NSLog(@"[FlexPatch] 热重载完成：%lu L1 + %lu L2/L3（HookEngine=%@）",
           (unsigned long)l1Rules.count, (unsigned long)l2l3Rules.count,
           FLEXingHookEngineName(engine));
+
+    // 已经显示在屏幕上的视图不会再触发 didMoveToSuperview，必须主动重扫一遍，
+    // 否则新加的“隐藏/透明/禁用交互”规则要等视图重新出现才生效。
+    [self applyRulesToVisibleViewTree];
+}
+
+- (void)applyRulesToVisibleViewTree {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
+        if (!viewEngine.hasDeferredRules) {
+            return;
+        }
+        for (UIWindow *window in UIApplication.sharedApplication.windows) {
+            [self applyRulesInViewTree:window];
+        }
+    });
+}
+
+- (void)applyRulesInViewTree:(UIView *)view {
+    if (!view) {
+        return;
+    }
+    [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:view];
+    for (UIView *subview in view.subviews) {
+        [self applyRulesInViewTree:subview];
+    }
 }
 
 // ─── 全部卸载 ─────────────────────────────────────────────────────────────────

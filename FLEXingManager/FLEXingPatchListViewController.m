@@ -125,6 +125,12 @@ static NSString *FLEXingActionName(FLEXingRuleAction action) {
 }
 
 - (void)reloadRules {
+    // 目标 App 的 FLEX 面板只能把规则写进它自己的沙盒，这里拉回共享列表统一管理。
+    NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
+    if (imported > 0) {
+        NSLog(@"[FlexPatch] 已导入 %lu 条在目标 App 内新建的规则", (unsigned long)imported);
+    }
+
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
     self.allRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
     [self rebuildSections];
