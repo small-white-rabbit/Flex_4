@@ -51,7 +51,7 @@ jobs:
     # without executing a single step: "The job was not acquired by Runner of
     # type hosted even after multiple attempts" / "jobs targeting macOS arm64
     # runners may experience longer queue times". Use the Intel macOS label:
-    # separate capacity pool, same Xcode clang, same versioned ptrauth arm64e.
+    # separate capacity pool, same Xcode clang toolchain.
     name: Build FLEXing (roothide)
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     env:
@@ -120,17 +120,17 @@ jobs:
             # NOTE: L1ghtmann's clang 19 prerelease was tried here but its libc++
             # headers lack __config_site, so Theos' -fmodules builds fail with
             # hundreds of "could not build module" errors. Stay on v11.1.0-L3.
-            # clang 11 emits the OLD arm64e ABI, so a Linux build is a
-            # diagnostic-only path: the strict ABI check below will reject it.
+            # clang 11 是 Linux 上可用的稳定工具链；设置面板移除后不再对
+            # Preferences bundle 做 arm64e 版本化 ABI 检查，Linux 构建可正常使用。
             curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${arch}.tar.xz" \
               | tar -xJf - -C "$THEOS/toolchain/"
             test -x "$THEOS/toolchain/linux/iphone/bin/clang"
             "$THEOS/toolchain/linux/iphone/bin/clang" --version
             echo "ldid bundled with toolchain: $(find "$THEOS/toolchain" -type f -name ldid -print -quit)"
           else
-            # macOS builds with Xcode clang (clang 12+), which is REQUIRED to
-            # produce the versioned ptrauth arm64e ABI for the Settings bundle.
-            # Only ldid is missing from the stock image.
+            # 设置面板已移除，不再需要 arm64e 版本化 ABI 的 Preferences 构建；
+            # 仍保留 macOS runner，避免切换工具链导致其他产物回归。
+            # 仅 ldid 不在 stock 镜像中。
             brew install ldid xz dpkg \
               || echo "::warning::brew install failed; continuing with preinstalled tools"
             clang --version || true
