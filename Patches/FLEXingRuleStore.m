@@ -120,10 +120,26 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
     }
 
     NSString *tmpPath = [path stringByAppendingString:@".tmp"];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+
+    // 全新安装时 Preferences 目录可能还不存在；先补建，否则会被当成“没有权限写入”。
+    NSString *directory = [path stringByDeletingLastPathComponent];
+    if (![fileManager fileExistsAtPath:directory]) {
+        NSError *dirErr = nil;
+        if (![fileManager createDirectoryAtPath:directory
+                    withIntermediateDirectories:YES
+                                     attributes:nil
+                                          error:&dirErr]) {
+            if (error) *error = dirErr;
+            NSLog(@"[FlexPatch] 创建规则目录失败（%@）：%@", directory, dirErr.localizedDescription);
+            return NO;
+        }
+    }
+
     NSError *writeErr = nil;
     if (![data writeToFile:tmpPath options:NSDataWritingAtomic error:&writeErr]) {
         if (error) *error = writeErr;
-        NSLog(@"[FlexPatch] 规则写入失败（tmp）：%@", writeErr.localizedDescription);
+        NSLog(@"[FlexPatch] 规则写入失败（tmp）：%@ — %@", tmpPath, writeErr.localizedDescription);
         return NO;
     }
 
@@ -133,7 +149,7 @@ NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.rule
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         if (![[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:path error:&moveErr]) {
             if (error) *error = moveErr;
-            NSLog(@"[FlexPatch] 规则 rename 失败：%@", moveErr.localizedDescription);
+            NSLog(@"[FlexPatch] 规则 rename 失败：%@ — %@", path, moveErr.localizedDescription);
             return NO;
         }
     }

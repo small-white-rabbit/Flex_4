@@ -10,6 +10,8 @@
 #import "../Patches/FLEXingRuleEditorController.h"
 
 typedef NS_ENUM(NSInteger, FLEXingQuickRuleType) {
+    // 先填元素、再选类型：未选择时不给默认值，避免误保存成“隐藏视图”。
+    FLEXingQuickRuleTypeNone = -1,
     FLEXingQuickRuleTypeHiddenView = 0,
     FLEXingQuickRuleTypeAlphaView,
     FLEXingQuickRuleTypeDisableInteraction,
@@ -17,10 +19,11 @@ typedef NS_ENUM(NSInteger, FLEXingQuickRuleType) {
     FLEXingQuickRuleTypeCustom,
 };
 
+// 顺序即操作顺序：目标应用 → 目标元素 → 补丁类型 → 保存。
 typedef NS_ENUM(NSInteger, FLEXingQuickSection) {
     FLEXingQuickSectionApp = 0,
-    FLEXingQuickSectionType,
     FLEXingQuickSectionTarget,
+    FLEXingQuickSectionType,
     FLEXingQuickSectionSave,
 };
 
@@ -179,7 +182,7 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     if (self) {
         _bundleIdentifier = [bundleID copy] ?: @"";
         _appDisplayName = [_bundleIdentifier copy] ?: @"";
-        _ruleType = FLEXingQuickRuleTypeHiddenView;
+        _ruleType = FLEXingQuickRuleTypeNone;
     }
     return self;
 }
@@ -226,23 +229,27 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case FLEXingQuickSectionApp: return @"目标应用";
-        case FLEXingQuickSectionType: return @"补丁类型";
-        case FLEXingQuickSectionTarget: return self.ruleType == FLEXingQuickRuleTypeSkipMethod ? @"目标方法（L1）" : @"目标元素（L2）";
+        case FLEXingQuickSectionApp: return @"① 目标应用";
+        case FLEXingQuickSectionTarget: return @"② 目标元素";
+        case FLEXingQuickSectionType:
+            return self.ruleType == FLEXingQuickRuleTypeNone ? @"③ 补丁类型（必选）" : @"③ 补丁类型";
         case FLEXingQuickSectionSave: return nil;
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == FLEXingQuickSectionType) {
-        return @"元素规则按视图类名精确匹配，不需要方法签名；方法规则需要填写 selector 与 typeEncoding。";
-    }
     if (section == FLEXingQuickSectionTarget) {
         if (self.ruleType == FLEXingQuickRuleTypeSkipMethod) {
-            return @"typeEncoding 可在目标 App 的 FLEX 面板 → FlexPatch 规则 → 从 Explorer 选取方法时自动填入。默认 v16@0:8 适用于无返回值、无参数的方法。";
+            return @"方法规则需要填写 selector 与 typeEncoding。typeEncoding 可在目标 App 的 FLEX 面板 → FlexPatch 规则 → 从 Explorer 选取方法时自动填入；默认 v16@0:8 表示无返回值、无参数的方法。";
         }
-        return @"类名可在目标 App 的 FLEX 视图层级中查看，例如 UILabel、UIButton 或广告 SDK 的自定义视图类。只需填写类名，无需方法签名。";
+        return @"只需要填写类名，例如 UILabel、UIButton 或广告 SDK 的自定义视图类。selector / typeEncoding 仅在选择「跳过方法」时使用，可以先留空。";
+    }
+    if (section == FLEXingQuickSectionType) {
+        if (self.ruleType == FLEXingQuickRuleTypeNone) {
+            return @"元素填好后再选择要对它做什么：隐藏、透明、禁用交互，或跳过某个方法。";
+        }
+        return @"类型决定这条规则对上面的目标元素执行什么动作。";
     }
     if (section == FLEXingQuickSectionSave) {
         return @"保存后需从后台彻底退出目标应用并重新打开才会生效。";
@@ -253,9 +260,9 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case FLEXingQuickSectionApp: return 1;
+        // 固定 4 行，行数不随类型变化，避免选择类型时动态改行数。
+        case FLEXingQuickSectionTarget: return 4;
         case FLEXingQuickSectionType: return 5;
-        case FLEXingQuickSectionTarget:
-            return self.ruleType == FLEXingQuickRuleTypeSkipMethod ? 4 : 1;
         case FLEXingQuickSectionSave: return 1;
         default: return 0;
     }
@@ -305,31 +312,26 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
         return cell;
     }
 
-    // Target
-    if (self.ruleType == FLEXingQuickRuleTypeSkipMethod) {
-        if (indexPath.row == 0) {
-            self.classNameField.placeholder = @"例如 UIView";
-            return [self textFieldCellWithTitle:@"类名" field:self.classNameField];
-        }
-        if (indexPath.row == 1) {
-            self.selectorField.placeholder = @"例如 viewDidLoad";
-            return [self textFieldCellWithTitle:@"selector" field:self.selectorField];
-        }
-        if (indexPath.row == 2) {
-            self.typeEncodingField.placeholder = @"v16@0:8";
-            return [self textFieldCellWithTitle:@"typeEncoding" field:self.typeEncodingField];
-        }
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-        cell.textLabel.text = @"ABI 已验证";
-        cell.detailTextLabel.text = @"关闭后规则不会安装，仅供先保存草稿";
-        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.accessoryView = self.abiSwitch;
-        return cell;
+    // Target：固定 4 行，保证行数不随补丁类型变化。
+    if (indexPath.row == 0) {
+        self.classNameField.placeholder = @"例如 UIView";
+        return [self textFieldCellWithTitle:@"类名" field:self.classNameField];
     }
-
-    self.classNameField.placeholder = @"例如 UIView";
-    return [self textFieldCellWithTitle:@"类名" field:self.classNameField];
+    if (indexPath.row == 1) {
+        self.selectorField.placeholder = @"例如 viewDidLoad";
+        return [self textFieldCellWithTitle:@"selector" field:self.selectorField];
+    }
+    if (indexPath.row == 2) {
+        self.typeEncodingField.placeholder = @"v16@0:8";
+        return [self textFieldCellWithTitle:@"typeEncoding" field:self.typeEncodingField];
+    }
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = @"ABI 已验证";
+    cell.detailTextLabel.text = @"仅方法规则使用；关闭后不会安装，只保存草稿";
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryView = self.abiSwitch;
+    return cell;
 }
 
 - (UITableViewCell *)textFieldCellWithTitle:(NSString *)title field:(UITextField *)field {
@@ -351,17 +353,18 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
             if (!strongSelf) return;
             strongSelf.bundleIdentifier = bundleIdentifier;
             strongSelf.appDisplayName = displayName;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:FLEXingQuickSectionApp]
-                                withRowAnimation:UITableViewRowAnimationAutomatic];
+            [strongSelf.tableView reloadData];
         };
         [self.navigationController pushViewController:picker animated:YES];
         return;
     }
 
     if (indexPath.section == FLEXingQuickSectionType) {
+        // 选择类型只改状态并整体刷新：不调用 reloadSections 做局部动画更新，
+        // 避免 insetGrouped 在键盘弹出/单元格复用期间做动画导致卡死或闪退。
+        [self.view endEditing:YES];
         self.ruleType = (FLEXingQuickRuleType)indexPath.row;
-        [self.tableView reloadSections:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(FLEXingQuickSectionType, 2)]
-                     withRowAnimation:UITableViewRowAnimationAutomatic];
+        [self.tableView reloadData];
         return;
     }
 
@@ -381,6 +384,11 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     NSString *className = [self.classNameField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (className.length == 0) {
         [self showAlert:@"请填写类名" message:@"元素规则填写 UIView 等类名；方法规则填写声明该方法的类名。"];
+        return;
+    }
+
+    if (self.ruleType == FLEXingQuickRuleTypeNone) {
+        [self showAlert:@"请选择补丁类型" message:@"向下滚动到「③ 补丁类型」，选择这条规则要对目标元素做什么。"];
         return;
     }
 
@@ -461,7 +469,11 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
     NSError *error = nil;
     BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
     if (!saved) {
-        [self showAlert:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败，请检查越狱目录权限。"];
+        // 附上实际写入路径，便于区分“jbroot 解析错误”和“沙盒拒绝写入”。
+        NSString *message = [NSString stringWithFormat:@"%@\n\n规则文件：%@",
+                             error.localizedDescription ?: @"规则文件写入失败，请检查越狱目录权限。",
+                             [FLEXingRuleStore localRulesPath]];
+        [self showAlert:@"保存失败" message:message];
         return;
     }
 

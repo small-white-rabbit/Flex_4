@@ -26,6 +26,14 @@
 	<string>15.0</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<!-- 没有启动屏声明时 iOS 会先显示黑/白兼容页，再切到 App；
+	     空 UILaunchScreen 让系统直接进入应用并提供全屏原生分辨率。 -->
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
 	<key>CFBundleIcons</key>
 	<dict>
 		<key>CFBundlePrimaryIcon</key>

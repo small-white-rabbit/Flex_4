@@ -123,6 +123,9 @@ FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation
 FLEXingManager_CFLAGS += -DFLEXING_MANAGER_APP=1 -fobjc-arc -w -IShared -IPatches -IFLEXingManager
 FLEXingManager_INSTALL_PATH = /Applications
 FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources
+# 独立 App 需要写 jbroot 下的共享规则/偏好文件；普通沙盒 App 会被拒绝。
+# 以 platform-application + no-sandbox 签名，才能与注入侧读写同一份数据。
+FLEXingManager_CODESIGN_FLAGS = -SFLEXingManager.entitlements
 # P7（roothide 独立 App 路径一致性 & 启动崩溃修复）：
 #   真机证实：FLEXingManager 若在编译期通过 clang module autolink 硬链
 #   libroothide.dylib，会在启动瞬间闪退（崩溃日志 bug_type 309 / DYLD

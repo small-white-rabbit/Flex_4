@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  独立 App 不在注入进程内，系统沙盒会拒绝写入 jbroot 下的共享规则文件
+	  （Preferences/com.roothide.flexpatch.rules.json），表现为“没有权限将文件
+	  存储到 preferences 文件夹”。platform-application + no-sandbox 让 App 以
+	  平台应用身份运行，从而与注入侧读写同一份规则。
+	-->
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+</dict>
+</plist>

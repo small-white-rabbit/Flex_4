@@ -829,7 +829,12 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     NSError *err = nil;
     [[FLEXingRuleStore sharedStore] saveLocalRule:_rule error:&err];
     if (err) {
-        [self _showAlert:@"保存失败" message:err.localizedDescription];
+        // 附上实际写入路径：jbroot 解析错误与沙盒拒绝的表现都是“没有权限写入 preferences”，
+        // 只有路径能区分二者。
+        NSString *message = [NSString stringWithFormat:@"%@\n\n规则文件：%@",
+                             err.localizedDescription ?: @"规则文件写入失败。",
+                             [FLEXingRuleStore localRulesPath]];
+        [self _showAlert:@"保存失败" message:message];
         return;
     }
 #if !FLEXING_MANAGER_APP

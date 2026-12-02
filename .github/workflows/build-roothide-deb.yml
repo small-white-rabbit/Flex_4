@@ -263,7 +263,22 @@ jobs:
           app="$root/Applications/FLEXingManager.app"
           test -x "$app/FLEXingManager" \
             || { echo "::error::FLEXingManager.app binary is missing or not executable"; exit 1; }
-          python3 -c 'import plistlib,sys; info=plistlib.load(open(sys.argv[1],"rb")); assert info.get("CFBundleExecutable")=="FLEXingManager", info.get("CFBundleExecutable"); assert info.get("CFBundleIdentifier")=="com.github.devnoname120.flexing.manager"; print("FLEXingManager.app Info.plist OK:", info.get("CFBundleShortVersionString"))' "$app/Info.plist"
+          python3 -c 'import plistlib,sys; info=plistlib.load(open(sys.argv[1],"rb")); assert info.get("CFBundleExecutable")=="FLEXingManager", info.get("CFBundleExecutable"); assert info.get("CFBundleIdentifier")=="com.github.devnoname120.flexing.manager"; assert "UILaunchScreen" in info, "Info.plist has no UILaunchScreen (app would launch in compatibility mode with a system page first)"; print("FLEXingManager.app Info.plist OK:", info.get("CFBundleShortVersionString"))' "$app/Info.plist"
+
+          # 独立 App 要写 jbroot 下与注入侧共享的规则文件；缺少这两个 entitlement 时
+          # 真机上会提示“没有权限将文件存储到 preferences 文件夹”。构建期直接校验，
+          # 避免 CODESIGN_FLAGS 失效后静默回归。
+          if command -v ldid >/dev/null 2>&1; then
+            entitlements="$(ldid -e "$app/FLEXingManager" 2>/dev/null || true)"
+            for key in 'com.apple.private.security.no-sandbox' 'platform-application'; do
+              case "$entitlements" in
+                *"$key"*) echo "OK: entitlement $key" ;;
+                *) echo "::error::FLEXingManager binary is missing entitlements key '$key'; rule saving would fail with a Preferences permission error"; exit 1 ;;
+              esac
+            done
+          else
+            echo "::warning::ldid not available; skipping entitlement verification"
+          fi
 
           # 旧的设置面板必须彻底消失，避免「设置」里出现重复入口。
           for legacy in \
