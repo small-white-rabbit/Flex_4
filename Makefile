@@ -165,10 +165,7 @@ before-package::
 	@version=$$(grep '^Version:' "$(CURDIR)/control" | awk '{print $$2}'); \
 	plist="$(THEOS_STAGING_DIR)/Applications/FLEXingManager.app/Info.plist"; \
 	if [ -n "$$version" ] && [ -f "$$plist" ]; then \
-		python3 -c "import plistlib,sys; p=sys.argv[1]; v=sys.argv[2]; \
-data=open(p,'rb').read().lstrip(b'\xef\xbb\xbf'); d=plistlib.loads(data); \
-d['CFBundleShortVersionString']=v; d['CFBundleVersion']=v; \
-plistlib.dump(d, open(p,'wb'))" "$$plist" "$$version" \
+		python3 -c "import plistlib,sys; d=plistlib.loads(open(sys.argv[1],'rb').read().lstrip(b'\xef\xbb\xbf')); d['CFBundleShortVersionString']=sys.argv[2]; d['CFBundleVersion']=sys.argv[2]; plistlib.dump(d,open(sys.argv[1],'wb'))" "$$plist" "$$version" \
 			&& echo "OK: Info.plist version -> $$version"; \
 	fi
 
