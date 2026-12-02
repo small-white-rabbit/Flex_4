@@ -159,6 +159,19 @@ before-package::
 		exit 1; \
 	fi
 
+# 版本号单一来源：control 的 Version 必须同步到 App 的 Info.plist，
+# 否则「关于 → 版本」会停留在旧值。以后只改 control 一处即可。
+before-package::
+	@version=$$(grep '^Version:' "$(CURDIR)/control" | awk '{print $$2}'); \
+	plist="$(THEOS_STAGING_DIR)/Applications/FLEXingManager.app/Info.plist"; \
+	if [ -n "$$version" ] && [ -f "$$plist" ]; then \
+		python3 -c "import plistlib,sys; p=sys.argv[1]; v=sys.argv[2]; \
+data=open(p,'rb').read().lstrip(b'\xef\xbb\xbf'); d=plistlib.loads(data); \
+d['CFBundleShortVersionString']=v; d['CFBundleVersion']=v; \
+plistlib.dump(d, open(p,'wb'))" "$$plist" "$$version" \
+			&& echo "OK: Info.plist version -> $$version"; \
+	fi
+
 # 兜底：若 roothide 修改版 Theos 没有把 CODESIGN_FLAGS 带进 App 的链接/签名步骤，
 # App 会以普通沙盒身份运行，写 jbroot 下 Preferences 必然失败。打包前再签一次，
 # 确保 platform-application / no-sandbox 一定写进二进制（CI 会用 ldid -e 校验）。
