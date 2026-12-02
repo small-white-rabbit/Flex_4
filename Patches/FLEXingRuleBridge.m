@@ -565,8 +565,9 @@
     if (unsupported) {
         rule.installStatus = [NSString stringWithFormat:@"⚠ %@", unsupported];
     }
-    // abiValidated 默认 NO，需用户在编辑器中确认
-    rule.abiValidated = NO;
+    // abiValidated 默认 YES：typeEncoding 来自运行时 method_getTypeEncoding，签名可靠。
+    // 与 Manager 快速新建页一致，避免新建规则因未验证而不生效。
+    rule.abiValidated = YES;
     return rule;
 }
 

@@ -479,7 +479,7 @@ typedef NS_ENUM(NSInteger, _QCSection) {
     _draft.isClassMethod = entry.isClassMethod;
     _draft.action       = FLEXingRuleActionSkip;
     _draft.valueType    = FLEXingRuleValueTypeVoid;
-    _draft.abiValidated = NO;
+    _draft.abiValidated = YES;
     return self;
 }
 

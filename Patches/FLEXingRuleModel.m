@@ -119,7 +119,9 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     r.enabled           = YES;
     r.layer             = FLEXingRuleLayerL1;
     r.isClassMethod     = NO;
-    r.abiValidated      = NO;
+    // 默认视为已验证：规则多来自运行时真实方法签名（method_getTypeEncoding），
+    // 默认关闭会导致新建规则不生效，需用户逐条手动打开。签名存疑时可在编辑器关闭暂存。
+    r.abiValidated      = YES;
     r.action            = FLEXingRuleActionSkip;
     r.valueType         = FLEXingRuleValueTypeVoid;
     r.argumentIndex     = 0;
