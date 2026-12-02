@@ -631,7 +631,8 @@ static const NSInteger FLEXingQuickFieldTagTypeEncoding = 102;
 
     NSString *message = FLEXingIsBundleEnabled(self.bundleIdentifier)
         ? @"需要从后台彻底退出目标应用并重新打开，规则才会加载。"
-        : @"规则已保存，但该应用还未启用 FLEX。请到「首页 → 选择目标应用」勾选该应用，再从后台彻底退出并重新打开。";
+        : @"规则已保存。补丁只受「去广告 / Hook 规则」开关控制，「启用 FLEX」只影响调试面板；"
+          @"从后台彻底退出目标应用再打开即可生效。如需打开 FLEX 面板，请到「首页 → 选择目标应用」勾选该应用。";
     __weak typeof(self) weakSelf = self;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"规则已保存"

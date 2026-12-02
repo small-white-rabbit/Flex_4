@@ -188,6 +188,15 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
     self.tableView.tableHeaderView = self.statusView;
 
     [self refreshData];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(rulesDidSync:)
+                                                 name:FLEXingManagerRulesDidSyncNotification
+                                               object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -208,20 +217,30 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
 }
 
 - (void)refreshData {
-    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    // 与规则页保持同一套同步路径：先把目标 App 沙盒里的规则拉回共享列表，
+    // 导入 0 条时才重载磁盘，避免覆盖刚刚导入的内存结果。
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
+    if (imported == 0) {
+        [store reloadFromDisk];
+    }
 
-    NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    NSArray<FLEXingRule *> *localRules = [store allLocalRules] ?: @[];
     NSUInteger enabledRules = 0;
     for (FLEXingRule *rule in localRules) {
         if (rule.enabled) enabledRules += 1;
     }
-    NSArray<FLEXingRule *> *subscribedRules = [[FLEXingRuleStore sharedStore] allSubscribedRules] ?: @[];
+    NSArray<FLEXingRule *> *subscribedRules = [store allSubscribedRules] ?: @[];
 
     [self.statusView updateWithApplicationCount:FLEXingEnabledApplicationCount()
                                       ruleCount:localRules.count
                                enabledRuleCount:enabledRules
                               subscriptionCount:subscribedRules.count];
     [self.tableView reloadData];
+}
+
+- (void)rulesDidSync:(NSNotification *)notification {
+    [self refreshData];
 }
 
 #pragma mark - 跳转
@@ -266,10 +285,10 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
 - (void)showUsage {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"使用说明"
-                         message:@"1. 先在「选择目标应用」里勾选需要加载 FLEX 的应用。\n"
+                         message:@"1. 在「选择目标应用」里勾选需要加载 FLEX 的应用。\n"
                                  @"2. 从后台彻底退出目标应用并重新打开，FLEX 工具栏会自动显示。\n"
                                  @"3. 在「规则」页按用途筛选、启停或编辑规则；新建规则可在首页完成。\n"
-                                 @"4. 规则修改后，需要重启目标应用才会生效。"
+                                 @"4. 补丁只受每个 App 的「去广告 / Hook 规则」开关控制，与「启用 FLEX」无关：取消勾选 FLEX 后补丁仍然生效。"
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -313,7 +332,7 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
         case FLEXingHomeActionApps:
             cell.imageView.image = [UIImage systemImageNamed:@"app.badge.checkmark"];
             cell.textLabel.text = @"选择目标应用";
-            cell.detailTextLabel.text = @"勾选需要加载 FLEX 与规则的应用";
+            cell.detailTextLabel.text = @"选择应用；FLEX 面板与补丁可分别开关";
             break;
         case FLEXingHomeActionNewRule:
             cell.imageView.image = [UIImage systemImageNamed:@"plus.circle"];

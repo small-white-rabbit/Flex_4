@@ -9,6 +9,7 @@
 #import "Interfaces.h"
 #import <UIKit/UIKit.h>
 #import "Shared/FLEXingConfig.h"
+#import "Shared/FLEXingAppConfig.h"
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
 #import "Patches/FLEXingLazyLoadController.h"
@@ -1353,8 +1354,13 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEX4BetaLogForceOpenLaunch(@"Settings Loaded", [NSString stringWithFormat:@"allows=%@ autoShow=%@", currentBundleAllowsFLEX ? @"YES" : @"NO", currentBundleShouldAutoShow ? @"YES" : @"NO"]);
     }
 
-    if (!currentBundleAllowsFLEX && !springBoardProcess) {
-        HBLogInfo(@"FLEXing: Disabled for %@. Enable this app in FLEXing and restart it.", currentBundleIdentifier);
+    // 补丁（规则）与 FLEX UI 解耦：取消勾选「启用 FLEX」只关闭调试面板，
+    // 只要「去广告 / Hook 规则」开着，该 App 的规则仍要安装并生效。
+    BOOL currentBundleAllowsPatches =
+        springBoardProcess || currentBundleForceOpen || FLEXingIsPatchesEnabled(currentBundleIdentifier);
+
+    if (!currentBundleAllowsFLEX && !currentBundleAllowsPatches) {
+        HBLogInfo(@"FLEXing: Disabled for %@. Enable FLEX or patches for this app and restart it.", currentBundleIdentifier);
         return;
     }
 
@@ -1466,6 +1472,20 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
             // FlexPatch：启动新模块（规则安装、FLEX入口注册、延迟加载、启动守卫）
             FLEXingBootstrapNewModules(currentBundleIdentifier, manager);
         }
+    }
+
+    // 未勾选「启用 FLEX」时不会 dlopen libFLEX（initialized 保持 NO），但只要
+    // 「去广告 / Hook 规则」开着，规则仍要安装生效：走一条不依赖 FLEX 的规则路径。
+    if (!initialized && currentBundleAllowsPatches) {
+        [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
+        flexpatchRulesActive = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            for (UIWindow *window in UIApplication.sharedApplication.windows) {
+                FLEXingApplyDeferredRulesToViewTree(window);
+            }
+        });
+        HBLogInfo(@"[FlexPatch] 未启用 FLEX UI，已按补丁开关安装规则（%@）", currentBundleIdentifier);
     }
 }
 

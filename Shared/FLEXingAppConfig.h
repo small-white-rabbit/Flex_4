@@ -34,7 +34,7 @@ typedef NS_ENUM(NSInteger, FLEXingExplorerLoadTrigger) {
 extern "C" {
 #endif
 
-/// 去广告/Hook规则是否启用（默认：继承 FLEXingIsBundleEnabled）
+/// 去广告/Hook规则是否启用（独立于 FLEXingIsBundleEnabled，未设置时默认 YES）
 BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier);
 
 /// FLEX UI识别是否启用（默认：继承 FLEXingIsBundleEnabled）

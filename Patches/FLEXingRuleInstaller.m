@@ -51,9 +51,12 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     self.currentBundleID = bundleID;
 
-    // ── 序 1：白名单判断 ───────────────────────────────────────────────────────
-    if (!FLEXingIsBundleEnabled(bundleID)) {
-        NSLog(@"[FlexPatch] %@ 未在白名单中，跳过规则安装", bundleID);
+    // ── 序 1：补丁开关判断（与 FLEX UI 启用状态无关）─────────────────────────
+    // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。
+    if (!FLEXingIsPatchesEnabled(bundleID)) {
+        NSLog(@"[FlexPatch] %@ 未启用补丁规则，跳过规则安装（FLEX UI 不受影响）", bundleID);
+        // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
+        [self _registerDarwinListener];
         return;
     }
 
@@ -152,6 +155,14 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     NSString *bundleID = self.currentBundleID;
     if (!bundleID) return;
 
+    // 运行中关掉「去广告 / Hook 规则」时立即卸载，而不是等下次启动。
+    if (!FLEXingIsPatchesEnabled(bundleID)) {
+        [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
+        [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
+        NSLog(@"[FlexPatch] %@ 补丁开关已关闭，已卸载全部规则", bundleID);
+        return;
+    }
+
     NSLog(@"[FlexPatch] 收到规则变更通知，热重载…");
 
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
@@ -196,6 +207,12 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     // 已经显示在屏幕上的视图不会再触发 didMoveToSuperview，必须主动重扫一遍，
     // 否则新加的“隐藏/透明/禁用交互”规则要等视图重新出现才生效。
     [self applyRulesToVisibleViewTree];
+
+    // 让 FLEX 菜单里的规则列表同步刷新：规则可能来自独立 App 的编辑或启停。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:FLEXingRuleStoreDidReloadNotification object:nil];
+    });
 }
 
 - (void)applyRulesToVisibleViewTree {
@@ -235,6 +252,16 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
         (__bridge const void *)self,
         _flexpatch_rules_changed,
         (__bridge CFStringRef)FLEXingRulesChangedNotification,
+        NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately
+    );
+    // 偏好设置变更（含「去广告 / Hook 规则」开关）也要重新评估：
+    // 运行中打开开关就安装，关闭就卸载，不必等目标 App 重启。
+    CFNotificationCenterAddObserver(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge const void *)self,
+        _flexpatch_rules_changed,
+        (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
         NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately
     );

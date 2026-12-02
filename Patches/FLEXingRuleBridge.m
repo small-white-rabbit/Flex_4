@@ -14,6 +14,97 @@
 
 @interface FLEXingRuleBridge ()
 @property (nonatomic) BOOL entryRegistered;
+- (void)_presentQuickAddSheetForView:(UIView *)view host:(UIViewController *)host;
+- (void)_presentChildPickerFromView:(UIView *)view host:(UIViewController *)host;
+- (void)_collectChildViewsOfView:(UIView *)view
+                           depth:(NSInteger)depth
+                            into:(NSMutableArray *)items;
+- (NSString *)_positionDescriptionForView:(UIView *)view;
+@end
+
+// ─── 内部子元素选择器 ────────────────────────────────────────────────────────
+// 空容器、透明或不可交互的子视图在 FLEX 的选点手势里点不到（或总是选到外层），
+// 这里允许先选中 UI 层，再沿视图树向下钻取到具体元素后加规则。
+
+@interface FLEXingChildViewItem : NSObject
+@property (nonatomic, weak) UIView *view;
+@property (nonatomic) NSInteger depth;
+@end
+
+@implementation FLEXingChildViewItem
+@end
+
+@interface FLEXingChildViewPickerController : UITableViewController
+@property (nonatomic, copy) NSArray<FLEXingChildViewItem *> *items;
+@property (nonatomic, copy) void (^onPick)(UIView *view);
+@end
+
+@implementation FLEXingChildViewPickerController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"选择内部元素";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                             target:self action:@selector(_cancel)];
+}
+
+- (void)_cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.items.count > 0 ? (NSInteger)self.items.count : 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ChildViewCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"ChildViewCell"];
+    }
+    cell.indentationWidth = 12.0;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+
+    if (self.items.count == 0) {
+        cell.indentationLevel = 0;
+        cell.textLabel.text = @"当前视图没有可选子元素";
+        cell.detailTextLabel.text = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+
+    FLEXingChildViewItem *item = self.items[(NSUInteger)indexPath.row];
+    UIView *view = item.view;
+    cell.indentationLevel = item.depth - 1;
+    cell.textLabel.text = view ? NSStringFromClass(view.class) : @"（已释放）";
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+
+    NSMutableArray<NSString *> *flags = [NSMutableArray array];
+    if (view.hidden) [flags addObject:@"hidden"];
+    if (view.alpha < 0.01) [flags addObject:@"alpha=0"];
+    if (!view.userInteractionEnabled) [flags addObject:@"不可交互"];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"第 %ld 层 · %.0f×%.0f · %@",
+                                 (long)item.depth,
+                                 CGRectGetWidth(view.bounds), CGRectGetHeight(view.bounds),
+                                 flags.count > 0 ? [flags componentsJoinedByString:@" / "] : @"可见"];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row >= (NSInteger)self.items.count) return;
+
+    UIView *view = self.items[(NSUInteger)indexPath.row].view;
+    if (!view) return;
+
+    void (^onPick)(UIView *) = self.onPick;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (onPick) onPick(view);
+    }];
+}
+
 @end
 
 @implementation FLEXingRuleBridge
@@ -103,30 +194,50 @@
     // 手势与按钮可能同时触发，避免重复弹窗。
     if (host.presentedViewController) return;
 
+    [self _presentQuickAddSheetForView:view host:host];
+}
+
+- (void)_presentQuickAddSheetForView:(UIView *)view host:(UIViewController *)host {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     FLEXingRule *draft = [self draftL2RuleFromView:view bundleID:bundleID];
     NSString *className = draft.className ?: NSStringFromClass([view class]);
 
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:className
-                         message:@"添加到 FlexPatch 规则"
+                         message:[NSString stringWithFormat:@"位置：%@\n默认只作用于此处的元素；需要整类生效请选「所有同类」。",
+                                  [self _positionDescriptionForView:view]]
                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     __weak typeof(self) weakSelf = self;
-    void (^addAction)(NSString *, FLEXingRuleAction) = ^(NSString *title, FLEXingRuleAction action) {
+    void (^addAction)(NSString *, FLEXingRuleAction, BOOL) =
+        ^(NSString *title, FLEXingRuleAction action, BOOL precise) {
         [sheet addAction:[UIAlertAction actionWithTitle:title
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *alertAction) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             draft.action = action;
+            draft.preciseTargeting = precise;
             [strongSelf _commitQuickRule:draft sourceView:view host:host];
         }]];
     };
 
-    addAction(@"隐藏这个元素", FLEXingRuleActionHidden);
-    addAction(@"设为透明（并禁用交互）", FLEXingRuleActionAlphaZero);
-    addAction(@"禁用交互", FLEXingRuleActionDisableInteraction);
+    addAction(@"隐藏这个元素（仅此处）", FLEXingRuleActionHidden, YES);
+    addAction(@"隐藏所有同类元素", FLEXingRuleActionHidden, NO);
+    addAction(@"设为透明（仅此处）", FLEXingRuleActionAlphaZero, YES);
+    addAction(@"禁用交互（仅此处）", FLEXingRuleActionDisableInteraction, YES);
+
+    // 空容器 / 透明 / 不可交互的子视图在选点手势里点不到，给一条从当前视图向下
+    // 钻取的入口，保证「UI 层下的内部元素」也能加规则。
+    if (view.subviews.count > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"选择内部的子元素…"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf _presentChildPickerFromView:view host:host];
+        }]];
+    }
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"完整编辑…"
                                               style:UIAlertActionStyleDefault
@@ -155,6 +266,66 @@
     [host presentViewController:sheet animated:YES completion:nil];
 }
 
+// 展示位置（窗口 → … → 选中视图），让用户确认规则会作用在哪一层。
+- (NSString *)_positionDescriptionForView:(UIView *)view {
+    NSMutableArray<NSString *> *chain = [NSMutableArray array];
+    UIView *current = view;
+    NSInteger depth = 0;
+    while (current && depth < 5) {
+        [chain insertObject:NSStringFromClass(current.class) atIndex:0];
+        current = current.superview;
+        depth++;
+    }
+    return [chain componentsJoinedByString:@" › "];
+}
+
+- (void)_presentChildPickerFromView:(UIView *)view host:(UIViewController *)host {
+    NSMutableArray<FLEXingChildViewItem *> *items = [NSMutableArray array];
+    [self _collectChildViewsOfView:view depth:1 into:items];
+    if (items.count == 0) {
+        [self _showAlert:@"没有可选子元素" host:host];
+        return;
+    }
+
+    FLEXingChildViewPickerController *picker =
+        [[FLEXingChildViewPickerController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    picker.items = items;
+
+    __weak typeof(self) weakSelf = self;
+    picker.onPick = ^(UIView *picked) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !picked) return;
+        // 选择器刚 dismiss，等下一轮主循环再弹 ActionSheet，避免 presentation 冲突。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf _presentQuickAddSheetForView:picked host:host];
+        });
+    };
+
+    UINavigationController *navigationController =
+        [[UINavigationController alloc] initWithRootViewController:picker];
+    navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
+    [host presentViewController:navigationController animated:YES completion:nil];
+}
+
+// 深度优先收集子视图（含 hidden / 透明 / 不可交互的），最多 6 层、300 个，
+// 跳过 FlexPatch 自己的覆盖视图。
+- (void)_collectChildViewsOfView:(UIView *)view
+                           depth:(NSInteger)depth
+                            into:(NSMutableArray *)items {
+    if (depth > 6 || items.count >= 300) return;
+    for (UIView *subview in view.subviews) {
+        NSString *cls = NSStringFromClass([subview class]);
+        if ([cls hasPrefix:@"FLEX"] || [cls hasPrefix:@"FLEXing"] || [cls hasPrefix:@"FlexPatch"]) {
+            continue;
+        }
+        FLEXingChildViewItem *item = [FLEXingChildViewItem new];
+        item.view = subview;
+        item.depth = depth;
+        [items addObject:item];
+        [self _collectChildViewsOfView:subview depth:depth + 1 into:items];
+    }
+}
+
 - (void)_commitQuickRule:(FLEXingRule *)rule sourceView:(UIView *)view host:(UIViewController *)host {
     if (!rule) return;
     rule.enabled = YES;
@@ -168,6 +339,12 @@
             default: break;
         }
         rule.name = [NSString stringWithFormat:@"%@ %@", actionName, rule.className ?: @""];
+    }
+
+    // 精确作用域的规则在名字里标注，列表里能和「全部同类」区分开。
+    if (rule.layer == FLEXingRuleLayerL2 && rule.preciseTargeting &&
+        ![rule.name containsString:@"仅此处"]) {
+        rule.name = [rule.name stringByAppendingString:@"（仅此处）"];
     }
 
     // 同目标（bundle + 去重键）已存在时复用 UUID，避免重复规则。
@@ -275,6 +452,21 @@
     // 窗口类
     UIWindow *window = view.window;
     if (window) rule.windowClass = NSStringFromClass([window class]);
+
+    // 同级同类索引（仅诊断/展示，匹配时不用它，避免列表复用导致错位）
+    NSInteger sameClassIndex = 0;
+    if (view.superview) {
+        NSString *viewClass = NSStringFromClass([view class]);
+        for (UIView *sibling in view.superview.subviews) {
+            if (sibling == view) break;
+            if ([NSStringFromClass([sibling class]) isEqualToString:viewClass]) sameClassIndex++;
+        }
+    }
+    rule.sameClassIndex = sameClassIndex;
+
+    // 选中元素生成的规则默认只作用于这个位置：className 单独匹配会命中外层
+    // 同类视图，把整层 UI 一起隐藏掉。
+    rule.preciseTargeting = YES;
 
     // name 默认用类名
     rule.name = [NSString stringWithFormat:@"隐藏 %@", rule.className];

@@ -5,6 +5,7 @@
 
 #import "FLEXingAppsViewController.h"
 #import "FLEXingAppSettingsViewController.h"
+#import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
 #import <CoreFoundation/CoreFoundation.h>
@@ -37,6 +38,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 @property (nonatomic, assign) BOOL enabledOnlyMode;
 @property (nonatomic, copy) NSArray<FLEXingAppInfo *> *allApplications;
 @property (nonatomic, copy) NSArray<FLEXingAppInfo *> *visibleApplications;
+@property (nonatomic, copy) NSSet<NSString *> *bundlesWithRules;
 @property (nonatomic, strong) NSSet<NSString *> *runningBundleIdentifiers;
 
 // 主线程内存快照，避免每次过滤都对磁盘做数百次同步读取。
@@ -92,6 +94,11 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 - (void)loadPreferences {
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.preferencesQueue, ^{
+        // 目标 App 内通过 FLEX 新建的规则先拉回共享列表：这样“有规则但关了 FLEX”
+        // 的应用仍会出现在已选择列表里，不会被误认为已取消选择。
+        if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
+            [[FLEXingRuleStore sharedStore] reloadFromDisk];
+        }
         NSDictionary *snapshot = FLEXingLoadPreferences();
         NSDictionary *migrated = [FLEXingAppsViewController migratedPreferences:snapshot];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -331,12 +338,21 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 - (void)applyFilter {
     NSString *needle = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
 
+    // 有规则的应用即使关闭了 FLEX 也保留在「已选择」列表里：补丁与 FLEX UI 相互独立，
+    // 取消 FLEX 不应让整个应用从选择列表消失、连带看不到它的规则。
+    NSMutableSet<NSString *> *bundlesWithRules = [NSMutableSet set];
+    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] allLocalRules]) {
+        if (rule.bundleIdentifier.length > 0) [bundlesWithRules addObject:rule.bundleIdentifier];
+    }
+    self.bundlesWithRules = bundlesWithRules;
+
     NSMutableArray<FLEXingAppInfo *> *filtered = [NSMutableArray arrayWithCapacity:self.allApplications.count];
     for (FLEXingAppInfo *application in self.allApplications) {
         BOOL enabled = [self isBundleEnabled:application.bundleIdentifier];
+        BOOL hasRules = [bundlesWithRules containsObject:application.bundleIdentifier ?: @""];
 
-        if (!self.showSystemApps && application.isSystemApplication && !enabled) continue;
-        if (self.enabledOnlyMode && !enabled) continue;
+        if (!self.showSystemApps && application.isSystemApplication && !enabled && !hasRules) continue;
+        if (self.enabledOnlyMode && !enabled && !hasRules) continue;
 
         if (needle.length > 0) {
             NSString *haystack = [NSString stringWithFormat:@"%@ %@",
@@ -354,7 +370,9 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
         NSDictionary *settings = [self settingsForBundle:identifier];
         NSNumber *enabled = settings[FLEXingEnabledKey];
         NSNumber *updated = settings[FLEXingUpdatedKey];
-        enabledByIdentifier[identifier] = @([enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : NO);
+        BOOL isEnabled = [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : NO;
+        // 排序按“已选择”而不是“已启用 FLEX”：有规则的应用同样算已选择。
+        enabledByIdentifier[identifier] = @(isEnabled || [bundlesWithRules containsObject:identifier]);
         updatedByIdentifier[identifier] = @([updated respondsToSelector:@selector(doubleValue)] ? updated.doubleValue : 0.0);
     }
 
@@ -458,8 +476,8 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 }
 
 - (void)confirmDisableAll {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"关闭所有应用"
-                                                                   message:@"FLEX 将停止在所有应用中加载，直到你重新勾选为止。"
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"关闭所有应用的 FLEX"
+                                                                   message:@"FLEX 面板将停止在所有应用中加载；各应用的补丁仍按「去广告 / Hook 规则」开关生效。"
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"全部关闭" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
@@ -540,26 +558,26 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"应用加载白名单";
-    return self.enabledOnlyMode ? @"已启用应用" : @"选择应用";
+    if (section == 0) return @"应用选择";
+    return self.enabledOnlyMode ? @"已选择应用" : @"选择应用";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"仅在你勾选的应用中加载 FLEX。勾选后请从后台上划彻底退出目标应用并重新打开，仅切回前台不会生效。";
+        return @"勾选只控制 FLEX 面板是否加载。补丁按每个应用的「去广告 / Hook 规则」独立生效，不受这里的勾选影响。修改后请从后台上划彻底退出目标应用并重新打开。";
     }
     if (self.enabledOnlyMode) {
         if (self.visibleApplications.count == 0) {
             return self.query.length > 0
-                ? @"搜索词没有匹配到任何已启用的应用。"
-                : @"当前没有已启用的应用。点顶部「返回全部应用」去勾选。";
+                ? @"搜索词没有匹配到任何已选择的应用。"
+                : @"当前没有已选择的应用。点顶部「返回全部应用」去勾选。";
         }
-        return @"这里只列出已启用的应用，直接关闭开关即可取消。";
+        return @"这里列出已启用 FLEX 的应用，以及关闭了 FLEX 但仍有规则的应用；直接关闭开关即可取消 FLEX。";
     }
     if (self.visibleApplications.count == 0) {
         return @"没有匹配的应用。可点「添加应用」直接输入 Bundle ID。";
     }
-    return @"已启用与最近操作的应用自动排在最前。点应用可配置启动方式与 FlexPatch 规则；左滑可删除手动添加的条目。";
+    return @"已启用 FLEX、有补丁规则以及最近操作的应用自动排在最前。点应用可配置 FLEX 与规则；左滑可删除手动添加的条目。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -574,13 +592,17 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     BOOL running = [self.runningBundleIdentifiers containsObject:application.bundleIdentifier];
     BOOL enabled = [self isBundleEnabled:application.bundleIdentifier];
     BOOL autoShow = [self shouldAutoShowBundle:application.bundleIdentifier];
+    BOOL hasRules = [self.bundlesWithRules containsObject:application.bundleIdentifier ?: @""];
 
     cell.textLabel.text = application.displayName;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.textLabel.numberOfLines = 1;
+    NSString *stateText = enabled
+        ? (autoShow ? @" · 已启用" : @" · 已启用（不自动显示）")
+        : (hasRules ? @" · 补丁已开启（FLEX 关闭）" : @"");
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@%@", application.bundleIdentifier,
                                  running ? @" · 运行中" : @"",
-                                 enabled ? (autoShow ? @" · 已启用" : @" · 已启用（不自动显示）") : @""];
+                                 stateText];
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.detailTextLabel.numberOfLines = 2;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;

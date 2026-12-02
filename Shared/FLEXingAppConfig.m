@@ -88,8 +88,10 @@ static BOOL _saveRootKey(NSString *key, id value) {
 BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier) {
     NSDictionary *app = _appDict(bundleIdentifier);
     if (app[kPatchesEnabled]) return [app[kPatchesEnabled] boolValue];
-    // 向后兼容：字段不存在时继承 Enabled
-    return FLEXingIsBundleEnabled(bundleIdentifier);
+    // 补丁与 FLEX UI 解耦：未单独设置时默认开启。
+    // 规则本身按 bundleIdentifier 保存，没有规则就不会有任何效果；
+    // 这样取消勾选「启用 FLEX」只关闭 FLEX 面板，不会连带停掉补丁。
+    return YES;
 }
 
 BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier) {

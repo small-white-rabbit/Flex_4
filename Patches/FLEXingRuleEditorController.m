@@ -233,10 +233,37 @@
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"RuleCell"];
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ConfigCell"];
+
+    // 独立 App 或其它进程改了规则后，注入侧的安装器会重载并广播；这里同步刷新列表，
+    // 保证 FLEX 菜单与独立 App 看到的是同一份规则、启停状态也一致。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_rulesDidReload)
+                                                 name:FLEXingRuleStoreDidReloadNotification
+                                               object:nil];
     [self reload];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reload];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)_rulesDidReload {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self reload];
+    });
+}
+
 - (void)reload {
+    // 独立 App：先拉取目标 App 沙盒里通过 FLEX 新建的规则，再取本 bundle 的列表；
+    // 注入进程内该调用为空操作，不会影响本地面板。
+    if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
+        [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    }
     self.rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID];
     [self.tableView reloadData];
 }
@@ -877,8 +904,15 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 
 - (NSString *)_actionName:(FLEXingRuleAction)action {
     // 用户先看到动作的目的，层级（L1/L2/L3）只作为末尾辅助信息。
-    return [NSString stringWithFormat:@"%@ · %@",
+    // 视图规则额外标出作用范围：精确规则只影响选中位置的元素。
+    if (_rule.layer == FLEXingRuleLayerL1) {
+        return [NSString stringWithFormat:@"%@ · %@",
+                FLEXingRuleActionDisplayName(action),
+                FLEXingRuleLayerShortName(_rule.layer)];
+    }
+    return [NSString stringWithFormat:@"%@ · %@ · %@",
             FLEXingRuleActionDisplayName(action),
+            _rule.preciseTargeting ? @"仅此位置" : @"全部同类",
             FLEXingRuleLayerShortName(_rule.layer)];
 }
 

@@ -125,6 +125,9 @@ NSString *FLEXingRuleLayerShortName(FLEXingRuleLayer layer);
 @property (nonatomic, copy, nullable) NSString *ancestorSignature;
 @property (nonatomic, copy, nullable) NSString *windowClass;
 @property (nonatomic) NSInteger sameClassIndex;
+/// YES：只作用于与创建时相同的容器链（选中元素生成的规则）；
+/// NO：按 className 作用于全部同类视图（手填类名 / 旧规则）。
+@property (nonatomic) BOOL preciseTargeting;
 
 // 动作
 @property (nonatomic) FLEXingRuleAction action;
@@ -155,7 +158,8 @@ NSString *FLEXingRuleLayerShortName(FLEXingRuleLayer layer);
 
 // ─── 去重键 ─────────────────────────────────────────────────────────────────
 
-/// 合并去重键：className.selector@layer（L1）或 className@layer（L2/L3）
+/// 合并去重键：className.selector@layer（L1）或 className@layer（L2/L3）；
+/// 精确作用域的 L2 规则额外带祖先链，避免覆盖同类的类级规则。
 - (NSString *)deduplicationKey;
 
 // ─── 验证 ───────────────────────────────────────────────────────────────────

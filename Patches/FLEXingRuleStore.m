@@ -12,6 +12,8 @@
 #endif
 
 NSString * const FLEXingRulesChangedNotification = @"com.roothide.flexpatch.ruleschanged";
+NSString * const FLEXingManagerRulesDidSyncNotification = @"com.roothide.flexpatch.managersynced";
+NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatch.rulesreloaded";
 
 // ─── FLEXingRuleSnapshot ─────────────────────────────────────────────────────
 
@@ -122,19 +124,26 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
 // 注入进程写不了共享目录，只能把规则写进目标 App 自己的沙盒；独立 App 有
 // no-sandbox 权限，可以反过来读取/清理这些容器，把规则并入共享列表。
 // 这样在目标 App 的 FLEX 面板里新建的规则，回到独立 App 就能看到并统一管理。
+// 合并基底固定取磁盘上的最新共享文件（而不是内存快照）：App 启动后其它进程
+// 可能已经更新了共享文件，用内存回写会把那些规则覆盖掉。
 + (NSUInteger)importRulesFromApplicationContainers {
 #ifdef FLEXING_MANAGER_APP
     NSString *const containersRoot = @"/var/mobile/Containers/Data/Application";
     NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSArray<NSString *> *containers = [fileManager contentsOfDirectoryAtPath:containersRoot error:nil];
+    NSError *listError = nil;
+    NSArray<NSString *> *containers = [fileManager contentsOfDirectoryAtPath:containersRoot error:&listError];
     if (containers.count == 0) {
+        if (listError) {
+            NSLog(@"[FlexPatch] 扫描目标 App 容器失败（%@）：%@", containersRoot, listError.localizedDescription);
+        }
         return 0;
     }
 
     FLEXingRuleStore *store = [self sharedStore];
-    [store.lock lock];
-    NSMutableArray<FLEXingRule *> *merged = [store.localRules mutableCopy] ?: [NSMutableArray array];
-    [store.lock unlock];
+    NSMutableArray<FLEXingRule *> *merged =
+        [store _loadNewestRulesFromCandidates:[self localRulesPathCandidates]];
+    // 合并前快照：用于判断容器里的规则是否真的带来了变化。
+    NSArray<FLEXingRule *> *before = [merged copy];
 
     NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
     NSUInteger importedCount = 0;
@@ -177,21 +186,46 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
         return 0;
     }
 
-    NSError *writeError = nil;
-    if (![store _writeRules:merged toCandidates:[self localRulesPathCandidates] error:&writeError]) {
-        NSLog(@"[FlexPatch] 导入目标 App 规则失败：%@", writeError.localizedDescription);
+    // 内容与共享文件完全一致时不回写：否则「写共享 → Darwin 通知 → 再次导入」
+    // 会形成自激循环。此时容器副本已经并进共享列表，可以安全清理。
+    BOOL changed = before.count != merged.count;
+    if (!changed) {
+        for (NSUInteger i = 0; i < merged.count; i++) {
+            if (![[before[i] toDictionary] isEqualToDictionary:[merged[i] toDictionary]]) {
+                changed = YES;
+                break;
+            }
+        }
+    }
+    if (!changed) {
+        for (NSString *path in importedPaths) {
+            [fileManager removeItemAtPath:path error:nil];
+        }
         return 0;
+    }
+
+    NSError *writeError = nil;
+    BOOL persisted = [store _writeRules:merged
+                           toCandidates:[self localRulesPathCandidates]
+                                  error:&writeError];
+    if (!persisted) {
+        // 共享文件写不进去时也要让本次会话看到导入结果，且保留容器副本，
+        // 否则用户会看到“规则凭空消失”，下次也没有机会重试。
+        NSLog(@"[FlexPatch] 导入的规则未能写入共享文件：%@", writeError.localizedDescription);
     }
 
     [store.lock lock];
     store.localRules = merged;
     [store.lock unlock];
 
-    // 共享写成功后再清理沙盒副本，失败时宁可重复导入也不丢规则。
-    for (NSString *path in importedPaths) {
-        [fileManager removeItemAtPath:path error:nil];
+    if (persisted) {
+        // 共享写成功后再清理沙盒副本，失败时宁可重复导入也不丢规则。
+        for (NSString *path in importedPaths) {
+            [fileManager removeItemAtPath:path error:nil];
+        }
     }
-    NSLog(@"[FlexPatch] 已从目标 App 沙盒导入 %lu 条规则", (unsigned long)importedCount);
+    NSLog(@"[FlexPatch] 已从目标 App 沙盒导入 %lu 条规则（%@）",
+          (unsigned long)importedCount, persisted ? @"已写入共享文件" : @"仅本次会话可见");
     return importedCount;
 #else
     return 0;

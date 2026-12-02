@@ -91,6 +91,16 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     [self setupHeaderView];
     [self reloadRules];
     [self loadAppNames];
+
+    // 注入侧写入规则后由 AppDelegate 转发：前台时自动刷新列表，无需手动下拉。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(rulesDidSync:)
+                                                 name:FLEXingManagerRulesDidSyncNotification
+                                               object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 /// 顶部固定为“统计 + 用途筛选”。筛选只改数据源，不做分区局部动画，
@@ -160,14 +170,22 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 
 - (void)reloadRules {
     // 目标 App 的 FLEX 面板只能把规则写进它自己的沙盒，这里拉回共享列表统一管理。
+    // 导入内部以磁盘上的最新共享文件为基底：写共享成功则更新磁盘与内存，失败也保留
+    // 在内存里，保证这一屏立刻能看到；导入 0 条时再重载，以拾取其它进程的修改。
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
     NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
     if (imported > 0) {
         NSLog(@"[FlexPatch] 已导入 %lu 条在目标 App 内新建的规则", (unsigned long)imported);
+    } else {
+        [store reloadFromDisk];
     }
 
-    [[FLEXingRuleStore sharedStore] reloadFromDisk];
-    self.allRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    self.allRules = [store allLocalRules] ?: @[];
     [self rebuildSections];
+}
+
+- (void)rulesDidSync:(NSNotification *)notification {
+    [self reloadRules];
 }
 
 - (void)rebuildSections {
@@ -398,7 +416,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
                 ? @"换个关键词，或把用途筛选切回「全部」查看所有规则。"
                 : @"还没有规则。点右上角 + 按用途快速新建元素或方法规则。";
         }
-        return @"右侧开关即时启停；点击行编辑，左滑可复制或删除。修改后需重启目标 App 才生效；若目标 App 尚未加载 FLEX，请到「首页 → 选择目标应用」启用。";
+        return @"右侧开关即时启停；点击行编辑，左滑可复制或删除。补丁只受该 App 的「去广告 / Hook 规则」开关控制，与「启用 FLEX」无关；重启目标 App 后生效。";
     }
     return nil;
 }

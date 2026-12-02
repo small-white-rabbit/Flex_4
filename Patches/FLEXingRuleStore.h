@@ -16,6 +16,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 本地规则或订阅缓存发生变化时 Darwin 通知名
 extern NSString * const FLEXingRulesChangedNotification;
 
+/// 独立 App 内：从目标 App 沙盒导入规则、内存已更新后的本地通知名。
+/// 注入侧写共享文件时也会发 Darwin 通知，但此时导入条数为 0，不会形成回环。
+extern NSString * const FLEXingManagerRulesDidSyncNotification;
+
+/// 注入侧：安装器完成一次热重载后广播，供 FLEX 菜单里的规则列表同步刷新。
+extern NSString * const FLEXingRuleStoreDidReloadNotification;
+
 // ─── 合并后的执行快照 ────────────────────────────────────────────────────────
 
 @interface FLEXingRuleSnapshot : NSObject

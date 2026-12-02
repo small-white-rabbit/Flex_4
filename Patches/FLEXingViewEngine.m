@@ -16,6 +16,7 @@ static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
 /// 延迟规则（L2/L3，待视图出现时匹配）
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *deferredRules;
 @property (nonatomic, strong) NSLock *lock;
+- (BOOL)rule:(FLEXingRule *)rule matchesView:(UIView *)view;
 @end
 
 @implementation FLEXingViewEngine
@@ -290,6 +291,33 @@ static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
     return has;
 }
 
+// 从 FLEX 选中元素创建的规则带有结构特征（windowClass + 祖先链）。只按 className
+// 匹配会命中外层同类的全部视图（常见如 UIView），表现为“整层 UI 被隐藏”。
+// preciseTargeting=NO 的规则（手填类名 / 旧规则）保持原来的类级行为。
+- (BOOL)rule:(FLEXingRule *)rule matchesView:(UIView *)view {
+    if (!rule.preciseTargeting) return YES;
+
+    if (rule.windowClass.length > 0) {
+        UIWindow *window = view.window;
+        NSString *windowClass = window ? NSStringFromClass(window.class) : nil;
+        if (windowClass.length > 0 && ![rule.windowClass isEqualToString:windowClass]) {
+            return NO;
+        }
+    }
+
+    if (rule.ancestorSignature.length == 0) return YES;
+
+    NSArray<NSString *> *expected = [rule.ancestorSignature componentsSeparatedByString:@">"];
+    UIView *current = view.superview;
+    for (NSString *className in expected) {
+        if (className.length == 0) continue;
+        if (!current) return NO;
+        if (![className isEqualToString:NSStringFromClass(current.class)]) return NO;
+        current = current.superview;
+    }
+    return YES;
+}
+
 - (void)applyDeferredRulesToView:(UIView *)view {
     if (!view) return;
 
@@ -306,6 +334,7 @@ static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
     for (FLEXingRule *rule in rules) {
         if (rule.layer == FLEXingRuleLayerL1 || !rule.enabled) continue;
         if (rule.className.length == 0 || ![rule.className isEqualToString:className]) continue;
+        if (![self rule:rule matchesView:view]) continue;
 
         NSString *uuid = rule.ruleUUID ?: @"";
         if (uuid.length == 0) continue;

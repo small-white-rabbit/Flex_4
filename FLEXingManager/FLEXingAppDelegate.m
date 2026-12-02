@@ -5,7 +5,30 @@
 
 #import "FLEXingAppDelegate.h"
 #import <UIKit/UIKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import "FLEXingTabBarController.h"
+#import "../Patches/FLEXingRuleStore.h"
+
+// 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
+// 有新增时再广播 App 内通知，让首页 / 规则页 / App 详情页自动刷新（无需手动下拉）。
+static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
+                                               void *observer,
+                                               CFStringRef name,
+                                               const void *object,
+                                               CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
+        if (imported == 0) {
+            // 目标 App 直接写到了共享文件时没有可导入的容器副本，重新读盘即可。
+            [[FLEXingRuleStore sharedStore] reloadFromDisk];
+        }
+        // 无论来源是容器还是共享文件，都让当前页面重新取数。
+        // 导入为 0 时不会写文件，因此不会形成通知回环。
+        CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(),
+                                             (__bridge CFStringRef)FLEXingManagerRulesDidSyncNotification,
+                                             NULL, NULL, YES);
+    });
+}
 
 @implementation FLEXingAppDelegate
 
@@ -18,6 +41,13 @@
     self.window.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.window.rootViewController = [[FLEXingTabBarController alloc] init];
     [self.window makeKeyAndVisible];
+
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                    (__bridge const void *)(self),
+                                    FLEXingManagerRulesChangedCallback,
+                                    (__bridge CFStringRef)FLEXingRulesChangedNotification,
+                                    NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
     return YES;
 }
 

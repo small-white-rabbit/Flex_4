@@ -34,6 +34,7 @@ static NSString * const kAbiValidated         = @"abiValidated";
 static NSString * const kAncestorSignature    = @"ancestorSignature";
 static NSString * const kWindowClass          = @"windowClass";
 static NSString * const kSameClassIndex       = @"sameClassIndex";
+static NSString * const kPreciseTargeting     = @"preciseTargeting";
 static NSString * const kAction               = @"action";
 static NSString * const kValueType            = @"valueType";
 static NSString * const kValue                = @"value";
@@ -168,6 +169,7 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     r.ancestorSignature = dict[kAncestorSignature];
     r.windowClass       = dict[kWindowClass];
     r.sameClassIndex    = [dict[kSameClassIndex] integerValue];
+    r.preciseTargeting  = [dict[kPreciseTargeting] boolValue];
 
     r.action        = (FLEXingRuleAction)[dict[kAction] integerValue];
     r.valueType     = (FLEXingRuleValueType)[dict[kValueType] integerValue];
@@ -230,6 +232,7 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     if (self.value)             d[kValue]             = self.value;
     if (self.ancestorSignature) d[kAncestorSignature] = self.ancestorSignature;
     if (self.windowClass)       d[kWindowClass]       = self.windowClass;
+    if (self.preciseTargeting)  d[kPreciseTargeting]  = @YES;
     if (self.subscriptionUUID)  d[kSubscriptionUUID]  = self.subscriptionUUID;
 
     if (self.reclaimTargets.count > 0) {
@@ -247,12 +250,19 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
 - (NSString *)deduplicationKey {
     NSString *cls = self.className ?: @"*";
     NSString *sel = self.selector  ?: @"*";
+    // 必须带 bundle：从多个目标 App 沙盒导入规则时，不同 App 可能存在同类名规则，
+    // 不带 bundle 会因为“同目标”而互相覆盖，导致某些 App 下看不到自己的规则。
+    NSString *bundle = self.bundleIdentifier ?: @"";
     if (self.layer == FLEXingRuleLayerL1) {
-        return [NSString stringWithFormat:@"L1:%@.%@", cls, sel];
+        return [NSString stringWithFormat:@"%@|L1:%@.%@", bundle, cls, sel];
     } else if (self.layer == FLEXingRuleLayerL2) {
-        return [NSString stringWithFormat:@"L2:%@", cls];
+        // 精确规则和类级规则是不同目标：同类的“仅此处”规则不应覆盖“全部同类”。
+        if (self.preciseTargeting) {
+            return [NSString stringWithFormat:@"%@|L2:%@#%@", bundle, cls, self.ancestorSignature ?: @"-"];
+        }
+        return [NSString stringWithFormat:@"%@|L2:%@", bundle, cls];
     } else {
-        return [NSString stringWithFormat:@"L3:%@", cls];
+        return [NSString stringWithFormat:@"%@|L3:%@", bundle, cls];
     }
 }
 

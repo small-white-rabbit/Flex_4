@@ -73,12 +73,28 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     self.adjustmentsTextView.text = FLEXingAdjustmentsForBundle(bundleIdentifier);
     self.adjustmentsTextView.backgroundColor = UIColor.clearColor;
     self.adjustmentsTextView.scrollEnabled = YES;
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(rulesDidSync:)
+                                                 name:FLEXingManagerRulesDidSyncNotification
+                                               object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // 从规则编辑器返回后刷新“管理规则”里的条数。
-    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    // 从规则编辑器返回，或在目标 App 里新建规则后进入本页：先导入再刷新计数。
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
+        [store reloadFromDisk];
+    }
+    [self.tableView reloadData];
+}
+
+- (void)rulesDidSync:(NSNotification *)notification {
     [self.tableView reloadData];
 }
 
@@ -87,7 +103,11 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     BOOL saved = FLEXingSaveSettingsForBundle(bundleIdentifier, self.enabledSwitch.isOn, self.autoShowSwitch.isOn, self.adjustmentsTextView.text ?: @"");
 
     NSString *title = saved ? @"已保存" : @"无法保存";
-    NSString *message = saved ? @"请重启目标应用以加载此配置。" : @"无法写入偏好设置文件，请检查文件权限。";
+    NSString *message = saved
+        ? (self.enabledSwitch.isOn
+           ? @"请重启目标应用以加载此配置。"
+           : @"FLEX 面板已关闭；该应用的补丁仍按「去广告 / Hook 规则」开关生效。请重启目标应用以应用修改。")
+        : @"无法写入偏好设置文件，请检查文件权限。";
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -181,7 +201,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     if (indexPath.section == FLEXingAppSettingsSectionControl) {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"启用 FLEX";
-            cell.detailTextLabel.text = @"";
+            cell.detailTextLabel.text = @"仅控制调试面板，不影响补丁";
             cell.accessoryView = self.enabledSwitch;
         } else {
             cell.textLabel.text = @"自动打开 FLEX";
@@ -195,7 +215,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
         if (indexPath.row == 0) {
             cell.textLabel.text = @"去广告 / Hook 规则";
-            cell.detailTextLabel.text = @"";
+            cell.detailTextLabel.text = @"独立于 FLEX 面板，未设置时默认开启";
             cell.accessoryView = self.patchesSwitch;
         } else if (indexPath.row == 1) {
             NSUInteger count = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID].count;
