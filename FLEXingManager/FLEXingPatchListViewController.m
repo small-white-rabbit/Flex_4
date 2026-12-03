@@ -847,7 +847,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     UIAction *toggle = [UIAction actionWithTitle:(collapsed ? @"展开该应用" : @"收起该应用")
                                           image:[UIImage systemImageNamed:(collapsed ? @"chevron.down" : @"chevron.up")]
                                      identifier:nil
-                                        handler:^(__kindof UIAction *action) {
+                                        handler:^(UIAction *action) {
         [weakSelf toggleCollapseForBundleID:bundleID];
     }];
 
@@ -855,10 +855,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         actionWithTitle:[NSString stringWithFormat:@"删除该应用全部 %lu 条规则", (unsigned long)ruleCount]
                   image:[UIImage systemImageNamed:@"trash"]
              identifier:nil
-                handler:^(__kindof UIAction *action) {
+             attributes:UIMenuElementAttributesDestructive
+                handler:^(UIAction *action) {
         [weakSelf confirmDeleteAllRulesForBundleID:bundleID appName:appName];
     }];
-    deleteAll.attributes = UIMenuElementAttributesDestructive;
 
     header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:@[toggle, deleteAll]];
 }
