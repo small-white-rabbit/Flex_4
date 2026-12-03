@@ -1107,16 +1107,29 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     FLEXingRule *dragged = session.items.firstObject.localObject;
     if (![dragged isKindOfClass:FLEXingRule.class]) return cancel;
-    if (destinationIndexPath == nil) return cancel;
-    if (destinationIndexPath.section >= (NSInteger)self.sections.count) return cancel;
 
-    NSString *targetBundle = self.sections[(NSUInteger)destinationIndexPath.section][FLEXingBundleIDKey];
+    NSIndexPath *destination = destinationIndexPath ?: [self trailingDropIndexPathForRule:dragged];
+    if (destination == nil) return cancel;
+    if (destination.section >= (NSInteger)self.sections.count) return cancel;
+
+    NSString *targetBundle = self.sections[(NSUInteger)destination.section][FLEXingBundleIDKey];
     // 跨应用拖动没有语义，只允许在本应用分组内调整先后
     if (![targetBundle isEqualToString:dragged.bundleIdentifier]) return cancel;
 
     return [[UITableViewDropProposal alloc]
         initWithDropOperation:UITableViewDropOperationMove
                        intent:UITableViewDropIntentInsertAtDestinationIndexPath];
+}
+
+/// 拖到列表空白处时没有目标行，落到该应用分组末尾。
+- (NSIndexPath *)trailingDropIndexPathForRule:(FLEXingRule *)rule {
+    for (NSInteger i = 0; i < (NSInteger)self.sections.count; i++) {
+        NSDictionary *group = self.sections[(NSUInteger)i];
+        if (![group[FLEXingBundleIDKey] isEqualToString:rule.bundleIdentifier]) continue;
+        NSArray *rules = group[FLEXingRulesKey];
+        return [NSIndexPath indexPathForRow:(NSInteger)rules.count inSection:i];
+    }
+    return nil;
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -1126,7 +1139,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     FLEXingRule *dragged = dragItem.localObject;
     if (![dragged isKindOfClass:FLEXingRule.class]) return;
 
-    NSInteger section = coordinator.destinationIndexPath.section;
+    NSIndexPath *destination = coordinator.destinationIndexPath ?: [self trailingDropIndexPathForRule:dragged];
+    if (destination == nil) return;
+
+    NSInteger section = destination.section;
     if (section < 0 || section >= (NSInteger)self.sections.count) return;
     NSDictionary *group = self.sections[(NSUInteger)section];
     if (![group[FLEXingBundleIDKey] isEqualToString:dragged.bundleIdentifier]) return;
@@ -1138,7 +1154,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (from == NSNotFound) return;
 
     [rules removeObjectAtIndex:from];
-    NSUInteger to = (NSUInteger)coordinator.destinationIndexPath.row;
+    NSUInteger to = (NSUInteger)destination.row;
     if (from < to) to -= 1;
     if (to > rules.count) to = rules.count;
     [rules insertObject:dragged atIndex:to];
