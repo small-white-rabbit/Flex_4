@@ -190,9 +190,12 @@ static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPrev
         NSInteger existingIndex = FLEXingIndexOfMatchingRule(rule, merged);
         if (existingIndex >= 0) {
             FLEXingRule *existing = merged[(NSUInteger)existingIndex];
-            // 同 UUID 或同目标视为更新：保留原 UUID 与名称，避免打断已有引用。
+            // 同 UUID 或同目标视为更新：保留原 UUID、名称，以及本地的启停 / 置顶状态，
+            // 避免导入把用户已经调好的开关和排序覆盖掉。
             rule.ruleUUID = existing.ruleUUID;
             if (rule.name.length == 0) rule.name = existing.name;
+            rule.enabled = existing.enabled;
+            rule.pinned = existing.pinned;
             merged[(NSUInteger)existingIndex] = rule;
             updated += 1;
         } else {

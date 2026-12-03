@@ -5,40 +5,65 @@
 
 #import "FLEXingHomeViewController.h"
 #import "FLEXingAppsViewController.h"
-#import "FLEXingPatchListViewController.h"
-#import "FLEXingQuickRuleViewController.h"
-#import "FLEXingSubscriptionsViewController.h"
 #import "../Shared/FLEXingConfig.h"
+#import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
-
-typedef NS_ENUM(NSInteger, FLEXingHomeSection) {
-    FLEXingHomeSectionActions = 0,
-    FLEXingHomeSectionHelp,
-};
-
-typedef NS_ENUM(NSInteger, FLEXingHomeAction) {
-    FLEXingHomeActionApps = 0,
-    FLEXingHomeActionNewRule,
-    FLEXingHomeActionRules,
-    FLEXingHomeActionSubscriptions,
-};
+#import <CoreFoundation/CoreFoundation.h>
+#import <sys/stat.h>
 
 static NSString * const FLEXingHomeCellIdentifier = @"FLEXingHomeCell";
 
-/// 统计已启用应用数。与设置页保持同一份偏好解析，避免两处口径不一致。
-static NSUInteger FLEXingEnabledApplicationCount(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSDictionary *applications = preferences[@"Applications"];
-    if (![applications isKindOfClass:NSDictionary.class]) return 0;
+// ─── 应用名 / 补丁开关 ─────────────────────────────────────────────────────────
 
-    NSUInteger count = 0;
-    for (NSString *bundleIdentifier in applications) {
-        NSDictionary *settings = applications[bundleIdentifier];
-        if (![settings isKindOfClass:NSDictionary.class]) continue;
-        NSNumber *enabled = settings[@"Enabled"];
-        if ([enabled respondsToSelector:@selector(boolValue)] && enabled.boolValue) count += 1;
+static NSString *FLEXingHomeAppDisplayName(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return @"";
+
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    if (proxyClass) {
+        id proxy = [proxyClass performSelector:@selector(applicationProxyForIdentifier:)
+                                    withObject:bundleIdentifier];
+        SEL nameSelector = NSSelectorFromString(@"localizedName");
+        if ([proxy respondsToSelector:nameSelector]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            NSString *name = [proxy performSelector:nameSelector];
+#pragma clang diagnostic pop
+            if ([name isKindOfClass:NSString.class] && name.length > 0) return name;
+        }
     }
-    return count;
+
+    NSBundle *bundle = [NSBundle bundleWithIdentifier:bundleIdentifier];
+    NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"]
+        ?: bundle.infoDictionary[@"CFBundleDisplayName"];
+    return [name isKindOfClass:NSString.class] && name.length > 0 ? name : bundleIdentifier;
+}
+
+/// 写入目标 App 的「去广告 / Hook 规则」开关，并广播给注入侧。
+static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enabled) {
+    if (bundleIdentifier.length == 0) return NO;
+
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences()
+        ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *applications = [preferences[@"Applications"] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *settings = [applications[bundleIdentifier] isKindOfClass:NSDictionary.class]
+        ? [applications[bundleIdentifier] mutableCopy]
+        : [NSMutableDictionary dictionary];
+    settings[@"PatchesEnabled"] = @(enabled);
+    applications[bundleIdentifier] = settings;
+    preferences[@"Applications"] = applications;
+
+    NSString *path = FLEXingPreferencesPath();
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL saved = [preferences writeToFile:path atomically:YES];
+    if (saved) {
+        chmod(path.fileSystemRepresentation, 0666);
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
+                                             NULL, NULL, true);
+    }
+    return saved;
 }
 
 #pragma mark - 状态卡片
@@ -82,6 +107,7 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
         self.statusLabel.text = @"● 配置已就绪";
         self.statusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
         self.statusLabel.textColor = UIColor.systemGreenColor;
+        // 放在「运行状态」后面，和标题同一行垂直居中。
         [card addSubview:self.statusLabel];
 
         self.applicationValueLabel = [FLEXingHomeStatusView valueLabel];
@@ -111,12 +137,13 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
             [titleLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
             [titleLabel.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
 
-            [self.statusLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
-            [self.statusLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2.0],
+            [self.statusLabel.leadingAnchor constraintEqualToAnchor:titleLabel.trailingAnchor constant:8.0],
+            [self.statusLabel.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+            [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-16.0],
 
             [metrics.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
             [metrics.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
-            [metrics.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:12.0],
+            [metrics.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:14.0],
             [metrics.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16.0],
         ]];
 
@@ -169,6 +196,10 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
 
 @interface FLEXingHomeViewController ()
 @property (nonatomic, strong) FLEXingHomeStatusView *statusView;
+/// 已添加应用的 bundleID，按首次添加顺序。
+@property (nonatomic, copy) NSArray<NSString *> *appBundleIdentifiers;
+/// bundleID → 该应用下的规则数。
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *ruleCountsByBundle;
 @end
 
 @implementation FLEXingHomeViewController
@@ -181,10 +212,10 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
     [super viewDidLoad];
     self.title = @"首页";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
-    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:FLEXingHomeCellIdentifier];
+    // 不注册 class：注册后 dequeue 出来的永远是 Default 样式，detailTextLabel 为 nil。
 
     // 固定高度的状态卡片直接作为表头，不参与行刷新，避免首屏出现重排闪烁。
-    self.statusView = [[FLEXingHomeStatusView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 156)];
+    self.statusView = [[FLEXingHomeStatusView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 150)];
     self.tableView.tableHeaderView = self.statusView;
 
     [self refreshData];
@@ -226,13 +257,40 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
     }
 
     NSArray<FLEXingRule *> *localRules = [store allLocalRules] ?: @[];
-    NSUInteger enabledRules = 0;
-    for (FLEXingRule *rule in localRules) {
-        if (rule.enabled) enabledRules += 1;
-    }
-    NSArray<FLEXingRule *> *subscribedRules = [store allSubscribedRules] ?: @[];
 
-    [self.statusView updateWithApplicationCount:FLEXingEnabledApplicationCount()
+    // 按首次出现顺序收集应用，同时统计每个应用的规则数。
+    NSMutableArray<NSString *> *orderedBundles = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *enabledCounts = [NSMutableDictionary dictionary];
+    NSUInteger enabledRules = 0;
+
+    for (FLEXingRule *rule in localRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (bundleID.length == 0) continue;
+
+        if (!counts[bundleID]) [orderedBundles addObject:bundleID];
+        counts[bundleID] = @([counts[bundleID] integerValue] + 1);
+
+        if (rule.enabled) {
+            enabledRules += 1;
+            enabledCounts[bundleID] = @([enabledCounts[bundleID] integerValue] + 1);
+        }
+    }
+
+    // 「已启用 App」= 至少有一条启用规则、且该应用的补丁开关是打开的。
+    NSUInteger enabledApplications = 0;
+    for (NSString *bundleID in orderedBundles) {
+        if ([enabledCounts[bundleID] integerValue] > 0 &&
+            FLEXingIsPatchesEnabled(bundleID)) {
+            enabledApplications += 1;
+        }
+    }
+
+    self.appBundleIdentifiers = orderedBundles;
+    self.ruleCountsByBundle = counts;
+
+    NSArray<FLEXingRule *> *subscribedRules = [store allSubscribedRules] ?: @[];
+    [self.statusView updateWithApplicationCount:enabledApplications
                                       ruleCount:localRules.count
                                enabledRuleCount:enabledRules
                               subscriptionCount:subscribedRules.count];
@@ -253,116 +311,111 @@ static NSUInteger FLEXingEnabledApplicationCount(void) {
     [self pushViewController:[[FLEXingAppsViewController alloc] init]];
 }
 
-- (void)openNewRule {
-    FLEXingQuickRuleViewController *quick =
-        [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:nil];
-    __weak typeof(self) weakSelf = self;
-    quick.onSaved = ^(FLEXingRule *rule) {
-        [weakSelf refreshData];
-    };
-    [self pushViewController:quick];
-}
+#pragma mark - 应用开关
 
-- (void)openRulesTab {
-    UITabBarController *tabBarController = self.tabBarController;
-    if (tabBarController && tabBarController.viewControllers.count > 1) {
-        // 若上次停留在“订阅与导入”等二级页，先回到规则列表，避免入口看起来没反应。
-        UIViewController *rulesRoot = tabBarController.viewControllers[1];
-        if ([rulesRoot isKindOfClass:UINavigationController.class]) {
-            [(UINavigationController *)rulesRoot popToRootViewControllerAnimated:NO];
-        }
-        tabBarController.selectedIndex = 1;
-        return;
-    }
-    // 理论上首页一定在 Tab 内；兜底避免点击无反应。
-    [self pushViewController:[[FLEXingPatchListViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]];
-}
-
-- (void)openSubscriptions {
-    [self pushViewController:[[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]];
-}
-
-- (void)showUsage {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"使用说明"
-                         message:@"1. 在「选择目标应用」勾选应用。\n"
-                                 @"2. 从后台退出目标应用后重新打开。\n"
-                                 @"3. 规则修改后同样需要重启目标应用。"
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+- (void)appSwitchChanged:(UISwitch *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.appBundleIdentifiers.count) return;
+    NSString *bundleID = self.appBundleIdentifiers[(NSUInteger)sender.tag];
+    FLEXingHomeSetPatchesEnabled(bundleID, sender.isOn);
+    [self refreshData];
 }
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == FLEXingHomeSectionActions ? 4 : 1;
+    return MAX((NSInteger)self.appBundleIdentifiers.count, 1);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == FLEXingHomeSectionActions ? @"快捷操作" : @"使用提示";
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return nil;
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:FLEXingHomeCellIdentifier forIndexPath:indexPath];
-    cell.detailTextLabel.numberOfLines = 2;
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    cell.textLabel.textColor = UIColor.labelColor;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    cell.imageView.tintColor = UIColor.systemBlueColor;
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, tableView.bounds.size.width, 40)];
+    header.backgroundColor = UIColor.clearColor;
 
-    if (indexPath.section == FLEXingHomeSectionHelp) {
-        cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
-        cell.textLabel.text = @"查看使用说明";
-        cell.detailTextLabel.text = nil;
+    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = @"已添加应用";
+    titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    titleLabel.textColor = UIColor.secondaryLabelColor;
+    [header addSubview:titleLabel];
+
+    // 右上角「+」：没有应用时用醒目的蓝色，已有应用时降低存在感，避免抢视觉。
+    BOOL hasApps = self.appBundleIdentifiers.count > 0;
+    UIButton *addButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    addButton.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:19.0 weight:UIImageSymbolWeightRegular];
+    [addButton setImage:[UIImage systemImageNamed:@"plus.circle.fill" withConfiguration:config]
+               forState:UIControlStateNormal];
+    addButton.tintColor = hasApps
+        ? [UIColor.secondaryLabelColor colorWithAlphaComponent:0.45]
+        : UIColor.systemBlueColor;
+    addButton.accessibilityLabel = @"添加应用";
+    [addButton addTarget:self action:@selector(openApps) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:addButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [titleLabel.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:20.0],
+        [titleLabel.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+        [addButton.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-20.0],
+        [addButton.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [addButton.widthAnchor constraintEqualToConstant:32.0],
+        [addButton.heightAnchor constraintEqualToConstant:32.0],
+    ]];
+    return header;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    return 40.0;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:FLEXingHomeCellIdentifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:FLEXingHomeCellIdentifier];
+    }
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.numberOfLines = 1;
+    cell.accessoryView = nil;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+
+    if (self.appBundleIdentifiers.count == 0) {
+        cell.imageView.image = [UIImage systemImageNamed:@"app.badge.plus"];
+        cell.imageView.tintColor = UIColor.tertiaryLabelColor;
+        cell.textLabel.text = @"还没有添加应用";
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.text = @"点左上角 + 选择应用，再到目标 App 里选取元素";
         return cell;
     }
 
-    switch ((FLEXingHomeAction)indexPath.row) {
-        case FLEXingHomeActionApps:
-            cell.imageView.image = [UIImage systemImageNamed:@"app.badge.checkmark"];
-            cell.textLabel.text = @"选择目标应用";
-            cell.detailTextLabel.text = @"FLEX 与补丁可分别开关";
-            break;
-        case FLEXingHomeActionNewRule:
-            cell.imageView.image = [UIImage systemImageNamed:@"plus.circle"];
-            cell.textLabel.text = @"新建规则";
-            cell.detailTextLabel.text = @"按用途创建规则";
-            break;
-        case FLEXingHomeActionRules:
-            cell.imageView.image = [UIImage systemImageNamed:@"list.bullet.rectangle"];
-            cell.textLabel.text = @"规则管理";
-            cell.detailTextLabel.text = @"筛选、启停或编辑规则";
-            break;
-        case FLEXingHomeActionSubscriptions:
-            cell.imageView.image = [UIImage systemImageNamed:@"arrow.down.circle"];
-            cell.textLabel.text = @"订阅与导入";
-            cell.detailTextLabel.text = @"订阅源与规则导入";
-            break;
-    }
+    NSString *bundleID = self.appBundleIdentifiers[(NSUInteger)indexPath.row];
+    NSInteger ruleCount = [self.ruleCountsByBundle[bundleID] integerValue];
+
+    cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
+    cell.imageView.tintColor = UIColor.systemBlueColor;
+    cell.textLabel.text = FLEXingHomeAppDisplayName(bundleID);
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 条规则 · %@",
+                                 (long)ruleCount, bundleID];
+
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.on = FLEXingIsPatchesEnabled(bundleID);
+    toggle.tag = indexPath.row;
+    [toggle addTarget:self action:@selector(appSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-
-    if (indexPath.section == FLEXingHomeSectionHelp) {
-        [self showUsage];
-        return;
-    }
-
-    switch ((FLEXingHomeAction)indexPath.row) {
-        case FLEXingHomeActionApps:          [self openApps]; break;
-        case FLEXingHomeActionNewRule:       [self openNewRule]; break;
-        case FLEXingHomeActionRules:         [self openRulesTab]; break;
-        case FLEXingHomeActionSubscriptions: [self openSubscriptions]; break;
-    }
+    if (self.appBundleIdentifiers.count == 0) [self openApps];
 }
 
 @end

@@ -133,6 +133,12 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 注入侧没有日志查看工具，会把保存路径/结果写进这个文件带回来。
 + (NSArray<NSDictionary<NSString *, id> *> *)collectContainerDiagnostics;
 
+/// 清理本进程、共享目录以及所有 App 容器里的诊断文件，返回删除数量。
++ (NSUInteger)clearAllDiagnosticFiles;
+
+/// 先清理全部诊断文件，再写入一份最新的路径报告（重建）。
++ (void)rebuildDiagnosticFile;
+
 /// 独立 App：逐个读取容器里的规则文件并尝试解析，用于区分
 /// 「读不到文件」与「读到了但解析不出规则」。
 + (NSArray<NSDictionary<NSString *, id> *> *)probeContainerRuleFiles;

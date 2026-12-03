@@ -30,6 +30,9 @@
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                       target:self action:@selector(reloadReport)],
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"]
+                                        style:UIBarButtonItemStylePlain
+                                       target:self action:@selector(promptClearDiagnostics)],
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
                                                       target:self action:@selector(shareReport)],
     ];
@@ -130,6 +133,44 @@
 
 - (void)reloadReport {
     _textView.text = [self buildReport];
+}
+
+- (void)promptClearDiagnostics {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"清理诊断文件"
+                         message:@"诊断文件会持续追加。可以只清理，也可以清理后重建一份当前路径报告。"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清理全部诊断文件"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        NSUInteger removed = [FLEXingRuleStore clearAllDiagnosticFiles];
+        [self reloadReport];
+        [self showClearResult:[NSString stringWithFormat:@"已删除 %lu 份诊断文件。", (unsigned long)removed]];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清理并重建当前报告"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [FLEXingRuleStore rebuildDiagnosticFile];
+        [self reloadReport];
+        [self showClearResult:@"已清理旧文件，并生成一份新的路径报告。"];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.count > 1
+        ? self.navigationItem.rightBarButtonItems[1]
+        : self.navigationItem.rightBarButtonItem;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showClearResult:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"完成"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)shareReport {

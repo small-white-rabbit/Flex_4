@@ -831,6 +831,55 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 #endif
 }
 
+// 所有可能存在的诊断文件：本进程容器 + 共享目录 + 各目标 App 容器。
++ (NSArray<NSString *> *)allDiagnosticFilePaths {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+
+    NSString *local = [self processDiagnosticPath];
+    if (local.length > 0) [paths addObject:local];
+
+    NSMutableArray<NSString *> *rulePaths = [NSMutableArray array];
+    [rulePaths addObjectsFromArray:[self localRulesPathCandidates]];
+    [rulePaths addObjectsFromArray:[self applicationContainerRulePaths]];
+
+    for (NSString *rulePath in rulePaths) {
+        NSString *diagPath = [[rulePath stringByDeletingLastPathComponent]
+                              stringByAppendingPathComponent:@"com.roothide.flexpatch.diag.txt"];
+        if (diagPath.length > 0 && ![paths containsObject:diagPath]) {
+            [paths addObject:diagPath];
+        }
+    }
+    return paths;
+}
+
++ (NSUInteger)clearAllDiagnosticFiles {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSUInteger removed = 0;
+    for (NSString *path in [self allDiagnosticFilePaths]) {
+        if ([fm fileExistsAtPath:path] && [fm removeItemAtPath:path error:nil]) {
+            removed += 1;
+        }
+    }
+    NSLog(@"[FlexPatch] 已清理 %lu 份诊断文件", (unsigned long)removed);
+    return removed;
+}
+
++ (void)rebuildDiagnosticFile {
+    [self clearAllDiagnosticFiles];
+    NSString *report = [self diagnosticReport];
+#ifndef FLEXING_MANAGER_APP
+    [self appendProcessDiagnostic:report];
+#else
+    NSString *path = [self processDiagnosticPath];
+    if (path.length == 0) return;
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    if ([report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+        chmod(path.fileSystemRepresentation, 0666);
+    }
+#endif
+}
+
 // manager 侧：读取诊断文件。先读共享目录（不依赖容器权限），再读各容器副本。
 // 返回 @{@"path": 路径, @"content": 内容, @"modified": 修改时间}
 + (NSArray<NSDictionary<NSString *, id> *> *)collectContainerDiagnostics {

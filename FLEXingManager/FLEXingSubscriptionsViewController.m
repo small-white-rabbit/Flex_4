@@ -255,11 +255,12 @@
     [self.navigationController pushViewController:preview animated:YES];
 }
 
-- (void)exportRulesTapped {
+/// 把全部本地规则序列化为 JSON；没有规则时返回 nil 并给出提示。
+- (NSData *)exportJSONDataWithError:(NSError **)outError {
     NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
     if (rules.count == 0) {
         [self showAlert:@"没有规则" message:@"当前没有可导出的本地规则。"];
-        return;
+        return nil;
     }
 
     NSMutableArray *dictionaries = [NSMutableArray arrayWithCapacity:rules.count];
@@ -271,14 +272,57 @@
     NSData *data = [NSJSONSerialization dataWithJSONObject:dictionaries
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:&error];
+    if (!data && outError) *outError = error;
+    return data;
+}
+
+/// 导出为 JSON 文件并调起系统分享面板，可直接发到微信 / QQ / AirDrop 等。
+- (void)exportRulesAsFile {
+    NSError *error = nil;
+    NSData *data = [self exportJSONDataWithError:&error];
     if (!data) {
-        [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
+        if (error) [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
         return;
     }
 
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"yyyyMMdd-HHmm";
+    NSString *fileName = [NSString stringWithFormat:@"FLEXingRules-%@.json",
+                          [formatter stringFromDate:[NSDate date]]];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
+
+    if (![data writeToFile:path atomically:YES]) {
+        [self showAlert:@"导出失败" message:@"无法写入临时文件。"];
+        return;
+    }
+
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    UIActivityViewController *activity =
+        [[UIActivityViewController alloc] initWithActivityItems:@[fileURL]
+                                         applicationActivities:nil];
+    activity.popoverPresentationController.sourceView = self.view;
+    activity.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed,
+                                            NSArray *items, NSError *activityError) {
+        // 分享结束后清理临时文件。
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    };
+    [self presentViewController:activity animated:YES completion:nil];
+}
+
+- (void)copyRulesToPasteboard {
+    NSError *error = nil;
+    NSData *data = [self exportJSONDataWithError:&error];
+    if (!data) {
+        if (error) [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
+        return;
+    }
+    NSUInteger count = [[[FLEXingRuleStore sharedStore] allLocalRules] count];
     UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     [self showAlert:@"已复制到剪贴板"
-             message:[NSString stringWithFormat:@"已导出 %lu 条本地规则，可粘贴保存或分享。", (unsigned long)rules.count]];
+             message:[NSString stringWithFormat:@"已导出 %lu 条本地规则，可粘贴保存或分享。",
+                      (unsigned long)count]];
 }
 
 #pragma mark - Table
@@ -299,7 +343,7 @@
         return @"订阅源必须是 HTTPS。执行时本地规则优先，订阅规则按 className+selector 去重后合并。App 回到前台时会自动刷新超过 24 小时的订阅。";
     }
     if (section == 2) {
-        return @"导入前会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标覆盖，不会产生重复条目。";
+        return @"导入会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标规则自动合并去重，并保留本地的启停与置顶状态。导出的 JSON 文件可直接分享到微信 / QQ 等。";
     }
     return nil;
 }
@@ -307,7 +351,7 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 2;
     if (section == 1) return self.subscriptions.count > 0 ? (NSInteger)self.subscriptions.count : 1;
-    return 3;
+    return 4;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -377,9 +421,12 @@
     } else if (indexPath.row == 1) {
         cell.textLabel.text = @"从文件导入规则";
         cell.detailTextLabel.text = @"选择 .json / .plist 规则文件";
+    } else if (indexPath.row == 2) {
+        cell.textLabel.text = @"导出全部本地规则（文件）";
+        cell.detailTextLabel.text = @"生成 .json 文件，可分享到微信 / QQ 等";
     } else {
-        cell.textLabel.text = @"导出全部本地规则";
-        cell.detailTextLabel.text = @"复制 JSON 到剪贴板";
+        cell.textLabel.text = @"复制规则 JSON 到剪贴板";
+        cell.detailTextLabel.text = @"适合直接粘贴到聊天或文本编辑";
     }
     return cell;
 }
@@ -401,7 +448,8 @@
 
     if (indexPath.row == 0) [self importFromPasteboardTapped];
     else if (indexPath.row == 1) [self importFromFileTapped];
-    else [self exportRulesTapped];
+    else if (indexPath.row == 2) [self exportRulesAsFile];
+    else [self copyRulesToPasteboard];
 }
 
 - (void)presentSubscriptionActions:(FLEXingSubscription *)subscription {
