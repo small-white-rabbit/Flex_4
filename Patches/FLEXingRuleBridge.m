@@ -77,6 +77,8 @@
 @property (nonatomic, strong) UIBarButtonItem *methodsItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
+/// 记录上一次"是否已全选"，避免拖选过程中反复改写工具栏按钮标题导致重排。
+@property (nonatomic, assign) BOOL lastAllSelected;
 @end
 
 @implementation FLEXingChildViewPickerController
@@ -116,7 +118,7 @@
                                                         style:UIBarButtonItemStylePlain
                                                        target:self
                                                        action:@selector(_showMethods)];
-    self.navigationItem.rightBarButtonItems = @[self.batchToggleItem, self.methodsItem];
+    self.navigationItem.rightBarButtonItems = @[self.methodsItem, self.batchToggleItem];
 
     // 使用导航控制器自带的工具栏：它固定在底部，不会随表格滚动。
     self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"全选"
@@ -173,7 +175,8 @@
 
     self.batchToggleItem.title = entering ? @"取消" : @"批量";
     [self.navigationController setToolbarHidden:!entering animated:YES];
-    self.title = entering ? @"批量选择 · 已选 0 项" : @"智能分析 · 关键元素";
+    self.title = entering ? @"批量选择" : @"智能分析 · 关键元素";
+    if (entering) _lastAllSelected = NO;
 
     // 编辑态下不显示右侧箭头，交给系统勾选标记。
     [self.tableView reloadData];
@@ -188,13 +191,20 @@
     return count;
 }
 
+// 拖选期间保持最轻量更新：只刷新「添加所选」按钮，避免导航栏/工具栏重排打断手势。
 - (void)_updateBatchState {
     NSUInteger selectedCount = self.tableView.indexPathsForSelectedRows.count;
     self.addSelectedItem.enabled = (selectedCount > 0);
-    self.selectAllItem.title = (selectedCount > 0 && selectedCount >= (NSUInteger)[self _selectableCount])
-        ? @"全不选" : @"全选";
-    if (self.tableView.editing) {
-        self.title = [NSString stringWithFormat:@"批量选择 · 已选 %lu 项", (unsigned long)selectedCount];
+    self.addSelectedItem.title = selectedCount > 0
+        ? [NSString stringWithFormat:@"添加所选（%lu）", (unsigned long)selectedCount]
+        : @"添加所选";
+
+    // 「全选 / 全不选」只在跨过边界时更新，不要每次选中变化都重写标题。
+    BOOL allSelected = (selectedCount > 0 &&
+                        selectedCount >= (NSUInteger)[self _selectableCount]);
+    if (allSelected != _lastAllSelected) {
+        _lastAllSelected = allSelected;
+        self.selectAllItem.title = allSelected ? @"全不选" : @"全选";
     }
 }
 
@@ -211,7 +221,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.tableView setEditing:YES animated:NO];
     }
     self.batchToggleItem.title = @"取消";
-    [self.navigationController setToolbarHidden:NO animated:YES];
+    self.title = @"批量选择";
+    _lastAllSelected = NO;
+    // 不用动画：布局动画会打断正在进行的两指拖选手势。
+    [self.navigationController setToolbarHidden:NO animated:NO];
     [self _updateBatchState];
 }
 
@@ -382,6 +395,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 @property (nonatomic, strong) UIBarButtonItem *allMethodsItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
+/// 记录上一次"是否已全选"，避免拖选过程中反复改写工具栏按钮标题导致重排。
+@property (nonatomic, assign) BOOL lastAllSelected;
 @end
 
 @implementation FLEXingSmartMethodPickerController
@@ -418,7 +433,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                                            style:UIBarButtonItemStylePlain
                                                           target:self
                                                           action:@selector(_showAllMethods)];
-    self.navigationItem.rightBarButtonItems = @[self.batchToggleItem, self.allMethodsItem];
+    self.navigationItem.rightBarButtonItems = @[self.allMethodsItem, self.batchToggleItem];
 
     self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"全选"
                                                           style:UIBarButtonItemStylePlain
@@ -464,19 +479,25 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     self.batchToggleItem.title = entering ? @"取消" : @"批量";
     [self.navigationController setToolbarHidden:!entering animated:YES];
-    self.title = entering ? @"批量选择 · 已选 0 项" : @"智能分析 · METHODS";
+    self.title = entering ? @"批量选择" : @"智能分析 · METHODS";
+    if (entering) _lastAllSelected = NO;
     [self.tableView reloadData];
     [self _updateBatchState];
 }
 
+// 拖选期间保持最轻量更新：只刷新「添加所选」按钮，避免导航栏/工具栏重排打断手势。
 - (void)_updateBatchState {
     NSUInteger selectedCount = self.tableView.indexPathsForSelectedRows.count;
     self.addSelectedItem.enabled = (selectedCount > 0);
-    self.selectAllItem.title = (selectedCount > 0 &&
-                                selectedCount >= (NSUInteger)self.candidates.count)
-        ? @"全不选" : @"全选";
-    if (self.tableView.editing) {
-        self.title = [NSString stringWithFormat:@"批量选择 · 已选 %lu 项", (unsigned long)selectedCount];
+    self.addSelectedItem.title = selectedCount > 0
+        ? [NSString stringWithFormat:@"添加所选（%lu）", (unsigned long)selectedCount]
+        : @"添加所选";
+
+    BOOL allSelected = (selectedCount > 0 &&
+                        selectedCount >= (NSUInteger)self.candidates.count);
+    if (allSelected != _lastAllSelected) {
+        _lastAllSelected = allSelected;
+        self.selectAllItem.title = allSelected ? @"全不选" : @"全选";
     }
 }
 
@@ -492,7 +513,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.tableView setEditing:YES animated:NO];
     }
     self.batchToggleItem.title = @"取消";
-    [self.navigationController setToolbarHidden:NO animated:YES];
+    self.title = @"批量选择";
+    _lastAllSelected = NO;
+    // 不用动画：布局动画会打断正在进行的两指拖选手势。
+    [self.navigationController setToolbarHidden:NO animated:NO];
     [self _updateBatchState];
 }
 
