@@ -14,6 +14,7 @@
 static NSString * const FLEXingBundleIDKey = @"bundleID";
 static NSString * const FLEXingAppNameKey = @"appName";
 static NSString * const FLEXingRulesKey = @"rules";
+static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSections";
 
 /// 开关记录 ruleUUID，避免按 row 定位在排序/刷新后错位。
 @interface FLEXingRuleSwitch : UISwitch
@@ -21,6 +22,83 @@ static NSString * const FLEXingRulesKey = @"rules";
 @end
 
 @implementation FLEXingRuleSwitch
+@end
+
+/// 分组头：右侧箭头是收纳该应用规则的「抽屉」，点击整行即可展开/收起。
+@interface FLEXingRuleSectionHeaderView : UITableViewHeaderFooterView
+@property (nonatomic, strong) UILabel *flexTitleLabel;
+@property (nonatomic, strong) UILabel *flexDetailLabel;
+@property (nonatomic, strong) UIImageView *flexChevronView;
+@property (nonatomic, copy) NSString *bundleID;
+- (void)configureWithTitle:(NSString *)title
+                    detail:(NSString *)detail
+                 collapsed:(BOOL)collapsed
+              showsChevron:(BOOL)showsChevron;
+@end
+
+@implementation FLEXingRuleSectionHeaderView
+
+- (instancetype)initWithReuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithReuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.contentView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+        _flexTitleLabel = [[UILabel alloc] init];
+        _flexTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _flexTitleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        _flexTitleLabel.textColor = UIColor.secondaryLabelColor;
+        _flexTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        _flexDetailLabel = [[UILabel alloc] init];
+        _flexDetailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _flexDetailLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        _flexDetailLabel.textColor = UIColor.tertiaryLabelColor;
+        _flexDetailLabel.textAlignment = NSTextAlignmentRight;
+        [_flexDetailLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                         forAxis:UILayoutConstraintAxisHorizontal];
+
+        _flexChevronView = [[UIImageView alloc] init];
+        _flexChevronView.translatesAutoresizingMaskIntoConstraints = NO;
+        _flexChevronView.tintColor = UIColor.tertiaryLabelColor;
+        _flexChevronView.contentMode = UIViewContentModeCenter;
+
+        [self.contentView addSubview:_flexTitleLabel];
+        [self.contentView addSubview:_flexDetailLabel];
+        [self.contentView addSubview:_flexChevronView];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_flexTitleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [_flexTitleLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+
+            [_flexDetailLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_flexTitleLabel.trailingAnchor constant:8],
+            [_flexDetailLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+
+            [_flexChevronView.leadingAnchor constraintEqualToAnchor:_flexDetailLabel.trailingAnchor constant:6],
+            [_flexChevronView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
+            [_flexChevronView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_flexChevronView.widthAnchor constraintEqualToConstant:16],
+            [_flexChevronView.heightAnchor constraintEqualToConstant:16],
+        ]];
+    }
+    return self;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.bundleID = nil;
+}
+
+- (void)configureWithTitle:(NSString *)title
+                    detail:(NSString *)detail
+                 collapsed:(BOOL)collapsed
+              showsChevron:(BOOL)showsChevron {
+    self.flexTitleLabel.text = title;
+    self.flexDetailLabel.text = detail;
+    self.flexChevronView.hidden = !showsChevron;
+    self.flexChevronView.image = [UIImage systemImageNamed:(collapsed ? @"chevron.right" : @"chevron.down")];
+    // 收起后整行变淡，方便快速扫视哪些应用已收纳
+    self.flexTitleLabel.textColor = collapsed ? UIColor.tertiaryLabelColor : UIColor.secondaryLabelColor;
+}
 @end
 
 // 筛选顺序即界面分段顺序（「全部」由 selectedSegmentIndex == 0 表示）。
@@ -36,7 +114,8 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     return order;
 }
 
-@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate>
+@interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate,
+    UITableViewDragDelegate, UITableViewDropDelegate, UIGestureRecognizerDelegate>
 
 @property (nonatomic, strong) UISearchController *searchController;
 @property (nonatomic, copy) NSString *query;
@@ -47,6 +126,14 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, strong) UISegmentedControl *categoryControl;
 @property (nonatomic, assign) NSInteger categoryFilterIndex;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
+// 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
+@property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
+// 长按分组头拖动排序
+@property (nonatomic, strong) UILongPressGestureRecognizer *sectionReorderGesture;
+@property (nonatomic, copy) NSString *draggingSectionBundleID;
+@property (nonatomic, assign) NSInteger pendingSectionTargetIndex;
+// 长按排序松手后短时间内忽略分组头点击，避免“拖完顺带收起”
+@property (nonatomic, assign) NSTimeInterval lastSectionReorderEndTime;
 // 多选编辑模式
 @property (nonatomic, strong) UIBarButtonItem *selectBarButton;
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
@@ -71,6 +158,29 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 50;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
+
+    // 分组头抽屉 + 长按拖动排序
+    [self.tableView registerClass:FLEXingRuleSectionHeaderView.class
+        forHeaderFooterViewReuseIdentifier:@"AppHeader"];
+    self.tableView.dragInteractionEnabled = YES;
+    self.tableView.dragDelegate = self;
+    self.tableView.dropDelegate = self;
+
+    self.collapsedBundleIDs = [NSMutableSet set];
+    NSArray *collapsed = [[NSUserDefaults standardUserDefaults] arrayForKey:FLEXingCollapsedSectionsKey];
+    for (id item in collapsed) {
+        if ([item isKindOfClass:NSString.class] && [item length] > 0) {
+            [self.collapsedBundleIDs addObject:item];
+        }
+    }
+
+    self.sectionReorderGesture = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleSectionReorder:)];
+    self.sectionReorderGesture.minimumPressDuration = 0.4;
+    // 不吞掉触摸，避免影响行拖动和单击
+    self.sectionReorderGesture.cancelsTouchesInView = NO;
+    self.sectionReorderGesture.delegate = self;
+    [self.tableView addGestureRecognizer:self.sectionReorderGesture];
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
@@ -655,17 +765,86 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (self.sections.count == 0) return 1;
-    NSArray *rules = self.sections[(NSUInteger)section][FLEXingRulesKey];
+    NSDictionary *group = self.sections[(NSUInteger)section];
+    // 抽屉收起后该分组不占行，便于快速查看其它应用
+    if ([self.collapsedBundleIDs containsObject:group[FLEXingBundleIDKey]]) return 0;
+    NSArray *rules = group[FLEXingRulesKey];
     return (NSInteger)rules.count;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (self.sections.count == 0) return [self hasActiveFilter] ? @"没有匹配的规则" : @"当前规则";
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    return 44.0;
+}
+
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    FLEXingRuleSectionHeaderView *header = [tableView
+        dequeueReusableHeaderFooterViewWithIdentifier:@"AppHeader"];
+    if (!header) {
+        header = [[FLEXingRuleSectionHeaderView alloc] initWithReuseIdentifier:@"AppHeader"];
+    }
+    for (UIGestureRecognizer *recognizer in header.gestureRecognizers.copy) {
+        [header removeGestureRecognizer:recognizer];
+    }
+
+    if (self.sections.count == 0) {
+        header.bundleID = nil;
+        [header configureWithTitle:([self hasActiveFilter] ? @"没有匹配的规则" : @"当前规则")
+                            detail:nil
+                         collapsed:NO
+                      showsChevron:NO];
+        return header;
+    }
+
     NSDictionary *group = self.sections[(NSUInteger)section];
     NSArray *rules = group[FLEXingRulesKey];
+    NSString *bundleID = group[FLEXingBundleIDKey];
     NSUInteger enabled = [self enabledCountInRules:rules];
-    return [NSString stringWithFormat:@"%@ · %lu/%lu 启用",
-            group[FLEXingAppNameKey], (unsigned long)enabled, (unsigned long)rules.count];
+    BOOL collapsed = [self.collapsedBundleIDs containsObject:bundleID];
+
+    header.bundleID = bundleID;
+    [header configureWithTitle:group[FLEXingAppNameKey]
+                        detail:[NSString stringWithFormat:@"%lu/%lu 启用",
+                                (unsigned long)enabled, (unsigned long)rules.count]
+                     collapsed:collapsed
+                  showsChevron:YES];
+
+    // 整行可点，右侧箭头只作视觉提示；比单独点小箭头更容易命中
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(headerTapped:)];
+    [header addGestureRecognizer:tap];
+    return header;
+}
+
+- (void)headerTapped:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    // 长按拖动排序刚结束时，抬手事件也会命中 tap，直接忽略
+    if ([NSProcessInfo processInfo].systemUptime - self.lastSectionReorderEndTime < 0.35) return;
+    FLEXingRuleSectionHeaderView *header = (FLEXingRuleSectionHeaderView *)tap.view;
+    if (![header isKindOfClass:FLEXingRuleSectionHeaderView.class]) return;
+    if (header.bundleID.length == 0) return;
+    [self toggleCollapseForBundleID:header.bundleID];
+}
+
+- (void)toggleCollapseForBundleID:(NSString *)bundleID {
+    if (self.collapsedBundleIDs containsObject:bundleID) {
+        [self.collapsedBundleIDs removeObject:bundleID];
+    } else {
+        [self.collapsedBundleIDs addObject:bundleID];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
+                                              forKey:FLEXingCollapsedSectionsKey];
+
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < self.sections.count; i++) {
+        if ([self.sections[i][FLEXingBundleIDKey] isEqualToString:bundleID]) {
+            index = i;
+            break;
+        }
+    }
+    if (index != NSNotFound) {
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:index]
+                      withRowAnimation:UITableViewRowAnimationAutomatic];
+    }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -779,6 +958,225 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (tableView.isEditing) {
         [self updateDeleteButtonTitle];
+    }
+}
+
+#pragma mark - 长按拖动排序
+
+/// 拖动排序只在未筛选、非多选编辑时启用，避免和搜索结果的临时顺序打架。
+- (BOOL)canReorder {
+    return !self.tableView.isEditing && ![self hasActiveFilter] && self.sections.count > 0;
+}
+
+- (FLEXingRule *)ruleAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.sections.count == 0) return nil;
+    if (indexPath.section < 0 || indexPath.section >= (NSInteger)self.sections.count) return nil;
+    NSArray<FLEXingRule *> *rules = self.sections[(NSUInteger)indexPath.section][FLEXingRulesKey];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)rules.count) return nil;
+    return rules[(NSUInteger)indexPath.row];
+}
+
+- (NSInteger)sectionIndexForHeaderAtPoint:(CGPoint)point {
+    for (NSInteger i = 0; i < (NSInteger)self.sections.count; i++) {
+        CGRect rect = [self.tableView rectForHeaderInSection:i];
+        if (CGRectContainsPoint(rect, point)) return i;
+    }
+    return NSNotFound;
+}
+
+/// 拖动时不算当前被拖分组，只按其它分组头的中点决定插入槽位。
+/// 松手前不改动列表，避免分组在手指下反复换位造成抖动。
+- (NSInteger)pendingSlotForDragPoint:(CGPoint)point {
+    NSInteger slot = 0;
+    for (NSInteger i = 0; i < (NSInteger)self.sections.count; i++) {
+        NSString *bundleID = self.sections[(NSUInteger)i][FLEXingBundleIDKey];
+        if ([bundleID isEqualToString:self.draggingSectionBundleID]) continue;
+        CGRect rect = [self.tableView rectForHeaderInSection:i];
+        if (point.y > CGRectGetMidY(rect)) {
+            slot += 1;
+        } else {
+            break;
+        }
+    }
+    return slot;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer != self.sectionReorderGesture) return YES;
+    if (![self canReorder] || self.sections.count < 2) return NO;
+    CGPoint point = [gestureRecognizer locationInView:self.tableView];
+    return [self sectionIndexForHeaderAtPoint:point] != NSNotFound;
+}
+
+- (void)handleSectionReorder:(UILongPressGestureRecognizer *)gesture {
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan: {
+            NSInteger index = [self sectionIndexForHeaderAtPoint:[gesture locationInView:self.tableView]];
+            if (index == NSNotFound) return;
+            self.draggingSectionBundleID = self.sections[(NSUInteger)index][FLEXingBundleIDKey];
+            self.pendingSectionTargetIndex = index;
+            // 拖动期间关掉滚动，避免和长按位移抢手势
+            self.tableView.panGestureRecognizer.enabled = NO;
+            [self.tableView headerViewForSection:index].alpha = 0.45;
+            UIImpactFeedbackGenerator *feedback =
+                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [feedback impactOccurred];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (self.draggingSectionBundleID.length == 0) return;
+            NSInteger slot = [self pendingSlotForDragPoint:[gesture locationInView:self.tableView]];
+            if (slot == self.pendingSectionTargetIndex) return;
+            self.pendingSectionTargetIndex = slot;
+
+            UISelectionFeedbackGenerator *feedback = [[UISelectionFeedbackGenerator alloc] init];
+            [feedback selectionChanged];
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            self.lastSectionReorderEndTime = [NSProcessInfo processInfo].systemUptime;
+            self.tableView.panGestureRecognizer.enabled = YES;
+            BOOL moved = NO;
+            if (self.draggingSectionBundleID.length > 0) {
+                NSMutableArray<NSDictionary *> *sections = [self.sections mutableCopy];
+                NSInteger current = NSNotFound;
+                for (NSInteger i = 0; i < (NSInteger)sections.count; i++) {
+                    if ([sections[(NSUInteger)i][FLEXingBundleIDKey]
+                            isEqualToString:self.draggingSectionBundleID]) {
+                        current = i;
+                        break;
+                    }
+                }
+                NSInteger target = self.pendingSectionTargetIndex;
+                if (current != NSNotFound && target >= 0 && target < (NSInteger)sections.count
+                    && target != current) {
+                    NSDictionary *moving = sections[(NSUInteger)current];
+                    [sections removeObjectAtIndex:(NSUInteger)current];
+                    [sections insertObject:moving atIndex:(NSUInteger)target];
+                    self.sections = sections;
+                    moved = YES;
+                }
+            }
+            [self.tableView reloadData];
+            if (moved) [self persistDisplayedRuleOrder];
+            self.draggingSectionBundleID = nil;
+            self.pendingSectionTargetIndex = 0;
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            self.lastSectionReorderEndTime = [NSProcessInfo processInfo].systemUptime;
+            self.tableView.panGestureRecognizer.enabled = YES;
+            self.draggingSectionBundleID = nil;
+            self.pendingSectionTargetIndex = 0;
+            [self.tableView reloadData];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+#pragma mark - UITableViewDragDelegate / UITableViewDropDelegate
+
+- (NSArray<UIDragItem *> *)tableView:(UITableView *)tableView
+        itemsForBeginningDragSession:(id<UIDragSession>)session
+                         atIndexPath:(NSIndexPath *)indexPath {
+    if (![self canReorder]) return @[];
+    FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
+    if (rule.ruleUUID.length == 0) return @[];
+
+    NSItemProvider *provider = [[NSItemProvider alloc] initWithObject:rule.ruleUUID];
+    provider.suggestedName = rule.ruleUUID;
+    UIDragItem *item = [[UIDragItem alloc] initWithItemProvider:provider];
+    item.localObject = rule;
+
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+    return @[item];
+}
+
+- (UITableViewDropProposal *)tableView:(UITableView *)tableView
+                   dropSessionDidUpdate:(id<UIDropSession>)session
+               withDestinationIndexPath:(NSIndexPath *)destinationIndexPath {
+    UITableViewDropProposal *cancel = [[UITableViewDropProposal alloc]
+        initWithDropOperation:UITableViewDropOperationCancel
+                       intent:UITableViewDropIntentUnspecified];
+    if (![self canReorder]) return cancel;
+
+    FLEXingRule *dragged = session.items.firstObject.localObject;
+    if (![dragged isKindOfClass:FLEXingRule.class]) return cancel;
+    if (destinationIndexPath == nil) return cancel;
+    if (destinationIndexPath.section >= (NSInteger)self.sections.count) return cancel;
+
+    NSString *targetBundle = self.sections[(NSUInteger)destinationIndexPath.section][FLEXingBundleIDKey];
+    // 跨应用拖动没有语义，只允许在本应用分组内调整先后
+    if (![targetBundle isEqualToString:dragged.bundleIdentifier]) return cancel;
+
+    return [[UITableViewDropProposal alloc]
+        initWithDropOperation:UITableViewDropOperationMove
+                       intent:UITableViewDropIntentInsertAtDestinationIndexPath];
+}
+
+- (void)tableView:(UITableView *)tableView
+        performDropWithCoordinator:(id<UITableViewDropCoordinator>)coordinator {
+    if (![self canReorder]) return;
+    UIDragItem *dragItem = coordinator.items.firstObject.dragItem;
+    FLEXingRule *dragged = dragItem.localObject;
+    if (![dragged isKindOfClass:FLEXingRule.class]) return;
+
+    NSInteger section = coordinator.destinationIndexPath.section;
+    if (section < 0 || section >= (NSInteger)self.sections.count) return;
+    NSDictionary *group = self.sections[(NSUInteger)section];
+    if (![group[FLEXingBundleIDKey] isEqualToString:dragged.bundleIdentifier]) return;
+
+    NSMutableArray<FLEXingRule *> *rules = [group[FLEXingRulesKey] mutableCopy];
+    NSUInteger from = [rules indexOfObjectPassingTest:^BOOL(FLEXingRule *rule, NSUInteger idx, BOOL *stop) {
+        return [rule.ruleUUID isEqualToString:dragged.ruleUUID];
+    }];
+    if (from == NSNotFound) return;
+
+    [rules removeObjectAtIndex:from];
+    NSUInteger to = (NSUInteger)coordinator.destinationIndexPath.row;
+    if (from < to) to -= 1;
+    if (to > rules.count) to = rules.count;
+    [rules insertObject:dragged atIndex:to];
+
+    NSMutableArray<NSDictionary *> *sections = [self.sections mutableCopy];
+    sections[(NSUInteger)section] = @{
+        FLEXingBundleIDKey: group[FLEXingBundleIDKey],
+        FLEXingAppNameKey: group[FLEXingAppNameKey],
+        FLEXingRulesKey: rules.copy
+    };
+    self.sections = sections;
+    [self.tableView reloadData];
+    [self persistDisplayedRuleOrder];
+}
+
+/// 把当前分组与行顺序压平写回规则文件，下次启动保持用户排好的顺序。
+- (void)persistDisplayedRuleOrder {
+    if (self.sections.count == 0) return;
+    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSDictionary *group in self.sections) {
+        for (FLEXingRule *rule in group[FLEXingRulesKey]) {
+            if (rule.ruleUUID.length > 0 && [seen containsObject:rule.ruleUUID]) continue;
+            [ordered addObject:rule];
+            if (rule.ruleUUID.length > 0) [seen addObject:rule.ruleUUID];
+        }
+    }
+    // 理论上筛选关闭时不会漏，但补上兜底，避免排序写盘时丢规则
+    for (FLEXingRule *rule in self.allRules) {
+        if (rule.ruleUUID.length > 0 && [seen containsObject:rule.ruleUUID]) continue;
+        [ordered addObject:rule];
+    }
+
+    self.allRules = ordered.copy;
+    NSError *error = nil;
+    [[FLEXingRuleStore sharedStore] saveLocalRules:self.allRules error:&error];
+    if (error) {
+        NSLog(@"[FlexPatch] 保存规则排序失败：%@", error.localizedDescription);
     }
 }
 
