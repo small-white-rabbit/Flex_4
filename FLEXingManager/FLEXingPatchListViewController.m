@@ -29,6 +29,7 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
 @property (nonatomic, strong) UILabel *flexTitleLabel;
 @property (nonatomic, strong) UILabel *flexDetailLabel;
 @property (nonatomic, strong) UIImageView *flexChevronView;
+@property (nonatomic, strong) UIButton *flexMenuButton;
 @property (nonatomic, copy) NSString *bundleID;
 - (void)configureWithTitle:(NSString *)title
                     detail:(NSString *)detail
@@ -62,9 +63,17 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
         _flexChevronView.tintColor = UIColor.tertiaryLabelColor;
         _flexChevronView.contentMode = UIViewContentModeCenter;
 
+        _flexMenuButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _flexMenuButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _flexMenuButton.showsMenuAsPrimaryAction = YES;
+        _flexMenuButton.tintColor = UIColor.tertiaryLabelColor;
+        [_flexMenuButton setImage:[UIImage systemImageNamed:@"ellipsis"] forState:UIControlStateNormal];
+        _flexMenuButton.accessibilityLabel = @"应用操作";
+
         [self.contentView addSubview:_flexTitleLabel];
         [self.contentView addSubview:_flexDetailLabel];
         [self.contentView addSubview:_flexChevronView];
+        [self.contentView addSubview:_flexMenuButton];
 
         [NSLayoutConstraint activateConstraints:@[
             [_flexTitleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
@@ -74,10 +83,15 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
             [_flexDetailLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
 
             [_flexChevronView.leadingAnchor constraintEqualToAnchor:_flexDetailLabel.trailingAnchor constant:6],
-            [_flexChevronView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
             [_flexChevronView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
             [_flexChevronView.widthAnchor constraintEqualToConstant:16],
             [_flexChevronView.heightAnchor constraintEqualToConstant:16],
+
+            [_flexMenuButton.leadingAnchor constraintEqualToAnchor:_flexChevronView.trailingAnchor constant:2],
+            [_flexMenuButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-8],
+            [_flexMenuButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_flexMenuButton.widthAnchor constraintEqualToConstant:32],
+            [_flexMenuButton.heightAnchor constraintEqualToConstant:44],
         ]];
     }
     return self;
@@ -86,6 +100,7 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.bundleID = nil;
+    self.flexMenuButton.menu = nil;
 }
 
 - (void)configureWithTitle:(NSString *)title
@@ -95,6 +110,7 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
     self.flexTitleLabel.text = title;
     self.flexDetailLabel.text = detail;
     self.flexChevronView.hidden = !showsChevron;
+    self.flexMenuButton.hidden = !showsChevron;
     self.flexChevronView.image = [UIImage systemImageNamed:(collapsed ? @"chevron.right" : @"chevron.down")];
     // 收起后整行变淡，方便快速扫视哪些应用已收纳
     self.flexTitleLabel.textColor = collapsed ? UIColor.tertiaryLabelColor : UIColor.secondaryLabelColor;
@@ -807,12 +823,96 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                 (unsigned long)enabled, (unsigned long)rules.count]
                      collapsed:collapsed
                   showsChevron:YES];
+    [self configureMenuForHeader:header
+                        bundleID:bundleID
+                       appName:group[FLEXingAppNameKey]
+                     ruleCount:rules.count
+                       collapsed:collapsed];
 
     // 整行可点，右侧箭头只作视觉提示；比单独点小箭头更容易命中
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(headerTapped:)];
+    tap.delegate = self;
     [header addGestureRecognizer:tap];
     return header;
+}
+
+- (void)configureMenuForHeader:(FLEXingRuleSectionHeaderView *)header
+                      bundleID:(NSString *)bundleID
+                       appName:(NSString *)appName
+                     ruleCount:(NSUInteger)ruleCount
+                     collapsed:(BOOL)collapsed {
+    __weak typeof(self) weakSelf = self;
+
+    UIAction *toggle = [UIAction actionWithTitle:(collapsed ? @"展开该应用" : @"收起该应用")
+                                          image:[UIImage systemImageNamed:(collapsed ? @"chevron.down" : @"chevron.up")]
+                                     identifier:nil
+                                        handler:^(__kindof UIAction *action) {
+        [weakSelf toggleCollapseForBundleID:bundleID];
+    }];
+
+    UIAction *deleteAll = [UIAction
+        actionWithTitle:[NSString stringWithFormat:@"删除该应用全部 %lu 条规则", (unsigned long)ruleCount]
+                  image:[UIImage systemImageNamed:@"trash"]
+             identifier:nil
+                handler:^(__kindof UIAction *action) {
+        [weakSelf confirmDeleteAllRulesForBundleID:bundleID appName:appName];
+    }];
+    deleteAll.attributes = UIMenuElementAttributesDestructive;
+
+    header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:@[toggle, deleteAll]];
+}
+
+- (void)confirmDeleteAllRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {
+    NSMutableArray<NSString *> *uuids = [NSMutableArray array];
+    for (FLEXingRule *rule in self.allRules) {
+        if (![rule.bundleIdentifier isEqualToString:bundleID]) continue;
+        if (rule.ruleUUID.length > 0) [uuids addObject:rule.ruleUUID];
+    }
+    if (uuids.count == 0) return;
+
+    NSString *message = [NSString stringWithFormat:@"将删除「%@」下的 %lu 条规则，此操作不可恢复。",
+                         appName ?: bundleID, (unsigned long)uuids.count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"删除该应用全部规则"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf deleteAllRulesWithUUIDs:uuids bundleID:bundleID];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)deleteAllRulesWithUUIDs:(NSArray<NSString *> *)uuids bundleID:(NSString *)bundleID {
+    NSError *error = nil;
+    BOOL ok = [[FLEXingRuleStore sharedStore] deleteLocalRulesWithUUIDs:uuids error:&error];
+    if (!ok || error) {
+        [self showAlert:@"删除失败" message:error.localizedDescription ?: @"规则文件写入失败，请稍后重试。"];
+        return;
+    }
+
+    // 该应用已无规则，顺带清掉收纳状态，避免以后同 bundle 新规则被误收起
+    if ([self.collapsedBundleIDs containsObject:bundleID]) {
+        [self.collapsedBundleIDs removeObject:bundleID];
+        [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
+                                                  forKey:FLEXingCollapsedSectionsKey];
+    }
+
+    [self exitSelectMode];
+    [self reloadRules];
+}
+
+/// 分组头右侧的“…”是 UIControl，不能让整行的点击手势抢走它的触摸
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    UIView *view = touch.view;
+    while (view) {
+        if ([view isKindOfClass:UIControl.class]) return NO;
+        view = view.superview;
+    }
+    return YES;
 }
 
 - (void)headerTapped:(UITapGestureRecognizer *)tap {

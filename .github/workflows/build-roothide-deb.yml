@@ -59,10 +59,6 @@ jobs:
       THEOS_PACKAGE_SCHEME: roothide
       ARCHS: arm64
       FLEX_REF: ${{ inputs.flex_ref || 'pinned' }}
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_NOHASHDIR: '1'
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 2G
 
     steps:
       - name: Check out repository with submodules
@@ -70,15 +66,6 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
-
-      # 对象目录不适合跨 runner 直接复用；ccache 按预处理后的内容命中缓存。
-      - name: Restore compiler cache
-        uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: flexpatch-${{ runner.os }}-ccache-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            flexpatch-${{ runner.os }}-ccache-
 
       - name: Select FLEX submodule revision
         shell: bash
@@ -154,20 +141,6 @@ jobs:
           test -d "$THEOS/sdks"
           ls -la "$THEOS/sdks"
 
-      - name: Install ccache
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v ccache >/dev/null 2>&1; then
-            if [ "$RUNNER_OS" = "macOS" ]; then
-              brew install ccache
-            else
-              sudo apt-get update
-              sudo apt-get install -y ccache
-            fi
-          fi
-          ccache --version
-
       - name: Record build inputs
         shell: bash
         run: |
@@ -187,18 +160,7 @@ jobs:
           # assignment selects roothide and is inherited by sub-makes via MAKEFLAGS.
           # ARCHS=arm64 keeps the injected dylib arm64; the standalone FLEXingManager
           # app is built from the same root Makefile and needs no Settings bundle.
-          # clean 只清对象目录；ccache 仍能按源码内容复用上一次 CI 的编译结果。
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            target_cc="$THEOS/toolchain/linux/iphone/bin/clang"
-            target_cxx="$THEOS/toolchain/linux/iphone/bin/clang++"
-          else
-            target_cc="$(command -v clang)"
-            target_cxx="$(command -v clang++)"
-          fi
-          ccache --zero-stats
-          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64 \
-            TARGET_CC="ccache $target_cc" TARGET_CXX="ccache $target_cxx"
-          ccache --show-stats
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64
           ls -la packages
           for deb in packages/*.deb; do
             [ -e "$deb" ] || { echo "::error::no .deb was produced"; exit 1; }
