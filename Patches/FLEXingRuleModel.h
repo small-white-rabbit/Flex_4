@@ -211,4 +211,6 @@ extern NSString * const FLEXingRuleScopePersistent;
 extern NSString * const FLEXingRuleScopeOncePerInstance;
 extern NSString * const FLEXingRuleScopeLaunchOnly;
 
+FOUNDATION_EXPORT NSString *FLEXingRuleInstallStatusDisplayText(NSString * _Nullable status, BOOL enabled);
+
 NS_ASSUME_NONNULL_END

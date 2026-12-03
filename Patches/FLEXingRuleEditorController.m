@@ -263,6 +263,11 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"RuleCell"];
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ConfigCell"];
 
+    // 下拉刷新：目标 App 里跑完一轮后，手动拉一下就能刷新命中统计。
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self action:@selector(_refreshAction) forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = refresh;
+
     // 独立 App 或其它进程改了规则后，注入侧的安装器会重载并广播；这里同步刷新列表，
     // 保证 FLEX 菜单与独立 App 看到的是同一份规则、启停状态也一致。
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -270,6 +275,11 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
                                                  name:FLEXingRuleStoreDidReloadNotification
                                                object:nil];
     [self reload];
+}
+
+- (void)_refreshAction {
+    [self reload];
+    [self.refreshControl endRefreshing];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -390,21 +400,30 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
     cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
                            FLEXingRuleValueTypeShortName(rule.valueType), baseName];
 
-    // 状态显示
-    NSString *status = rule.installStatus ?: (rule.enabled ? @"待安装" : @"已禁用");
-    NSString *detail = [NSString stringWithFormat:@"%@ · %@", layerTag, status];
-    // 命中统计：一眼看出这批规则里哪条真的生效（-1 表示本次无数据）。
+    // 状态显示（统一走文案映射，避免这里显示 installed、别处显示已安装）
+    NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
+    NSMutableArray<NSString *> *detailParts = [NSMutableArray array];
+    // 命中统计放最前面：单行副标题很长时也不会被截断。
     if (rule.enabled && rule.hitCount >= 0) {
         NSString *hitText = rule.hitCount > 0
             ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
                (long)rule.hitCount, FLEXingHitAgeText(rule.lastHitTime)]
             : @"本次未命中";
-        detail = [NSString stringWithFormat:@"%@ · %@", detail, hitText];
+        [detailParts addObject:hitText];
     }
-    cell.detailTextLabel.text = detail;
+    [detailParts addObject:layerTag];
+    [detailParts addObject:status];
+    // 带条件的规则在列表里标出来，避免"没生效"时还要进详情看原因。
+    if (rule.conditionKeyPath.length > 0) {
+        NSString *condition = rule.conditionValue.length > 0
+            ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
+            : rule.conditionKeyPath;
+        [detailParts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+    }
+    cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
 
-    // 颜色：已安装绿，禁用灰，错误红
-    if ([status isEqualToString:@"installed"]) {
+    // 颜色：已安装正常色，禁用灰，错误红
+    if ([rule.installStatus isEqualToString:@"installed"]) {
         cell.textLabel.textColor = UIColor.labelColor;
     } else if (!rule.enabled) {
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
@@ -635,7 +654,12 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 
 - (instancetype)initWithRule:(FLEXingRule *)rule bundleID:(NSString *)bundleID isNew:(BOOL)isNew {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    // copy 走 toDictionary/fromDictionary，会把运行时的命中统计丢掉，这里手动保留。
+    NSInteger hitCount = rule.hitCount;
+    NSTimeInterval lastHitTime = rule.lastHitTime;
     _rule = [rule copy];
+    _rule.hitCount = hitCount;
+    _rule.lastHitTime = lastHitTime;
     _bundleID = bundleID;
     _isNew = isNew;
     return self;
@@ -650,6 +674,19 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         initWithTitle:@"保存" style:UIBarButtonItemStyleDone
         target:self action:@selector(_save)];
     self.navigationItem.rightBarButtonItem = save;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 从目标 App 切回来时刷新单条规则的命中数据（列表刷新不一定覆盖到这一页）。
+    if (_rule.ruleUUID.length > 0) {
+        NSDictionary *entry = [FLEXingHitStats loadStatsForBundle:_bundleID][_rule.ruleUUID];
+        if ([entry isKindOfClass:[NSDictionary class]]) {
+            _rule.hitCount = [entry[@"count"] integerValue];
+            _rule.lastHitTime = [entry[@"last"] doubleValue];
+        }
+    }
+    [self.tableView reloadData];
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 4; }
@@ -676,7 +713,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             if (FLEXingActionSupportsCondition(_rule.action)) rows += 2;
             return rows;
         }
-        case RuleDetailSectionControl: return 3; // 启用/禁用、试运行、安装状态
+        case RuleDetailSectionControl: return 4; // 启用/禁用、试运行、安装状态、命中统计
         default: return 0;
     }
 }
@@ -787,9 +824,31 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                 cell.textLabel.text = @"试运行（立即热加载）";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            } else {
+            } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"安装状态";
-                cell.detailTextLabel.text = _rule.installStatus ?: @"未安装";
+#if FLEXING_MANAGER_APP
+                // 独立 App 拿不到目标进程的运行时状态，避免显示误导性的「未安装」。
+                cell.detailTextLabel.text = _rule.installStatus.length > 0
+                    ? FLEXingRuleInstallStatusDisplayText(_rule.installStatus, _rule.enabled)
+                    : @"目标 App 运行时生效";
+#else
+                cell.detailTextLabel.text =
+                    FLEXingRuleInstallStatusDisplayText(_rule.installStatus, _rule.enabled);
+#endif
+            } else {
+                cell.textLabel.text = @"命中统计";
+                if (_isNew) {
+                    cell.detailTextLabel.text = @"保存并启动目标 App 后统计";
+                } else if (_rule.hitCount < 0) {
+                    cell.detailTextLabel.text = @"暂无数据（先启动一次目标 App）";
+                } else if (_rule.hitCount > 0) {
+                    cell.detailTextLabel.text = [NSString stringWithFormat:@"命中 %ld 次 · %@",
+                                                 (long)_rule.hitCount,
+                                                 FLEXingHitAgeText(_rule.lastHitTime)];
+                } else {
+                    cell.detailTextLabel.text = @"本次未命中";
+                }
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
             }
             break;
     }

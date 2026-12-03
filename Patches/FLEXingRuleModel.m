@@ -472,3 +472,16 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
         default:                          return @[];
     }
 }
+
+NSString *FLEXingRuleInstallStatusDisplayText(NSString *status, BOOL enabled) {
+    if (status.length == 0) return enabled ? @"待安装" : @"已禁用";
+    if ([status isEqualToString:@"installed"])            return @"已安装";
+    if ([status isEqualToString:@"classNotFound"])        return @"类未加载";
+    if ([status isEqualToString:@"methodNotFound"])       return @"方法不存在";
+    if ([status isEqualToString:@"hookFailed"])           return @"Hook 失败";
+    if ([status isEqualToString:@"signatureMismatch"])    return @"签名不一致";
+    if ([status isEqualToString:@"unsupportedSignature"]) return @"签名不支持";
+    if ([status isEqualToString:@"needsReboot"])          return @"需重启生效";
+    if ([status isEqualToString:@"unvalidated"])          return @"未校验";
+    return status;
+}

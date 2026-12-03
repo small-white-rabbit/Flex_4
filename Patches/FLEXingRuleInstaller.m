@@ -58,6 +58,8 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。
     if (!FLEXingIsPatchesEnabled(bundleID)) {
         NSLog(@"[FlexPatch] %@ 未启用补丁规则，跳过规则安装（FLEX UI 不受影响）", bundleID);
+        // 清掉上一次运行遗留的命中统计，避免管理 App 显示过期数据。
+        [FLEXingHitReporter stop];
         // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
         [self _registerDarwinListener];
         return;

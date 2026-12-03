@@ -984,20 +984,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (NSString *)_installStatusTextForRule:(FLEXingRule *)rule {
-    NSString *status = rule.installStatus;
-    if (status.length == 0) return nil;
-
-    if ([status isEqualToString:@"installed"]) {
-        // 独立 App 与目标 App 是不同进程，命中次数在 Hook 进程内存里，
-        // App 侧只能展示持久化的安装状态。
-        return @"已安装";
-    }
-    if ([status isEqualToString:@"classNotFound"])   return @"类未加载";
-    if ([status isEqualToString:@"methodNotFound"])  return @"方法不存在";
-    if ([status isEqualToString:@"hookFailed"])      return @"Hook 失败";
-    if ([status isEqualToString:@"signatureMismatch"]) return @"签名不一致";
-    if ([status isEqualToString:@"unvalidated"])     return @"未校验";
-    return status;
+    // 管理 App 没有目标进程的运行时状态，空状态不展示，避免每条都写「待安装」。
+    if (rule.installStatus.length == 0) return nil;
+    return FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1043,25 +1032,31 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         || [failure isEqualToString:@"signatureMismatch"];
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
+
+    // 命中统计 / 条件放在最前面：类名、方法名很长时单行副标题会把末尾截掉。
+    NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
+    if (rule.enabled && [hitEntry isKindOfClass:[NSDictionary class]]) {
+        NSInteger hits = [hitEntry[@"count"] integerValue];
+        NSString *hitText = hits > 0
+            ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
+               (long)hits,
+               [FLEXingHitStats ageTextForLastHit:[hitEntry[@"last"] doubleValue]]]
+            : @"本次未命中";
+        [parts addObject:hitText];
+    }
+    if (rule.conditionKeyPath.length > 0) {
+        NSString *condition = rule.conditionValue.length > 0
+            ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
+            : rule.conditionKeyPath;
+        [parts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+    }
+
     if (rule.name.length == 0) {
         [parts addObject:FLEXingRuleActionDisplayName(rule.action)];
     }
     [parts addObject:target];
     [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (statusText.length > 0) [parts addObject:statusText];
-
-    // 跨进程命中统计：批量添加后直接看哪条在生效，不用逐条开关。
-    NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
-    if (rule.enabled && [hitEntry isKindOfClass:[NSDictionary class]]) {
-        NSInteger hits = [hitEntry[@"count"] integerValue];
-        if (hits > 0) {
-            [parts addObject:[NSString stringWithFormat:@"命中 %ld 次 · %@",
-                              (long)hits,
-                              [FLEXingHitStats ageTextForLastHit:[hitEntry[@"last"] doubleValue]]]];
-        } else {
-            [parts addObject:@"本次未命中"];
-        }
-    }
 
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
