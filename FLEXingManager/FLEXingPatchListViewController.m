@@ -10,7 +10,6 @@
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
-#import "../Patches/FLEXingUnitEngine.h"
 
 static NSString * const FLEXingBundleIDKey = @"bundleID";
 static NSString * const FLEXingAppNameKey = @"appName";
@@ -985,8 +984,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (status.length == 0) return nil;
 
     if ([status isEqualToString:@"installed"]) {
-        NSInteger hits = [[FLEXingUnitEngine sharedEngine] hitCountForRuleUUID:rule.ruleUUID];
-        return hits > 0 ? [NSString stringWithFormat:@"命中 %ld 次", (long)hits] : @"已装·未命中";
+        // 独立 App 与目标 App 是不同进程，命中次数在 Hook 进程内存里，
+        // App 侧只能展示持久化的安装状态。
+        return @"已安装";
     }
     if ([status isEqualToString:@"classNotFound"])   return @"类未加载";
     if ([status isEqualToString:@"methodNotFound"])  return @"方法不存在";

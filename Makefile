@@ -130,7 +130,6 @@ FLEXingManager_FILES = \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
-	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingSubscriptionManager.m \
 	Patches/FLEXingRuleEditorController.m \
 	Patches/FLEXingMethodPickerController.m
