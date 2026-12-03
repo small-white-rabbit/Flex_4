@@ -198,6 +198,27 @@
     }
 }
 
+// iOS 13+ 原生两指拖选：与右上角「批量」按钮共用同一套多选状态。
+- (BOOL)tableView:(UITableView *)tableView
+shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    return (self.items.count > 0);
+}
+
+- (void)tableView:(UITableView *)tableView
+didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    // 系统已把 tableView 置为 editing，这里只同步自定义 UI（标题、工具栏）。
+    if (!self.tableView.editing) {
+        [self.tableView setEditing:YES animated:NO];
+    }
+    self.batchToggleItem.title = @"取消";
+    [self.navigationController setToolbarHidden:NO animated:YES];
+    [self _updateBatchState];
+}
+
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
+    [self _updateBatchState];
+}
+
 - (void)_toggleSelectAll {
     if (!self.tableView.editing) return;
 
@@ -457,6 +478,26 @@
     if (self.tableView.editing) {
         self.title = [NSString stringWithFormat:@"批量选择 · 已选 %lu 项", (unsigned long)selectedCount];
     }
+}
+
+// iOS 13+ 原生两指拖选：与右上角「批量」按钮共用同一套多选状态。
+- (BOOL)tableView:(UITableView *)tableView
+shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    return (self.candidates.count > 0);
+}
+
+- (void)tableView:(UITableView *)tableView
+didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    if (!self.tableView.editing) {
+        [self.tableView setEditing:YES animated:NO];
+    }
+    self.batchToggleItem.title = @"取消";
+    [self.navigationController setToolbarHidden:NO animated:YES];
+    [self _updateBatchState];
+}
+
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
+    [self _updateBatchState];
 }
 
 - (void)_toggleSelectAll {
