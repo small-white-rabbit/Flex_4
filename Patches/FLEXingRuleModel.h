@@ -38,6 +38,12 @@ typedef NS_ENUM(NSInteger, FLEXingRuleAction) {
     FLEXingRuleActionReclaimConstraints,    // 约束归零 + layoutIfNeeded
     FLEXingRuleActionReclaimFrame,          // frame 归零 + layoutIfNeeded
     FLEXingRuleActionReclaimRowHeight,      // 列表行高代理返回 0
+    // L1（数据层）
+    FLEXingRuleActionFilterAdItems,         // 过滤数组里的广告条目（按 isAd 等字段）
+    // L1（扩展）
+    FLEXingRuleActionAutoCleanAdSubviews,   // 布局后清扫广告子视图（hook layoutSubviews/didMoveToSuperview）
+    FLEXingRuleActionPersistentHidden,      // 持久隐藏（类级 layoutSubviews 钩子，抗复用）
+    FLEXingRuleActionBlockAdHosts,          // 网络层按域名拦截广告请求 + H5 注入（实验性）
 };
 
 // L1 值类型（returnValue / setArgument 时使用）
@@ -148,6 +154,16 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 @property (nonatomic) FLEXingRuleValueType valueType;
 @property (nonatomic, copy, nullable) NSString *value;   // 字面量
 @property (nonatomic) NSInteger argumentIndex;           // setArgument 专用
+/// FilterAdItems 专用：用于识别广告条目的 KVC 键（逗号分隔，支持 a.b 路径）。
+/// 默认 "isAd,isAdvertisement,isAdv,isAdvertising,adType,adFlag,adInfo"。
+/// AutoCleanAdSubviews 复用它作为"额外类名关键词"；BlockAdHosts 复用它作为域名关键词。
+@property (nonatomic, copy, nullable) NSString *adFilterKeys;
+/// 条件拦截（Flex3 做不到的带判断 Hook）：对 self（取不到时回退第 1 个对象参数）
+/// 做 KVC 取值，满足条件才执行动作，否则调用原实现。
+/// 例：conditionKeyPath = "isAd"，conditionValue 留空 → isAd 为真时才拦截。
+@property (nonatomic, copy, nullable) NSString *conditionKeyPath;
+/// 条件期望值（字符串比较，支持 yes/no/true/false）；留空表示"仅要求为真"。
+@property (nonatomic, copy, nullable) NSString *conditionValue;
 @property (nonatomic, strong, nullable) NSArray<FLEXingReclaimTarget *> *reclaimTargets; // L3
 
 // 生效控制
@@ -163,6 +179,8 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 // 运行时诊断（不持久化，内存态）
 @property (nonatomic, copy, nullable) NSString *installStatus; // "installed" / "classNotFound" / "signatureMismatch" / "unsupportedSignature" / "needsReboot" / "unvalidated"
 @property (nonatomic) NSInteger hitCount;
+/// 最近命中时间（跨进程统计回填；0 表示本次运行还没命中/未上报）
+@property (nonatomic) NSTimeInterval lastHitTime;
 
 // ─── 工厂方法 ───────────────────────────────────────────────────────────────
 

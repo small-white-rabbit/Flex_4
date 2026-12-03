@@ -10,6 +10,7 @@
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
+#import "../Patches/FLEXingHitStats.h"
 
 static NSString * const FLEXingBundleIDKey = @"bundleID";
 static NSString * const FLEXingAppNameKey = @"appName";
@@ -155,6 +156,8 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
+/// bundleID → (ruleUUID → 命中快照)，跨进程从各 App 容器读取。
+@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 
 - (void)setupHeaderView;
 - (void)categoryChanged:(UISegmentedControl *)sender;
@@ -576,6 +579,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     self.allRules = [store allLocalRules] ?: @[];
+    self.hitStatsByBundle = [FLEXingHitStats loadAllStats];
     [self rebuildSections];
 }
 
@@ -1045,6 +1049,19 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [parts addObject:target];
     [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (statusText.length > 0) [parts addObject:statusText];
+
+    // 跨进程命中统计：批量添加后直接看哪条在生效，不用逐条开关。
+    NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
+    if (rule.enabled && [hitEntry isKindOfClass:[NSDictionary class]]) {
+        NSInteger hits = [hitEntry[@"count"] integerValue];
+        if (hits > 0) {
+            [parts addObject:[NSString stringWithFormat:@"命中 %ld 次 · %@",
+                              (long)hits,
+                              [FLEXingHitStats ageTextForLastHit:[hitEntry[@"last"] doubleValue]]]];
+        } else {
+            [parts addObject:@"本次未命中"];
+        }
+    }
 
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;

@@ -8,6 +8,8 @@
 
 #import "FLEXingUnitEngine.h"
 #import "FLEXingTypeEncoding.h"
+#import "FLEXingElementPriors.h"
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -58,6 +60,9 @@ static const NSInteger kMaxRescanRetries = 5;
 @property (nonatomic, assign) NSTimeInterval lastHitTime;
 @end
 
+// 条件拦截求值（定义在文件后部，供 _conditionalIMPForActionIMP: 提前引用）
+static BOOL FLEXingEvaluateRuleCondition(NSString *keyPath, NSString *expected, id self, id arg1);
+
 @implementation FLEXingUnitIMPHolder
 @end
 
@@ -77,6 +82,9 @@ static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
 - (IMP)_makeSetArgumentIMPForRule:(FLEXingRule *)rule
                            method:(Method)method
                            holder:(FLEXingUnitIMPHolder *)holder;
+- (IMP)_makeFilterAdItemsIMPForRule:(FLEXingRule *)rule
+                             method:(Method)method
+                             holder:(FLEXingUnitIMPHolder *)holder;
 /// idempotentKey → FLEXingUnitRecord
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FLEXingUnitRecord *> *installed;
 /// ruleUUID → FLEXingUnitRecord（快速按 UUID 查）
@@ -251,7 +259,21 @@ static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
 
     // 修改参数后调用原实现（Flex3 补丁最常用的形式之一）。
     if (action == FLEXingRuleActionSetArgument) {
-        return [self _makeSetArgumentIMPForRule:rule method:method holder:holder];
+        IMP imp = [self _makeSetArgumentIMPForRule:rule method:method holder:holder];
+        if (imp && rule.conditionKeyPath.length > 0) {
+            imp = [self _conditionalIMPForActionIMP:imp rule:rule method:method holder:holder];
+        }
+        return imp;
+    }
+
+    // 信息流随机插广告：过滤数据源数组里的广告条目（同一 cell 类也能处理）。
+    if (action == FLEXingRuleActionFilterAdItems) {
+        return [self _makeFilterAdItemsIMPForRule:rule method:method holder:holder];
+    }
+
+    // 布局后清扫广告子视图：hook layoutSubviews / didMoveToSuperview。
+    if (action == FLEXingRuleActionAutoCleanAdSubviews) {
+        return [self _makeAutoCleanIMPForRule:rule method:method holder:holder];
     }
 
     FLEXingRuleValueType valType = rule.valueType;
@@ -339,7 +361,111 @@ static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
     }
 
     free(retType);
+
+    // 条件拦截：满足 KVC 条件才执行动作，否则回退原实现。
+    if (imp && rule.conditionKeyPath.length > 0) {
+        imp = [self _conditionalIMPForActionIMP:imp rule:rule method:method holder:holder];
+    }
     return imp;
+}
+
+// 为"无条件动作 IMP"套一层条件判断。支持 0 参数与"第 1 个参数是对象"两种形态，
+// 返回值支持 void / id / BOOL / 整型；其他签名直接放弃安装，避免 ABI 不匹配。
+- (IMP)_conditionalIMPForActionIMP:(IMP)actionIMP
+                             rule:(FLEXingRule *)rule
+                           method:(Method)method
+                           holder:(FLEXingUnitIMPHolder *)holder {
+    NSUInteger userArgCount = method_getNumberOfArguments(method) - 2;
+    if (userArgCount > 1) return nil;
+
+    char *returnType = method_copyReturnType(method);
+    char rt = returnType ? returnType[0] : '\0';
+    free(returnType);
+
+    char at = '\0';
+    if (userArgCount == 1) {
+        char *argType = method_copyArgumentType(method, 2);
+        at = argType ? argType[0] : '\0';
+        free(argType);
+        if (at != '@') return nil; // 条件只支持对象参数
+    }
+
+    SEL sel = NSSelectorFromString(rule.selector);
+    NSString *keyPath = [rule.conditionKeyPath copy];
+    NSString *expected = [rule.conditionValue copy];
+
+    if (userArgCount == 0) {
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self) {
+                IMP orig = holder.imp;
+                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                    ((void (*)(id, SEL))actionIMP)(self, sel);
+                } else if (orig) {
+                    ((void (*)(id, SEL))orig)(self, sel);
+                }
+            });
+        }
+        if (rt == '@') {
+            return imp_implementationWithBlock(^id(__unsafe_unretained id self) {
+                IMP orig = holder.imp;
+                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                    return ((id (*)(id, SEL))actionIMP)(self, sel);
+                }
+                return orig ? ((id (*)(id, SEL))orig)(self, sel) : nil;
+            });
+        }
+        if (rt == 'B' || rt == 'c') {
+            return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self) {
+                IMP orig = holder.imp;
+                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                    return ((BOOL (*)(id, SEL))actionIMP)(self, sel);
+                }
+                return orig ? ((BOOL (*)(id, SEL))orig)(self, sel) : NO;
+            });
+        }
+        if (rt == 'i' || rt == 'l' || rt == 'q' || rt == 'I' || rt == 'L' ||
+            rt == 'Q' || rt == 's') {
+            return imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self) {
+                IMP orig = holder.imp;
+                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                    return ((NSInteger (*)(id, SEL))actionIMP)(self, sel);
+                }
+                return orig ? ((NSInteger (*)(id, SEL))orig)(self, sel) : 0;
+            });
+        }
+        return nil;
+    }
+
+    // 1 个对象参数：常见于 -setModel: / -setItem: / -configureWithModel:
+    if (rt == 'v') {
+        return imp_implementationWithBlock(^(__unsafe_unretained id self, id arg1) {
+            IMP orig = holder.imp;
+            if (FLEXingEvaluateRuleCondition(keyPath, expected, self, arg1)) {
+                ((void (*)(id, SEL, id))actionIMP)(self, sel, arg1);
+            } else if (orig) {
+                ((void (*)(id, SEL, id))orig)(self, sel, arg1);
+            }
+        });
+    }
+    if (rt == '@') {
+        return imp_implementationWithBlock(^id(__unsafe_unretained id self, id arg1) {
+            IMP orig = holder.imp;
+            if (FLEXingEvaluateRuleCondition(keyPath, expected, self, arg1)) {
+                return ((id (*)(id, SEL, id))actionIMP)(self, sel, arg1);
+            }
+            return orig ? ((id (*)(id, SEL, id))orig)(self, sel, arg1) : nil;
+        });
+    }
+    if (rt == 'B' || rt == 'c') {
+        return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id arg1) {
+            IMP orig = holder.imp;
+            if (FLEXingEvaluateRuleCondition(keyPath, expected, self, arg1)) {
+                return ((BOOL (*)(id, SEL, id))actionIMP)(self, sel, arg1);
+            }
+            return orig ? ((BOOL (*)(id, SEL, id))orig)(self, sel, arg1) : NO;
+        });
+    }
+    return nil;
 }
 
 // ─── SetArgument：修改指定参数后调用原实现 ────────────────────────────────────
@@ -484,6 +610,233 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
     return nil;
 }
 
+// ─── 条件拦截：带 if 判断的 Hook（Flex3 做不到）─────────────────────────────
+// 对 self（取不到时回退第 1 个对象参数）做 KVC 取值，满足条件才执行动作；
+// 不满足就调用原实现，保持 App 原本行为。
+
+static BOOL FLEXingConditionTruthy(id value) {
+    if (!value || [value isKindOfClass:[NSNull class]]) return NO;
+    if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
+    if ([value isKindOfClass:[NSString class]]) {
+        NSString *lower = [(NSString *)value lowercaseString];
+        return lower.length > 0 && ![lower isEqualToString:@"0"] &&
+               ![lower isEqualToString:@"false"] && ![lower isEqualToString:@"no"];
+    }
+    return YES;
+}
+
+static BOOL FLEXingEvaluateRuleCondition(NSString *keyPath, NSString *expected, id self, id arg1) {
+    if (keyPath.length == 0) return YES;
+
+    BOOL evaluated = NO;
+    id value = nil;
+    @try {
+        value = [self valueForKeyPath:keyPath];
+        evaluated = YES;
+    } @catch (__unused NSException *exception) {
+        evaluated = NO;
+    }
+    // cell 的 setModel: 场景：self 上没有该字段，条件写在传入的 model 上。
+    if (!evaluated && arg1) {
+        @try {
+            value = [arg1 valueForKeyPath:keyPath];
+            evaluated = YES;
+        } @catch (__unused NSException *exception) {
+            evaluated = NO;
+        }
+    }
+    // 字段不存在或 Swift 模型不支持 KVC：视为不命中，调用原实现更安全。
+    if (!evaluated) return NO;
+
+    if (expected.length == 0) return FLEXingConditionTruthy(value);
+
+    NSString *lower = expected.lowercaseString;
+    if ([lower isEqualToString:@"yes"] || [lower isEqualToString:@"true"]) {
+        return FLEXingConditionTruthy(value);
+    }
+    if ([lower isEqualToString:@"no"] || [lower isEqualToString:@"false"] ||
+        [lower isEqualToString:@"nil"] || [lower isEqualToString:@"null"]) {
+        return !FLEXingConditionTruthy(value);
+    }
+    NSString *actual = [value isKindOfClass:[NSString class]] ? value : [value description];
+    return [actual isEqualToString:expected];
+}
+
+// ─── AutoCleanAdSubviews：布局后清扫广告子视图 ───────────────────────────────
+// 不依赖模型字段：hook 容器的 layoutSubviews / didMoveToSuperview，调用原实现后
+// 沿子树查找广告 SDK / 广告命名的视图并隐藏。服务端随机插入、复用 cell 都能覆盖。
+
+static NSArray<NSString *> *FLEXingCleanupKeywordsForRule(FLEXingRule *rule) {
+    NSString *raw = rule.adFilterKeys;
+    if (raw.length == 0) return @[];
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *part in [raw componentsSeparatedByString:@","]) {
+        NSString *key = [part stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (key.length > 0) [keys addObject:key];
+    }
+    return keys;
+}
+
+static BOOL FLEXingClassNameLooksLikeAd(NSString *className, NSArray<NSString *> *extraKeywords) {
+    if (className.length == 0) return NO;
+    if ([className hasPrefix:@"FLEXing"] || [className hasPrefix:@"FlexPatch"]) return NO;
+
+    for (NSString *keyword in extraKeywords) {
+        if ([className rangeOfString:keyword options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    // 复用智能分析的先验表：AdCell / GADBanner / 穿山甲 / 优量汇等，
+    // 同时排除 LoadView / ShadowView / AddressView 这类误判。
+    return [FLEXingElementPriors isSuspiciousClassName:className];
+}
+
+static void FLEXingSweepAdSubviews(UIView *container, NSArray<NSString *> *extraKeywords, NSInteger depth) {
+    if (!container || depth > 5) return;
+
+    // 复制一份，避免隐藏/修改子树时枚举被改动的数组。
+    NSArray<UIView *> *subviews = [container.subviews copy];
+    for (UIView *subview in subviews) {
+        if (FLEXingClassNameLooksLikeAd(NSStringFromClass(subview.class), extraKeywords)) {
+            subview.hidden = YES;
+            subview.alpha = 0.0;
+            subview.userInteractionEnabled = NO;
+            continue;
+        }
+        FLEXingSweepAdSubviews(subview, extraKeywords, depth + 1);
+    }
+}
+
+- (IMP)_makeAutoCleanIMPForRule:(FLEXingRule *)rule
+                          method:(Method)method
+                          holder:(FLEXingUnitIMPHolder *)holder {
+    char *returnType = method_copyReturnType(method);
+    char rt = returnType ? returnType[0] : '\0';
+    free(returnType);
+    if (rt != 'v') return nil;
+
+    if (method_getNumberOfArguments(method) - 2 > 0) return nil;
+
+    NSArray<NSString *> *keywords = FLEXingCleanupKeywordsForRule(rule);
+    SEL sel = NSSelectorFromString(rule.selector);
+
+    return imp_implementationWithBlock(^(__unsafe_unretained id self) {
+        FLEXingTickHit(holder);
+        IMP orig = holder.imp;
+        if (orig) ((void (*)(id, SEL))orig)(self, sel);
+        if ([self isKindOfClass:[UIView class]]) {
+            FLEXingSweepAdSubviews((UIView *)self, keywords, 0);
+        }
+    });
+}
+
+// ─── FilterAdItems：过滤数据源数组里的广告条目 ───────────────────────────────
+// 信息流广告常见形态：广告 cell 与普通 cell 同类、同一个数据源，靠模型里的
+// isAd / adType 区分。这里在"取数据数组"的 getter 上逐条过滤，行数随之减少，
+// 不会出现空行；也不需要给每个 App 写 if 判断。
+
+static NSArray<NSString *> *FLEXingAdFilterKeysForRule(FLEXingRule *rule) {
+    NSString *raw = rule.adFilterKeys;
+    if (raw.length == 0) {
+        raw = @"isAd,isAdvertisement,isAdv,isAdvertising,adType,adFlag,adInfo";
+    }
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *part in [raw componentsSeparatedByString:@","]) {
+        NSString *key = [part stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (key.length > 0) [keys addObject:key];
+    }
+    return keys;
+}
+
+static BOOL FLEXingItemLooksLikeAd(id item, NSArray<NSString *> *keys) {
+    if (!item || [item isKindOfClass:[NSNull class]]) return NO;
+
+    for (NSString *key in keys) {
+        @try {
+            id value = [item valueForKeyPath:key];
+            if (!value || [value isKindOfClass:[NSNull class]]) continue;
+
+            if ([value isKindOfClass:[NSNumber class]]) {
+                if ([value boolValue]) return YES;
+                continue;
+            }
+            if ([value isKindOfClass:[NSString class]]) {
+                NSString *lower = [(NSString *)value lowercaseString];
+                if (lower.length > 0 && ![lower isEqualToString:@"0"] &&
+                    ![lower isEqualToString:@"false"] && ![lower isEqualToString:@"no"]) {
+                    return YES;
+                }
+                continue;
+            }
+            // 非空对象（例如 adInfo / adConfig）按广告条目处理。
+            return YES;
+        } @catch (NSException *exception) {
+            // 该键不存在，或 Swift 模型不支持 KVC，继续尝试下一个键。
+        }
+    }
+    return NO;
+}
+
+static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
+    if (![items isKindOfClass:[NSArray class]] || items.count == 0) return items;
+
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:items.count];
+    for (id item in items) {
+        if (!FLEXingItemLooksLikeAd(item, keys)) [kept addObject:item];
+    }
+    // 没有广告时返回原数组，保持对象身份，避免影响依赖指针比较的逻辑。
+    return kept.count == items.count ? items : kept;
+}
+
+- (IMP)_makeFilterAdItemsIMPForRule:(FLEXingRule *)rule
+                             method:(Method)method
+                             holder:(FLEXingUnitIMPHolder *)holder {
+    char *returnType = method_copyReturnType(method);
+    char rt = returnType ? returnType[0] : '\0';
+    free(returnType);
+    if (rt != '@') return nil;
+
+    NSUInteger userArgCount = method_getNumberOfArguments(method) - 2;
+    if (userArgCount > 1) return nil;
+
+    NSArray<NSString *> *keys = FLEXingAdFilterKeysForRule(rule);
+    SEL sel = NSSelectorFromString(rule.selector);
+
+    if (userArgCount == 0) {
+        return imp_implementationWithBlock(^id(__unsafe_unretained id self) {
+            FLEXingTickHit(holder);
+            IMP orig = holder.imp;
+            if (!orig) return nil;
+            return FLEXingFilterAdItems(((id (*)(id, SEL))orig)(self, sel), keys);
+        });
+    }
+
+    char *argTypeRaw = method_copyArgumentType(method, 2);
+    char at = argTypeRaw ? argTypeRaw[0] : '\0';
+    free(argTypeRaw);
+
+    if (at == '@') {
+        return imp_implementationWithBlock(^id(__unsafe_unretained id self, id p1) {
+            FLEXingTickHit(holder);
+            IMP orig = holder.imp;
+            if (!orig) return nil;
+            return FLEXingFilterAdItems(((id (*)(id, SEL, id))orig)(self, sel, p1), keys);
+        });
+    }
+    if (at == 'B' || at == 'c' || at == 'i' || at == 'l' || at == 'q' ||
+        at == 'I' || at == 'L' || at == 'Q') {
+        return imp_implementationWithBlock(^id(__unsafe_unretained id self, NSInteger p1) {
+            FLEXingTickHit(holder);
+            IMP orig = holder.imp;
+            if (!orig) return nil;
+            return FLEXingFilterAdItems(((id (*)(id, SEL, NSInteger))orig)(self, sel, p1), keys);
+        });
+    }
+    return nil;
+}
+
 // ─── 卸载 ─────────────────────────────────────────────────────────────────────
 
 - (BOOL)uninstallRule:(FLEXingRule *)rule needsReboot:(BOOL *)needsReboot {
@@ -613,6 +966,21 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
     NSTimeInterval time = r ? r.impHolder.lastHitTime : 0;
     [_lock unlock];
     return time;
+}
+
+- (NSDictionary<NSString *, NSDictionary<NSString *, id> *> *)hitSnapshot {
+    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+    [_lock lock];
+    for (NSString *uuid in _byUUID) {
+        FLEXingUnitRecord *record = _byUUID[uuid];
+        if (!record) continue;
+        snapshot[uuid] = @{
+            @"count": @(record.impHolder.hitCount),
+            @"last":  @(record.impHolder.lastHitTime),
+        };
+    }
+    [_lock unlock];
+    return snapshot;
 }
 
 @end

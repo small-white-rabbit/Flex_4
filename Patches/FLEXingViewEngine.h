@@ -36,6 +36,9 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 清除所有已注册的延迟规则（热重载前调用）
 - (void)unregisterAllDeferredRules;
 
+/// 移除全部「持久隐藏」的类级 layoutSubviews 钩子（热重载 / 关闭补丁时调用）
+- (void)uninstallAllPersistentRules;
+
 /// 当前是否有待匹配的 L2/L3 规则（用于 UIView 热路径的廉价短路）
 @property (nonatomic, readonly) BOOL hasDeferredRules;
 

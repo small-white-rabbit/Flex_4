@@ -33,10 +33,16 @@ static NSArray<NSString *> *FLEXingSuspiciousFalsePositiveTokens(void) {
 }
 
 /// 复合词命中优先（大小写不敏感包含）。
+/// 后两行是信息流里最常见的广告 SDK 容器类名，命中后可直接隐藏该子视图兜底。
 static NSArray<NSString *> *FLEXingSuspiciousCompositeWords(void) {
     return @[
         @"AdBanner", @"AdView", @"AdCell", @"SplashView", @"PopupView",
         @"RewardAd", @"InterstitialAd", @"FloatBall", @"FloatWindow",
+        @"Advert", @"Sponsored", @"Promoted",
+        @"GADBanner", @"GADNative", @"GDTUnified", @"BUNative", @"BUFeed",
+        @"CSJNative", @"KSAd", @"BaiduMobAds", @"Sigmob", @"Mintegral",
+        @"Pangle", @"AppLovin", @"Mopub", @"InMobi", @"Vungle", @"Chartboost",
+        @"NativeAd", @"ExpressAd",
     ];
 }
 
@@ -45,6 +51,9 @@ static NSArray<NSString *> *FLEXingSuspiciousPrefixes(void) {
     return @[
         @"Ad", @"Banner", @"Splash", @"Popup", @"Interstitial",
         @"Reward", @"FloatBall", @"FloatWindow", @"Guide", @"Tip",
+        @"GAD", @"GDT", @"CSJ", @"KSAd", @"BaiduMobAds", @"Sigmob",
+        @"Mintegral", @"Pangle", @"AppLovin", @"Mopub", @"InMobi",
+        @"Vungle", @"Chartboost",
     ];
 }
 

@@ -15,6 +15,35 @@
 #import "FLEXingSubscriptionManager.h"
 #import "FLEXingMethodPickerController.h"
 #import "Shared/FLEXingAppConfig.h"
+#import "FLEXingHitStats.h"
+#import <CoreFoundation/CoreFoundation.h>
+
+// 命中时间戳是 CFAbsoluteTime，这里换算成"多久之前"。
+static NSString *FLEXingHitAgeText(NSTimeInterval lastHitTime) {
+    if (lastHitTime <= 0) return @"未命中";
+    NSTimeInterval delta = CFAbsoluteTimeGetCurrent() - lastHitTime;
+    if (delta < 0) delta = 0;
+    if (delta < 60) return @"刚刚";
+    if (delta < 3600) return [NSString stringWithFormat:@"%ld 分钟前", (long)(delta / 60)];
+    if (delta < 86400) return [NSString stringWithFormat:@"%ld 小时前", (long)(delta / 3600)];
+    return [NSString stringWithFormat:@"%ld 天前", (long)(delta / 86400)];
+}
+
+// 这三个动作都复用 adFilterKeys 字段：FilterAdItems 是 KVC 键，
+// AutoCleanAdSubviews 是类名关键词，BlockAdHosts 是域名关键词。
+static BOOL FLEXingActionUsesAdKeys(FLEXingRuleAction action) {
+    return (action == FLEXingRuleActionFilterAdItems ||
+            action == FLEXingRuleActionAutoCleanAdSubviews ||
+            action == FLEXingRuleActionBlockAdHosts);
+}
+
+// 只有方法级动作支持"带判断"拦截（条件不满足时调用原实现）。
+static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
+    return (action == FLEXingRuleActionSkip ||
+            action == FLEXingRuleActionReturnValue ||
+            action == FLEXingRuleActionSetArgument ||
+            action == FLEXingRuleActionCallOrigThenOverride);
+}
 
 /// 规则行开关：记录 ruleUUID，避免重排/刷新后按 row 定位出错。
 @interface FLEXingRuleListSwitch : UISwitch
@@ -265,7 +294,24 @@
         [[FLEXingRuleStore sharedStore] reloadFromDisk];
     }
     self.rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID];
+    [self _applyHitStats];
     [self.tableView reloadData];
+}
+
+// 跨进程命中统计：注入侧每 2 秒落盘，这里读出来贴到规则上。
+- (void)_applyHitStats {
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats =
+        [FLEXingHitStats loadStatsForBundle:self.bundleID];
+    for (FLEXingRule *rule in self.rules) {
+        NSDictionary *entry = stats[rule.ruleUUID];
+        if (!entry) {
+            rule.hitCount = -1; // -1 = 本次没有统计数据，列表不展示
+            rule.lastHitTime = 0;
+            continue;
+        }
+        rule.hitCount = [entry[@"count"] integerValue];
+        rule.lastHitTime = [entry[@"last"] doubleValue];
+    }
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
@@ -346,7 +392,16 @@
 
     // 状态显示
     NSString *status = rule.installStatus ?: (rule.enabled ? @"待安装" : @"已禁用");
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", layerTag, status];
+    NSString *detail = [NSString stringWithFormat:@"%@ · %@", layerTag, status];
+    // 命中统计：一眼看出这批规则里哪条真的生效（-1 表示本次无数据）。
+    if (rule.enabled && rule.hitCount >= 0) {
+        NSString *hitText = rule.hitCount > 0
+            ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
+               (long)rule.hitCount, FLEXingHitAgeText(rule.lastHitTime)]
+            : @"本次未命中";
+        detail = [NSString stringWithFormat:@"%@ · %@", detail, hitText];
+    }
+    cell.detailTextLabel.text = detail;
 
     // 颜色：已安装绿，禁用灰，错误红
     if ([status isEqualToString:@"installed"]) {
@@ -613,9 +668,14 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     switch (section) {
         case RuleDetailSectionInfo:    return 2; // 名称、备注
         case RuleDetailSectionL1:      return 4; // className, selector, typeEncoding, abiValidated
-        case RuleDetailSectionAction:
-            // 修改参数时需要额外一行指定参数序号（1 = 第一个参数）。
-            return (_rule.action == FLEXingRuleActionSetArgument) ? 4 : 3;
+        case RuleDetailSectionAction: {
+            // 过滤广告 / 自动清扫 / 域名拦截：动作 + 关键字。
+            if (FLEXingActionUsesAdKeys(_rule.action)) return 2;
+            NSInteger rows = (_rule.action == FLEXingRuleActionSetArgument) ? 4 : 3;
+            // 方法级动作额外提供两行条件（带判断拦截）。
+            if (FLEXingActionSupportsCondition(_rule.action)) rows += 2;
+            return rows;
+        }
         case RuleDetailSectionControl: return 3; // 启用/禁用、试运行、安装状态
         default: return 0;
     }
@@ -661,26 +721,55 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 
         case RuleDetailSectionAction: {
             BOOL setArgument = (_rule.action == FLEXingRuleActionSetArgument);
+            BOOL usesAdKeys = FLEXingActionUsesAdKeys(_rule.action);
+            BOOL supportsCondition = FLEXingActionSupportsCondition(_rule.action);
             NSInteger row = indexPath.row;
+
             if (row == 0) {
                 cell.textLabel.text = @"动作";
                 cell.detailTextLabel.text = [self _actionName:_rule.action];
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            } else if (setArgument && row == 1) {
-                cell.textLabel.text = @"参数序号";
-                cell.detailTextLabel.text = _rule.argumentIndex > 0
-                    ? [NSString stringWithFormat:@"第 %ld 个参数", (long)_rule.argumentIndex]
-                    : @"默认第 1 个";
+            } else if (usesAdKeys) {
+                if (_rule.action == FLEXingRuleActionFilterAdItems) {
+                    cell.textLabel.text = @"广告字段（KVC）";
+                    cell.detailTextLabel.text = _rule.adFilterKeys.length > 0
+                        ? _rule.adFilterKeys : @"默认 isAd, adType, adInfo…";
+                } else if (_rule.action == FLEXingRuleActionAutoCleanAdSubviews) {
+                    cell.textLabel.text = @"额外类名关键词";
+                    cell.detailTextLabel.text = _rule.adFilterKeys.length > 0
+                        ? _rule.adFilterKeys : @"默认 GAD/GDT/穿山甲/AdCell…";
+                } else {
+                    cell.textLabel.text = @"域名关键词";
+                    cell.detailTextLabel.text = _rule.adFilterKeys.length > 0
+                        ? _rule.adFilterKeys : @"默认内置广告域名";
+                }
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
-                NSInteger valueRow = row - (setArgument ? 1 : 0);
-                if (valueRow == 1) {
+                NSInteger valueBase = setArgument ? 2 : 1;
+                NSInteger conditionBase = valueBase + 2;
+                if (setArgument && row == 1) {
+                    cell.textLabel.text = @"参数序号";
+                    cell.detailTextLabel.text = _rule.argumentIndex > 0
+                        ? [NSString stringWithFormat:@"第 %ld 个参数", (long)_rule.argumentIndex]
+                        : @"默认第 1 个";
+                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                } else if (row == valueBase) {
                     cell.textLabel.text = @"值类型";
                     cell.detailTextLabel.text = [self _valueTypeName:_rule.valueType];
                     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-                } else {
+                } else if (row == valueBase + 1) {
                     cell.textLabel.text = setArgument ? @"参数值" : @"返回值";
                     cell.detailTextLabel.text = _rule.value.length > 0 ? _rule.value : @"(未设置)";
+                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                } else if (supportsCondition && row == conditionBase) {
+                    cell.textLabel.text = @"条件字段（KVC）";
+                    cell.detailTextLabel.text = _rule.conditionKeyPath.length > 0
+                        ? _rule.conditionKeyPath : @"无条件（留空）";
+                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                } else if (supportsCondition && row == conditionBase + 1) {
+                    cell.textLabel.text = @"条件期望值";
+                    cell.detailTextLabel.text = _rule.conditionValue.length > 0
+                        ? _rule.conditionValue : @"仅要求为真";
                     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 }
             }
@@ -738,6 +827,8 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 
     if (indexPath.section == RuleDetailSectionAction) {
         BOOL setArgument = (_rule.action == FLEXingRuleActionSetArgument);
+        BOOL usesAdKeys = FLEXingActionUsesAdKeys(_rule.action);
+        BOOL supportsCondition = FLEXingActionSupportsCondition(_rule.action);
         NSInteger row = indexPath.row;
 
         // 动作选择
@@ -745,6 +836,29 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             [self _pickAction];
             return;
         }
+
+        // 广告识别字段 / 清扫关键词 / 域名关键词
+        if (usesAdKeys && row == 1) {
+            NSString *title = @"广告字段（KVC，逗号分隔）";
+            NSString *placeholder = @"isAd,isAdvertisement,isAdv,isAdvertising,adType,adFlag,adInfo";
+            if (_rule.action == FLEXingRuleActionAutoCleanAdSubviews) {
+                title = @"额外类名关键词（逗号分隔，留空=内置）";
+                placeholder = @"GAD,GDT,BUNative,CSJ,AdCell";
+            } else if (_rule.action == FLEXingRuleActionBlockAdHosts) {
+                title = @"域名关键词（逗号分隔，留空=内置）";
+                placeholder = @"doubleclick.net,gdt.qq.com,csjplatform.com";
+            }
+            NSString *current = _rule.adFilterKeys.length > 0 ? _rule.adFilterKeys : placeholder;
+            [self _promptEditText:title current:current handler:^(NSString *text) {
+                self->_rule.adFilterKeys = (text.length > 0 &&
+                    ![text isEqualToString:placeholder]) ? text : nil;
+                [self.tableView reloadData];
+            }];
+            return;
+        }
+
+        NSInteger valueBase = setArgument ? 2 : 1;
+        NSInteger conditionBase = valueBase + 2;
 
         // 参数序号（仅修改参数时出现）
         if (setArgument && row == 1) {
@@ -758,16 +872,14 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             return;
         }
 
-        NSInteger valueRow = row - (setArgument ? 1 : 0);
-
         // 值类型选择
-        if (valueRow == 1) {
+        if (row == valueBase) {
             [self _pickValueType];
             return;
         }
 
         // 返回值 / 参数值编辑
-        if (valueRow == 2) {
+        if (row == valueBase + 1) {
             NSArray<NSString *> *presets = FLEXingRulePresetValuesForValueType(_rule.valueType);
             if (presets.count > 0) {
                 [self _pickPresetValue:presets];
@@ -778,6 +890,26 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                     [self.tableView reloadData];
                 }];
             }
+            return;
+        }
+
+        // 条件拦截：self / 第 1 个对象参数上的 KVC 字段
+        if (supportsCondition && row == conditionBase) {
+            [self _promptEditText:@"条件字段（KVC，留空=无条件）"
+                          current:_rule.conditionKeyPath
+                          handler:^(NSString *text) {
+                self->_rule.conditionKeyPath = text.length > 0 ? text : nil;
+                [self.tableView reloadData];
+            }];
+            return;
+        }
+        if (supportsCondition && row == conditionBase + 1) {
+            [self _promptEditText:@"条件期望值（留空=仅要求为真；支持 yes/no/true/false）"
+                          current:_rule.conditionValue
+                          handler:^(NSString *text) {
+                self->_rule.conditionValue = text.length > 0 ? text : nil;
+                [self.tableView reloadData];
+            }];
             return;
         }
         return;
@@ -811,6 +943,10 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @[@(FLEXingRuleActionReturnValue),         @"覆盖返回值（高级）"],
         @[@(FLEXingRuleActionSetArgument),         @"修改参数（高级）"],
         @[@(FLEXingRuleActionCallOrigThenOverride),@"调用后覆盖（高级）"],
+        @[@(FLEXingRuleActionFilterAdItems),        @"过滤广告条目（信息流，高级）"],
+        @[@(FLEXingRuleActionAutoCleanAdSubviews),  @"自动清扫广告子视图（布局后，高级）"],
+        @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏（抗复用，仅独立广告类）"],
+        @[@(FLEXingRuleActionBlockAdHosts),         @"拦截广告域名（网络层，实验性）"],
     ];
     for (NSArray *option in options) {
         NSNumber *key = option[0];
@@ -823,14 +959,35 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                     self->_rule.argumentIndex <= 0) {
                     self->_rule.argumentIndex = 1;
                 }
-                // 自动设置 layer
-                NSInteger act = key.integerValue;
-                if (act >= FLEXingRuleActionHidden && act <= FLEXingRuleActionActivateControl) {
-                    self->_rule.layer = FLEXingRuleLayerL2;
-                } else if (act >= FLEXingRuleActionReclaimConstraints) {
-                    self->_rule.layer = FLEXingRuleLayerL3;
-                } else {
-                    self->_rule.layer = FLEXingRuleLayerL1;
+                // 自动设置 layer：显式枚举，避免新增动作落到错误的层。
+                FLEXingRuleAction act = (FLEXingRuleAction)key.integerValue;
+                switch (act) {
+                    case FLEXingRuleActionReturnValue:
+                    case FLEXingRuleActionSkip:
+                    case FLEXingRuleActionSetArgument:
+                    case FLEXingRuleActionCallOrigThenOverride:
+                    case FLEXingRuleActionFilterAdItems:
+                    case FLEXingRuleActionAutoCleanAdSubviews:
+                    case FLEXingRuleActionBlockAdHosts:
+                        self->_rule.layer = FLEXingRuleLayerL1;
+                        break;
+                    case FLEXingRuleActionHidden:
+                    case FLEXingRuleActionAlphaZero:
+                    case FLEXingRuleActionDisableInteraction:
+                    case FLEXingRuleActionRemoveFromSuperview:
+                    case FLEXingRuleActionFinishCountdown:
+                    case FLEXingRuleActionActivateControl:
+                    case FLEXingRuleActionPersistentHidden:
+                        self->_rule.layer = FLEXingRuleLayerL2;
+                        break;
+                    case FLEXingRuleActionReclaimConstraints:
+                    case FLEXingRuleActionReclaimFrame:
+                    case FLEXingRuleActionReclaimRowHeight:
+                        self->_rule.layer = FLEXingRuleLayerL3;
+                        break;
+                    default:
+                        self->_rule.layer = FLEXingRuleLayerL1;
+                        break;
                 }
                 [self.tableView reloadData];
             }]];

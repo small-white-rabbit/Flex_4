@@ -102,8 +102,12 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingElementPriors.m \
 	Patches/FLEXingOcclusionAnalyzer.m \
 	Patches/FLEXingElementScorer.m \
-	Patches/FLEXingMethodAnalyzer.m
-$(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation CoreFoundation
+	Patches/FLEXingMethodAnalyzer.m \
+	Patches/FLEXingAdSDKPresets.m \
+	Patches/FLEXingNetworkAdBlocker.m \
+	Patches/FLEXingHitStats.m \
+	Patches/FLEXingHitReporter.m
+$(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation CoreFoundation WebKit
 $(TWEAK_NAME)_CFLAGS += -fobjc-arc -w -IShared -IPatches
 # Link against libsubstrate (provided by ellekit on roothide) for MSHookMessageEx
 $(TWEAK_NAME)_LDFLAGS += -lsubstrate
@@ -131,6 +135,7 @@ FLEXingManager_FILES = \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
 	Patches/FLEXingSubscriptionManager.m \
+	Patches/FLEXingHitStats.m \
 	Patches/FLEXingRuleEditorController.m \
 	Patches/FLEXingMethodPickerController.m
 FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation

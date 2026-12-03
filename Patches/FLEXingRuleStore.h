@@ -109,6 +109,9 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 导入共享列表（按去重键合并），导入成功后删除沙盒副本。返回导入条数。
 + (NSUInteger)importRulesFromApplicationContainers;
 
+/// 所有目标 App 容器里的规则文件路径（manager 侧扫描命中统计/诊断时复用）。
++ (NSArray<NSString *> *)applicationContainerRulePaths;
+
 /// 解析 Flex3 的 patches.plist（patches → units → overrides）并转换为 L1 规则。
 /// 不是 Flex3 格式时返回 nil；skipped 返回无法转换的单元数。
 + (nullable NSArray<FLEXingRule *> *)rulesFromFlex3PlistData:(NSData *)data

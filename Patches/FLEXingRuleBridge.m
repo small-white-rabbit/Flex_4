@@ -13,6 +13,8 @@
 #import "FLEXingElementScorer.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingMethodAnalyzer.h"
+#import "FLEXingAdSDKPresets.h"
+#import "FLEXingNetworkAdBlocker.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -48,6 +50,11 @@
                          typeEncoding:(NSString *)typeEncoding
                              bundleID:(NSString *)bundleID;
 - (NSString *)_positionDescriptionForView:(UIView *)view;
+- (NSString *)_autoCleanSelectorForView:(UIView *)view;
+- (void)_presentAdSDKPresetsWithHost:(UIViewController *)host;
+- (void)_commitAdSDKPresets:(NSArray<NSDictionary<NSString *, id> *> *)presets
+                       host:(UIViewController *)host;
+- (void)_toggleNetworkAdBlockWithHost:(UIViewController *)host;
 @end
 
 // ─── 内部子元素选择器 ────────────────────────────────────────────────────────
@@ -411,7 +418,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                              target:self action:@selector(_cancel)];
 
     UILabel *header = [[UILabel alloc] init];
-    header.text = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter。";
+    header.text = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；isAd 这类广告标记 getter 会建议返回 NO（条目不再被当成广告）；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter；过滤广告条目用于信息流数据数组（按 isAd/adType 识别）。";
     header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     header.textColor = UIColor.secondaryLabelColor;
     header.numberOfLines = 0;
@@ -604,10 +611,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     NSString *suggestion;
     if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
-        suggestion = @"建议：返回值 0";
+        // BOOL 的「返回 0」语义就是 NO：isAd 之类的标记 getter 靠它取消识别。
+        suggestion = [candidate.returnTypeName isEqualToString:@"BOOL"]
+            ? @"建议：返回值 NO" : @"建议：返回值 0";
     } else if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
         suggestion = [NSString stringWithFormat:@"建议：强制参数 = %@",
                       [candidate.suggestedValue isEqualToString:@"1"] ? @"YES" : @"NO"];
+    } else if (candidate.suggestedAction == FLEXingRuleActionFilterAdItems) {
+        suggestion = @"建议：过滤广告条目";
     } else {
         suggestion = @"建议：跳过调用";
     }
@@ -648,8 +659,30 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     void (^onConfirm)(NSArray<FLEXingMethodCandidate *> *) = self.onConfirm;
     __weak typeof(self) weakSelf = self;
+    BOOL boolReturn = [candidate.returnTypeName isEqualToString:@"BOOL"];
 
-    if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
+    if (candidate.suggestedAction == FLEXingRuleActionFilterAdItems) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"过滤广告条目（推荐）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[candidate]);
+            }];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"清空整个列表（返回 nil，谨慎）"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            FLEXingMethodCandidate *skipCandidate = [strongSelf _copyCandidate:candidate
+                                                                       action:FLEXingRuleActionSkip];
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[skipCandidate]);
+            }];
+        }]];
+    } else if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
         BOOL forceYes = [candidate.suggestedValue isEqualToString:@"1"];
         NSString *argumentTitle = [NSString stringWithFormat:@"把参数改为 %@（按建议）",
                                    forceYes ? @"YES" : @"NO"];
@@ -674,7 +707,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }];
         }]];
     } else if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"覆盖返回值为 0（去占位）"
+        NSString *valueTitle = boolReturn ? @"覆盖返回值为 NO（取消广告/开关标记）"
+                                          : @"覆盖返回值为 0（去占位）";
+        [sheet addAction:[UIAlertAction actionWithTitle:valueTitle
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *action) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -705,7 +740,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }];
         }]];
         if (candidate.suggestedValueType != FLEXingRuleValueTypeVoid && !candidate.returnsUnsupportedStruct) {
-            [sheet addAction:[UIAlertAction actionWithTitle:@"覆盖返回值为 0"
+            NSString *zeroTitle = boolReturn ? @"覆盖返回值为 NO" : @"覆盖返回值为 0";
+            [sheet addAction:[UIAlertAction actionWithTitle:zeroTitle
                                                       style:UIAlertActionStyleDefault
                                                     handler:^(UIAlertAction *action) {
                 __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -717,6 +753,23 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                 }];
             }]];
         }
+    }
+
+    // 任意返回对象的 getter 都可以尝试"过滤广告条目"：信息流的 items / dataList
+    // 常挂在 ViewModel 或数据源类上，分析器未必能一眼看出它就是列表数组。
+    if (candidate.suggestedAction != FLEXingRuleActionFilterAdItems &&
+        [candidate.returnTypeName isEqualToString:@"id"]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"过滤广告条目（信息流数据）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            FLEXingMethodCandidate *filterCandidate =
+                [strongSelf _copyCandidate:candidate action:FLEXingRuleActionFilterAdItems];
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[filterCandidate]);
+            }];
+        }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
@@ -997,6 +1050,67 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf _presentGlobalClassPickerWithHost:host];
+    }]];
+
+    // 信息流随机插广告、广告 SDK 容器：布局后自动清扫，不依赖模型字段。
+    NSString *autoCleanSelector = [self _autoCleanSelectorForView:view];
+    if (autoCleanSelector.length > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"自动清扫广告子视图（布局后，推荐）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            FLEXingMethodCandidate *candidate = [FLEXingMethodCandidate new];
+            candidate.className = NSStringFromClass(view.class);
+            candidate.ownerClassName = candidate.className;
+            candidate.selector = autoCleanSelector;
+            Method method = class_getInstanceMethod(view.class, NSSelectorFromString(autoCleanSelector));
+            const char *encoding = method ? method_getTypeEncoding(method) : NULL;
+            candidate.typeEncoding = encoding ? [NSString stringWithUTF8String:encoding] : @"";
+            candidate.suggestedAction = FLEXingRuleActionAutoCleanAdSubviews;
+            candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
+            candidate.returnTypeName = @"void";
+            candidate.score = 92;
+            candidate.reasonText = [NSString stringWithFormat:
+                @"每次 -%@ 后清扫 GAD/GDT/穿山甲/优量汇等广告子视图", autoCleanSelector];
+            [strongSelf _commitMethodCandidates:@[candidate] host:host];
+        }]];
+    }
+
+    // 独立广告 cell / 容器类：普通隐藏会在复用后被重置，这里装类级 layoutSubviews 钩子。
+    [sheet addAction:[UIAlertAction actionWithTitle:@"持久隐藏当前元素（抗复用）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSString *className = NSStringFromClass(view.class);
+        if (className.length == 0) return;
+        FLEXingRule *draft = [FLEXingRule newLocalRuleForBundle:bundleID];
+        draft.layer = FLEXingRuleLayerL2;
+        draft.className = className;
+        draft.selector = @"layoutSubviews";
+        draft.action = FLEXingRuleActionPersistentHidden;
+        draft.preciseTargeting = YES;
+        draft.name = [NSString stringWithFormat:@"持久隐藏 %@", className];
+        [strongSelf _commitQuickRule:draft sourceView:view host:host];
+    }]];
+
+    // 广告 SDK 初始化 / 加载入口：一键 Skip。
+    [sheet addAction:[UIAlertAction actionWithTitle:@"广告 SDK 一键拦截…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _presentAdSDKPresetsWithHost:host];
+    }]];
+
+    // 网络层：按域名拦截广告请求 + 给 WKWebView 注入隐藏广告的 CSS。
+    [sheet addAction:[UIAlertAction actionWithTitle:@"广告域名拦截（网络层 / H5）…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _toggleNetworkAdBlockWithHost:host];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"完整编辑…"
@@ -1505,6 +1619,8 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     NSUInteger zeroCount = 0;
     NSUInteger skipCount = 0;
     NSUInteger argumentCount = 0;
+    NSUInteger filterCount = 0;
+    NSUInteger cleanCount = 0;
     NSUInteger skippedCount = 0;
 
     for (FLEXingMethodCandidate *candidate in candidates) {
@@ -1520,7 +1636,17 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
                                               bundleID:bundleID];
         if (!rule) { skippedCount++; continue; }
 
-        if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
+        if (candidate.suggestedAction == FLEXingRuleActionFilterAdItems) {
+            rule.action = FLEXingRuleActionFilterAdItems;
+            rule.valueType = FLEXingRuleValueTypeVoid;
+            rule.value = nil;
+            filterCount++;
+        } else if (candidate.suggestedAction == FLEXingRuleActionAutoCleanAdSubviews) {
+            rule.action = FLEXingRuleActionAutoCleanAdSubviews;
+            rule.valueType = FLEXingRuleValueTypeVoid;
+            rule.value = nil;
+            cleanCount++;
+        } else if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
             rule.action = FLEXingRuleActionSetArgument;
             rule.argumentIndex = candidate.suggestedArgumentIndex > 0
                 ? candidate.suggestedArgumentIndex : 1;
@@ -1541,6 +1667,8 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         NSString *actionPrefix = @"跳过";
         if (rule.action == FLEXingRuleActionReturnValue) actionPrefix = @"置0";
         else if (rule.action == FLEXingRuleActionSetArgument) actionPrefix = @"改参";
+        else if (rule.action == FLEXingRuleActionFilterAdItems) actionPrefix = @"过滤";
+        else if (rule.action == FLEXingRuleActionAutoCleanAdSubviews) actionPrefix = @"清扫";
         rule.name = [NSString stringWithFormat:@"%@ %@（智能分析）",
                      actionPrefix, candidate.selector];
 
@@ -1570,6 +1698,12 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     if (argumentCount > 0) {
         [message appendFormat:@"\n• 修改参数：%lu 条（如 setHideRecommend: 传 YES）", (unsigned long)argumentCount];
     }
+    if (filterCount > 0) {
+        [message appendFormat:@"\n• 过滤广告条目：%lu 条（按 isAd/adType 等字段）", (unsigned long)filterCount];
+    }
+    if (cleanCount > 0) {
+        [message appendFormat:@"\n• 自动清扫广告子视图：%lu 条（布局后生效）", (unsigned long)cleanCount];
+    }
     if (skipCount > 0) {
         [message appendFormat:@"\n• 跳过调用：%lu 条", (unsigned long)skipCount];
     }
@@ -1578,6 +1712,128 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     }
     [message appendString:@"\n已热重载；可在规则列表里继续调整参数。"];
     [self _showAlert:message host:host];
+}
+
+// ─── 广告 SDK 预设 / 网络层拦截 / 自动清扫入口 ───────────────────────────────
+
+- (NSString *)_autoCleanSelectorForView:(UIView *)view {
+    Class cls = view.class;
+    if (!cls) return nil;
+
+    SEL candidates[] = { NSSelectorFromString(@"layoutSubviews"),
+                         NSSelectorFromString(@"didMoveToSuperview") };
+    for (NSUInteger i = 0; i < sizeof(candidates) / sizeof(SEL); i++) {
+        SEL sel = candidates[i];
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        BOOL found = NO;
+        for (unsigned int j = 0; j < count; j++) {
+            if (method_getName(methods[j]) == sel) { found = YES; break; }
+        }
+        free(methods);
+        if (found) return NSStringFromSelector(sel);
+    }
+    return nil;
+}
+
+- (void)_presentAdSDKPresetsWithHost:(UIViewController *)host {
+    NSArray<NSDictionary<NSString *, id> *> *presets = [FLEXingAdSDKPresets availablePresets];
+    if (presets.count == 0) {
+        [self _showAlert:@"当前 App 未检测到可拦截的广告 SDK 方法（或签名暂不支持）。" host:host];
+        return;
+    }
+
+    NSMutableString *message = [NSMutableString stringWithFormat:
+        @"检测到 %lu 个可拦截入口：\n", (unsigned long)presets.count];
+    for (NSDictionary *preset in presets) {
+        [message appendFormat:@"• %@ · %@ %@\n",
+            preset[@"sdk"], [preset[@"isClassMethod"] boolValue] ? @"+" : @"-", preset[@"selector"]];
+    }
+    [message appendString:@"\n将统一生成「跳过方法」规则，可在规则列表里逐条启停。"];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"广告 SDK 一键拦截"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"全部添加" style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _commitAdSDKPresets:presets host:host];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [host presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)_commitAdSDKPresets:(NSArray<NSDictionary<NSString *, id> *> *)presets
+                       host:(UIViewController *)host {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingRule *> *existingRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+
+    NSUInteger savedCount = 0;
+    for (NSDictionary *preset in presets) {
+        NSString *className = preset[@"className"];
+        NSString *selector = preset[@"selector"];
+        if (className.length == 0 || selector.length == 0) continue;
+
+        FLEXingRule *rule = [self draftL1RuleFromClass:className
+                                              selector:selector
+                                         isClassMethod:[preset[@"isClassMethod"] boolValue]
+                                          typeEncoding:preset[@"typeEncoding"] ?: @""
+                                              bundleID:bundleID];
+        if (!rule) continue;
+        rule.action = FLEXingRuleActionSkip;
+        rule.valueType = FLEXingRuleValueTypeVoid;
+        rule.value = nil;
+        rule.name = [NSString stringWithFormat:@"拦截 %@ %@", preset[@"sdk"], selector];
+
+        for (FLEXingRule *existing in existingRules) {
+            if ([[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
+                rule.ruleUUID = existing.ruleUUID;
+                break;
+            }
+        }
+        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) savedCount++;
+    }
+
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    [self _showAlert:[NSString stringWithFormat:@"已添加 %lu 条广告 SDK 拦截规则。", (unsigned long)savedCount]
+                host:host];
+}
+
+- (void)_toggleNetworkAdBlockWithHost:(UIViewController *)host {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+
+    FLEXingRule *marker = nil;
+    for (FLEXingRule *rule in rules) {
+        if (rule.action == FLEXingRuleActionBlockAdHosts) { marker = rule; break; }
+    }
+
+    if (marker) {
+        // 已存在：点击即启停，保留规则本体方便再次打开。
+        marker.enabled = !marker.enabled;
+        [[FLEXingRuleStore sharedStore] saveLocalRule:marker error:nil];
+        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+        [self _showAlert:[NSString stringWithFormat:@"广告域名拦截已%@。\n（对 SDK 独立域名有效，列表接口不受影响）",
+                          marker.enabled ? @"开启" : @"关闭"] host:host];
+        return;
+    }
+
+    FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID];
+    rule.layer = FLEXingRuleLayerL1;
+    rule.className = @"FLEXingAdHostBlocker";
+    rule.selector = @"blockAdHosts";
+    rule.typeEncoding = @"v@:";
+    rule.action = FLEXingRuleActionBlockAdHosts;
+    rule.valueType = FLEXingRuleValueTypeVoid;
+    rule.name = @"广告域名拦截（网络层）";
+    rule.note = [NSString stringWithFormat:@"域名关键词：%@",
+                 [[FLEXingNetworkAdBlocker defaultHostKeywords] componentsJoinedByString:@", "]];
+    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    [self _showAlert:@"已开启广告域名拦截。\n命中内置广告域名（穿山甲 / 优量汇 / Google 等）的请求会直接失败；WKWebView 会额外注入隐藏广告容器的 CSS。\n可在规则列表里关闭。" host:host];
 }
 
 // ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────

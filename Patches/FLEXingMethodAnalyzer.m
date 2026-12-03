@@ -71,6 +71,19 @@ static NSSet<NSString *> *FLEXingDataContainerTokens(void) {
     return set;
 }
 
+/// 信息流数据源 getter 的典型命名；命中时建议"过滤广告条目"而不是整体清空。
+static NSSet<NSString *> *FLEXingFeedDataTokens(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+            @"items", @"list", @"data", @"models", @"feeds", @"records",
+            @"results", @"datasource", @"entries", @"cards",
+        ]];
+    });
+    return set;
+}
+
 /// SetArgument 方向判断：名字表示"隐藏/关闭"就强制 YES；表示"展示/开启"就强制 NO。
 static NSSet<NSString *> *FLEXingHideIntentTokens(void) {
     static NSSet *set;
@@ -93,6 +106,23 @@ static NSSet<NSString *> *FLEXingShowIntentTokens(void) {
         set = [NSSet setWithArray:@[@"show", @"enable", @"display", @"present"]];
     });
     return set;
+}
+
+/// 广告标记 getter：-isAd、-isAdvertisement、-isPromoted 这类无参 BOOL 方法。
+/// 信息流广告常和普通条目共用同一套 cell / 数据源，只能靠模型字段区分；
+/// 把 getter 返回值改成 NO，列表就不会把这条识别成广告（等价于 Flex3 覆写 isAd）。
+static BOOL FLEXingSelectorIsAdMarkerGetter(NSString *selector) {
+    if (selector.length == 0) return NO;
+    static NSSet<NSString *> *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+            @"isad", @"isads", @"isadvert", @"isadvertised", @"isadvertisement",
+            @"isadvertising", @"isadv", @"isaditem", @"isadcell", @"ispromoted",
+            @"issponsored", @"hasad", @"hasads", @"containsad",
+        ]];
+    });
+    return [set containsObject:selector.lowercaseString];
 }
 
 /// 与去广告无关、且 Hook 后极易破坏系统的选择器（小写精确匹配）。
@@ -327,12 +357,16 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
 
             // 推荐/广告类里的 -visibleViewArray 这类容器 getter：返回 nil 即清空整块。
             BOOL containerHeuristic = NO;
+            BOOL feedDataGetter = NO;
             if (!removeKeyword && !spaceKeyword && classSuspicious &&
                 returnKind == FLEXingMethodReturnKindObject) {
                 for (NSString *token in tokens) {
                     if ([FLEXingDataContainerTokens() containsObject:token]) {
                         removeKeyword = token;
                         containerHeuristic = YES;
+                        if ([FLEXingFeedDataTokens() containsObject:token]) {
+                            feedDataGetter = YES;
+                        }
                         break;
                     }
                 }
@@ -416,6 +450,20 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
                 candidate.reasonText = [NSString stringWithFormat:
                     @"命中开关词「%@」：把参数改为 %@ 可关闭该模块 · 返回 void",
                     removeKeyword, forceValue ? @"YES" : @"NO"];
+            } else if (parameterCount == 0 &&
+                       returnKind == FLEXingMethodReturnKindBoolean &&
+                       FLEXingSelectorIsAdMarkerGetter(selector)) {
+                candidate.suggestedAction = FLEXingRuleActionReturnValue;
+                candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+                candidate.suggestedValue = @"0";
+                candidate.reasonText = [NSString stringWithFormat:
+                    @"广告标记 getter「%@」：返回 NO 后该条目不再被识别为广告", selector];
+            } else if (feedDataGetter) {
+                candidate.suggestedAction = FLEXingRuleActionFilterAdItems;
+                candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
+                candidate.reasonText = [NSString stringWithFormat:
+                    @"列表数据 getter「%@」：过滤 isAd/adType 条目，行数同步减少，不产生空行",
+                    removeKeyword];
             } else if (returnsNumber) {
                 candidate.suggestedAction = FLEXingRuleActionReturnValue;
                 candidate.suggestedValue = @"0";
@@ -566,12 +614,16 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
             }
 
             BOOL containerHeuristic = NO;
+            BOOL feedDataGetter = NO;
             if (!removeKeyword && !spaceKeyword && (classStrong || classWeak) &&
                 returnKind == FLEXingMethodReturnKindObject) {
                 for (NSString *token in tokens) {
                     if ([FLEXingDataContainerTokens() containsObject:token]) {
                         removeKeyword = token;
                         containerHeuristic = YES;
+                        if ([FLEXingFeedDataTokens() containsObject:token]) {
+                            feedDataGetter = YES;
+                        }
                         break;
                     }
                 }
@@ -644,6 +696,21 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
                 candidate.suggestedArgumentIndex = 1;
                 candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
                 candidate.suggestedValue = forceValue ? @"1" : @"0";
+            } else if (parameterCount == 0 &&
+                       returnKind == FLEXingMethodReturnKindBoolean &&
+                       FLEXingSelectorIsAdMarkerGetter(selector)) {
+                candidate.suggestedAction = FLEXingRuleActionReturnValue;
+                candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+                candidate.suggestedValue = @"0";
+                candidate.reasonText = [NSString stringWithFormat:
+                    @"%@ · 广告标记 getter：返回 NO 后该条不再被识别为广告",
+                    candidate.reasonText];
+            } else if (feedDataGetter) {
+                candidate.suggestedAction = FLEXingRuleActionFilterAdItems;
+                candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
+                candidate.reasonText = [NSString stringWithFormat:
+                    @"%@ · 列表数据 getter：过滤 isAd/adType 条目，行数同步减少",
+                    candidate.reasonText];
             } else if (returnsNumber) {
                 candidate.suggestedAction = FLEXingRuleActionReturnValue;
                 candidate.suggestedValue = @"0";

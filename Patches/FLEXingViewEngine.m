@@ -10,6 +10,43 @@
 /// 记录某个视图已经应用过哪些规则，避免重复触发（例如 removeFromSuperview 后重插）
 static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
 
+// ─── 持久隐藏（抗复用）────────────────────────────────────────────────────────
+// 普通 Hidden 规则只在视图首次出现时设置一次；cell 复用或 App 重新赋值 hidden
+// 后会失效。这里在目标类的 -layoutSubviews 上装一个钩子，每次布局后强制隐藏。
+
+@interface FLEXingPersistentHideRecord : NSObject
+@property (nonatomic, assign) Class cls;
+@property (nonatomic, assign) IMP originalIMP;
+@property (nonatomic, assign) BOOL addedMethod;
+@property (nonatomic, strong) NSMutableSet<NSString *> *ruleUUIDs;
+@end
+
+@implementation FLEXingPersistentHideRecord
+@end
+
+static NSMutableDictionary<NSString *, FLEXingPersistentHideRecord *> *FLEXingPersistentHideMap(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
+    // 找到 self 最近的被 Hook 类，保证子类自己的 layoutSubviews 不被跳过。
+    FLEXingPersistentHideRecord *matched = nil;
+    Class cursor = [self class];
+    while (cursor && !matched) {
+        matched = FLEXingPersistentHideMap()[NSStringFromClass(cursor)];
+        cursor = class_getSuperclass(cursor);
+    }
+    if (matched && matched.originalIMP) {
+        ((void (*)(id, SEL))matched.originalIMP)(self, _cmd);
+    }
+    if ([self isKindOfClass:[UIView class]]) {
+        ((UIView *)self).hidden = YES;
+    }
+}
+
 /// 与 ReclaimConstraints 清零范围保持一致的候选约束集合：
 /// 自身宽高约束 + 父视图上涉及该视图的宽高约束。
 static NSArray<NSLayoutConstraint *> *FLEXingCandidateSizeConstraintsForView(UIView *view) {
@@ -66,6 +103,7 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *deferredRules;
 @property (nonatomic, strong) NSLock *lock;
 - (BOOL)rule:(FLEXingRule *)rule matchesView:(UIView *)view;
+- (BOOL)_installPersistentHiddenForView:(UIView *)view rule:(FLEXingRule *)rule;
 @end
 
 @implementation FLEXingViewEngine
@@ -100,6 +138,15 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
             });
             rule.installStatus = @"installed";
             return FLEXingViewApplyResultSuccess;
+        }
+
+        // 持久隐藏：在类上装 layoutSubviews 钩子，复用/重新显示后仍然保持隐藏。
+        case FLEXingRuleActionPersistentHidden: {
+            if ([self _installPersistentHiddenForView:view rule:rule]) {
+                rule.installStatus = @"installed";
+                return FLEXingViewApplyResultSuccess;
+            }
+            return FLEXingViewApplyResultUnsupportedAction;
         }
 
         case FLEXingRuleActionAlphaZero: {
@@ -313,6 +360,87 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
 
     if (needsReboot) *needsReboot = NO;
     return YES;
+}
+
+// ─── 持久隐藏 ────────────────────────────────────────────────────────────────
+
+- (BOOL)_installPersistentHiddenForView:(UIView *)view rule:(FLEXingRule *)rule {
+    Class cls = view.class;
+    if (!cls) return NO;
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return NO;
+    // 不碰系统类：UIView 的 layoutSubviews 被改会影响整个 App。
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"]) return NO;
+
+    [_lock lock];
+    FLEXingPersistentHideRecord *record = FLEXingPersistentHideMap()[className];
+    if (!record) {
+        record = [FLEXingPersistentHideRecord new];
+        record.cls = cls;
+        record.ruleUUIDs = [NSMutableSet set];
+
+        // 只处理本类自己实现的 layoutSubviews；没实现就补一个，原实现指向父类。
+        Method ownMethod = NULL;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            if (method_getName(methods[i]) == @selector(layoutSubviews)) {
+                ownMethod = methods[i];
+                break;
+            }
+        }
+        free(methods);
+
+        if (ownMethod) {
+            record.originalIMP = method_setImplementation(ownMethod,
+                                                          (IMP)FLEXingPersistentHideLayoutSubviews);
+            record.addedMethod = NO;
+        } else {
+            Class superclass = class_getSuperclass(cls);
+            IMP superIMP = superclass
+                ? class_getMethodImplementation(superclass, @selector(layoutSubviews)) : NULL;
+            if (!superIMP) {
+                [_lock unlock];
+                return NO;
+            }
+            record.originalIMP = superIMP;
+            record.addedMethod = YES;
+            class_addMethod(cls, @selector(layoutSubviews),
+                            (IMP)FLEXingPersistentHideLayoutSubviews, "v@:");
+        }
+        FLEXingPersistentHideMap()[className] = record;
+    }
+    [record.ruleUUIDs addObject:rule.ruleUUID ?: @""];
+    [_lock unlock];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        view.hidden = YES;
+    });
+    return YES;
+}
+
+- (void)uninstallAllPersistentRules {
+    NSDictionary<NSString *, FLEXingPersistentHideRecord *> *snapshot;
+    [_lock lock];
+    snapshot = [FLEXingPersistentHideMap() copy];
+    [FLEXingPersistentHideMap() removeAllObjects];
+    [_lock unlock];
+
+    for (FLEXingPersistentHideRecord *record in snapshot.allValues) {
+        if (record.addedMethod) {
+            Class superclass = class_getSuperclass(record.cls);
+            IMP superIMP = superclass
+                ? class_getMethodImplementation(superclass, @selector(layoutSubviews)) : NULL;
+            if (superIMP) {
+                class_replaceMethod(record.cls, @selector(layoutSubviews), superIMP, "v@:");
+            }
+        } else {
+            Method method = class_getInstanceMethod(record.cls, @selector(layoutSubviews));
+            if (method && record.originalIMP) {
+                method_setImplementation(method, record.originalIMP);
+            }
+        }
+    }
 }
 
 // ─── 延迟规则注册 ─────────────────────────────────────────────────────────────

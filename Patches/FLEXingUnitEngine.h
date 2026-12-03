@@ -59,6 +59,9 @@ typedef NS_ENUM(NSInteger, FLEXingUnitInstallResult) {
 /// 最近一次命中时间（CFAbsoluteTime），0 表示尚未命中
 - (NSTimeInterval)lastHitTimeForRuleUUID:(NSString *)uuid;
 
+/// 全部已安装规则的命中快照：ruleUUID → @{@"count": NSNumber, @"last": NSNumber}
+- (NSDictionary<NSString *, NSDictionary<NSString *, id> *> *)hitSnapshot;
+
 /// 将 typeEncoding 解析为可读描述（供 UI 展示）
 + (NSString *)readableDescriptionForTypeEncoding:(NSString *)encoding;
 

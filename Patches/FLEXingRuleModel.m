@@ -40,6 +40,9 @@ static NSString * const kAction               = @"action";
 static NSString * const kValueType            = @"valueType";
 static NSString * const kValue                = @"value";
 static NSString * const kArgumentIndex        = @"argumentIndex";
+static NSString * const kAdFilterKeys         = @"adFilterKeys";
+static NSString * const kConditionKeyPath     = @"conditionKeyPath";
+static NSString * const kConditionValue       = @"conditionValue";
 static NSString * const kReclaimTargets       = @"reclaimTargets";
 static NSString * const kInstallPhase         = @"installPhase";
 static NSString * const kScope                = @"scope";
@@ -194,6 +197,9 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
 
     r.installPhase    = dict[kInstallPhase] ?: FLEXingRuleInstallPhaseConstructor;
     r.scope           = dict[kScope]        ?: FLEXingRuleScopePersistent;
+    r.adFilterKeys    = dict[kAdFilterKeys];
+    r.conditionKeyPath = dict[kConditionKeyPath];
+    r.conditionValue   = dict[kConditionValue];
     r.singleHookOwner = dict[kSingleHookOwner] ? [dict[kSingleHookOwner] boolValue] : YES;
     r.recoverable     = dict[kRecoverable]  ? [dict[kRecoverable] boolValue] : YES;
 
@@ -236,6 +242,9 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     if (self.selector)          d[kSelector]          = self.selector;
     if (self.typeEncoding)      d[kTypeEncoding]      = self.typeEncoding;
     if (self.value)             d[kValue]             = self.value;
+    if (self.adFilterKeys)      d[kAdFilterKeys]      = self.adFilterKeys;
+    if (self.conditionKeyPath)  d[kConditionKeyPath]  = self.conditionKeyPath;
+    if (self.conditionValue)    d[kConditionValue]    = self.conditionValue;
     if (self.ancestorSignature) d[kAncestorSignature] = self.ancestorSignature;
     if (self.windowClass)       d[kWindowClass]       = self.windowClass;
     if (self.preciseTargeting)  d[kPreciseTargeting]  = @YES;
@@ -323,12 +332,16 @@ FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action) {
         case FLEXingRuleActionReturnValue:
         case FLEXingRuleActionSetArgument:
         case FLEXingRuleActionCallOrigThenOverride:
+        case FLEXingRuleActionFilterAdItems:
+        case FLEXingRuleActionAutoCleanAdSubviews:
+        case FLEXingRuleActionBlockAdHosts:
             return FLEXingRuleCategoryMethod;
 
         case FLEXingRuleActionHidden:
         case FLEXingRuleActionAlphaZero:
         case FLEXingRuleActionDisableInteraction:
         case FLEXingRuleActionRemoveFromSuperview:
+        case FLEXingRuleActionPersistentHidden:
             return FLEXingRuleCategoryElement;
 
         case FLEXingRuleActionReclaimConstraints:
@@ -374,6 +387,10 @@ NSString *FLEXingRuleActionDisplayName(FLEXingRuleAction action) {
         case FLEXingRuleActionReclaimConstraints:  return @"约束归零";
         case FLEXingRuleActionReclaimFrame:        return @"frame 归零";
         case FLEXingRuleActionReclaimRowHeight:    return @"行高归零";
+        case FLEXingRuleActionFilterAdItems:       return @"过滤广告条目";
+        case FLEXingRuleActionAutoCleanAdSubviews: return @"自动清扫广告子视图";
+        case FLEXingRuleActionPersistentHidden:    return @"持久隐藏";
+        case FLEXingRuleActionBlockAdHosts:        return @"拦截广告域名";
         default:                                   return @"未知动作";
     }
 }

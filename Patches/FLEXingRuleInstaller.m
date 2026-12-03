@@ -10,6 +10,8 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingLazyLoadController.h"
+#import "FLEXingNetworkAdBlocker.h"
+#import "FLEXingHitReporter.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
 #import <mach-o/dyld.h>
@@ -31,6 +33,7 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 @interface FLEXingRuleInstaller ()
 @property (nonatomic) BOOL installed;
 @property (nonatomic, copy, nullable) NSString *currentBundleID;
+- (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules;
 @end
 
 @implementation FLEXingRuleInstaller
@@ -96,8 +99,14 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 
     NSMutableArray<FLEXingRule *> *l1Rules   = [NSMutableArray array];
     NSMutableArray<FLEXingRule *> *l2l3Rules = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *adHostRules = [NSMutableArray array];
 
     for (FLEXingRule *r in snapshot.rules) {
+        // 网络层域名拦截不针对具体类/方法，单独交给 NetworkAdBlocker。
+        if (r.action == FLEXingRuleActionBlockAdHosts) {
+            [adHostRules addObject:r];
+            continue;
+        }
         switch (engine) {
             case FLEXingHookEngineFlex3:
                 // 方式一：仅 L1
@@ -118,6 +127,8 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     }
 
     NSDictionary *l1Results = [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
+    [self _applyNetworkAdBlockRules:adHostRules];
+    [FLEXingHitReporter startForBundle:bundleID];
     NSInteger l1Success = 0, l1Failed = 0;
     for (NSNumber *res in l1Results.allValues) {
         if (res.integerValue == FLEXingUnitInstallResultSuccess) l1Success++;
@@ -159,6 +170,9 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     if (!FLEXingIsPatchesEnabled(bundleID)) {
         [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
         [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
+        [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
+        [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+        [FLEXingHitReporter stop];
         NSLog(@"[FlexPatch] %@ 补丁开关已关闭，已卸载全部规则", bundleID);
         return;
     }
@@ -174,8 +188,14 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     FLEXingHookEngine engine = FLEXingGetHookEngine(bundleID);
     NSMutableArray<FLEXingRule *> *l1Rules   = [NSMutableArray array];
     NSMutableArray<FLEXingRule *> *l2l3Rules = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *adHostRules = [NSMutableArray array];
 
     for (FLEXingRule *r in snapshot.rules) {
+        // 网络层域名拦截不针对具体类/方法，单独交给 NetworkAdBlocker。
+        if (r.action == FLEXingRuleActionBlockAdHosts) {
+            [adHostRules addObject:r];
+            continue;
+        }
         switch (engine) {
             case FLEXingHookEngineFlex3:
                 if (r.layer == FLEXingRuleLayerL1) [l1Rules addObject:r];
@@ -193,9 +213,12 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
     }
 
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
+    [self _applyNetworkAdBlockRules:adHostRules];
+    [FLEXingHitReporter startForBundle:bundleID];
 
     FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
     [viewEngine unregisterAllDeferredRules];
+    [viewEngine uninstallAllPersistentRules];
     for (FLEXingRule *r in l2l3Rules) {
         [viewEngine registerDeferredRule:r];
     }
@@ -241,7 +264,33 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 
 - (void)uninstallAll {
     [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
+    [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
+    [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
+    [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+    [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
+}
+
+// ─── 网络层广告域名拦截 ───────────────────────────────────────────────────────
+
+- (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules {
+    BOOL enabled = NO;
+    NSMutableArray<NSString *> *keywords = [NSMutableArray array];
+
+    for (FLEXingRule *rule in rules) {
+        if (!rule.enabled) continue;
+        enabled = YES;
+        if (rule.adFilterKeys.length == 0) continue;
+        for (NSString *part in [rule.adFilterKeys componentsSeparatedByString:@","]) {
+            NSString *keyword = [part stringByTrimmingCharactersInSet:
+                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (keyword.length > 0) [keywords addObject:keyword];
+        }
+    }
+
+    // 没有启用项时关闭拦截，恢复 App 原始网络行为。
+    [FLEXingNetworkAdBlocker setEnabled:enabled
+                           hostKeywords:keywords.count > 0 ? keywords : nil];
 }
 
 // ─── Darwin 通知注册 ──────────────────────────────────────────────────────────
