@@ -29,6 +29,13 @@
                   sourceView:(UIView *)view
                  reclaimView:(UIView *)reclaimView
                         host:(UIViewController *)host;
+- (void)_presentBatchActionSheetForViews:(NSArray<UIView *> *)views
+                                rootView:(UIView *)root
+                                    host:(UIViewController *)host;
+- (void)_commitBatchRulesForViews:(NSArray<UIView *> *)views
+                           action:(FLEXingRuleAction)action
+                         rootView:(UIView *)root
+                             host:(UIViewController *)host;
 - (NSString *)_positionDescriptionForView:(UIView *)view;
 @end
 
@@ -51,6 +58,11 @@
 @interface FLEXingChildViewPickerController : UITableViewController
 @property (nonatomic, copy) NSArray<FLEXingChildViewItem *> *items;
 @property (nonatomic, copy) void (^onPick)(UIView *view);
+/// 批量选择：一次回传多个视图，由 Bridge 统一生成"仅此一个"规则。
+@property (nonatomic, copy) void (^onBatchPick)(NSArray<UIView *> *views);
+@property (nonatomic, strong) UIBarButtonItem *batchToggleItem;
+@property (nonatomic, strong) UIBarButtonItem *selectAllItem;
+@property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
 @end
 
 @implementation FLEXingChildViewPickerController
@@ -64,7 +76,7 @@
 
     // 说明排序口径，避免用户以为列表被随机打乱。
     UILabel *header = [[UILabel alloc] init];
-    header.text = @"按可疑度从高到低排序：分数越高越可能是广告 / 弹窗 / 无用元素；缩进表示真实层级。";
+    header.text = @"按可疑度从高到低排序：分数越高越可能是广告 / 弹窗 / 无用元素；缩进表示真实层级。标注「同类×N」的条目按类名隐藏会连带其它同类，请用「仅此处」。";
     header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     header.textColor = UIColor.secondaryLabelColor;
     header.numberOfLines = 0;
@@ -77,10 +89,123 @@
                                                                        textSize.height + 20)];
     [headerContainer addSubview:header];
     self.tableView.tableHeaderView = headerContainer;
+
+    // ─── 批量选择 ────────────────────────────────────────────────────────────
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    self.tableView.allowsMultipleSelection = NO;
+    self.batchToggleItem = [[UIBarButtonItem alloc] initWithTitle:@"批量"
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(_toggleBatchMode)];
+    self.batchToggleItem.enabled = (self.items.count > 0);
+    self.navigationItem.rightBarButtonItem = self.batchToggleItem;
+
+    // 使用导航控制器自带的工具栏：它固定在底部，不会随表格滚动。
+    self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"全选"
+                                                          style:UIBarButtonItemStylePlain
+                                                         target:self
+                                                         action:@selector(_toggleSelectAll)];
+    self.addSelectedItem = [[UIBarButtonItem alloc] initWithTitle:@"添加所选"
+                                                            style:UIBarButtonItemStyleDone
+                                                           target:self
+                                                           action:@selector(_commitBatchSelection)];
+    self.addSelectedItem.enabled = NO;
+    self.toolbarItems = @[
+        self.selectAllItem,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                                                      target:nil action:nil],
+        self.addSelectedItem,
+    ];
+    [self.navigationController setToolbarHidden:YES animated:NO];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 未进入批量模式时隐藏导航控制器自带工具栏。
+    if (!self.tableView.editing) {
+        [self.navigationController setToolbarHidden:YES animated:NO];
+    }
 }
 
 - (void)_cancel {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+// ─── 批量选择 ────────────────────────────────────────────────────────────────
+
+- (void)_toggleBatchMode {
+    BOOL entering = !self.tableView.editing;
+    [self.tableView setEditing:entering animated:YES];
+
+    // 退出编辑时清空勾选，避免下次进入带着旧选择。
+    if (!entering) {
+        for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {
+            [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
+        }
+    }
+
+    self.batchToggleItem.title = entering ? @"取消" : @"批量";
+    [self.navigationController setToolbarHidden:!entering animated:YES];
+    self.title = entering ? @"批量选择 · 已选 0 项" : @"智能分析 · 关键元素";
+
+    // 编辑态下不显示右侧箭头，交给系统勾选标记。
+    [self.tableView reloadData];
+    [self _updateBatchState];
+}
+
+- (NSInteger)_selectableCount {
+    NSInteger count = 0;
+    for (FLEXingChildViewItem *item in self.items) {
+        if (item.view) count++;
+    }
+    return count;
+}
+
+- (void)_updateBatchState {
+    NSUInteger selectedCount = self.tableView.indexPathsForSelectedRows.count;
+    self.addSelectedItem.enabled = (selectedCount > 0);
+    self.selectAllItem.title = (selectedCount > 0 && selectedCount >= (NSUInteger)[self _selectableCount])
+        ? @"全不选" : @"全选";
+    if (self.tableView.editing) {
+        self.title = [NSString stringWithFormat:@"批量选择 · 已选 %lu 项", (unsigned long)selectedCount];
+    }
+}
+
+- (void)_toggleSelectAll {
+    if (!self.tableView.editing) return;
+
+    if (self.tableView.indexPathsForSelectedRows.count >= (NSUInteger)[self _selectableCount]) {
+        for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {
+            [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
+        }
+    } else {
+        for (NSInteger row = 0; row < (NSInteger)self.items.count; row++) {
+            if (!self.items[(NSUInteger)row].view) continue;
+            [self.tableView selectRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:0]
+                                        animated:NO
+                                  scrollPosition:UITableViewScrollPositionNone];
+        }
+    }
+    [self _updateBatchState];
+}
+
+- (void)_commitBatchSelection {
+    NSArray<NSIndexPath *> *selectedRows = self.tableView.indexPathsForSelectedRows;
+    if (selectedRows.count == 0) return;
+
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    NSArray<NSIndexPath *> *sorted = [selectedRows sortedArrayUsingSelector:@selector(compare:)];
+    for (NSIndexPath *indexPath in sorted) {
+        if (indexPath.row >= (NSInteger)self.items.count) continue;
+        UIView *view = self.items[(NSUInteger)indexPath.row].view;
+        if (view) [views addObject:view];
+    }
+    if (views.count == 0) return;
+
+    void (^onBatch)(NSArray<UIView *> *) = self.onBatchPick;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (onBatch) onBatch(views);
+    }];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -108,7 +233,9 @@
     FLEXingChildViewItem *item = self.items[(NSUInteger)indexPath.row];
     UIView *view = item.view;
     cell.indentationLevel = item.depth > 0 ? item.depth - 1 : 0;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryType = self.tableView.editing
+        ? UITableViewCellAccessoryNone
+        : UITableViewCellAccessoryDisclosureIndicator;
 
     if (!view) {
         cell.textLabel.text = @"（已释放）";
@@ -134,6 +261,16 @@
     if (view.alpha < 0.01) [flags addObject:@"alpha=0"];
     if (!view.userInteractionEnabled) [flags addObject:@"不可交互"];
 
+    // 同名并列元素是最容易误伤的：直接标注父级内有几个同类。
+    NSInteger sameClassCount = 0;
+    NSString *viewClass = NSStringFromClass(view.class);
+    for (UIView *sibling in view.superview.subviews) {
+        if ([NSStringFromClass(sibling.class) isEqualToString:viewClass]) sameClassCount++;
+    }
+    if (sameClassCount > 1) {
+        [flags addObject:[NSString stringWithFormat:@"同类×%ld", (long)sameClassCount]];
+    }
+
     NSString *position = [NSString stringWithFormat:@"第 %ld 层 · %.0f×%.0f · %@",
                           (long)item.depth,
                           CGRectGetWidth(view.bounds), CGRectGetHeight(view.bounds),
@@ -150,7 +287,26 @@
     return cell;
 }
 
+- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 已释放的视图没有可操作对象，编辑态下也不能被勾选。
+    if (self.tableView.editing) {
+        if (indexPath.row >= (NSInteger)self.items.count) return nil;
+        if (!self.items[(NSUInteger)indexPath.row].view) return nil;
+    }
+    return indexPath;
+}
+
+- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.editing) [self _updateBatchState];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 编辑态：交给系统勾选，只更新底部按钮状态。
+    if (tableView.editing) {
+        [self _updateBatchState];
+        return;
+    }
+
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row >= (NSInteger)self.items.count) return;
 
@@ -164,6 +320,17 @@
 }
 
 @end
+
+// 批量动作的规则名后缀。
+static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
+    switch (action) {
+        case FLEXingRuleActionHidden:              return @"隐藏";
+        case FLEXingRuleActionAlphaZero:           return @"设为透明";
+        case FLEXingRuleActionDisableInteraction:  return @"禁用交互";
+        case FLEXingRuleActionRemoveFromSuperview: return @"移除";
+        default:                                   return @"处理";
+    }
+}
 
 @implementation FLEXingRuleBridge
 
@@ -297,6 +464,13 @@
     }
     [messageLines addObject:scoreLine];
 
+    // 关联性分析：父级里是否存在同类名兄弟。命中时要明确告知"按类隐藏会误伤"。
+    FLEXingSiblingRelation *relation =
+        [[FLEXingOcclusionAnalyzer sharedAnalyzer] analyzeSiblingsForView:view];
+    if (relation.sameClassHideAffectsSiblings) {
+        [messageLines addObject:relation.summaryText];
+    }
+
     [messageLines addObject:@"默认只作用于此处的元素；需要整类生效请选「所有同类」。"];
     if (manualNode) {
         [messageLines addObject:[NSString stringWithFormat:@"提示：第 %ld 层容器有可见内容，已跳过自动回收。",
@@ -322,10 +496,28 @@
         }]];
     };
 
-    addAction(@"隐藏这个元素（仅此处）", FLEXingRuleActionHidden, YES);
+    NSString *preciseHideTitle = relation.sameClassHideAffectsSiblings
+        ? @"隐藏这个元素（仅此一个，按序号定位）"
+        : @"隐藏这个元素（仅此处）";
+    addAction(preciseHideTitle, FLEXingRuleActionHidden, YES);
     addAction(@"隐藏所有同类元素", FLEXingRuleActionHidden, NO);
     addAction(@"设为透明（仅此处）", FLEXingRuleActionAlphaZero, YES);
     addAction(@"禁用交互（仅此处）", FLEXingRuleActionDisableInteraction, YES);
+
+    // 父级内有同类兄弟时，提供"只在父级摘掉这一个"的显式入口。
+    // siblingIndexTargeting 已在 draftL2RuleFromView 中按兄弟数量设好。
+    if (relation.sameClassHideAffectsSiblings && view.superview) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"从父级移除这个元素（仅此一个，不可恢复）"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            draft.action = FLEXingRuleActionRemoveFromSuperview;
+            draft.preciseTargeting = YES;
+            draft.siblingIndexTargeting = YES;
+            [strongSelf _commitQuickRule:draft sourceView:view host:host];
+        }]];
+    }
 
     // 隐藏目标本身后，父链里的纯包裹容器仍会占住空间；这里提供一步到位的
     // "隐藏 + 回收第 N 层占位" 组合动作。
@@ -422,6 +614,14 @@
         // 选择器刚 dismiss，等下一轮主循环再弹 ActionSheet，避免 presentation 冲突。
         dispatch_async(dispatch_get_main_queue(), ^{
             [strongSelf _presentQuickAddSheetForView:picked host:host];
+        });
+    };
+
+    picker.onBatchPick = ^(NSArray<UIView *> *views) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || views.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf _presentBatchActionSheetForViews:views rootView:view host:host];
         });
     };
 
@@ -625,6 +825,123 @@
     [self _showAlert:message host:host];
 }
 
+// ─── 批量添加：智能分析列表多选后，为每个元素各生成一条“仅此一个”规则 ───────
+
+- (void)_presentBatchActionSheetForViews:(NSArray<UIView *> *)views
+                                rootView:(UIView *)root
+                                    host:(UIViewController *)host {
+    if (views.count == 0) return;
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"已选 %lu 个元素", (unsigned long)views.count]
+                         message:@"每个元素会生成一条“仅此一个”规则，不会影响同名兄弟。"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    void (^addAction)(NSString *, FLEXingRuleAction, UIAlertActionStyle) =
+        ^(NSString *title, FLEXingRuleAction action, UIAlertActionStyle style) {
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:style handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf _commitBatchRulesForViews:views action:action rootView:root host:host];
+        }]];
+    };
+
+    addAction(@"隐藏所选元素", FLEXingRuleActionHidden, UIAlertActionStyleDefault);
+    addAction(@"设为透明", FLEXingRuleActionAlphaZero, UIAlertActionStyleDefault);
+    addAction(@"禁用交互", FLEXingRuleActionDisableInteraction, UIAlertActionStyleDefault);
+    // 批量不提供“从父级移除”：移除会改变后续兄弟的序号，多条按序号匹配的规则
+    // 会互相错位；需要移除时请单独操作一个元素。
+
+    // iPad 上 ActionSheet 需要锚点，否则会抛异常。
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = host.view;
+        sheet.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
+    }
+    [host presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_commitBatchRulesForViews:(NSArray<UIView *> *)views
+                           action:(FLEXingRuleAction)action
+                         rootView:(UIView *)root
+                             host:(UIViewController *)host {
+    if (views.count == 0) return;
+
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingRule *> *existingRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+
+    NSMutableSet<NSValue *> *selectedViews = [NSMutableSet set];
+    for (UIView *view in views) {
+        if (view) [selectedViews addObject:[NSValue valueWithNonretainedObject:view]];
+    }
+
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    NSUInteger savedCount = 0;
+    NSUInteger skippedCount = 0;
+
+    for (UIView *view in views) {
+        if (!view) { skippedCount++; continue; }
+
+        // 祖先也被选中时，子元素规则是冗余的（祖先隐藏/移除后子元素自然消失）。
+        BOOL ancestorSelected = NO;
+        UIView *ancestor = view.superview;
+        while (ancestor) {
+            if ([selectedViews containsObject:[NSValue valueWithNonretainedObject:ancestor]]) {
+                ancestorSelected = YES;
+                break;
+            }
+            ancestor = ancestor.superview;
+        }
+        if (ancestorSelected) { skippedCount++; continue; }
+
+        FLEXingRule *rule = [self draftL2RuleFromView:view bundleID:bundleID];
+        rule.layer = FLEXingRuleLayerL2;
+        rule.action = action;
+        rule.enabled = YES;
+        rule.preciseTargeting = YES;
+        rule.name = [NSString stringWithFormat:@"%@ %@（仅此处）",
+                     FLEXingBatchActionTitle(action), rule.className ?: @""];
+
+        // 多选里的同类元素靠 sameClassIndex 区分，去重键已包含序号，不会互相覆盖。
+        NSString *key = [rule deduplicationKey];
+        if (key.length == 0 || [seenKeys containsObject:key]) {
+            skippedCount++;
+            continue;
+        }
+        [seenKeys addObject:key];
+
+        for (FLEXingRule *existing in existingRules) {
+            if ([[existing deduplicationKey] isEqualToString:key]) {
+                rule.ruleUUID = existing.ruleUUID;
+                break;
+            }
+        }
+
+        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) {
+            savedCount++;
+        } else {
+            skippedCount++;
+        }
+    }
+
+    // 一次重载 + 逐个应用，避免每条规则都重载一遍。
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    for (UIView *view in views) {
+        if (view) [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:view];
+    }
+
+    NSMutableString *message = [NSMutableString stringWithFormat:@"成功添加 %lu 条规则。",
+                                (unsigned long)savedCount];
+    if (skippedCount > 0) {
+        [message appendFormat:@"跳过 %lu 条（重复 / 祖先已选 / 视图已释放）。",
+         (unsigned long)skippedCount];
+    }
+    [message appendString:@"\n所选元素按序号精确定位，不会连带同名兄弟。"];
+    [self _showAlert:message host:host];
+}
+
 // ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────
 
 - (void)_presentDraftFromTopViewViaHost:(__kindof UITableViewController *)host {
@@ -708,16 +1025,25 @@
     UIWindow *window = view.window;
     if (window) rule.windowClass = NSStringFromClass([window class]);
 
-    // 同级同类索引（仅诊断/展示，匹配时不用它，避免列表复用导致错位）
+    // 同级同类索引：A/B/C/D 类名完全一致时，仅靠类名 + 祖先链无法区分，
+    // 必须按"在同类兄弟中的顺序"匹配，否则隐藏 C 会把其它几个一起隐藏。
     NSInteger sameClassIndex = 0;
+    NSInteger sameClassCount = 0;
     if (view.superview) {
         NSString *viewClass = NSStringFromClass([view class]);
+        BOOL reachedView = NO;
         for (UIView *sibling in view.superview.subviews) {
-            if (sibling == view) break;
-            if ([NSStringFromClass([sibling class]) isEqualToString:viewClass]) sameClassIndex++;
+            if (![NSStringFromClass([sibling class]) isEqualToString:viewClass]) continue;
+            if (sibling == view) {
+                sameClassIndex = sameClassCount;
+                reachedView = YES;
+            }
+            sameClassCount++;
         }
+        if (!reachedView) sameClassIndex = 0;
     }
     rule.sameClassIndex = sameClassIndex;
+    rule.siblingIndexTargeting = (sameClassCount > 1);
 
     // 选中元素生成的规则默认只作用于这个位置：className 单独匹配会命中外层
     // 同类视图，把整层 UI 一起隐藏掉。

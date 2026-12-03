@@ -136,6 +136,9 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 @property (nonatomic, copy, nullable) NSString *ancestorSignature;
 @property (nonatomic, copy, nullable) NSString *windowClass;
 @property (nonatomic) NSInteger sameClassIndex;
+/// YES：精确规则额外按「父视图中同类兄弟的序号」匹配。
+/// 用于父容器里存在多个同名并列元素（如 A/B/C/D 类名一致）时，只命中当前那一个。
+@property (nonatomic) BOOL siblingIndexTargeting;
 /// YES：只作用于与创建时相同的容器链（选中元素生成的规则）；
 /// NO：按 className 作用于全部同类视图（手填类名 / 旧规则）。
 @property (nonatomic) BOOL preciseTargeting;

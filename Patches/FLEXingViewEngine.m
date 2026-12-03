@@ -363,15 +363,34 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
         }
     }
 
-    if (rule.ancestorSignature.length == 0) return YES;
+    if (rule.ancestorSignature.length > 0) {
+        NSArray<NSString *> *expected = [rule.ancestorSignature componentsSeparatedByString:@">"];
+        UIView *current = view.superview;
+        for (NSString *className in expected) {
+            if (className.length == 0) continue;
+            if (!current) return NO;
+            if (![className isEqualToString:NSStringFromClass(current.class)]) return NO;
+            current = current.superview;
+        }
+    }
 
-    NSArray<NSString *> *expected = [rule.ancestorSignature componentsSeparatedByString:@">"];
-    UIView *current = view.superview;
-    for (NSString *className in expected) {
-        if (className.length == 0) continue;
-        if (!current) return NO;
-        if (![className isEqualToString:NSStringFromClass(current.class)]) return NO;
-        current = current.superview;
+    // 同名兄弟按序号定位：父容器里 A/B/C/D 类名完全一致时，仅靠类名与祖先链
+    // 无法区分，必须比对"在同类兄弟中的顺序"，否则会把这几个一起隐藏。
+    if (rule.siblingIndexTargeting) {
+        UIView *parent = view.superview;
+        if (!parent) return NO;
+        NSString *viewClass = NSStringFromClass(view.class);
+        NSInteger index = 0;
+        BOOL found = NO;
+        for (UIView *sibling in parent.subviews) {
+            if (![NSStringFromClass(sibling.class) isEqualToString:viewClass]) continue;
+            if (sibling == view) {
+                found = YES;
+                break;
+            }
+            index++;
+        }
+        if (!found || index != rule.sameClassIndex) return NO;
     }
     return YES;
 }

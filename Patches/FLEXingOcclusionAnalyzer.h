@@ -43,6 +43,17 @@ typedef NS_ENUM(NSInteger, FLEXingOcclusionRole) {
 @property (nonatomic, copy, readonly) NSString *reasonText;
 @end
 
+@interface FLEXingSiblingRelation : NSObject
+@property (nonatomic, weak, readonly, nullable) UIView *parentView;
+@property (nonatomic, readonly) NSInteger siblingCount;            // 父容器全部子视图数
+@property (nonatomic, readonly) NSInteger sameClassSiblingCount;   // 与目标同类的数量（含目标自己）
+@property (nonatomic, readonly) NSInteger indexAmongSameClass;     // 目标在同类兄弟中的序号（从 0 开始）
+/// 父级里还有同类兄弟：按 className 隐藏会把它们一起隐藏。
+@property (nonatomic, readonly) BOOL sameClassHideAffectsSiblings;
+@property (nonatomic, readonly) BOOL parentIsStackView;
+@property (nonatomic, copy, readonly) NSString *summaryText;
+@end
+
 @interface FLEXingOcclusionAnalyzer : NSObject
 
 + (instancetype)sharedAnalyzer;
@@ -52,6 +63,9 @@ typedef NS_ENUM(NSInteger, FLEXingOcclusionRole) {
 /// view 为 nil 时返回空数组。
 - (NSArray<FLEXingOcclusionNode *> *)analyzeChainForView:(nullable UIView *)view
                                                  maxDepth:(NSInteger)maxDepth;
+
+/// 分析目标视图与同级兄弟的关联性：是否与其它兄弟同类名、能否按序号精确命中。
+- (FLEXingSiblingRelation *)analyzeSiblingsForView:(nullable UIView *)view;
 
 @end
 

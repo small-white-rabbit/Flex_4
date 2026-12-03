@@ -50,6 +50,19 @@
 
 @end
 
+@interface FLEXingSiblingRelation ()
+@property (nonatomic, weak) UIView *parentView;
+@property (nonatomic) NSInteger siblingCount;
+@property (nonatomic) NSInteger sameClassSiblingCount;
+@property (nonatomic) NSInteger indexAmongSameClass;
+@property (nonatomic) BOOL sameClassHideAffectsSiblings;
+@property (nonatomic) BOOL parentIsStackView;
+@property (nonatomic, copy) NSString *summaryText;
+@end
+
+@implementation FLEXingSiblingRelation
+@end
+
 // ─── 判定辅助 ────────────────────────────────────────────────────────────────
 
 static BOOL FLEXingIsSystemClass(Class cls) {
@@ -245,19 +258,32 @@ constraintIdentifiersToReclaim:@[]
     }
 
     // 规则 1：容器内还有其它子视图，不能整体处理。
+    // 同时统计"与目标同类"的兄弟数量：这是按类名隐藏会误伤其它模块的根源。
     NSUInteger liveSiblingCount = 0;
+    NSUInteger sameClassSiblingCount = 0;
+    NSString *childClass = NSStringFromClass(child.class);
     for (UIView *sibling in parent.subviews) {
-        if (sibling != child) liveSiblingCount++;
+        if (sibling == child) continue;
+        liveSiblingCount++;
+        if ([NSStringFromClass(sibling.class) isEqualToString:childClass]) {
+            sameClassSiblingCount++;
+        }
     }
     if (liveSiblingCount > 0) {
+        NSString *reason = [NSString stringWithFormat:@"容器内还有 %lu 个其它子视图，不能整体处理",
+                            (unsigned long)liveSiblingCount];
+        if (sameClassSiblingCount > 0) {
+            reason = [reason stringByAppendingFormat:
+                      @"；其中 %lu 个与目标同类，按类隐藏会一起消失，应改为按序号精确隐藏",
+                      (unsigned long)sameClassSiblingCount];
+        }
         return [[FLEXingOcclusionNode alloc]
             initWithView:parent
                    depth:depth
                     role:FLEXingOcclusionRoleSharedContainerStop
           recommendation:FLEXingOcclusionRecommendationNone
 constraintIdentifiersToReclaim:@[]
-              reasonText:[NSString stringWithFormat:@"容器内还有 %lu 个其它子视图，不能整体处理",
-                          (unsigned long)liveSiblingCount]];
+              reasonText:reason];
     }
 
     // 规则 2：本层自身承载可见内容，保留用户决定权。
@@ -343,6 +369,52 @@ constraintIdentifiersToReclaim:@[]
       recommendation:FLEXingOcclusionRecommendationReclaimFrame
 constraintIdentifiersToReclaim:@[]
           reasonText:@"无显式宽高约束，建议回收 frame"];
+}
+
+// 兄弟关系分析：解决"A/B/C/D 同类名，隐藏 C 却把其它一起隐藏"的误伤问题。
+- (FLEXingSiblingRelation *)analyzeSiblingsForView:(UIView *)view {
+    FLEXingSiblingRelation *relation = [FLEXingSiblingRelation new];
+
+    UIView *parent = view.superview;
+    relation.parentView = parent;
+    if (!view || !parent) {
+        relation.summaryText = @"无法获取父容器，只能按类名匹配";
+        return relation;
+    }
+
+    NSString *viewClass = NSStringFromClass(view.class);
+    NSInteger siblingCount = 0;
+    NSInteger sameClassCount = 0;
+    NSInteger indexAmongSameClass = 0;
+    for (UIView *sibling in parent.subviews) {
+        siblingCount++;
+        if (![NSStringFromClass(sibling.class) isEqualToString:viewClass]) continue;
+        if (sibling == view) indexAmongSameClass = sameClassCount;
+        sameClassCount++;
+    }
+
+    relation.siblingCount = siblingCount;
+    relation.sameClassSiblingCount = sameClassCount;
+    relation.indexAmongSameClass = indexAmongSameClass;
+    relation.sameClassHideAffectsSiblings = sameClassCount > 1;
+    relation.parentIsStackView = [parent isKindOfClass:UIStackView.class];
+
+    if (sameClassCount <= 1) {
+        relation.summaryText = @"父级内没有同类兄弟，按类隐藏只影响当前元素";
+        return relation;
+    }
+
+    NSMutableString *text = [NSMutableString stringWithFormat:
+        @"父级 %@ 内还有 %ld 个同类元素（同名共 %ld 个），按类隐藏会一起消失；可在父级按序号精确隐藏第 %ld 个",
+        NSStringFromClass(parent.class),
+        (long)(sameClassCount - 1),
+        (long)sameClassCount,
+        (long)(indexAmongSameClass + 1)];
+    if (relation.parentIsStackView) {
+        [text appendString:@"（父级是 UIStackView，隐藏后自动抽离，不会留空位）"];
+    }
+    relation.summaryText = text;
+    return relation;
 }
 
 @end

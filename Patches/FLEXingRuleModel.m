@@ -34,6 +34,7 @@ static NSString * const kAbiValidated         = @"abiValidated";
 static NSString * const kAncestorSignature    = @"ancestorSignature";
 static NSString * const kWindowClass          = @"windowClass";
 static NSString * const kSameClassIndex       = @"sameClassIndex";
+static NSString * const kSiblingIndexTargeting = @"siblingIndexTargeting";
 static NSString * const kPreciseTargeting     = @"preciseTargeting";
 static NSString * const kAction               = @"action";
 static NSString * const kValueType            = @"valueType";
@@ -126,6 +127,7 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     r.valueType         = FLEXingRuleValueTypeVoid;
     r.argumentIndex     = 0;
     r.sameClassIndex    = 0;
+    r.siblingIndexTargeting = NO;
     r.singleHookOwner   = YES;
     r.recoverable       = YES;
     r.source            = FLEXingRuleSourceLocal;
@@ -171,6 +173,7 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     r.ancestorSignature = dict[kAncestorSignature];
     r.windowClass       = dict[kWindowClass];
     r.sameClassIndex    = [dict[kSameClassIndex] integerValue];
+    r.siblingIndexTargeting = [dict[kSiblingIndexTargeting] boolValue];
     r.preciseTargeting  = [dict[kPreciseTargeting] boolValue];
 
     r.action        = (FLEXingRuleAction)[dict[kAction] integerValue];
@@ -223,6 +226,7 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     d[kAbiValidated]     = @(self.abiValidated);
     d[kArgumentIndex]    = @(self.argumentIndex);
     d[kSameClassIndex]   = @(self.sameClassIndex);
+    if (self.siblingIndexTargeting) d[kSiblingIndexTargeting] = @YES;
     d[kNeedsVersionReview] = @(self.needsVersionReview);
 
     if (self.name)              d[kName]              = self.name;
@@ -260,7 +264,13 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     } else if (self.layer == FLEXingRuleLayerL2) {
         // 精确规则和类级规则是不同目标：同类的“仅此处”规则不应覆盖“全部同类”。
         if (self.preciseTargeting) {
-            return [NSString stringWithFormat:@"%@|L2:%@#%@", bundle, cls, self.ancestorSignature ?: @"-"];
+            // 同类兄弟按序号定位时，祖先链相同，去重键必须带上序号，否则
+            // A/B/C/D 四条"仅此处"规则会互相覆盖，只剩最后一条。
+            NSString *suffix = self.ancestorSignature ?: @"-";
+            if (self.siblingIndexTargeting) {
+                suffix = [suffix stringByAppendingFormat:@"#%ld", (long)self.sameClassIndex];
+            }
+            return [NSString stringWithFormat:@"%@|L2:%@#%@", bundle, cls, suffix];
         }
         return [NSString stringWithFormat:@"%@|L2:%@", bundle, cls];
     } else {

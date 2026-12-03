@@ -225,6 +225,22 @@ NSString * const FLEXingElementScoreDimensionHistory     = @"history";
     }
     probe.ancestorSignature = [ancestors componentsJoinedByString:@">"];
     probe.preciseTargeting = YES;
+
+    // 与 draftL2RuleFromView 保持一致：父级有同类兄弟时，去重键会带上序号，
+    // 否则历史删除留痕和已有规则都匹配不到这个元素。
+    NSInteger sameClassCount = 0;
+    NSInteger sameClassIndex = 0;
+    if (view.superview) {
+        NSString *viewClass = NSStringFromClass(view.class);
+        for (UIView *sibling in view.superview.subviews) {
+            if (![NSStringFromClass(sibling.class) isEqualToString:viewClass]) continue;
+            if (sibling == view) sameClassIndex = sameClassCount;
+            sameClassCount++;
+        }
+    }
+    probe.sameClassIndex = sameClassIndex;
+    probe.siblingIndexTargeting = (sameClassCount > 1);
+
     return [probe deduplicationKey];
 }
 
