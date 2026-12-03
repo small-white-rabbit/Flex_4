@@ -98,11 +98,8 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 - (void)loadPreferences {
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.preferencesQueue, ^{
-        // 目标 App 内通过 FLEX 新建的规则先拉回共享列表：这样“有规则但关了 FLEX”
-        // 的应用仍会出现在已选择列表里，不会被误认为已取消选择。
-        if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
-            [[FLEXingRuleStore sharedStore] reloadFromDisk];
-        }
+        // 先读偏好并刷新列表；规则导入（要扫描所有 App 容器）放到列表展示之后，
+        // 避免首次进入应用加载页时白等一轮容器扫描。
         NSDictionary *snapshot = FLEXingLoadPreferences();
         NSDictionary *migrated = [FLEXingAppsViewController migratedPreferences:snapshot];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -113,6 +110,21 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
                 [strongSelf persistPreferences];
             }
             [strongSelf reloadApplications];
+
+            dispatch_async(strongSelf.preferencesQueue, ^{
+                // 目标 App 内通过 FLEX 新建的规则先拉回共享列表：这样“有规则但关了 FLEX”
+                // 的应用仍会出现在已选择列表里，不会被误认为已取消选择。
+                NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
+                if (imported == 0) {
+                    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+                    return;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf2 = weakSelf;
+                    if (!strongSelf2) return;
+                    [strongSelf2 applyFilter];
+                });
+            });
         });
     });
 }

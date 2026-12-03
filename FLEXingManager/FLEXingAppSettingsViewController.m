@@ -9,27 +9,25 @@
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
-#import "FLEXingQuickRuleViewController.h"
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
 
-// 按任务分区：先确认应用，再做基本控制，然后管理规则，最后才是启动/识别与备注。
+// 分区顺序：应用信息 → 基本控制 → Hook/加载 → 规则 → 备注。
+// Hook 引擎与加载时机决定规则如何生效，所以放在规则列表上方。
 typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     FLEXingAppSettingsSectionInfo = 0,
     FLEXingAppSettingsSectionControl,
-    FLEXingAppSettingsSectionRules,
     FLEXingAppSettingsSectionLaunch,
+    FLEXingAppSettingsSectionRules,
     FLEXingAppSettingsSectionNotes,
 };
 
-@interface FLEXingAppSettingsViewController ()
+@interface FLEXingAppSettingsViewController () <UITextViewDelegate>
 @property (nonatomic, copy) NSDictionary *applicationInfo;
 @property (nonatomic, assign) BOOL running;
 @property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic, strong) UISwitch *autoShowSwitch;
-@property (nonatomic, strong) UISwitch *patchesSwitch;
-@property (nonatomic, strong) UISwitch *explorerSwitch;
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @end
 
@@ -48,30 +46,33 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [super viewDidLoad];
 
     self.title = self.applicationInfo[FLEXingAppNameKey] ?: @"应用";
+
+    // 所有修改即时保存，导航栏留出「+」用于直接打开目标 App。
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithTitle:@"保存" style:UIBarButtonItemStyleDone target:self action:@selector(saveSettings)];
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                             target:self
+                             action:@selector(openTargetApp)];
 
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
 
     self.enabledSwitch = [[UISwitch alloc] init];
     self.enabledSwitch.on = FLEXingIsBundleEnabled(bundleIdentifier);
+    [self.enabledSwitch addTarget:self action:@selector(settingsSwitchChanged:)
+                 forControlEvents:UIControlEventValueChanged];
 
     self.autoShowSwitch = [[UISwitch alloc] init];
     self.autoShowSwitch.on = FLEXingShouldAutoShowBundle(bundleIdentifier);
-
-    self.patchesSwitch = [[UISwitch alloc] init];
-    self.patchesSwitch.on = FLEXingIsPatchesEnabled(bundleIdentifier);
-    [self.patchesSwitch addTarget:self action:@selector(patchesSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-
-    self.explorerSwitch = [[UISwitch alloc] init];
-    self.explorerSwitch.on = FLEXingIsExplorerEnabled(bundleIdentifier);
-    [self.explorerSwitch addTarget:self action:@selector(explorerSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.autoShowSwitch addTarget:self action:@selector(settingsSwitchChanged:)
+                  forControlEvents:UIControlEventValueChanged];
 
     self.adjustmentsTextView = [[UITextView alloc] initWithFrame:CGRectZero];
     self.adjustmentsTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.adjustmentsTextView.text = FLEXingAdjustmentsForBundle(bundleIdentifier);
     self.adjustmentsTextView.backgroundColor = UIColor.clearColor;
     self.adjustmentsTextView.scrollEnabled = YES;
+    self.adjustmentsTextView.delegate = self;
+
+    self.tableView.estimatedRowHeight = 56.0;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(rulesDidSync:)
@@ -93,26 +94,74 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [self.tableView reloadData];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self saveCurrentSettings];
+}
+
 - (void)rulesDidSync:(NSNotification *)notification {
     [self.tableView reloadData];
 }
 
-- (void)saveSettings {
-    NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
-    BOOL saved = FLEXingSaveSettingsForBundle(bundleIdentifier, self.enabledSwitch.isOn, self.autoShowSwitch.isOn, self.adjustmentsTextView.text ?: @"");
+#pragma mark - 自动保存
 
-    NSString *title = saved ? @"已保存" : @"无法保存";
-    NSString *message = saved
-        ? @"重启目标应用后生效。"
-        : @"无法写入偏好设置文件，请检查文件权限。";
+- (BOOL)saveCurrentSettings {
+    NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleIdentifier.length == 0) return NO;
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        if (saved) {
-            [self.navigationController popViewControllerAnimated:YES];
-        }
-    }]];
+    return FLEXingSaveSettingsForBundle(bundleIdentifier,
+                                        self.enabledSwitch.isOn,
+                                        self.autoShowSwitch.isOn,
+                                        self.adjustmentsTextView.text ?: @"");
+}
 
+- (void)settingsSwitchChanged:(UISwitch *)sender {
+    [self saveCurrentSettings];
+}
+
+- (void)textViewDidEndEditing:(UITextView *)textView {
+    [self saveCurrentSettings];
+}
+
+#pragma mark - 直接打开目标 App
+
+- (void)openTargetApp {
+    NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleIdentifier.length == 0) {
+        [self showAlertWithTitle:@"无法打开" message:@"该应用缺少 Bundle ID，无法启动。"];
+        return;
+    }
+
+    // 点「+」的默认意图就是进入目标 App 用 FLEX，顺手把两个开关打开并保存。
+    self.enabledSwitch.on = YES;
+    self.autoShowSwitch.on = YES;
+    [self saveCurrentSettings];
+
+    if ([self openApplicationWithBundleID:bundleIdentifier]) {
+        return;
+    }
+
+    [self showAlertWithTitle:@"无法打开应用"
+                     message:@"系统拒绝了启动请求，请手动打开目标应用。"];
+}
+
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID {
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    if (!workspaceClass) return NO;
+
+    id workspace = [workspaceClass performSelector:@selector(defaultWorkspace)];
+    SEL openSelector = NSSelectorFromString(@"openApplicationWithBundleID:");
+    if (!workspace || ![workspace respondsToSelector:openSelector]) return NO;
+
+    BOOL (*openFunction)(id, SEL, id) = (BOOL (*)(id, SEL, id))[workspace methodForSelector:openSelector];
+    return openFunction(workspace, openSelector, bundleID);
+}
+
+- (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -171,6 +220,40 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     return actions;
 }
 
+#pragma mark - 规则展示
+
+- (NSArray<FLEXingRule *> *)rulesForCurrentBundle {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    return [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+}
+
+- (NSString *)titleForRule:(FLEXingRule *)rule {
+    if (rule.name.length > 0) return rule.name;
+    if (rule.layer == FLEXingRuleLayerL1) {
+        return [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"];
+    }
+    return rule.className ?: @"?";
+}
+
+- (NSString *)subtitleForRule:(FLEXingRule *)rule {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (!rule.enabled) [parts addObject:@"已关闭"];
+    [parts addObject:[NSString stringWithFormat:@"(%@) %@",
+                      FLEXingRuleValueTypeShortName(rule.valueType),
+                      FLEXingRuleActionDisplayName(rule.action)]];
+    [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
+    if (rule.conditionKeyPath.length > 0) {
+        NSString *condition = rule.conditionValue.length > 0
+            ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
+            : rule.conditionKeyPath;
+        [parts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+    }
+    if (rule.installStatus.length > 0) {
+        [parts addObject:FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled)];
+    }
+    return [parts componentsJoinedByString:@" · "];
+}
+
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -179,10 +262,14 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case FLEXingAppSettingsSectionInfo:    return 2;
+        case FLEXingAppSettingsSectionInfo:    return 1;
         case FLEXingAppSettingsSectionControl: return 2;
-        case FLEXingAppSettingsSectionRules:   return 3;
-        case FLEXingAppSettingsSectionLaunch:  return 3;
+        case FLEXingAppSettingsSectionLaunch:  return 2;
+        case FLEXingAppSettingsSectionRules: {
+            // 规则逐条展示；无规则时保留一行占位，最后一行是「管理全部规则」。
+            NSUInteger count = [self rulesForCurrentBundle].count;
+            return MAX(count, (NSUInteger)1) + 1;
+        }
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
     }
@@ -192,8 +279,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     switch (section) {
         case FLEXingAppSettingsSectionInfo:    return @"应用信息";
         case FLEXingAppSettingsSectionControl: return @"基本控制";
+        case FLEXingAppSettingsSectionLaunch:  return @"Hook 与加载";
         case FLEXingAppSettingsSectionRules:   return @"规则";
-        case FLEXingAppSettingsSectionLaunch:  return @"启动与识别";
         case FLEXingAppSettingsSectionNotes:   return @"备注";
         default: return nil;
     }
@@ -201,31 +288,34 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL isNotes = indexPath.section == FLEXingAppSettingsSectionNotes;
-    NSString *identifier = isNotes ? @"TextViewCell" : @"SettingsCell";
+    NSString *identifier = isNotes ? @"TextViewCell"
+        : (indexPath.section == FLEXingAppSettingsSectionRules ? @"RuleCell" : @"SettingsCell");
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
     if (!cell) {
-        UITableViewCellStyle style = indexPath.section == FLEXingAppSettingsSectionInfo
-            ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
+        UITableViewCellStyle style = UITableViewCellStyleValue1;
+        if (indexPath.section == FLEXingAppSettingsSectionInfo || isNotes ||
+            indexPath.section == FLEXingAppSettingsSectionRules) {
+            style = UITableViewCellStyleSubtitle;
+        }
         cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
     }
 
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     cell.textLabel.textColor = UIColor.labelColor;
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     cell.textLabel.numberOfLines = 1;
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     cell.detailTextLabel.text = nil;
     cell.detailTextLabel.numberOfLines = 1;
 
     if (indexPath.section == FLEXingAppSettingsSectionInfo) {
-        if (indexPath.row == 0) {
-            cell.textLabel.text = self.applicationInfo[FLEXingAppNameKey] ?: @"未知应用";
-            cell.detailTextLabel.text = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-        } else {
-            cell.textLabel.text = self.running ? @"运行中" : @"未运行";
-            cell.textLabel.textColor = self.running ? UIColor.systemGreenColor : UIColor.labelColor;
-        }
+        cell.textLabel.text = self.applicationInfo[FLEXingAppNameKey] ?: @"未知应用";
+        cell.detailTextLabel.text = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
         return cell;
     }
 
@@ -240,33 +330,9 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         return cell;
     }
 
-    if (indexPath.section == FLEXingAppSettingsSectionRules) {
-        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-        if (indexPath.row == 0) {
-            cell.textLabel.text = @"去广告 / Hook 规则";
-            cell.accessoryView = self.patchesSwitch;
-        } else if (indexPath.row == 1) {
-            NSUInteger count = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID].count;
-            cell.textLabel.text = @"管理规则";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu 条", (unsigned long)count];
-            cell.textLabel.textColor = UIColor.systemBlueColor;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        } else {
-            cell.textLabel.text = @"新建规则";
-            cell.textLabel.textColor = UIColor.systemBlueColor;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        }
-        return cell;
-    }
-
     if (indexPath.section == FLEXingAppSettingsSectionLaunch) {
         NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
         if (indexPath.row == 0) {
-            cell.textLabel.text = @"FLEX UI 识别";
-            cell.accessoryView = self.explorerSwitch;
-        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"Hook 引擎策略";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingHookEngineShortName(FLEXingGetHookEngine(bundleID))
                                                        actions:[self hookEngineActions]];
@@ -275,6 +341,35 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetExplorerLoadTrigger(bundleID))
                                                        actions:[self loadTriggerActions]];
         }
+        return cell;
+    }
+
+    if (indexPath.section == FLEXingAppSettingsSectionRules) {
+        NSArray<FLEXingRule *> *rules = [self rulesForCurrentBundle];
+
+        if (rules.count == 0 && indexPath.row == 0) {
+            cell.textLabel.text = @"暂无规则";
+            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+            cell.detailTextLabel.text = @"在目标 App 内选取元素后会自动出现在这里";
+            cell.detailTextLabel.numberOfLines = 2;
+            return cell;
+        }
+
+        if ((NSUInteger)indexPath.row < rules.count) {
+            FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+            cell.textLabel.text = [self titleForRule:rule];
+            cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
+            cell.detailTextLabel.text = [self subtitleForRule:rule];
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            return cell;
+        }
+
+        cell.textLabel.text = @"管理全部规则";
+        cell.textLabel.textColor = UIColor.systemBlueColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         return cell;
     }
 
@@ -288,34 +383,38 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     return cell;
 }
 
-- (void)patchesSwitchChanged:(UISwitch *)sender {
-    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    FLEXingSavePatchesEnabled(bundleID, sender.isOn);
-}
-
-- (void)explorerSwitchChanged:(UISwitch *)sender {
-    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    FLEXingSaveExplorerEnabled(bundleID, sender.isOn);
-}
-
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != FLEXingAppSettingsSectionRules) return;
 
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    if (indexPath.row == 1) {
-        FLEXingRuleEditorController *editor =
-            [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
-        [self.navigationController pushViewController:editor animated:YES];
-    } else if (indexPath.row == 2) {
-        FLEXingQuickRuleViewController *quick =
-            [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:bundleID];
-        [self.navigationController pushViewController:quick animated:YES];
+    NSArray<FLEXingRule *> *rules = [self rulesForCurrentBundle];
+
+    if ((NSUInteger)indexPath.row < rules.count) {
+        FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+        FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+            initWithRule:rule bundleID:bundleID isNew:NO];
+        __weak typeof(self) weakSelf = self;
+        detail.onSaved = ^(FLEXingRule *savedRule) {
+            [weakSelf.tableView reloadData];
+        };
+        [self.navigationController pushViewController:detail animated:YES];
+        return;
     }
+
+    // 无规则时的占位行不响应点击。
+    if (rules.count == 0 && indexPath.row == 0) return;
+
+    FLEXingRuleEditorController *editor =
+        [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
+    [self.navigationController pushViewController:editor animated:YES];
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    return indexPath.section == FLEXingAppSettingsSectionNotes ? 180.0 : 52.0;
+    if (indexPath.section == FLEXingAppSettingsSectionNotes) {
+        return 180.0;
+    }
+    return UITableViewAutomaticDimension;
 }
 
 @end

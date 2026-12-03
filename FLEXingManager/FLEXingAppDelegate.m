@@ -8,6 +8,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import "FLEXingTabBarController.h"
 #import "../Patches/FLEXingRuleStore.h"
+#import "../Shared/FLEXingAppEnumerator.h"
 
 // 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
 // 有新增时再广播 App 内通知，让首页 / 规则页 / App 详情页自动刷新（无需手动下拉）。
@@ -55,6 +56,12 @@ static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
     // 启动即 dump，便于和注入侧日志对比定位规则落点。
     [FLEXingRuleStore importRulesFromApplicationContainers];
     [FLEXingRuleStore diagnosticDump];
+
+    // 应用枚举要遍历多个 bundle 目录，首次较慢。启动后在后台预热缓存，
+    // 用户点「+」进入应用列表时通常已可直接命中，不再等待扫描。
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [FLEXingAppEnumerator installedApplications];
+    });
     return YES;
 }
 

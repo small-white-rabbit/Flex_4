@@ -113,6 +113,19 @@ static UIImage *FLEXingIconFromBundlePath(NSString *bundlePath) {
     return nil;
 }
 
+/// 把图标缩到固定尺寸并切圆角，避免真图标撑满 cell 的 imageView 显得拥挤。
+static UIImage *FLEXingRoundedIcon(UIImage *image, CGFloat side) {
+    if (!image) return nil;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGRect rect = CGRectMake(0, 0, side, side);
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:side * 0.22];
+        [path addClip];
+        [image drawInRect:rect];
+    }];
+}
+
 /// SpringBoardServices 的图标接口，兼容资源目录型应用（Assets.car）。
 static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return nil;
@@ -277,6 +290,8 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
 /// bundleID → 已安装应用信息（用于图标路径和名称）。
 @property (nonatomic, copy) NSDictionary<NSString *, FLEXingAppInfo *> *appInfoByBundle;
+/// 应用信息扫描中标记，避免每次刷新重复派发后台任务。
+@property (nonatomic, assign) BOOL loadingApplicationInfo;
 @end
 
 @implementation FLEXingHomeViewController
@@ -326,22 +341,13 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
 }
 
 - (void)refreshData {
-    // 已安装应用信息用于显示真实名称和图标；只在首次刷新时扫描一次。
-    if (!self.appInfoByBundle) {
-        NSMutableDictionary<NSString *, FLEXingAppInfo *> *map = [NSMutableDictionary dictionary];
-        for (FLEXingAppInfo *info in [FLEXingAppEnumerator installedApplications]) {
-            if (info.bundleIdentifier.length > 0) map[info.bundleIdentifier] = info;
-        }
-        self.appInfoByBundle = map;
-    }
+    // 已安装应用信息用于显示真实名称和图标；后台扫描，避免首屏被枚举阻塞。
+    [self loadApplicationInfoIfNeeded];
 
-    // 与规则页保持同一套同步路径：先把目标 App 沙盒里的规则拉回共享列表，
-    // 导入 0 条时才重载磁盘，避免覆盖刚刚导入的内存结果。
+    // 规则导入已由 AppDelegate 的 Darwin 通知统一处理，这里只重读共享文件，
+    // 不再每次都扫描所有 App 容器（Tab 切换会频繁触发本方法）。
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
-    NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
-    if (imported == 0) {
-        [store reloadFromDisk];
-    }
+    [store reloadFromDisk];
 
     NSArray<FLEXingRule *> *localRules = [store allLocalRules] ?: @[];
 
@@ -382,6 +388,28 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
                                enabledRuleCount:enabledRules
                               subscriptionCount:subscribedRules.count];
     [self.tableView reloadData];
+}
+
+- (void)loadApplicationInfoIfNeeded {
+    if (self.appInfoByBundle || self.loadingApplicationInfo) return;
+
+    self.loadingApplicationInfo = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSMutableDictionary<NSString *, FLEXingAppInfo *> *map = [NSMutableDictionary dictionary];
+        for (FLEXingAppInfo *info in [FLEXingAppEnumerator installedApplications]) {
+            if (info.bundleIdentifier.length > 0) map[info.bundleIdentifier] = info;
+        }
+        NSDictionary<NSString *, FLEXingAppInfo *> *applications = [map copy];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.appInfoByBundle = applications;
+            strongSelf.loadingApplicationInfo = NO;
+            [strongSelf.tableView reloadData];
+        });
+    });
 }
 
 - (void)rulesDidSync:(NSNotification *)notification {
@@ -430,6 +458,8 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
 
     if (!icon) icon = FLEXingSpringBoardIcon(bundleIdentifier);
 
+    // 统一缩到 30pt，在 cell 的图标区域居中显示。
+    icon = FLEXingRoundedIcon(icon, 30.0);
     if (icon) self.iconCache[bundleIdentifier] = icon;
     return icon;
 }
@@ -449,6 +479,11 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return MAX((NSInteger)self.appBundleIdentifiers.count, 1);
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 固定行高比自动行高更稳定，也给图标和两行文字留出上下空间。
+    return 60.0;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -525,9 +560,8 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
     UIImage *appIcon = [self appIconForBundleIdentifier:bundleID];
     cell.imageView.image = appIcon ?: [UIImage systemImageNamed:@"app.fill"];
     cell.imageView.tintColor = appIcon ? nil : UIColor.systemBlueColor;
-    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    cell.imageView.layer.cornerRadius = 8.0;
-    cell.imageView.clipsToBounds = YES;
+    // 30pt 图标在默认图标区域内居中，避免撑满行高。
+    cell.imageView.contentMode = UIViewContentModeCenter;
     NSString *applicationName = self.appInfoByBundle[bundleID].displayName
         ?: FLEXingHomeAppDisplayName(bundleID);
     cell.textLabel.text = applicationName;

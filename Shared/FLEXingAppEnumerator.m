@@ -19,6 +19,21 @@
 #pragma mark - Public
 
 + (NSArray<FLEXingAppInfo *> *)installedApplications {
+    // 应用列表扫描要遍历多个 bundle 目录 + LSApplicationWorkspace，耗时明显。
+    // 60 秒内复用结果，首页与「应用加载」页之间来回切换不再重复扫描。
+    static NSArray<FLEXingAppInfo *> *cachedApplications;
+    static NSTimeInterval cachedAt = 0;
+    static NSLock *cacheLock;
+    static dispatch_once_t cacheOnce;
+    dispatch_once(&cacheOnce, ^{ cacheLock = [NSLock new]; });
+
+    [cacheLock lock];
+    BOOL cacheValid = (cachedApplications != nil &&
+                       CFAbsoluteTimeGetCurrent() - cachedAt < 60.0);
+    NSArray<FLEXingAppInfo *> *cached = cachedApplications;
+    [cacheLock unlock];
+    if (cacheValid) return cached;
+
     NSMutableDictionary<NSString *, FLEXingAppInfo *> *byIdentifier = [NSMutableDictionary dictionary];
     NSFileManager *fileManager = NSFileManager.defaultManager;
 
@@ -47,10 +62,16 @@
         NSLog(@"[FlexPatch] application enumeration aborted: %@", exception.reason);
     }
 
-    NSArray<FLEXingAppInfo *> *applications = byIdentifier.allValues;
-    return [applications sortedArrayUsingComparator:^NSComparisonResult(FLEXingAppInfo *first, FLEXingAppInfo *second) {
+    NSArray<FLEXingAppInfo *> *applications = [byIdentifier.allValues
+        sortedArrayUsingComparator:^NSComparisonResult(FLEXingAppInfo *first, FLEXingAppInfo *second) {
         return [first.displayName localizedCaseInsensitiveCompare:second.displayName];
     }];
+
+    [cacheLock lock];
+    cachedApplications = applications;
+    cachedAt = CFAbsoluteTimeGetCurrent();
+    [cacheLock unlock];
+    return applications;
 }
 
 #pragma mark - Display name sanitization
@@ -117,7 +138,20 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
     addRoot(FLEXING_ROOT_PATH_NS(@"/Applications"), 0);
     addRoot(FLEXING_ROOT_PATH_NS(@"/var/containers/Bundle/Application"), 2);
 
-    return roots;
+    // /var 与 /private/var、jbroot 与真实路径可能指向同一目录。
+    // 去重后再扫描，避免同一批 bundle 被遍历两遍。
+    NSMutableArray<NSDictionary<NSString *, id> *> *uniqueRoots = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSDictionary<NSString *, id> *root in roots) {
+        NSString *resolved = [root[@"path"] stringByResolvingSymlinksInPath];
+        if (resolved.length == 0 || [seen containsObject:resolved]) {
+            continue;
+        }
+        [seen addObject:resolved];
+        [uniqueRoots addObject:root];
+    }
+
+    return uniqueRoots;
 }
 
 #pragma mark - Filesystem scan
