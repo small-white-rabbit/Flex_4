@@ -33,8 +33,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 @interface FLEXingAppSettingsViewController () <UITextViewDelegate>
 @property (nonatomic, copy) NSDictionary *applicationInfo;
-@property (nonatomic, assign) BOOL flexEnabled;
-@property (nonatomic, assign) BOOL autoShow;
+@property (nonatomic, strong) UISwitch *enabledSwitch;
+@property (nonatomic, strong) UISwitch *autoShowSwitch;
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @end
@@ -61,8 +61,16 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                              action:@selector(openTargetApp)];
 
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
-    self.flexEnabled = FLEXingIsBundleEnabled(bundleIdentifier);
-    self.autoShow = FLEXingShouldAutoShowBundle(bundleIdentifier);
+
+    self.enabledSwitch = [[UISwitch alloc] init];
+    self.enabledSwitch.on = FLEXingIsBundleEnabled(bundleIdentifier);
+    [self.enabledSwitch addTarget:self action:@selector(settingsSwitchChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+
+    self.autoShowSwitch = [[UISwitch alloc] init];
+    self.autoShowSwitch.on = FLEXingShouldAutoShowBundle(bundleIdentifier);
+    [self.autoShowSwitch addTarget:self action:@selector(settingsSwitchChanged:)
+                  forControlEvents:UIControlEventValueChanged];
 
     self.adjustmentsTextView = [[UITextView alloc] initWithFrame:CGRectZero];
     self.adjustmentsTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
@@ -109,9 +117,13 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     if (bundleIdentifier.length == 0) return NO;
 
     return FLEXingSaveSettingsForBundle(bundleIdentifier,
-                                        self.flexEnabled,
-                                        self.autoShow,
+                                        self.enabledSwitch.isOn,
+                                        self.autoShowSwitch.isOn,
                                         self.adjustmentsTextView.text ?: @"");
+}
+
+- (void)settingsSwitchChanged:(UISwitch *)sender {
+    [self saveCurrentSettings];
 }
 
 - (void)textViewDidEndEditing:(UITextView *)textView {
@@ -128,10 +140,9 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 
     // 点「+」的默认意图就是进入目标 App 用 FLEX，顺手把两个开关打开并保存。
-    self.flexEnabled = YES;
-    self.autoShow = YES;
+    self.enabledSwitch.on = YES;
+    self.autoShowSwitch.on = YES;
     [self saveCurrentSettings];
-    [self.tableView reloadData];
 
     if ([self openApplicationWithBundleID:bundleIdentifier]) {
         return;
@@ -174,56 +185,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
     [button sizeToFit];
     return button;
-}
-
-- (NSArray<UIAction *> *)flexStateActions {
-    UIAction *enabled = [UIAction actionWithTitle:@"已启用"
-                                            image:nil
-                                       identifier:nil
-                                          handler:^(UIAction *selected) {
-        self.flexEnabled = YES;
-        [self saveCurrentSettings];
-        [self.tableView reloadData];
-    }];
-    UIAction *disabled = [UIAction actionWithTitle:@"已关闭"
-                                             image:nil
-                                        identifier:nil
-                                           handler:^(UIAction *selected) {
-        self.flexEnabled = NO;
-        [self saveCurrentSettings];
-        [self.tableView reloadData];
-    }];
-    if (self.flexEnabled) {
-        enabled.state = UIMenuElementStateOn;
-    } else {
-        disabled.state = UIMenuElementStateOn;
-    }
-    return @[enabled, disabled];
-}
-
-- (NSArray<UIAction *> *)autoShowActions {
-    UIAction *on = [UIAction actionWithTitle:@"开启"
-                                       image:nil
-                                  identifier:nil
-                                     handler:^(UIAction *selected) {
-        self.autoShow = YES;
-        [self saveCurrentSettings];
-        [self.tableView reloadData];
-    }];
-    UIAction *off = [UIAction actionWithTitle:@"关闭"
-                                        image:nil
-                                   identifier:nil
-                                      handler:^(UIAction *selected) {
-        self.autoShow = NO;
-        [self saveCurrentSettings];
-        [self.tableView reloadData];
-    }];
-    if (self.autoShow) {
-        on.state = UIMenuElementStateOn;
-    } else {
-        off.state = UIMenuElementStateOn;
-    }
-    return @[on, off];
 }
 
 - (NSArray<UIAction *> *)hookEngineActions {
@@ -372,12 +333,10 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     if (indexPath.section == FLEXingAppSettingsSectionControl) {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"FLEX 状态";
-            cell.accessoryView = [self dropdownButtonWithTitle:(self.flexEnabled ? @"已启用" : @"已关闭")
-                                                       actions:[self flexStateActions]];
+            cell.accessoryView = self.enabledSwitch;
         } else {
             cell.textLabel.text = @"自动打开 FLEX";
-            cell.accessoryView = [self dropdownButtonWithTitle:(self.autoShow ? @"开启" : @"关闭")
-                                                       actions:[self autoShowActions]];
+            cell.accessoryView = self.autoShowSwitch;
         }
         return cell;
     }

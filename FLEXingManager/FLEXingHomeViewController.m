@@ -506,8 +506,8 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
     UIButton *addButton = [UIButton buttonWithType:UIButtonTypeSystem];
     addButton.translatesAutoresizingMaskIntoConstraints = NO;
     UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:19.0 weight:UIImageSymbolWeightRegular];
-    [addButton setImage:[UIImage systemImageNamed:@"plus.circle.fill" withConfiguration:config]
+        [UIImageSymbolConfiguration configurationWithPointSize:20.0 weight:UIImageSymbolWeightMedium];
+    [addButton setImage:[UIImage systemImageNamed:@"plus" withConfiguration:config]
                forState:UIControlStateNormal];
     addButton.tintColor = hasApps
         ? [UIColor.secondaryLabelColor colorWithAlphaComponent:0.45]
