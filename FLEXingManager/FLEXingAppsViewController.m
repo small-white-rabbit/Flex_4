@@ -32,11 +32,9 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 @interface FLEXingAppsViewController () <UISearchResultsUpdating, UISearchBarDelegate>
 
 @property (nonatomic, strong) UISearchController *searchController;
-@property (nonatomic, strong) UISwitch *systemSwitch;
 
 @property (nonatomic, copy) NSString *query;
 @property (nonatomic, assign) BOOL showSystemApps;
-@property (nonatomic, assign) BOOL enabledOnlyMode;
 @property (nonatomic, copy) NSArray<FLEXingAppInfo *> *allApplications;
 @property (nonatomic, copy) NSArray<FLEXingAppInfo *> *visibleApplications;
 @property (nonatomic, copy) NSSet<NSString *> *bundlesWithRules;
@@ -179,14 +177,6 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 - (BOOL)shouldAutoShowBundle:(NSString *)bundleIdentifier {
     NSNumber *autoShow = [self settingsForBundle:bundleIdentifier][FLEXingAutoShowKey];
     return [autoShow respondsToSelector:@selector(boolValue)] ? autoShow.boolValue : YES;
-}
-
-- (NSUInteger)enabledApplicationCount {
-    NSUInteger count = 0;
-    for (FLEXingAppInfo *application in self.allApplications) {
-        if ([self isBundleEnabled:application.bundleIdentifier]) count += 1;
-    }
-    return count;
 }
 
 /// 只修改 Enabled/AutoShow/Updated，保留 PatchesEnabled、HookEngine 等 FlexPatch 配置。
@@ -395,7 +385,6 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
         BOOL hasRules = [bundlesWithRules containsObject:application.bundleIdentifier ?: @""];
 
         if (!self.showSystemApps && application.isSystemApplication && !enabled && !hasRules) continue;
-        if (self.enabledOnlyMode && !enabled && !hasRules) continue;
 
         if (needle.length > 0) {
             NSString *haystack = [NSString stringWithFormat:@"%@ %@",
@@ -455,90 +444,10 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
 #pragma mark - Actions
 
-- (void)systemSwitchChanged:(UISwitch *)sender {
-    self.showSystemApps = sender.isOn;
-    [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:FLEXingShowSystemAppsKey];
-    [self applyFilter];
-}
-
 - (void)appSwitchChanged:(FLEXingAppSwitch *)sender {
     if (sender.bundleIdentifier.length == 0) return;
     [self setEnabled:sender.isOn forBundleIdentifier:sender.bundleIdentifier];
     [self scheduleReorder];
-}
-
-- (void)promptForBundleIdentifier {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加应用"
-                                                                   message:@"输入需要加载 FLEX 的应用 Bundle ID。"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"com.example.app";
-        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        textField.autocorrectionType = UITextAutocorrectionTypeNo;
-        textField.keyboardType = UIKeyboardTypeURL;
-    }];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *bundleIdentifier = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (bundleIdentifier.length == 0) return;
-
-        [self setEnabled:YES forBundleIdentifier:bundleIdentifier];
-
-        FLEXingAppInfo *application = [FLEXingAppInfo new];
-        application.displayName = bundleIdentifier;
-        application.bundleIdentifier = bundleIdentifier;
-        application.systemApplication = [bundleIdentifier hasPrefix:@"com.apple."];
-        application.userAdded = YES;
-
-        NSMutableArray<FLEXingAppInfo *> *applications = [self.allApplications mutableCopy];
-        __block BOOL exists = NO;
-        [applications enumerateObjectsUsingBlock:^(FLEXingAppInfo *existing, NSUInteger index, BOOL *stop) {
-            if ([existing.bundleIdentifier isEqualToString:bundleIdentifier]) {
-                exists = YES;
-                *stop = YES;
-            }
-        }];
-        if (!exists) {
-            [applications addObject:application];
-            self.allApplications = applications;
-        }
-        [self applyFilter];
-        [self maybeShowRestartNotice];
-    }]];
-
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)confirmDisableAll {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"关闭所有应用的 FLEX"
-                                                                   message:@"FLEX 面板将停止在所有应用中加载；各应用的补丁仍按「去广告 / Hook 规则」开关生效。"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"全部关闭" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        NSMutableDictionary *preferences = [self.preferencesSnapshot mutableCopy] ?: [NSMutableDictionary dictionary];
-        NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
-        NSSet<NSString *> *hasRules = self.bundlesWithRules;
-        for (NSString *bundleIdentifier in applications.allKeys) {
-            id existingSettings = applications[bundleIdentifier];
-            NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
-                ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
-            settings[FLEXingEnabledKey] = @NO;
-            // 关闭 FLEX 后，有规则的 App 保持补丁开启，让规则继续生效。
-            settings[@"PatchesEnabled"] = @([hasRules containsObject:bundleIdentifier]);
-            applications[bundleIdentifier] = settings;
-        }
-        preferences[FLEXingApplicationsKey] = applications;
-        self.preferencesSnapshot = preferences;
-        [self applyFilter];
-        [self persistPreferences];
-    }]];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    alert.popoverPresentationController.sourceView = self.view;
-    alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)maybeShowRestartNotice {
@@ -657,7 +566,6 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
     if (indexPath.row >= (NSInteger)self.visibleApplications.count) return;
     FLEXingAppInfo *application = self.visibleApplications[(NSUInteger)indexPath.row];
-    BOOL running = [self.runningBundleIdentifiers containsObject:application.bundleIdentifier];
 
     NSDictionary *info = @{
         @"name": application.displayName ?: application.bundleIdentifier ?: @"App",
@@ -666,7 +574,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
         @"executable": application.executableName ?: @""
     };
     FLEXingAppSettingsViewController *settings =
-        [[FLEXingAppSettingsViewController alloc] initWithApplicationInfo:info running:running];
+        [[FLEXingAppSettingsViewController alloc] initWithApplicationInfo:info];
     [self.navigationController pushViewController:settings animated:YES];
 }
 

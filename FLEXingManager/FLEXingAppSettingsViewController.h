@@ -6,5 +6,5 @@
 #import <UIKit/UIKit.h>
 
 @interface FLEXingAppSettingsViewController : UITableViewController
-- (instancetype)initWithApplicationInfo:(NSDictionary *)applicationInfo running:(BOOL)running;
+- (instancetype)initWithApplicationInfo:(NSDictionary *)applicationInfo;
 @end

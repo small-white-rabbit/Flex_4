@@ -129,7 +129,6 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingTabBarController.m \
 	FLEXingManager/FLEXingHomeViewController.m \
 	FLEXingManager/FLEXingPatchListViewController.m \
-	FLEXingManager/FLEXingQuickRuleViewController.m \
 	FLEXingManager/FLEXingSubscriptionsViewController.m \
 	FLEXingManager/FLEXingImportPreviewViewController.m \
 	FLEXingManager/FLEXingSettingsViewController.m \

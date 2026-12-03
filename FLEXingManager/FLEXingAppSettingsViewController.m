@@ -9,35 +9,42 @@
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
+#import "../Patches/FLEXingHitStats.h"
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
 
-// 分区顺序：应用信息 → 基本控制 → Hook/加载 → 规则 → 备注。
+// 分区顺序：基本控制 → Hook/加载 → 规则 → 备注。
 // Hook 引擎与加载时机决定规则如何生效，所以放在规则列表上方。
 typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
-    FLEXingAppSettingsSectionInfo = 0,
-    FLEXingAppSettingsSectionControl,
+    FLEXingAppSettingsSectionControl = 0,
     FLEXingAppSettingsSectionLaunch,
     FLEXingAppSettingsSectionRules,
     FLEXingAppSettingsSectionNotes,
 };
 
+/// 规则行开关：记录 ruleUUID，避免排序/刷新后按 row 定位出错。
+@interface FLEXingAppRuleSwitch : UISwitch
+@property (nonatomic, copy) NSString *ruleUUID;
+@end
+
+@implementation FLEXingAppRuleSwitch
+@end
+
 @interface FLEXingAppSettingsViewController () <UITextViewDelegate>
 @property (nonatomic, copy) NSDictionary *applicationInfo;
-@property (nonatomic, assign) BOOL running;
-@property (nonatomic, strong) UISwitch *enabledSwitch;
-@property (nonatomic, strong) UISwitch *autoShowSwitch;
+@property (nonatomic, assign) BOOL flexEnabled;
+@property (nonatomic, assign) BOOL autoShow;
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
+@property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @end
 
 @implementation FLEXingAppSettingsViewController
 
-- (instancetype)initWithApplicationInfo:(NSDictionary *)applicationInfo running:(BOOL)running {
+- (instancetype)initWithApplicationInfo:(NSDictionary *)applicationInfo {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _applicationInfo = [applicationInfo copy];
-        _running = running;
     }
     return self;
 }
@@ -54,16 +61,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                              action:@selector(openTargetApp)];
 
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
-
-    self.enabledSwitch = [[UISwitch alloc] init];
-    self.enabledSwitch.on = FLEXingIsBundleEnabled(bundleIdentifier);
-    [self.enabledSwitch addTarget:self action:@selector(settingsSwitchChanged:)
-                 forControlEvents:UIControlEventValueChanged];
-
-    self.autoShowSwitch = [[UISwitch alloc] init];
-    self.autoShowSwitch.on = FLEXingShouldAutoShowBundle(bundleIdentifier);
-    [self.autoShowSwitch addTarget:self action:@selector(settingsSwitchChanged:)
-                  forControlEvents:UIControlEventValueChanged];
+    self.flexEnabled = FLEXingIsBundleEnabled(bundleIdentifier);
+    self.autoShow = FLEXingShouldAutoShowBundle(bundleIdentifier);
 
     self.adjustmentsTextView = [[UITextView alloc] initWithFrame:CGRectZero];
     self.adjustmentsTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
@@ -86,12 +85,12 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // 从规则编辑器返回，或在目标 App 里新建规则后进入本页：先导入再刷新计数。
+    // 从规则详情返回，或在目标 App 里新建规则后进入本页：先导入再刷新。
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
     if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
         [store reloadFromDisk];
     }
-    [self.tableView reloadData];
+    [self reloadRules];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -100,7 +99,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 }
 
 - (void)rulesDidSync:(NSNotification *)notification {
-    [self.tableView reloadData];
+    [self reloadRules];
 }
 
 #pragma mark - 自动保存
@@ -110,13 +109,9 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     if (bundleIdentifier.length == 0) return NO;
 
     return FLEXingSaveSettingsForBundle(bundleIdentifier,
-                                        self.enabledSwitch.isOn,
-                                        self.autoShowSwitch.isOn,
+                                        self.flexEnabled,
+                                        self.autoShow,
                                         self.adjustmentsTextView.text ?: @"");
-}
-
-- (void)settingsSwitchChanged:(UISwitch *)sender {
-    [self saveCurrentSettings];
 }
 
 - (void)textViewDidEndEditing:(UITextView *)textView {
@@ -133,9 +128,10 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 
     // 点「+」的默认意图就是进入目标 App 用 FLEX，顺手把两个开关打开并保存。
-    self.enabledSwitch.on = YES;
-    self.autoShowSwitch.on = YES;
+    self.flexEnabled = YES;
+    self.autoShow = YES;
     [self saveCurrentSettings];
+    [self.tableView reloadData];
 
     if ([self openApplicationWithBundleID:bundleIdentifier]) {
         return;
@@ -180,6 +176,56 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     return button;
 }
 
+- (NSArray<UIAction *> *)flexStateActions {
+    UIAction *enabled = [UIAction actionWithTitle:@"已启用"
+                                            image:nil
+                                       identifier:nil
+                                          handler:^(UIAction *selected) {
+        self.flexEnabled = YES;
+        [self saveCurrentSettings];
+        [self.tableView reloadData];
+    }];
+    UIAction *disabled = [UIAction actionWithTitle:@"已关闭"
+                                             image:nil
+                                        identifier:nil
+                                           handler:^(UIAction *selected) {
+        self.flexEnabled = NO;
+        [self saveCurrentSettings];
+        [self.tableView reloadData];
+    }];
+    if (self.flexEnabled) {
+        enabled.state = UIMenuElementStateOn;
+    } else {
+        disabled.state = UIMenuElementStateOn;
+    }
+    return @[enabled, disabled];
+}
+
+- (NSArray<UIAction *> *)autoShowActions {
+    UIAction *on = [UIAction actionWithTitle:@"开启"
+                                       image:nil
+                                  identifier:nil
+                                     handler:^(UIAction *selected) {
+        self.autoShow = YES;
+        [self saveCurrentSettings];
+        [self.tableView reloadData];
+    }];
+    UIAction *off = [UIAction actionWithTitle:@"关闭"
+                                        image:nil
+                                   identifier:nil
+                                      handler:^(UIAction *selected) {
+        self.autoShow = NO;
+        [self saveCurrentSettings];
+        [self.tableView reloadData];
+    }];
+    if (self.autoShow) {
+        on.state = UIMenuElementStateOn;
+    } else {
+        off.state = UIMenuElementStateOn;
+    }
+    return @[on, off];
+}
+
 - (NSArray<UIAction *> *)hookEngineActions {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     FLEXingHookEngine current = FLEXingGetHookEngine(bundleID);
@@ -220,56 +266,60 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     return actions;
 }
 
-#pragma mark - 规则展示
+#pragma mark - 规则列表
 
-- (NSArray<FLEXingRule *> *)rulesForCurrentBundle {
+- (void)reloadRules {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    return [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+    NSArray<FLEXingRule *> *loaded = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+
+    // 与管理页保持一致：置顶规则整体移到最前面，其余保持原顺序。
+    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:loaded.count];
+    for (FLEXingRule *rule in loaded) if (rule.pinned) [ordered addObject:rule];
+    for (FLEXingRule *rule in loaded) if (!rule.pinned) [ordered addObject:rule];
+    self.rules = ordered;
+
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats =
+        [FLEXingHitStats loadStatsForBundle:bundleID];
+    for (FLEXingRule *rule in self.rules) {
+        NSDictionary *entry = stats[rule.ruleUUID];
+        if (!entry) {
+            rule.hitCount = -1; // -1 = 本次没有统计数据，列表不展示
+            rule.lastHitTime = 0;
+            continue;
+        }
+        rule.hitCount = [entry[@"count"] integerValue];
+        rule.lastHitTime = [entry[@"last"] doubleValue];
+    }
+
+    [self.tableView reloadData];
 }
 
-- (NSString *)titleForRule:(FLEXingRule *)rule {
-    if (rule.name.length > 0) return rule.name;
-    if (rule.layer == FLEXingRuleLayerL1) {
-        return [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"];
+- (FLEXingRule *)ruleForUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    for (FLEXingRule *rule in self.rules) {
+        if ([rule.ruleUUID isEqualToString:uuid]) return rule;
     }
-    return rule.className ?: @"?";
+    return nil;
 }
 
-- (NSString *)subtitleForRule:(FLEXingRule *)rule {
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    if (!rule.enabled) [parts addObject:@"已关闭"];
-    [parts addObject:[NSString stringWithFormat:@"(%@) %@",
-                      FLEXingRuleValueTypeShortName(rule.valueType),
-                      FLEXingRuleActionDisplayName(rule.action)]];
-    [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
-    if (rule.conditionKeyPath.length > 0) {
-        NSString *condition = rule.conditionValue.length > 0
-            ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
-            : rule.conditionKeyPath;
-        [parts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
-    }
-    if (rule.installStatus.length > 0) {
-        [parts addObject:FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled)];
-    }
-    return [parts componentsJoinedByString:@" · "];
+- (void)ruleSwitchChanged:(FLEXingAppRuleSwitch *)sender {
+    FLEXingRule *rule = [self ruleForUUID:sender.ruleUUID];
+    if (!rule) return;
+    rule.enabled = sender.isOn;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
 }
 
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 5;
+    return 4;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case FLEXingAppSettingsSectionInfo:    return 1;
         case FLEXingAppSettingsSectionControl: return 2;
         case FLEXingAppSettingsSectionLaunch:  return 2;
-        case FLEXingAppSettingsSectionRules: {
-            // 规则逐条展示；无规则时保留一行占位，最后一行是「管理全部规则」。
-            NSUInteger count = [self rulesForCurrentBundle].count;
-            return MAX(count, (NSUInteger)1) + 1;
-        }
+        case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
     }
@@ -277,7 +327,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case FLEXingAppSettingsSectionInfo:    return @"应用信息";
         case FLEXingAppSettingsSectionControl: return @"基本控制";
         case FLEXingAppSettingsSectionLaunch:  return @"Hook 与加载";
         case FLEXingAppSettingsSectionRules:   return @"规则";
@@ -286,17 +335,24 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == FLEXingAppSettingsSectionControl) {
+        return @"启用后，目标应用启动时会加载 FLEX 面板：三指长按屏幕约 0.5 秒呼出，可查看视图层级、选取元素；关闭后不加载面板，已启用的去广告规则仍然生效。\n「自动打开 FLEX」开启时进入应用即自动显示面板，关闭则只能三指长按手动呼出。";
+    }
+    if (section == FLEXingAppSettingsSectionRules) {
+        return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。";
+    }
+    return nil;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL isNotes = indexPath.section == FLEXingAppSettingsSectionNotes;
     NSString *identifier = isNotes ? @"TextViewCell"
         : (indexPath.section == FLEXingAppSettingsSectionRules ? @"RuleCell" : @"SettingsCell");
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
     if (!cell) {
-        UITableViewCellStyle style = UITableViewCellStyleValue1;
-        if (indexPath.section == FLEXingAppSettingsSectionInfo || isNotes ||
-            indexPath.section == FLEXingAppSettingsSectionRules) {
-            style = UITableViewCellStyleSubtitle;
-        }
+        UITableViewCellStyle style = isNotes || indexPath.section == FLEXingAppSettingsSectionRules
+            ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
         cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
     }
 
@@ -313,19 +369,15 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     cell.detailTextLabel.text = nil;
     cell.detailTextLabel.numberOfLines = 1;
 
-    if (indexPath.section == FLEXingAppSettingsSectionInfo) {
-        cell.textLabel.text = self.applicationInfo[FLEXingAppNameKey] ?: @"未知应用";
-        cell.detailTextLabel.text = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-        return cell;
-    }
-
     if (indexPath.section == FLEXingAppSettingsSectionControl) {
         if (indexPath.row == 0) {
-            cell.textLabel.text = @"启用 FLEX";
-            cell.accessoryView = self.enabledSwitch;
+            cell.textLabel.text = @"FLEX 状态";
+            cell.accessoryView = [self dropdownButtonWithTitle:(self.flexEnabled ? @"已启用" : @"已关闭")
+                                                       actions:[self flexStateActions]];
         } else {
             cell.textLabel.text = @"自动打开 FLEX";
-            cell.accessoryView = self.autoShowSwitch;
+            cell.accessoryView = [self dropdownButtonWithTitle:(self.autoShow ? @"开启" : @"关闭")
+                                                       actions:[self autoShowActions]];
         }
         return cell;
     }
@@ -345,31 +397,63 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 
     if (indexPath.section == FLEXingAppSettingsSectionRules) {
-        NSArray<FLEXingRule *> *rules = [self rulesForCurrentBundle];
-
-        if (rules.count == 0 && indexPath.row == 0) {
+        if (self.rules.count == 0) {
             cell.textLabel.text = @"暂无规则";
             cell.textLabel.textColor = UIColor.secondaryLabelColor;
-            cell.detailTextLabel.text = @"在目标 App 内选取元素后会自动出现在这里";
+            cell.detailTextLabel.text = @"在目标 App 内选取元素后会自动同步到这里";
             cell.detailTextLabel.numberOfLines = 2;
             return cell;
         }
 
-        if ((NSUInteger)indexPath.row < rules.count) {
-            FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
-            cell.textLabel.text = [self titleForRule:rule];
-            cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
-            cell.detailTextLabel.text = [self subtitleForRule:rule];
-            cell.detailTextLabel.numberOfLines = 2;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            return cell;
-        }
+        FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+        NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
+                             rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
+        NSString *baseName = rule.name.length > 0 ? rule.name :
+            [NSString stringWithFormat:@"[%@] %@", layerTag, rule.selector ?: rule.className ?: @"未命名"];
+        cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
+                               FLEXingRuleValueTypeShortName(rule.valueType), baseName];
 
-        cell.textLabel.text = @"管理全部规则";
-        cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
+        NSMutableArray<NSString *> *detailParts = [NSMutableArray array];
+        // 命中统计放最前面：单行副标题很长时也不会被截断。
+        if (rule.enabled && rule.hitCount >= 0) {
+            NSString *hitText = rule.hitCount > 0
+                ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
+                   (long)rule.hitCount, [FLEXingHitStats ageTextForLastHit:rule.lastHitTime]]
+                : @"本次未命中";
+            [detailParts addObject:hitText];
+        }
+        [detailParts addObject:layerTag];
+        [detailParts addObject:status];
+        if (rule.conditionKeyPath.length > 0) {
+            NSString *condition = rule.conditionValue.length > 0
+                ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
+                : rule.conditionKeyPath;
+            [detailParts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+        }
+        if (rule.pinned) [detailParts insertObject:@"置顶" atIndex:0];
+        cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
+        cell.detailTextLabel.numberOfLines = 2;
+
+        // 颜色：置顶橙色 + 浅橙底；已安装正常色，禁用灰，错误红。
+        if (rule.pinned && rule.enabled) {
+            cell.textLabel.textColor = UIColor.systemOrangeColor;
+        } else if ([rule.installStatus isEqualToString:@"installed"]) {
+            cell.textLabel.textColor = UIColor.labelColor;
+        } else if (!rule.enabled) {
+            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] || [status containsString:@"不一致"]) {
+            cell.textLabel.textColor = UIColor.systemRedColor;
+        }
+        cell.backgroundColor = rule.pinned
+            ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
+            : UIColor.secondarySystemGroupedBackgroundColor;
+
+        FLEXingAppRuleSwitch *toggle = [[FLEXingAppRuleSwitch alloc] init];
+        toggle.ruleUUID = rule.ruleUUID;
+        toggle.on = rule.enabled;
+        [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
         return cell;
     }
 
@@ -385,29 +469,60 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != FLEXingAppSettingsSectionRules) return;
+    if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) return;
 
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    NSArray<FLEXingRule *> *rules = [self rulesForCurrentBundle];
+    FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+    FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+        initWithRule:rule bundleID:bundleID isNew:NO];
+    __weak typeof(self) weakSelf = self;
+    detail.onSaved = ^(FLEXingRule *savedRule) {
+        [weakSelf reloadRules];
+    };
+    [self.navigationController pushViewController:detail animated:YES];
+}
 
-    if ((NSUInteger)indexPath.row < rules.count) {
-        FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
-        FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
-            initWithRule:rule bundleID:bundleID isNew:NO];
-        __weak typeof(self) weakSelf = self;
-        detail.onSaved = ^(FLEXingRule *savedRule) {
-            [weakSelf.tableView reloadData];
-        };
-        [self.navigationController pushViewController:detail animated:YES];
-        return;
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0 ||
+        indexPath.row >= (NSInteger)self.rules.count) {
+        return nil;
     }
 
-    // 无规则时的占位行不响应点击。
-    if (rules.count == 0 && indexPath.row == 0) return;
+    FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
 
-    FLEXingRuleEditorController *editor =
-        [[FLEXingRuleEditorController alloc] initForBundle:bundleID];
-    [self.navigationController pushViewController:editor animated:YES];
+    UIContextualAction *deleteAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+                            title:@"删除"
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^done)(BOOL)) {
+        [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+        [self reloadRules];
+        done(YES);
+    }];
+
+    UIContextualAction *pinAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+                            title:(rule.pinned ? @"取消置顶" : @"置顶")
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^done)(BOOL)) {
+        rule.pinned = !rule.pinned;
+        [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+        [self reloadRules];
+        done(YES);
+    }];
+    pinAction.backgroundColor = UIColor.systemOrangeColor;
+
+    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, pinAction]];
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle != UITableViewCellEditingStyleDelete ||
+        indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) {
+        return;
+    }
+    FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+    [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+    [self reloadRules];
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {

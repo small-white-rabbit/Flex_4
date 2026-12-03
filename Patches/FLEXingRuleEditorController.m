@@ -7,9 +7,6 @@
 #import <UIKit/UIKit.h>
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
-#if FLEXING_MANAGER_APP
-#import "../FLEXingManager/FLEXingQuickRuleViewController.h"
-#endif
 #import "FLEXingUnitEngine.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingSubscriptionManager.h"
@@ -151,22 +148,6 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
 
         __weak typeof(self) weak = self;
 
-#if FLEXING_MANAGER_APP
-        // 独立 App 不在目标进程内，Explorer 类列表没有意义；
-        // 改为打开一屏式快速新建（元素/方法模板）。
-        [sheet addAction:[UIAlertAction
-            actionWithTitle:@"快速新建（推荐）"
-            style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *a) {
-                FLEXingQuickRuleViewController *quick =
-                    [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:weak.bundleID];
-                quick.onSaved = ^(FLEXingRule *rule) {
-                    __strong typeof(weak) strongSelf = weak;
-                    [strongSelf.ruleListVC reload];
-                };
-                [weak.navigationController pushViewController:quick animated:YES];
-            }]];
-#else
         // 方案A：从 Explorer 选取方法（运行时读取，typeEncoding 自动填入）
         [sheet addAction:[UIAlertAction
             actionWithTitle:@"从 Explorer 选取方法"
@@ -183,7 +164,6 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
                 nav.modalPresentationStyle = UIModalPresentationFormSheet;
                 [weak presentViewController:nav animated:YES completion:nil];
             }]];
-#endif
 
         // 方案B：手动填写（适用于未运行的 App 或离线填写）
         [sheet addAction:[UIAlertAction

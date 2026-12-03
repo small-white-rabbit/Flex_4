@@ -4,7 +4,7 @@
 //
 
 #import "FLEXingPatchListViewController.h"
-#import "FLEXingQuickRuleViewController.h"
+#import "FLEXingAppsViewController.h"
 #import "FLEXingSubscriptionsViewController.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Patches/FLEXingRuleModel.h"
@@ -702,14 +702,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - Actions
 
 - (void)addTapped {
-    FLEXingQuickRuleViewController *quick =
-        [[FLEXingQuickRuleViewController alloc] initWithDefaultBundleID:nil];
-    __weak typeof(self) weakSelf = self;
-    quick.onSaved = ^(FLEXingRule *rule) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        [strongSelf reloadRules];
-    };
-    [self.navigationController pushViewController:quick animated:YES];
+    // 与首页右上角「+」保持同一入口：先选择/搜索应用，再进入该应用选取元素。
+    [self.navigationController pushViewController:[[FLEXingAppsViewController alloc] init] animated:YES];
 }
 
 - (void)ruleSwitchChanged:(FLEXingRuleSwitch *)sender {
@@ -982,7 +976,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         if (self.sections.count == 0) {
             return [self hasActiveFilter]
                 ? @"换个关键词，或把用途筛选切回「全部」查看所有规则。"
-                : @"还没有规则。点右上角 + 按用途快速新建元素或方法规则。";
+                : @"还没有规则。点右上角 + 选择应用，再在目标 App 内选取元素。";
         }
         return @"点击行编辑，左滑创建副本或删除，长按可复制规则 JSON。重启目标 App 后生效。";
     }
@@ -1004,7 +998,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         BOOL filtered = [self hasActiveFilter];
         cell.textLabel.text = filtered ? @"没有匹配的规则" : @"新建第一条规则";
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.text = filtered ? @"尝试搜索类名、应用名，或切换「全部」" : @"点击右上角 + 按用途快速新建";
+        cell.detailTextLabel.text = filtered ? @"尝试搜索类名、应用名，或切换「全部」" : @"点击右上角 + 选择应用";
         cell.detailTextLabel.textColor = UIColor.tertiaryLabelColor;
         cell.accessoryType = filtered ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
         cell.accessoryView = nil;

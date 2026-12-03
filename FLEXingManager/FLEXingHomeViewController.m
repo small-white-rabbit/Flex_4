@@ -458,8 +458,8 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
 
     if (!icon) icon = FLEXingSpringBoardIcon(bundleIdentifier);
 
-    // 统一缩到 30pt，在 cell 的图标区域居中显示。
-    icon = FLEXingRoundedIcon(icon, 30.0);
+    // 统一缩到 36pt，在 cell 的图标区域内居中显示，与右侧开关大小更协调。
+    icon = FLEXingRoundedIcon(icon, 36.0);
     if (icon) self.iconCache[bundleIdentifier] = icon;
     return icon;
 }
@@ -550,7 +550,7 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
         cell.imageView.tintColor = UIColor.tertiaryLabelColor;
         cell.textLabel.text = @"还没有添加应用";
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.text = @"点左上角 + 选择应用，再到目标 App 里选取元素";
+        cell.detailTextLabel.text = @"点右上角 + 选择应用，再到目标 App 里选取元素";
         return cell;
     }
 
@@ -593,7 +593,7 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
         @"bundleIdentifier": bundleID,
     };
     FLEXingAppSettingsViewController *settings =
-        [[FLEXingAppSettingsViewController alloc] initWithApplicationInfo:applicationInfo running:NO];
+        [[FLEXingAppSettingsViewController alloc] initWithApplicationInfo:applicationInfo];
     [self.navigationController pushViewController:settings animated:YES];
 }
 
