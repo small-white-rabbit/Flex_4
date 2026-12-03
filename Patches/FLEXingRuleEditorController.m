@@ -613,7 +613,9 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     switch (section) {
         case RuleDetailSectionInfo:    return 2; // 名称、备注
         case RuleDetailSectionL1:      return 4; // className, selector, typeEncoding, abiValidated
-        case RuleDetailSectionAction:  return 3; // action, valueType, value
+        case RuleDetailSectionAction:
+            // 修改参数时需要额外一行指定参数序号（1 = 第一个参数）。
+            return (_rule.action == FLEXingRuleActionSetArgument) ? 4 : 3;
         case RuleDetailSectionControl: return 3; // 启用/禁用、试运行、安装状态
         default: return 0;
     }
@@ -657,21 +659,33 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             }
             break;
 
-        case RuleDetailSectionAction:
-            if (indexPath.row == 0) {
+        case RuleDetailSectionAction: {
+            BOOL setArgument = (_rule.action == FLEXingRuleActionSetArgument);
+            NSInteger row = indexPath.row;
+            if (row == 0) {
                 cell.textLabel.text = @"动作";
                 cell.detailTextLabel.text = [self _actionName:_rule.action];
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            } else if (indexPath.row == 1) {
-                cell.textLabel.text = @"值类型";
-                cell.detailTextLabel.text = [self _valueTypeName:_rule.valueType];
+            } else if (setArgument && row == 1) {
+                cell.textLabel.text = @"参数序号";
+                cell.detailTextLabel.text = _rule.argumentIndex > 0
+                    ? [NSString stringWithFormat:@"第 %ld 个参数", (long)_rule.argumentIndex]
+                    : @"默认第 1 个";
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
-                cell.textLabel.text = @"返回值";
-                cell.detailTextLabel.text = _rule.value.length > 0 ? _rule.value : @"(未设置)";
-                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                NSInteger valueRow = row - (setArgument ? 1 : 0);
+                if (valueRow == 1) {
+                    cell.textLabel.text = @"值类型";
+                    cell.detailTextLabel.text = [self _valueTypeName:_rule.valueType];
+                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                } else {
+                    cell.textLabel.text = setArgument ? @"参数值" : @"返回值";
+                    cell.detailTextLabel.text = _rule.value.length > 0 ? _rule.value : @"(未设置)";
+                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                }
             }
             break;
+        }
 
         case RuleDetailSectionControl:
             if (indexPath.row == 0) {
@@ -722,28 +736,49 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         return;
     }
 
-    // 动作选择
-    if (indexPath.section == RuleDetailSectionAction && indexPath.row == 0) {
-        [self _pickAction];
-        return;
-    }
+    if (indexPath.section == RuleDetailSectionAction) {
+        BOOL setArgument = (_rule.action == FLEXingRuleActionSetArgument);
+        NSInteger row = indexPath.row;
 
-    // 值类型选择
-    if (indexPath.section == RuleDetailSectionAction && indexPath.row == 1) {
-        [self _pickValueType];
-        return;
-    }
+        // 动作选择
+        if (row == 0) {
+            [self _pickAction];
+            return;
+        }
 
-    // 返回值编辑：BOOL / nil 这类有限取值直接给选项，其余类型用文本输入
-    if (indexPath.section == RuleDetailSectionAction && indexPath.row == 2) {
-        NSArray<NSString *> *presets = FLEXingRulePresetValuesForValueType(_rule.valueType);
-        if (presets.count > 0) {
-            [self _pickPresetValue:presets];
-        } else {
-            [self _promptEditText:@"返回值（字面量）" current:_rule.value handler:^(NSString *text) {
-                self->_rule.value = text;
+        // 参数序号（仅修改参数时出现）
+        if (setArgument && row == 1) {
+            NSString *current = _rule.argumentIndex > 0
+                ? [NSString stringWithFormat:@"%ld", (long)_rule.argumentIndex] : @"1";
+            [self _promptEditText:@"参数序号（1 = 第一个参数）" current:current handler:^(NSString *text) {
+                NSInteger index = [text integerValue];
+                self->_rule.argumentIndex = index > 0 ? index : 1;
                 [self.tableView reloadData];
             }];
+            return;
+        }
+
+        NSInteger valueRow = row - (setArgument ? 1 : 0);
+
+        // 值类型选择
+        if (valueRow == 1) {
+            [self _pickValueType];
+            return;
+        }
+
+        // 返回值 / 参数值编辑
+        if (valueRow == 2) {
+            NSArray<NSString *> *presets = FLEXingRulePresetValuesForValueType(_rule.valueType);
+            if (presets.count > 0) {
+                [self _pickPresetValue:presets];
+            } else {
+                NSString *title = setArgument ? @"参数值（字面量）" : @"返回值（字面量）";
+                [self _promptEditText:title current:_rule.value handler:^(NSString *text) {
+                    self->_rule.value = text;
+                    [self.tableView reloadData];
+                }];
+            }
+            return;
         }
         return;
     }
@@ -783,6 +818,11 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *a) {
                 self->_rule.action = (FLEXingRuleAction)key.integerValue;
+                // 修改参数默认改第一个参数，避免用户忘记填写序号。
+                if (self->_rule.action == FLEXingRuleActionSetArgument &&
+                    self->_rule.argumentIndex <= 0) {
+                    self->_rule.argumentIndex = 1;
+                }
                 // 自动设置 layer
                 NSInteger act = key.integerValue;
                 if (act >= FLEXingRuleActionHidden && act <= FLEXingRuleActionActivateControl) {

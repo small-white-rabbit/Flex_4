@@ -56,6 +56,8 @@ typedef NS_ENUM(NSInteger, FLEXingUnitInstallResult) {
 
 /// 返回指定规则的命中计数（运行时内存态）
 - (NSInteger)hitCountForRuleUUID:(NSString *)uuid;
+/// 最近一次命中时间（CFAbsoluteTime），0 表示尚未命中
+- (NSTimeInterval)lastHitTimeForRuleUUID:(NSString *)uuid;
 
 /// 将 typeEncoding 解析为可读描述（供 UI 展示）
 + (NSString *)readableDescriptionForTypeEncoding:(NSString *)encoding;

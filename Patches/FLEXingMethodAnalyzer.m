@@ -446,4 +446,220 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
     return NO;
 }
 
+// ─── 全局类分析（Manager / Config / Service 等非视图类）──────────────────────
+// Flex3 里大量有效补丁打在非视图类上（广告管理器、开关配置、启动流程）。
+// 这里只扫主 App 二进制内的类，避免系统类和 tweak 自身混进来。
+
++ (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount {
+    NSMutableArray<FLEXingMethodCandidate *> *candidates = [NSMutableArray array];
+    NSMutableDictionary<NSString *, FLEXingMethodCandidate *> *byKey = [NSMutableDictionary dictionary];
+
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
+    int classCount = objc_getClassList(NULL, 0);
+    if (classCount <= 0) return @[];
+
+    Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)classCount);
+    if (!classes) return @[];
+    classCount = objc_getClassList(classes, classCount);
+
+    for (int i = 0; i < classCount; i++) {
+        Class cls = classes[i];
+        if (!cls) continue;
+
+        // 先按二进制路径过滤，再转字符串，减少无谓开销。
+        const char *image = class_getImageName(cls);
+        if (!image) continue;
+        NSString *imagePath = [NSString stringWithUTF8String:image];
+        if (bundlePath.length > 0 && ![imagePath hasPrefix:bundlePath]) continue;
+
+        NSString *className = NSStringFromClass(cls);
+        if (className.length == 0) continue;
+        if ([className hasPrefix:@"_"]) continue;
+        if ([self _isSystemClass:cls]) continue;
+
+        NSSet<NSString *> *classTokens = FLEXingTokensInSelector(className);
+        NSString *classStrong = nil;
+        NSString *classWeak = nil;
+        for (NSString *token in classTokens) {
+            if ([FLEXingRemoveTokens() containsObject:token]) { classStrong = token; break; }
+            if (!classWeak && [FLEXingWeakRemoveTokens() containsObject:token]) classWeak = token;
+        }
+
+        // 类名无关时，只继续看 Manager/Config/Service 这类业务类。
+        NSString *lowerClass = className.lowercaseString;
+        BOOL businessClass = [lowerClass containsString:@"manager"] ||
+                             [lowerClass containsString:@"config"] ||
+                             [lowerClass containsString:@"service"] ||
+                             [lowerClass containsString:@"helper"] ||
+                             [lowerClass containsString:@"util"] ||
+                             [lowerClass containsString:@"center"] ||
+                             [lowerClass containsString:@"controller"] ||
+                             [lowerClass containsString:@"viewmodel"] ||
+                             [lowerClass containsString:@"model"];
+        if (!classStrong && !classWeak && !businessClass) continue;
+
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        if (!methods) continue;
+
+        for (unsigned int j = 0; j < methodCount; j++) {
+            Method method = methods[j];
+            NSString *selector = NSStringFromSelector(method_getName(method));
+            if (selector.length == 0) continue;
+
+            NSString *lower = selector.lowercaseString;
+            if ([FLEXingDangerSelectors() containsObject:lower]) continue;
+            if ([lower hasPrefix:@"init"] || [lower hasPrefix:@"copy"] ||
+                [lower hasPrefix:@"mutablecopy"] || [lower hasPrefix:@"_xct"]) {
+                continue;
+            }
+
+            const char *encoding = method_getTypeEncoding(method);
+            if (!encoding) continue;
+            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:encoding];
+            if (!signature) continue;
+
+            NSUInteger parameterCount = signature.numberOfArguments >= 2
+                ? signature.numberOfArguments - 2 : 0;
+            if (parameterCount > 2) continue;
+
+            FLEXingMethodReturnKind returnKind = FLEXingReturnKindForSignature(signature);
+            if (returnKind == FLEXingMethodReturnKindStruct) continue;
+            BOOL returnsNumber = (returnKind == FLEXingMethodReturnKindBoolean ||
+                                  returnKind == FLEXingMethodReturnKindInteger ||
+                                  returnKind == FLEXingMethodReturnKindFloating);
+
+            NSSet<NSString *> *tokens = FLEXingTokensInSelector(selector);
+            NSString *strongKeyword = nil;
+            NSString *weakKeyword = nil;
+            for (NSString *token in tokens) {
+                if ([FLEXingRemoveTokens() containsObject:token]) {
+                    strongKeyword = token;
+                    break;
+                }
+                if (!weakKeyword && [FLEXingWeakRemoveTokens() containsObject:token]) {
+                    weakKeyword = token;
+                }
+            }
+            NSString *removeKeyword = strongKeyword ?: weakKeyword;
+            NSString *spaceKeyword = nil;
+            for (NSString *token in tokens) {
+                if ([FLEXingSpaceTokens() containsObject:token]) {
+                    spaceKeyword = token;
+                    break;
+                }
+            }
+
+            BOOL containerHeuristic = NO;
+            if (!removeKeyword && !spaceKeyword && (classStrong || classWeak) &&
+                returnKind == FLEXingMethodReturnKindObject) {
+                for (NSString *token in tokens) {
+                    if ([FLEXingDataContainerTokens() containsObject:token]) {
+                        removeKeyword = token;
+                        containerHeuristic = YES;
+                        break;
+                    }
+                }
+            }
+
+            if (!removeKeyword && !spaceKeyword) continue;
+            if (FLEXingSelectorIsSetter(selector, parameterCount) && !removeKeyword) continue;
+
+            BOOL weakRemove = removeKeyword != nil &&
+                ([FLEXingWeakRemoveTokens() containsObject:removeKeyword] || containerHeuristic);
+
+            CGFloat score = 10;
+            if (removeKeyword) score += weakRemove ? 20 : 38;
+            if (spaceKeyword) score += 28;
+            if (removeKeyword && spaceKeyword) score = MAX(score, 60);
+            if (classStrong) score += 18;
+            else if (classWeak || businessClass) score += 8;
+            if (returnsNumber) score += 10;
+            if (parameterCount == 0) score += 3;
+            if ([selector hasPrefix:@"_"]) score -= 10;
+            if ([lower containsString:@"layout"]) score -= 20;
+            if (score < 30) continue;
+
+            NSString *key = [NSString stringWithFormat:@"%@#%@", className, selector];
+            if (byKey[key]) continue;
+
+            NSMutableString *reason = [NSMutableString string];
+            if (classStrong) {
+                [reason appendFormat:@"类名命中「%@」", classStrong];
+            } else if (classWeak) {
+                [reason appendFormat:@"类名命中「%@」", classWeak];
+            } else {
+                [reason appendString:@"业务类"];
+            }
+            if (removeKeyword) [reason appendFormat:@" · 方法命中「%@」", removeKeyword];
+            if (spaceKeyword) [reason appendFormat:@" · 尺寸词「%@」", spaceKeyword];
+            if (containerHeuristic) [reason appendString:@" · 容器 getter"];
+
+            FLEXingMethodCandidate *candidate = [FLEXingMethodCandidate new];
+            candidate.className = className;
+            candidate.ownerClassName = className;
+            candidate.selector = selector;
+            candidate.typeEncoding = [NSString stringWithUTF8String:encoding] ?: @"";
+            candidate.superclassDepth = 0;
+            candidate.score = MAX(0, MIN(95, score));
+            candidate.reasonText = reason;
+            candidate.returnTypeName = FLEXingReturnKindName(returnKind);
+
+            BOOL isSetter = FLEXingSelectorIsSetter(selector, parameterCount);
+            BOOL settableBool = NO;
+            if (isSetter && parameterCount == 1) {
+                const char *argType = [signature getArgumentTypeAtIndex:2];
+                char argChar = argType ? argType[0] : '\0';
+                settableBool = (argChar == 'B' || argChar == 'c');
+            }
+
+            if (isSetter && settableBool &&
+                returnKind == FLEXingMethodReturnKindVoid && removeKeyword) {
+                BOOL hideIntent = NO;
+                for (NSString *token in tokens) {
+                    if ([FLEXingHideIntentTokens() containsObject:token]) { hideIntent = YES; break; }
+                }
+                BOOL showIntent = NO;
+                for (NSString *token in tokens) {
+                    if ([FLEXingShowIntentTokens() containsObject:token]) { showIntent = YES; break; }
+                }
+                BOOL forceValue = hideIntent ? YES : (showIntent ? NO : YES);
+
+                candidate.suggestedAction = FLEXingRuleActionSetArgument;
+                candidate.suggestedArgumentIndex = 1;
+                candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+                candidate.suggestedValue = forceValue ? @"1" : @"0";
+            } else if (returnsNumber) {
+                candidate.suggestedAction = FLEXingRuleActionReturnValue;
+                candidate.suggestedValue = @"0";
+                if (returnKind == FLEXingMethodReturnKindBoolean) {
+                    candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+                } else if (returnKind == FLEXingMethodReturnKindFloating) {
+                    candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
+                } else {
+                    candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
+                }
+            } else {
+                candidate.suggestedAction = FLEXingRuleActionSkip;
+                candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
+            }
+
+            byKey[key] = candidate;
+            [candidates addObject:candidate];
+        }
+        free(methods);
+    }
+    free(classes);
+
+    [candidates sortUsingComparator:^NSComparisonResult(FLEXingMethodCandidate *a, FLEXingMethodCandidate *b) {
+        if (a.score == b.score) return [a.selector compare:b.selector];
+        return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+    }];
+
+    if (maxCount > 0 && candidates.count > (NSUInteger)maxCount) {
+        return [candidates subarrayWithRange:NSMakeRange(0, (NSUInteger)maxCount)];
+    }
+    return candidates;
+}
+
 @end

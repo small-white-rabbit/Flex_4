@@ -10,6 +10,7 @@
 #import "FLEXingTypeEncoding.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 // MSHookMessageEx 来自 libsubstrate（ElleKit 在 roothide 下实现该符号）
 // 通过弱引用符号声明，构建时不硬性要求 libsubstrate header
@@ -23,10 +24,13 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 
 // ─── 记录结构 ─────────────────────────────────────────────────────────────────
 
+@class FLEXingUnitIMPHolder;
+
 @interface FLEXingUnitRecord : NSObject
 @property (nonatomic, copy)   NSString *ruleUUID;
 @property (nonatomic, copy)   NSString *idempotentKey;
 @property (nonatomic)         IMP       originalIMP;
+@property (nonatomic, strong) FLEXingUnitIMPHolder *impHolder;
 @property (nonatomic, assign) NSInteger hitCount;
 @end
 
@@ -49,10 +53,18 @@ static const NSInteger kMaxRescanRetries = 5;
 /// 但原 IMP 要到 MSHookMessageEx 之后才能拿到，所以用盒子延迟注入。
 @interface FLEXingUnitIMPHolder : NSObject
 @property (nonatomic, assign) IMP imp;
+/// 命中统计：hook 被调用一次 +1，用于判断规则是否真的生效
+@property (nonatomic) NSInteger hitCount;
+@property (nonatomic, assign) NSTimeInterval lastHitTime;
 @end
 
 @implementation FLEXingUnitIMPHolder
 @end
+
+static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
+    holder.hitCount += 1;
+    holder.lastHitTime = CFAbsoluteTimeGetCurrent();
+}
 
 // ─── FLEXingUnitEngine ────────────────────────────────────────────────────────
 
@@ -214,6 +226,7 @@ static const NSInteger kMaxRescanRetries = 5;
     record.ruleUUID       = rule.ruleUUID;
     record.idempotentKey  = iKey;
     record.originalIMP    = originalIMP;
+    record.impHolder      = impHolder;
     record.hitCount       = 0;
     _installed[iKey]      = record;
     _byUUID[rule.ruleUUID] = record;
@@ -254,6 +267,7 @@ static const NSInteger kMaxRescanRetries = 5;
         // Skip / ReturnValue：不调用原实现（SetArgument 已在方法开头分流）
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
                 // 不调用原实现
             });
         }
@@ -268,6 +282,7 @@ static const NSInteger kMaxRescanRetries = 5;
             }
             // 其余情况返回 nil
             imp = imp_implementationWithBlock(^id(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
                 return retVal;
             });
         }
@@ -283,6 +298,7 @@ static const NSInteger kMaxRescanRetries = 5;
         }
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
                 return boolVal;
             });
         }
@@ -294,6 +310,7 @@ static const NSInteger kMaxRescanRetries = 5;
         float floatVal = [valStr floatValue];
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^float(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
                 return floatVal;
             });
         }
@@ -302,6 +319,7 @@ static const NSInteger kMaxRescanRetries = 5;
         double doubleVal = [valStr doubleValue];
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^double(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
                 return doubleVal;
             });
         }
@@ -314,6 +332,7 @@ static const NSInteger kMaxRescanRetries = 5;
         NSInteger intVal = [valStr integerValue];
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
                 return intVal;
             });
         }
@@ -367,12 +386,14 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
             BOOL value = FLEXingBoolArgumentValue(rule);
             if (rt == 'v') {
                 return imp_implementationWithBlock(^(__unsafe_unretained id self, BOOL p1) {
+                    FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (orig) ((void (*)(id, SEL, BOOL))orig)(self, sel, value);
                 });
             }
             if (rt == 'B' || rt == 'c') {
                 return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, BOOL p1) {
+                    FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (!orig) return NO;
                     return ((BOOL (*)(id, SEL, BOOL))orig)(self, sel, value);
@@ -380,6 +401,7 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
             }
             if (rt == '@') {
                 return imp_implementationWithBlock(^id(__unsafe_unretained id self, BOOL p1) {
+                    FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (!orig) return nil;
                     return ((id (*)(id, SEL, BOOL))orig)(self, sel, value);
@@ -392,12 +414,14 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
             id value = FLEXingObjectArgumentValue(rule);
             if (rt == 'v') {
                 return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1) {
+                    FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (orig) ((void (*)(id, SEL, id))orig)(self, sel, value);
                 });
             }
             if (rt == 'B' || rt == 'c') {
                 return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1) {
+                    FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (!orig) return NO;
                     return ((BOOL (*)(id, SEL, id))orig)(self, sel, value);
@@ -405,6 +429,7 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
             }
             if (rt == '@') {
                 return imp_implementationWithBlock(^id(__unsafe_unretained id self, id p1) {
+                    FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (!orig) return nil;
                     return ((id (*)(id, SEL, id))orig)(self, sel, value);
@@ -426,6 +451,7 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
 
         if (rt == 'B' || rt == 'c') {
             return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, BOOL p2) {
+                FLEXingTickHit(holder);
                 IMP orig = holder.imp;
                 if (!orig) return NO;
                 id newP1 = (target == 1) ? objectValue : p1;
@@ -435,6 +461,7 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
         }
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, BOOL p2) {
+                FLEXingTickHit(holder);
                 IMP orig = holder.imp;
                 if (!orig) return;
                 id newP1 = (target == 1) ? objectValue : p1;
@@ -444,6 +471,7 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
         }
         if (rt == '@') {
             return imp_implementationWithBlock(^id(__unsafe_unretained id self, id p1, BOOL p2) {
+                FLEXingTickHit(holder);
                 IMP orig = holder.imp;
                 if (!orig) return nil;
                 id newP1 = (target == 1) ? objectValue : p1;
@@ -574,9 +602,17 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
 - (NSInteger)hitCountForRuleUUID:(NSString *)uuid {
     [_lock lock];
     FLEXingUnitRecord *r = _byUUID[uuid];
-    NSInteger count = r ? r.hitCount : 0;
+    NSInteger count = r ? r.impHolder.hitCount : 0;
     [_lock unlock];
     return count;
+}
+
+- (NSTimeInterval)lastHitTimeForRuleUUID:(NSString *)uuid {
+    [_lock lock];
+    FLEXingUnitRecord *r = _byUUID[uuid];
+    NSTimeInterval time = r ? r.impHolder.lastHitTime : 0;
+    [_lock unlock];
+    return time;
 }
 
 @end

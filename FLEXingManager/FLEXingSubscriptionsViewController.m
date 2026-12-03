@@ -192,7 +192,20 @@
     NSError *error = nil;
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
     if (!json) {
-        [self showAlert:@"JSON 解析失败" message:error.localizedDescription ?: @"内容不是合法 JSON。"];
+        // 不是 JSON 时尝试按 Flex3 patches.plist 解析（同一个导入入口）。
+        NSUInteger flex3Skipped = 0;
+        NSArray<FLEXingRule *> *flex3Rules =
+            [FLEXingRuleStore rulesFromFlex3PlistData:data skipped:&flex3Skipped];
+        if (flex3Rules.count > 0) {
+            FLEXingImportPreviewViewController *preview =
+                [[FLEXingImportPreviewViewController alloc] initWithRules:flex3Rules
+                                                               sourceName:@"Flex3 补丁"
+                                                             skippedCount:flex3Skipped];
+            [self.navigationController pushViewController:preview animated:YES];
+            return;
+        }
+        [self showAlert:@"解析失败"
+                 message:@"内容既不是规则 JSON，也不是 Flex3 patches.plist。"];
         return;
     }
 
@@ -360,10 +373,10 @@
     cell.textLabel.textColor = UIColor.systemBlueColor;
     if (indexPath.row == 0) {
         cell.textLabel.text = @"从剪贴板导入规则";
-        cell.detailTextLabel.text = @"支持数组、单条规则或 {\"rules\": [...]}";
+        cell.detailTextLabel.text = @"支持规则 JSON，也支持 Flex3 patches.plist 文本";
     } else if (indexPath.row == 1) {
         cell.textLabel.text = @"从文件导入规则";
-        cell.detailTextLabel.text = @"选择 .json / .txt 规则文件";
+        cell.detailTextLabel.text = @"选择 .json / .plist 规则文件";
     } else {
         cell.textLabel.text = @"导出全部本地规则";
         cell.detailTextLabel.text = @"复制 JSON 到剪贴板";

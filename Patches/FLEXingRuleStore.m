@@ -6,6 +6,7 @@
 #import "FLEXingRuleStore.h"
 #import "Shared/FLEXingConfig.h"
 #import <sys/stat.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 #ifndef FLEXING_MANAGER_APP
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
@@ -1367,6 +1368,180 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
 - (FLEXingRuleSnapshot *)mergedSnapshotForCurrentBundle {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     return [self mergedSnapshotForBundle:bundleID];
+}
+
+// ─── Flex3 patches.plist 导入 ────────────────────────────────────────────────
+
+static NSString *FLEXingFlex3ValueString(NSDictionary *override, BOOL objectValue) {
+    NSDictionary *valueDict = [override[@"value"] isKindOfClass:[NSDictionary class]]
+        ? override[@"value"] : nil;
+    id value = valueDict[@"value"];
+
+    if ([value isKindOfClass:[NSString class]]) return value;
+    if ([value isKindOfClass:[NSNumber class]]) {
+        if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
+            return [value boolValue] ? @"1" : @"0";
+        }
+        return [value stringValue];
+    }
+    if (!value || value == [NSNull null]) {
+        return objectValue ? @"(FLNULL)" : @"0";
+    }
+    return [value description];
+}
+
+static FLEXingRuleValueType FLEXingFlex3ValueType(NSDictionary *override,
+                                                  NSString *typeEncoding,
+                                                  BOOL forArgument) {
+    NSDictionary *typeDict = [override[@"type"] isKindOfClass:[NSDictionary class]]
+        ? override[@"type"] : nil;
+    NSNumber *typeNumber = typeDict[@"type"];
+    NSInteger type = [typeNumber isKindOfClass:[NSNumber class]] ? typeNumber.integerValue : 0;
+
+    if (type == 6) return FLEXingRuleValueTypeBoolean;   // BOOL
+    if (type == 1) return FLEXingRuleValueTypeString;    // id / 对象
+
+    if (!forArgument && typeEncoding.length > 0) {
+        char ret = typeEncoding.UTF8String[0];
+        if (ret == 'B' || ret == 'c') return FLEXingRuleValueTypeBoolean;
+        if (ret == 'f' || ret == 'd') return FLEXingRuleValueTypeFloating;
+        if (ret == '@') return FLEXingRuleValueTypeString;
+        if (ret == 'v') return FLEXingRuleValueTypeVoid;
+    }
+    if (type == 14) return FLEXingRuleValueTypeFloating; // double
+    return FLEXingRuleValueTypeInteger;
+}
+
++ (nullable NSArray<FLEXingRule *> *)rulesFromFlex3PlistData:(NSData *)data
+                                                    skipped:(NSUInteger *)skippedCount {
+    if (data.length == 0) return nil;
+
+    id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                         options:NSPropertyListImmutable
+                                                          format:NULL
+                                                           error:NULL];
+    if (![plist isKindOfClass:[NSDictionary class]]) return nil;
+
+    NSArray *patches = ((NSDictionary *)plist)[@"patches"];
+    if (![patches isKindOfClass:[NSArray class]]) return nil;
+
+    NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    NSUInteger skipped = 0;
+
+    for (id patchObject in patches) {
+        if (![patchObject isKindOfClass:[NSDictionary class]]) {
+            skipped++;
+            continue;
+        }
+        NSDictionary *patch = patchObject;
+
+        NSString *bundleID = patch[@"appIdentifier"];
+        NSArray *units = [patch[@"units"] isKindOfClass:[NSArray class]] ? patch[@"units"] : nil;
+        if (![bundleID isKindOfClass:[NSString class]] || bundleID.length == 0) {
+            skipped += units.count > 0 ? units.count : 1;
+            continue;
+        }
+        if (!units) continue;
+
+        NSString *patchName = [patch[@"name"] isKindOfClass:[NSString class]] ? patch[@"name"] : nil;
+        BOOL patchEnabled = [patch[@"switchedOn"] boolValue];
+
+        for (id unitObject in units) {
+            if (![unitObject isKindOfClass:[NSDictionary class]]) {
+                skipped++;
+                continue;
+            }
+            NSDictionary *unit = unitObject;
+            NSDictionary *method = [unit[@"methodObjc"] isKindOfClass:[NSDictionary class]]
+                ? unit[@"methodObjc"] : nil;
+            if (!method) {
+                skipped++;
+                continue;
+            }
+
+            NSString *className = method[@"className"];
+            NSString *selector = method[@"selector"];
+            if (![className isKindOfClass:[NSString class]] || className.length == 0 ||
+                ![selector isKindOfClass:[NSString class]] || selector.length == 0) {
+                skipped++;
+                continue;
+            }
+
+            BOOL isClassMethod = [method[@"prefix"] isEqualToString:@"+"];
+            NSString *dedupeKey = [NSString stringWithFormat:@"%@|%@|%@|%d",
+                                   bundleID, className, selector, isClassMethod];
+            if ([seenKeys containsObject:dedupeKey]) {
+                skipped++;
+                continue;
+            }
+            [seenKeys addObject:dedupeKey];
+
+            NSString *typeEncoding = [method[@"typeEncoding"] isKindOfClass:[NSString class]]
+                ? method[@"typeEncoding"] : @"";
+
+            // Flex3 约定：argument 0 = 返回值，argument 1+ = 第 N 个参数。
+            NSArray *overrides = [unit[@"overrides"] isKindOfClass:[NSArray class]]
+                ? unit[@"overrides"] : @[];
+            NSDictionary *returnOverride = nil;
+            NSDictionary *argumentOverride = nil;
+            for (id overrideObject in overrides) {
+                if (![overrideObject isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *override = overrideObject;
+                NSInteger argument = [override[@"argument"] integerValue];
+                if (argument == 0) returnOverride = override;
+                else if (!argumentOverride) argumentOverride = override;
+            }
+
+            FLEXingRule *rule = [FLEXingRule new];
+            rule.ruleUUID = [[NSUUID UUID] UUIDString];
+            rule.schemaVersion = FLEXingRuleCurrentSchemaVersion;
+            rule.bundleIdentifier = bundleID;
+            rule.layer = FLEXingRuleLayerL1;
+            rule.className = className;
+            rule.selector = selector;
+            rule.isClassMethod = isClassMethod;
+            rule.typeEncoding = typeEncoding;
+            rule.abiValidated = YES;
+            rule.enabled = patchEnabled;
+            rule.source = FLEXingRuleSourceLocal;
+            rule.installPhase = FLEXingRuleInstallPhaseOnClassLoad;
+            rule.scope = FLEXingRuleScopePersistent;
+            rule.name = [unit[@"name"] isKindOfClass:[NSString class]]
+                ? unit[@"name"]
+                : [NSString stringWithFormat:@"%@%@", isClassMethod ? @"+" : @"-", selector];
+            rule.note = patchName;
+
+            if (returnOverride) {
+                FLEXingRuleValueType valueType = FLEXingFlex3ValueType(returnOverride,
+                                                                      typeEncoding, NO);
+                rule.valueType = valueType;
+                if (valueType == FLEXingRuleValueTypeVoid) {
+                    rule.action = FLEXingRuleActionSkip;
+                    rule.value = nil;
+                } else {
+                    rule.action = FLEXingRuleActionReturnValue;
+                    rule.value = FLEXingFlex3ValueString(returnOverride,
+                                                         valueType == FLEXingRuleValueTypeString);
+                }
+            } else if (argumentOverride) {
+                rule.action = FLEXingRuleActionSetArgument;
+                rule.argumentIndex = [argumentOverride[@"argument"] integerValue];
+                rule.valueType = FLEXingFlex3ValueType(argumentOverride, typeEncoding, YES);
+                rule.value = FLEXingFlex3ValueString(argumentOverride,
+                                                     rule.valueType == FLEXingRuleValueTypeString);
+            } else {
+                rule.action = FLEXingRuleActionSkip;
+                rule.valueType = FLEXingRuleValueTypeVoid;
+                rule.value = nil;
+            }
+
+            [result addObject:rule];
+        }
+    }
+
+    if (skippedCount) *skippedCount = skipped;
+    return result;
 }
 
 @end

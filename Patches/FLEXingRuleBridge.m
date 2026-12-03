@@ -391,6 +391,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 @property (nonatomic, copy) void (^onConfirm)(NSArray<FLEXingMethodCandidate *> *selected);
 /// 分析结果为空或想找更多方法时，打开 FLEX 原生完整方法列表。
 @property (nonatomic, copy) void (^onRequestAllMethods)(void);
+/// 列表标题（全局类分析用不同标题）
+@property (nonatomic, copy, nullable) NSString *customTitle;
 @property (nonatomic, strong) UIBarButtonItem *batchToggleItem;
 @property (nonatomic, strong) UIBarButtonItem *allMethodsItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
@@ -403,7 +405,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"智能分析 · METHODS";
+    self.title = self.customTitle.length > 0 ? self.customTitle : @"智能分析 · METHODS";
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
                              target:self action:@selector(_cancel)];
@@ -433,7 +435,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                                            style:UIBarButtonItemStylePlain
                                                           target:self
                                                           action:@selector(_showAllMethods)];
-    self.navigationItem.rightBarButtonItems = @[self.allMethodsItem, self.batchToggleItem];
+    if (self.onRequestAllMethods) {
+        self.navigationItem.rightBarButtonItems = @[self.allMethodsItem, self.batchToggleItem];
+    } else {
+        self.navigationItem.rightBarButtonItems = @[self.batchToggleItem];
+    }
 
     self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"全选"
                                                           style:UIBarButtonItemStylePlain
@@ -479,7 +485,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     self.batchToggleItem.title = entering ? @"取消" : @"批量";
     [self.navigationController setToolbarHidden:!entering animated:YES];
-    self.title = entering ? @"批量选择" : @"智能分析 · METHODS";
+    self.title = entering ? @"批量选择"
+        : (self.customTitle.length > 0 ? self.customTitle : @"智能分析 · METHODS");
     if (entering) _lastAllSelected = NO;
     [self.tableView reloadData];
     [self _updateBatchState];
@@ -578,7 +585,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     if (self.candidates.count == 0) {
         cell.textLabel.text = @"没有明显相关的方法";
-        cell.detailTextLabel.text = @"点此打开 FLEX 完整方法列表手动查找";
+        cell.detailTextLabel.text = self.onRequestAllMethods
+            ? @"点此打开 FLEX 完整方法列表手动查找"
+            : @"可以换一个页面再分析，或在 FLEX 中手动查找";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -979,6 +988,15 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf _presentSmartMethodPickerForView:view host:host];
+    }]];
+
+    // 广告开关、启动流程、配置项常常不在视图类上，而在 Manager / Config 里。
+    [sheet addAction:[UIAlertAction actionWithTitle:@"智能分析全局类（Manager / Config）…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _presentGlobalClassPickerWithHost:host];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"完整编辑…"
@@ -1424,6 +1442,53 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         }
     };
 
+    navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
+    [host presentViewController:navigationController animated:YES completion:nil];
+}
+
+// 全局类分析：广告开关、启动流程、配置项常常不在视图类上。
+- (void)_presentGlobalClassPickerWithHost:(UIViewController *)host {
+    if (!host) return;
+
+    UIAlertController *loading = [UIAlertController
+        alertControllerWithTitle:@"智能分析全局类"
+                         message:@"正在扫描主 App 的类和方法…"
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    __weak typeof(self) weakSelf = self;
+    [host presentViewController:loading animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSArray<FLEXingMethodCandidate *> *candidates =
+                [FLEXingMethodAnalyzer rankCandidatesForGlobalClasses:150];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [loading dismissViewControllerAnimated:NO completion:^{
+                    [strongSelf _showGlobalPickerWithCandidates:candidates host:host];
+                }];
+            });
+        });
+    }];
+}
+
+- (void)_showGlobalPickerWithCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
+                                   host:(UIViewController *)host {
+    FLEXingSmartMethodPickerController *picker =
+        [[FLEXingSmartMethodPickerController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    picker.candidates = candidates;
+    picker.customTitle = @"智能分析 · 全局类";
+
+    __weak typeof(self) weakSelf = self;
+    picker.onConfirm = ^(NSArray<FLEXingMethodCandidate *> *selected) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || selected.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf _commitMethodCandidates:selected host:host];
+        });
+    };
+
+    UINavigationController *navigationController =
+        [[UINavigationController alloc] initWithRootViewController:picker];
     navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
     [host presentViewController:navigationController animated:YES completion:nil];
 }

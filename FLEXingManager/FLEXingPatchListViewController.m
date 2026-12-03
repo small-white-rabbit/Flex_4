@@ -10,6 +10,7 @@
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
+#import "../Patches/FLEXingUnitEngine.h"
 
 static NSString * const FLEXingBundleIDKey = @"bundleID";
 static NSString * const FLEXingAppNameKey = @"appName";
@@ -979,6 +980,22 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     return nil;
 }
 
+- (NSString *)_installStatusTextForRule:(FLEXingRule *)rule {
+    NSString *status = rule.installStatus;
+    if (status.length == 0) return nil;
+
+    if ([status isEqualToString:@"installed"]) {
+        NSInteger hits = [[FLEXingUnitEngine sharedEngine] hitCountForRuleUUID:rule.ruleUUID];
+        return hits > 0 ? [NSString stringWithFormat:@"命中 %ld 次", (long)hits] : @"已装·未命中";
+    }
+    if ([status isEqualToString:@"classNotFound"])   return @"类未加载";
+    if ([status isEqualToString:@"methodNotFound"])  return @"方法不存在";
+    if ([status isEqualToString:@"hookFailed"])      return @"Hook 失败";
+    if ([status isEqualToString:@"signatureMismatch"]) return @"签名不一致";
+    if ([status isEqualToString:@"unvalidated"])     return @"未校验";
+    return status;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.sections.count == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"EmptyCell"];
@@ -1017,7 +1034,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
 
     NSString *failure = rule.installStatus ?: @"";
-    BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"];
+    NSString *statusText = [self _installStatusTextForRule:rule];
+    BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"]
+        || [failure isEqualToString:@"signatureMismatch"];
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (rule.name.length == 0) {
@@ -1025,7 +1044,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     [parts addObject:target];
     [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
-    if (failed) [parts addObject:failure];
+    if (statusText.length > 0) [parts addObject:statusText];
 
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;

@@ -43,6 +43,10 @@ NS_ASSUME_NONNULL_BEGIN
                                            maxSuperclassDepth:(NSInteger)depth
                                                    maxCount:(NSInteger)maxCount;
 
+/// 全局扫描主 App 二进制内的非视图类（Manager / Config / Service 等），
+/// 找出与广告、隐藏、占位空间相关的方法。耗时较长，建议在后台线程调用。
++ (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount;
+
 @end
 
 NS_ASSUME_NONNULL_END
