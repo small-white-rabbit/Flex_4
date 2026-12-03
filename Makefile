@@ -101,7 +101,8 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingMethodPickerController.m \
 	Patches/FLEXingElementPriors.m \
 	Patches/FLEXingOcclusionAnalyzer.m \
-	Patches/FLEXingElementScorer.m
+	Patches/FLEXingElementScorer.m \
+	Patches/FLEXingMethodAnalyzer.m
 $(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation CoreFoundation
 $(TWEAK_NAME)_CFLAGS += -fobjc-arc -w -IShared -IPatches
 # Link against libsubstrate (provided by ellekit on roothide) for MSHookMessageEx

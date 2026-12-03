@@ -12,7 +12,9 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingElementScorer.h"
 #import "FLEXingOcclusionAnalyzer.h"
+#import "FLEXingMethodAnalyzer.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 @class FLEXingChildViewItem;
 
@@ -36,6 +38,15 @@
                            action:(FLEXingRuleAction)action
                          rootView:(UIView *)root
                              host:(UIViewController *)host;
+- (void)_presentSmartMethodPickerForView:(UIView *)view
+                                    host:(UIViewController *)host;
+- (void)_commitMethodCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
+                           host:(UIViewController *)host;
+- (FLEXingRule *)draftL1RuleFromClass:(NSString *)className
+                             selector:(NSString *)selector
+                        isClassMethod:(BOOL)isClassMethod
+                         typeEncoding:(NSString *)typeEncoding
+                             bundleID:(NSString *)bundleID;
 - (NSString *)_positionDescriptionForView:(UIView *)view;
 @end
 
@@ -60,7 +71,10 @@
 @property (nonatomic, copy) void (^onPick)(UIView *view);
 /// 批量选择：一次回传多个视图，由 Bridge 统一生成"仅此一个"规则。
 @property (nonatomic, copy) void (^onBatchPick)(NSArray<UIView *> *views);
+/// 从当前分析对象直接切到 METHODS 分析。
+@property (nonatomic, copy) void (^onRequestMethods)(void);
 @property (nonatomic, strong) UIBarButtonItem *batchToggleItem;
+@property (nonatomic, strong) UIBarButtonItem *methodsItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
 @end
@@ -98,7 +112,11 @@
                                                            target:self
                                                            action:@selector(_toggleBatchMode)];
     self.batchToggleItem.enabled = (self.items.count > 0);
-    self.navigationItem.rightBarButtonItem = self.batchToggleItem;
+    self.methodsItem = [[UIBarButtonItem alloc] initWithTitle:@"METHODS"
+                                                        style:UIBarButtonItemStylePlain
+                                                       target:self
+                                                       action:@selector(_showMethods)];
+    self.navigationItem.rightBarButtonItems = @[self.batchToggleItem, self.methodsItem];
 
     // 使用导航控制器自带的工具栏：它固定在底部，不会随表格滚动。
     self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"全选"
@@ -129,6 +147,15 @@
 
 - (void)_cancel {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+// 从 UI 分析直接切到 METHODS 分析：先关掉当前页，再由 Bridge 在 host 上弹出，
+// 避免两层 modal 叠加导致无法 present。
+- (void)_showMethods {
+    void (^request)(void) = self.onRequestMethods;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (request) request();
+    }];
 }
 
 // ─── 批量选择 ────────────────────────────────────────────────────────────────
@@ -317,6 +344,332 @@
     [self dismissViewControllerAnimated:YES completion:^{
         if (onPick) onPick(view);
     }];
+}
+
+@end
+
+// ─── METHODS 智能分析选择器 ──────────────────────────────────────────────────
+// 去广告/去占位空间很多时候不是改 UI 属性，而是改方法：-adHeight 返回 0、
+// -dismissAd 不执行等。这里把选中视图类继承链上的方法按相关度排序并批量添加。
+
+@interface FLEXingSmartMethodPickerController : UITableViewController
+@property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *candidates;
+@property (nonatomic, copy) void (^onConfirm)(NSArray<FLEXingMethodCandidate *> *selected);
+/// 分析结果为空或想找更多方法时，打开 FLEX 原生完整方法列表。
+@property (nonatomic, copy) void (^onRequestAllMethods)(void);
+@property (nonatomic, strong) UIBarButtonItem *batchToggleItem;
+@property (nonatomic, strong) UIBarButtonItem *allMethodsItem;
+@property (nonatomic, strong) UIBarButtonItem *selectAllItem;
+@property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
+@end
+
+@implementation FLEXingSmartMethodPickerController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"智能分析 · METHODS";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                             target:self action:@selector(_cancel)];
+
+    UILabel *header = [[UILabel alloc] init];
+    header.text = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter。";
+    header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    header.textColor = UIColor.secondaryLabelColor;
+    header.numberOfLines = 0;
+
+    CGFloat width = UIScreen.mainScreen.bounds.size.width - 40;
+    CGSize textSize = [header sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
+    header.frame = CGRectMake(20, 10, width, textSize.height);
+    UIView *headerContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width,
+                                                                       textSize.height + 20)];
+    [headerContainer addSubview:header];
+    self.tableView.tableHeaderView = headerContainer;
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    self.tableView.allowsMultipleSelection = NO;
+
+    self.batchToggleItem = [[UIBarButtonItem alloc] initWithTitle:@"批量"
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(_toggleBatchMode)];
+    self.batchToggleItem.enabled = (self.candidates.count > 0);
+    self.allMethodsItem = [[UIBarButtonItem alloc] initWithTitle:@"全部"
+                                                           style:UIBarButtonItemStylePlain
+                                                          target:self
+                                                          action:@selector(_showAllMethods)];
+    self.navigationItem.rightBarButtonItems = @[self.batchToggleItem, self.allMethodsItem];
+
+    self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"全选"
+                                                          style:UIBarButtonItemStylePlain
+                                                         target:self
+                                                         action:@selector(_toggleSelectAll)];
+    self.addSelectedItem = [[UIBarButtonItem alloc] initWithTitle:@"添加所选"
+                                                            style:UIBarButtonItemStyleDone
+                                                           target:self
+                                                           action:@selector(_commitBatchSelection)];
+    self.addSelectedItem.enabled = NO;
+    self.toolbarItems = @[
+        self.selectAllItem,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                                                      target:nil action:nil],
+        self.addSelectedItem,
+    ];
+    [self.navigationController setToolbarHidden:YES animated:NO];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (!self.tableView.editing) {
+        [self.navigationController setToolbarHidden:YES animated:NO];
+    }
+}
+
+- (void)_cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)_showAllMethods {
+    void (^request)(void) = self.onRequestAllMethods;
+    if (request) request();
+}
+
+- (void)_toggleBatchMode {
+    BOOL entering = !self.tableView.editing;
+    [self.tableView setEditing:entering animated:YES];
+    if (!entering) {
+        for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {
+            [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
+        }
+    }
+    self.batchToggleItem.title = entering ? @"取消" : @"批量";
+    [self.navigationController setToolbarHidden:!entering animated:YES];
+    self.title = entering ? @"批量选择 · 已选 0 项" : @"智能分析 · METHODS";
+    [self.tableView reloadData];
+    [self _updateBatchState];
+}
+
+- (void)_updateBatchState {
+    NSUInteger selectedCount = self.tableView.indexPathsForSelectedRows.count;
+    self.addSelectedItem.enabled = (selectedCount > 0);
+    self.selectAllItem.title = (selectedCount > 0 &&
+                                selectedCount >= (NSUInteger)self.candidates.count)
+        ? @"全不选" : @"全选";
+    if (self.tableView.editing) {
+        self.title = [NSString stringWithFormat:@"批量选择 · 已选 %lu 项", (unsigned long)selectedCount];
+    }
+}
+
+- (void)_toggleSelectAll {
+    if (!self.tableView.editing) return;
+    if (self.tableView.indexPathsForSelectedRows.count >= (NSUInteger)self.candidates.count) {
+        for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {
+            [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
+        }
+    } else {
+        for (NSInteger row = 0; row < (NSInteger)self.candidates.count; row++) {
+            [self.tableView selectRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:0]
+                                        animated:NO
+                                  scrollPosition:UITableViewScrollPositionNone];
+        }
+    }
+    [self _updateBatchState];
+}
+
+- (void)_commitBatchSelection {
+    NSArray<NSIndexPath *> *selectedRows = self.tableView.indexPathsForSelectedRows;
+    if (selectedRows.count == 0) return;
+
+    NSMutableArray<FLEXingMethodCandidate *> *selected = [NSMutableArray array];
+    NSArray<NSIndexPath *> *sorted = [selectedRows sortedArrayUsingSelector:@selector(compare:)];
+    for (NSIndexPath *indexPath in sorted) {
+        if (indexPath.row >= (NSInteger)self.candidates.count) continue;
+        [selected addObject:self.candidates[(NSUInteger)indexPath.row]];
+    }
+    if (selected.count == 0) return;
+
+    void (^onConfirm)(NSArray<FLEXingMethodCandidate *> *) = self.onConfirm;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (onConfirm) onConfirm(selected);
+    }];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.candidates.count > 0 ? (NSInteger)self.candidates.count : 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"SmartMethodCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"SmartMethodCell"];
+    }
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    cell.accessoryType = self.tableView.editing
+        ? UITableViewCellAccessoryNone
+        : UITableViewCellAccessoryDisclosureIndicator;
+
+    if (self.candidates.count == 0) {
+        cell.textLabel.text = @"没有明显相关的方法";
+        cell.detailTextLabel.text = @"点此打开 FLEX 完整方法列表手动查找";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    FLEXingMethodCandidate *candidate = self.candidates[(NSUInteger)indexPath.row];
+    NSString *badge = @"⚪";
+    if (candidate.score >= 70) {
+        badge = @"🔴";
+    } else if (candidate.score >= 40) {
+        badge = @"🟠";
+    }
+    cell.textLabel.text = [NSString stringWithFormat:@"%@ %.0f · -%@",
+                           badge, candidate.score, candidate.selector];
+
+    NSString *suggestion;
+    if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
+        suggestion = @"建议：返回值 0";
+    } else if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
+        suggestion = [NSString stringWithFormat:@"建议：强制参数 = %@",
+                      [candidate.suggestedValue isEqualToString:@"1"] ? @"YES" : @"NO"];
+    } else {
+        suggestion = @"建议：跳过调用";
+    }
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@",
+                                 suggestion, candidate.reasonText, candidate.ownerClassName];
+    return cell;
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.candidates.count == 0) return nil;
+    return indexPath;
+}
+
+- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.editing) [self _updateBatchState];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.candidates.count == 0) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        [self _showAllMethods];
+        return;
+    }
+    if (tableView.editing) {
+        [self _updateBatchState];
+        return;
+    }
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row >= (NSInteger)self.candidates.count) return;
+
+    FLEXingMethodCandidate *candidate = self.candidates[(NSUInteger)indexPath.row];
+
+    // 单个方法允许用户改主意：建议是置 0 还是跳过调用。
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:candidate.selector
+                         message:candidate.reasonText
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    void (^onConfirm)(NSArray<FLEXingMethodCandidate *> *) = self.onConfirm;
+    __weak typeof(self) weakSelf = self;
+
+    if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
+        BOOL forceYes = [candidate.suggestedValue isEqualToString:@"1"];
+        NSString *argumentTitle = [NSString stringWithFormat:@"把参数改为 %@（按建议）",
+                                   forceYes ? @"YES" : @"NO"];
+        [sheet addAction:[UIAlertAction actionWithTitle:argumentTitle
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[candidate]);
+            }];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"跳过调用（不执行）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            FLEXingMethodCandidate *skipCandidate = [strongSelf _copyCandidate:candidate
+                                                                       action:FLEXingRuleActionSkip];
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[skipCandidate]);
+            }];
+        }]];
+    } else if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"覆盖返回值为 0（去占位）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[candidate]);
+            }];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"跳过调用（不执行）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            FLEXingMethodCandidate *skipCandidate = [strongSelf _copyCandidate:candidate
+                                                                       action:FLEXingRuleActionSkip];
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[skipCandidate]);
+            }];
+        }]];
+    } else {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"跳过调用（不执行）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                if (onConfirm) onConfirm(@[candidate]);
+            }];
+        }]];
+        if (candidate.suggestedValueType != FLEXingRuleValueTypeVoid && !candidate.returnsUnsupportedStruct) {
+            [sheet addAction:[UIAlertAction actionWithTitle:@"覆盖返回值为 0"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                FLEXingMethodCandidate *zeroCandidate =
+                    [strongSelf _copyCandidate:candidate action:FLEXingRuleActionReturnValue];
+                [strongSelf dismissViewControllerAnimated:YES completion:^{
+                    if (onConfirm) onConfirm(@[zeroCandidate]);
+                }];
+            }]];
+        }
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (FLEXingMethodCandidate *)_copyCandidate:(FLEXingMethodCandidate *)candidate
+                                    action:(FLEXingRuleAction)action {
+    FLEXingMethodCandidate *copy = [FLEXingMethodCandidate new];
+    copy.className = candidate.className;
+    copy.ownerClassName = candidate.ownerClassName;
+    copy.selector = candidate.selector;
+    copy.typeEncoding = candidate.typeEncoding;
+    copy.superclassDepth = candidate.superclassDepth;
+    copy.score = candidate.score;
+    copy.reasonText = candidate.reasonText;
+    copy.returnTypeName = candidate.returnTypeName;
+    copy.suggestedAction = action;
+    copy.suggestedValueType = candidate.suggestedValueType;
+    copy.suggestedValue = candidate.suggestedValue;
+    copy.suggestedArgumentIndex = candidate.suggestedArgumentIndex;
+    copy.returnsUnsupportedStruct = candidate.returnsUnsupportedStruct;
+    return copy;
 }
 
 @end
@@ -553,6 +906,16 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         }]];
     }
 
+    // METHODS 分析：很多"去掉占位空间"不是改 UI 属性，而是让 -adHeight 返回 0
+    // 或让 -dismissAd 不执行。入口放在同一张表里，避免被 UI 分析局限。
+    [sheet addAction:[UIAlertAction actionWithTitle:@"智能分析方法（去占位 / 隐藏）…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _presentSmartMethodPickerForView:view host:host];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"完整编辑…"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *alertAction) {
@@ -622,6 +985,14 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         if (!strongSelf || views.count == 0) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             [strongSelf _presentBatchActionSheetForViews:views rootView:view host:host];
+        });
+    };
+
+    picker.onRequestMethods = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf _presentSmartMethodPickerForView:view host:host];
         });
     };
 
@@ -939,6 +1310,143 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
          (unsigned long)skippedCount];
     }
     [message appendString:@"\n所选元素按序号精确定位，不会连带同名兄弟。"];
+    [self _showAlert:message host:host];
+}
+
+// ─── METHODS 智能分析：入口与批量落盘 ────────────────────────────────────────
+
+- (void)_presentSmartMethodPickerForView:(UIView *)view host:(UIViewController *)host {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingMethodCandidate *> *candidates =
+        [FLEXingMethodAnalyzer rankCandidatesForView:view maxSuperclassDepth:3 maxCount:80];
+
+    FLEXingSmartMethodPickerController *picker =
+        [[FLEXingSmartMethodPickerController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    picker.candidates = candidates;
+
+    __weak typeof(self) weakSelf = self;
+    picker.onConfirm = ^(NSArray<FLEXingMethodCandidate *> *selected) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || selected.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf _commitMethodCandidates:selected host:host];
+        });
+    };
+
+    UINavigationController *navigationController =
+        [[UINavigationController alloc] initWithRootViewController:picker];
+
+    // 分析结果可能漏掉一些方法（例如方法定义在非视图类上）。提供跳转到 FLEX
+    // 原生完整方法列表的兜底入口，避免"找不到就没办法"。
+    __weak typeof(picker) weakPicker = picker;
+    __weak typeof(navigationController) weakNavigation = navigationController;
+    picker.onRequestAllMethods = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong typeof(weakPicker) strongPicker = weakPicker;
+        __strong typeof(weakNavigation) strongNavigation = weakNavigation;
+        if (!strongSelf || !strongPicker) return;
+
+        Class listClass = NSClassFromString(@"FLEXingMethodListController");
+        SEL initSelector = NSSelectorFromString(@"initWithClass:bundleID:");
+        if (!listClass || ![listClass instancesRespondToSelector:initSelector] || !strongNavigation) {
+            [strongSelf _showAlert:@"当前版本无法打开完整方法列表" host:strongPicker];
+            return;
+        }
+        id list = ((id (*)(id, SEL, Class, id))objc_msgSend)([listClass alloc], initSelector,
+                                                            view.class, bundleID);
+        if ([list isKindOfClass:UIViewController.class]) {
+            [strongNavigation pushViewController:list animated:YES];
+        }
+    };
+
+    navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
+    [host presentViewController:navigationController animated:YES completion:nil];
+}
+
+- (void)_commitMethodCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
+                           host:(UIViewController *)host {
+    if (candidates.count == 0) return;
+
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingRule *> *existingRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+
+    NSUInteger savedCount = 0;
+    NSUInteger zeroCount = 0;
+    NSUInteger skipCount = 0;
+    NSUInteger argumentCount = 0;
+    NSUInteger skippedCount = 0;
+
+    for (FLEXingMethodCandidate *candidate in candidates) {
+        if (candidate.selector.length == 0 || candidate.className.length == 0) {
+            skippedCount++;
+            continue;
+        }
+
+        FLEXingRule *rule = [self draftL1RuleFromClass:candidate.className
+                                              selector:candidate.selector
+                                         isClassMethod:NO
+                                          typeEncoding:candidate.typeEncoding
+                                              bundleID:bundleID];
+        if (!rule) { skippedCount++; continue; }
+
+        if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
+            rule.action = FLEXingRuleActionSetArgument;
+            rule.argumentIndex = candidate.suggestedArgumentIndex > 0
+                ? candidate.suggestedArgumentIndex : 1;
+            rule.valueType = FLEXingRuleValueTypeBoolean;
+            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"1";
+            argumentCount++;
+        } else if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
+            rule.action = FLEXingRuleActionReturnValue;
+            rule.valueType = candidate.suggestedValueType;
+            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"0";
+            zeroCount++;
+        } else {
+            rule.action = FLEXingRuleActionSkip;
+            rule.valueType = FLEXingRuleValueTypeVoid;
+            rule.value = nil;
+            skipCount++;
+        }
+        NSString *actionPrefix = @"跳过";
+        if (rule.action == FLEXingRuleActionReturnValue) actionPrefix = @"置0";
+        else if (rule.action == FLEXingRuleActionSetArgument) actionPrefix = @"改参";
+        rule.name = [NSString stringWithFormat:@"%@ %@（智能分析）",
+                     actionPrefix, candidate.selector];
+
+        NSString *key = [rule deduplicationKey];
+        for (FLEXingRule *existing in existingRules) {
+            if (key.length > 0 && [[existing deduplicationKey] isEqualToString:key]) {
+                rule.ruleUUID = existing.ruleUUID;
+                break;
+            }
+        }
+
+        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) {
+            savedCount++;
+        } else {
+            skippedCount++;
+        }
+    }
+
+    // L1 规则一次重载即生效，无需逐个视图应用。
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+
+    NSMutableString *message = [NSMutableString stringWithFormat:@"已添加 %lu 条方法规则。",
+                                (unsigned long)savedCount];
+    if (zeroCount > 0) {
+        [message appendFormat:@"\n• 返回值置 0：%lu 条（去高度 / 占位）", (unsigned long)zeroCount];
+    }
+    if (argumentCount > 0) {
+        [message appendFormat:@"\n• 修改参数：%lu 条（如 setHideRecommend: 传 YES）", (unsigned long)argumentCount];
+    }
+    if (skipCount > 0) {
+        [message appendFormat:@"\n• 跳过调用：%lu 条", (unsigned long)skipCount];
+    }
+    if (skippedCount > 0) {
+        [message appendFormat:@"\n跳过 %lu 条（重复 / 不支持）", (unsigned long)skippedCount];
+    }
+    [message appendString:@"\n已热重载；可在规则列表里继续调整参数。"];
     [self _showAlert:message host:host];
 }
 

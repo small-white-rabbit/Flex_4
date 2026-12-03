@@ -6,15 +6,17 @@
 #import "FLEXingTypeEncoding.h"
 
 // 阶段1支持的签名白名单
-// 返回类型：v(void) @(id) B(BOOL) i(int) l(long) q(long long) I(uint) L(ulong) Q(ulonglong) c(char) s(short)
+// 返回类型：v(void) @(id) B(BOOL) i(int) l(long) q(long long) I(uint) L(ulong) Q(ulonglong) c(char) s(short) f(float) d(double)
 // 参数类型：@ B i l q I L Q c s（不含结构体 { 、变参、block ^?）
 
 static BOOL isSupportedReturnType(char c) {
-    // 允许: void, id, BOOL, 整型族, char, short
+    // 允许: void, id, BOOL, 整型族, char, short, float/double
+    // CGFloat 在 64 位上编码为 'd'，是去占位空间最常用的返回值类型。
     return (c == 'v' || c == '@' || c == 'B' ||
             c == 'i' || c == 'l' || c == 'q' ||
             c == 'I' || c == 'L' || c == 'Q' ||
-            c == 'c' || c == 's');
+            c == 'c' || c == 's' ||
+            c == 'f' || c == 'd');
 }
 
 static BOOL isSupportedArgType(char c) {
@@ -34,7 +36,6 @@ static BOOL isSupportedArgType(char c) {
 
     if (retType == '{') return @"不支持结构体返回值（阶段2实现）";
     if (retType == '(') return @"不支持联合体返回值";
-    if (retType == 'f' || retType == 'd' || retType == 'D') return @"不支持浮点/双精度返回值（阶段2实现）";
     if (retType == 'b') return @"不支持位域返回值";
     if (retType == '^') return @"不支持指针返回值（阶段2实现）";
     if (!isSupportedReturnType(retType)) return [NSString stringWithFormat:@"不支持的返回类型 '%c'", retType];

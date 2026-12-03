@@ -732,6 +732,26 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [self reloadRules];
 }
 
+/// 真正的"复制"：把规则序列化成 JSON 写入剪贴板。
+/// 之前的「复制规则」只是本地创建副本，剪贴板一直是空的，粘贴自然没反应。
+- (void)copyRuleJSONToPasteboard:(FLEXingRule *)rule {
+    if (!rule) return;
+
+    NSDictionary *dictionary = [rule toDictionary];
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dictionary
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:&error];
+    NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if (text.length == 0) {
+        [self showAlert:@"复制失败" message:error.localizedDescription ?: @"规则 JSON 序列化失败。"];
+        return;
+    }
+
+    UIPasteboard.generalPasteboard.string = text;
+    [self showAlert:@"已复制规则 JSON" message:@"可在「订阅 → 从剪贴板导入」粘贴导入，或粘贴到其它 App。"];
+}
+
 - (void)deleteRule:(FLEXingRule *)rule {
     if (!rule) return;
     [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
@@ -954,7 +974,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                 ? @"换个关键词，或把用途筛选切回「全部」查看所有规则。"
                 : @"还没有规则。点右上角 + 按用途快速新建元素或方法规则。";
         }
-        return @"点击行编辑，左滑复制或删除。重启目标 App 后生效。";
+        return @"点击行编辑，左滑创建副本或删除，长按可复制规则 JSON。重启目标 App 后生效。";
     }
     return nil;
 }
@@ -1324,7 +1344,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     UIContextualAction *copyAction = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleNormal
-                            title:@"复制"
+                            title:@"副本"
                           handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
         [self duplicateRule:rule];
         completionHandler(YES);
@@ -1356,11 +1376,18 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             [strongSelf setRule:rule enabled:!rule.enabled];
         }];
         UIAction *duplicate = [UIAction
-            actionWithTitle:@"复制规则"
+            actionWithTitle:@"创建副本"
                       image:[UIImage systemImageNamed:@"doc.on.doc"]
                  identifier:nil
                     handler:^(UIAction *action) {
             [strongSelf duplicateRule:rule];
+        }];
+        UIAction *copyJSON = [UIAction
+            actionWithTitle:@"复制规则 JSON"
+                      image:[UIImage systemImageNamed:@"doc.on.clipboard"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [strongSelf copyRuleJSONToPasteboard:rule];
         }];
         UIAction *remove = [UIAction
             actionWithTitle:@"删除规则"
@@ -1371,7 +1398,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         }];
         remove.attributes = UIMenuElementAttributesDestructive;
 
-        NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:toggle, duplicate, remove, nil];
+        NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:toggle, duplicate, copyJSON, remove, nil];
         if (rule.layer == FLEXingRuleLayerL2) {
             NSString *hideTitle = rule.action == FLEXingRuleActionHidden ? @"✓ 改为隐藏" : @"改为隐藏";
             NSString *alphaTitle = rule.action == FLEXingRuleActionAlphaZero ? @"✓ 改为透明" : @"改为透明";

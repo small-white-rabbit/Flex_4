@@ -45,9 +45,26 @@ static const NSInteger kMaxRescanRetries = 5;
 @implementation FLEXingPendingRule
 @end
 
+/// 保存原 IMP 的引用盒子：SetArgument 的替换 IMP 需要"改参数后调用原实现"，
+/// 但原 IMP 要到 MSHookMessageEx 之后才能拿到，所以用盒子延迟注入。
+@interface FLEXingUnitIMPHolder : NSObject
+@property (nonatomic, assign) IMP imp;
+@end
+
+@implementation FLEXingUnitIMPHolder
+@end
+
 // ─── FLEXingUnitEngine ────────────────────────────────────────────────────────
 
+@class FLEXingUnitIMPHolder;
+
 @interface FLEXingUnitEngine ()
+- (IMP)_makeIMPForRule:(FLEXingRule *)rule
+                method:(Method)method
+                holder:(FLEXingUnitIMPHolder *)holder;
+- (IMP)_makeSetArgumentIMPForRule:(FLEXingRule *)rule
+                           method:(Method)method
+                           holder:(FLEXingUnitIMPHolder *)holder;
 /// idempotentKey → FLEXingUnitRecord
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FLEXingUnitRecord *> *installed;
 /// ruleUUID → FLEXingUnitRecord（快速按 UUID 查）
@@ -170,7 +187,8 @@ static const NSInteger kMaxRescanRetries = 5;
     }
 
     // 生成替换 IMP
-    IMP newIMP = [self _makeIMPForRule:rule method:method];
+    FLEXingUnitIMPHolder *impHolder = [FLEXingUnitIMPHolder new];
+    IMP newIMP = [self _makeIMPForRule:rule method:method holder:impHolder];
     if (!newIMP) {
         rule.installStatus = @"hookFailed";
         [_lock unlock];
@@ -187,6 +205,9 @@ static const NSInteger kMaxRescanRetries = 5;
         // 降级：method_setImplementation
         originalIMP = method_setImplementation(method, newIMP);
     }
+
+    // SetArgument 的 IMP 需要调用原实现，把原 IMP 注入回盒子里。
+    impHolder.imp = originalIMP;
 
     // 记录
     FLEXingUnitRecord *record = [FLEXingUnitRecord new];
@@ -210,8 +231,16 @@ static const NSInteger kMaxRescanRetries = 5;
 // 阶段1：只支持返回 void/id/BOOL/int，参数 0-2 个 id/BOOL/int 的组合
 // 通过 method_copyReturnType + getNumberOfArguments 运行时分派
 
-- (IMP)_makeIMPForRule:(FLEXingRule *)rule method:(Method)method {
+- (IMP)_makeIMPForRule:(FLEXingRule *)rule
+                method:(Method)method
+                holder:(FLEXingUnitIMPHolder *)holder {
     FLEXingRuleAction action = rule.action;
+
+    // 修改参数后调用原实现（Flex3 补丁最常用的形式之一）。
+    if (action == FLEXingRuleActionSetArgument) {
+        return [self _makeSetArgumentIMPForRule:rule method:method holder:holder];
+    }
+
     FLEXingRuleValueType valType = rule.valueType;
     NSString *valStr = rule.value;
 
@@ -222,13 +251,12 @@ static const NSInteger kMaxRescanRetries = 5;
 
     // ── void 返回 ─────────────────────────────────────────────────────────────
     if (retType[0] == 'v') {
-        // 对于 skip / setArgument，void 返回直接不调用原实现
+        // Skip / ReturnValue：不调用原实现（SetArgument 已在方法开头分流）
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^(__unsafe_unretained id self, ...) {
                 // 不调用原实现
             });
         }
-        // setArgument 暂不支持修改 void 方法参数（通常无意义）
     }
 
     // ── id 返回 ───────────────────────────────────────────────────────────────
@@ -260,6 +288,25 @@ static const NSInteger kMaxRescanRetries = 5;
         }
     }
 
+    // ── 浮点返回（CGFloat 在 64 位上为 'd'）─────────────────────────────────
+    // 去占位空间最常用的 -adHeight 之类 getter 都是这个分支。
+    else if (retType[0] == 'f') {
+        float floatVal = [valStr floatValue];
+        if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
+            imp = imp_implementationWithBlock(^float(__unsafe_unretained id self, ...) {
+                return floatVal;
+            });
+        }
+    }
+    else if (retType[0] == 'd') {
+        double doubleVal = [valStr doubleValue];
+        if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
+            imp = imp_implementationWithBlock(^double(__unsafe_unretained id self, ...) {
+                return doubleVal;
+            });
+        }
+    }
+
     // ── 整型返回（int/long/long long 及无符号变体）────────────────────────────
     else if (retType[0] == 'i' || retType[0] == 'l' || retType[0] == 'q' ||
              retType[0] == 'I' || retType[0] == 'L' || retType[0] == 'Q' ||
@@ -274,6 +321,139 @@ static const NSInteger kMaxRescanRetries = 5;
 
     free(retType);
     return imp;
+}
+
+// ─── SetArgument：修改指定参数后调用原实现 ────────────────────────────────────
+// 对应 Flex3 补丁里的 overrides：argument 1/2 改参数，argument 0 改返回值。
+// 阶段1支持最常见的形态：1 个 BOOL/id 参数，或 (id, BOOL) 两个参数。
+
+static BOOL FLEXingBoolArgumentValue(FLEXingRule *rule) {
+    if (rule.valueType == FLEXingRuleValueTypeBoolean) return [rule.value boolValue];
+    NSString *lower = rule.value.lowercaseString;
+    if ([lower isEqualToString:@"yes"] || [lower isEqualToString:@"true"]) return YES;
+    if ([lower isEqualToString:@"no"] || [lower isEqualToString:@"false"]) return NO;
+    return [rule.value integerValue] != 0;
+}
+
+static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
+    NSString *value = rule.value;
+    if (value.length == 0) return nil;
+    if ([value isEqualToString:@"(FLNULL)"] || [value.lowercaseString isEqualToString:@"nil"]) return nil;
+    return value;
+}
+
+- (IMP)_makeSetArgumentIMPForRule:(FLEXingRule *)rule
+                           method:(Method)method
+                           holder:(FLEXingUnitIMPHolder *)holder {
+    NSUInteger userArgCount = method_getNumberOfArguments(method) - 2;
+    if (userArgCount < 1 || userArgCount > 2) return nil;
+
+    NSInteger target = rule.argumentIndex > 0 ? rule.argumentIndex : 1;
+    if (target > (NSInteger)userArgCount) return nil;
+
+    char *returnType = method_copyReturnType(method);
+    char rt = returnType ? returnType[0] : 'v';
+    free(returnType);
+
+    char *argType1Raw = method_copyArgumentType(method, 2);
+    char t1 = argType1Raw ? argType1Raw[0] : '\0';
+    free(argType1Raw);
+
+    SEL sel = NSSelectorFromString(rule.selector);
+
+    // ── 1 个参数 ───────────────────────────────────────────────────────────────
+    if (userArgCount == 1) {
+        if (t1 == 'B' || t1 == 'c') {
+            BOOL value = FLEXingBoolArgumentValue(rule);
+            if (rt == 'v') {
+                return imp_implementationWithBlock(^(__unsafe_unretained id self, BOOL p1) {
+                    IMP orig = holder.imp;
+                    if (orig) ((void (*)(id, SEL, BOOL))orig)(self, sel, value);
+                });
+            }
+            if (rt == 'B' || rt == 'c') {
+                return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, BOOL p1) {
+                    IMP orig = holder.imp;
+                    if (!orig) return NO;
+                    return ((BOOL (*)(id, SEL, BOOL))orig)(self, sel, value);
+                });
+            }
+            if (rt == '@') {
+                return imp_implementationWithBlock(^id(__unsafe_unretained id self, BOOL p1) {
+                    IMP orig = holder.imp;
+                    if (!orig) return nil;
+                    return ((id (*)(id, SEL, BOOL))orig)(self, sel, value);
+                });
+            }
+            return nil;
+        }
+
+        if (t1 == '@') {
+            id value = FLEXingObjectArgumentValue(rule);
+            if (rt == 'v') {
+                return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1) {
+                    IMP orig = holder.imp;
+                    if (orig) ((void (*)(id, SEL, id))orig)(self, sel, value);
+                });
+            }
+            if (rt == 'B' || rt == 'c') {
+                return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1) {
+                    IMP orig = holder.imp;
+                    if (!orig) return NO;
+                    return ((BOOL (*)(id, SEL, id))orig)(self, sel, value);
+                });
+            }
+            if (rt == '@') {
+                return imp_implementationWithBlock(^id(__unsafe_unretained id self, id p1) {
+                    IMP orig = holder.imp;
+                    if (!orig) return nil;
+                    return ((id (*)(id, SEL, id))orig)(self, sel, value);
+                });
+            }
+            return nil;
+        }
+        return nil;
+    }
+
+    // ── 2 个参数：(id, BOOL)，如 configAdStartViewWithData:isFromBg: ───────────
+    char *argType2Raw = method_copyArgumentType(method, 3);
+    char t2 = argType2Raw ? argType2Raw[0] : '\0';
+    free(argType2Raw);
+
+    if (t1 == '@' && (t2 == 'B' || t2 == 'c')) {
+        id objectValue = FLEXingObjectArgumentValue(rule);
+        BOOL boolValue = FLEXingBoolArgumentValue(rule);
+
+        if (rt == 'B' || rt == 'c') {
+            return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, BOOL p2) {
+                IMP orig = holder.imp;
+                if (!orig) return NO;
+                id newP1 = (target == 1) ? objectValue : p1;
+                BOOL newP2 = (target == 2) ? boolValue : p2;
+                return ((BOOL (*)(id, SEL, id, BOOL))orig)(self, sel, newP1, newP2);
+            });
+        }
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, BOOL p2) {
+                IMP orig = holder.imp;
+                if (!orig) return;
+                id newP1 = (target == 1) ? objectValue : p1;
+                BOOL newP2 = (target == 2) ? boolValue : p2;
+                ((void (*)(id, SEL, id, BOOL))orig)(self, sel, newP1, newP2);
+            });
+        }
+        if (rt == '@') {
+            return imp_implementationWithBlock(^id(__unsafe_unretained id self, id p1, BOOL p2) {
+                IMP orig = holder.imp;
+                if (!orig) return nil;
+                id newP1 = (target == 1) ? objectValue : p1;
+                BOOL newP2 = (target == 2) ? boolValue : p2;
+                return ((id (*)(id, SEL, id, BOOL))orig)(self, sel, newP1, newP2);
+            });
+        }
+    }
+
+    return nil;
 }
 
 // ─── 卸载 ─────────────────────────────────────────────────────────────────────
