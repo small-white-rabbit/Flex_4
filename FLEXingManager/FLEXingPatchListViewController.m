@@ -855,10 +855,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         actionWithTitle:[NSString stringWithFormat:@"删除该应用全部 %lu 条规则", (unsigned long)ruleCount]
                   image:[UIImage systemImageNamed:@"trash"]
              identifier:nil
-             attributes:UIMenuElementAttributesDestructive
                 handler:^(UIAction *action) {
         [weakSelf confirmDeleteAllRulesForBundleID:bundleID appName:appName];
     }];
+    deleteAll.attributes = UIMenuElementAttributesDestructive;
 
     header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:@[toggle, deleteAll]];
 }
@@ -926,7 +926,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)toggleCollapseForBundleID:(NSString *)bundleID {
-    if (self.collapsedBundleIDs containsObject:bundleID) {
+    if ([self.collapsedBundleIDs containsObject:bundleID]) {
         [self.collapsedBundleIDs removeObject:bundleID];
     } else {
         [self.collapsedBundleIDs addObject:bundleID];
@@ -1201,7 +1201,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                    dropSessionDidUpdate:(id<UIDropSession>)session
                withDestinationIndexPath:(NSIndexPath *)destinationIndexPath {
     UITableViewDropProposal *cancel = [[UITableViewDropProposal alloc]
-        initWithDropOperation:UITableViewDropOperationCancel
+        initWithDropOperation:UIDropOperationCancel
                        intent:UITableViewDropIntentUnspecified];
     if (![self canReorder]) return cancel;
 
@@ -1217,7 +1217,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (![targetBundle isEqualToString:dragged.bundleIdentifier]) return cancel;
 
     return [[UITableViewDropProposal alloc]
-        initWithDropOperation:UITableViewDropOperationMove
+        initWithDropOperation:UIDropOperationMove
                        intent:UITableViewDropIntentInsertAtDestinationIndexPath];
 }
 
