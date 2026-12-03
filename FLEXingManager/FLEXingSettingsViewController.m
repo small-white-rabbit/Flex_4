@@ -5,9 +5,12 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingSubscriptionsViewController.h"
+#import "FLEXingUsageViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
+#import <CoreFoundation/CoreFoundation.h>
+#import <sys/stat.h>
 
 #pragma mark - 路径诊断页
 // 没有 Xcode/Console 时的替代方案：
@@ -185,6 +188,10 @@
 
 #pragma mark - 设置页
 
+@interface FLEXingSettingsViewController ()
+@property (nonatomic, strong) UISwitch *systemAppsSwitch;
+@end
+
 @implementation FLEXingSettingsViewController
 
 - (void)viewDidLoad {
@@ -273,6 +280,88 @@
     [self showAlert:@"路径已复制" message:path];
 }
 
+- (void)systemAppsSwitchChanged:(UISwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"FLEXingPrefsShowSystemApps"];
+}
+
+- (void)persistPreferences:(NSMutableDictionary *)preferences {
+    NSString *path = FLEXingPreferencesPath();
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    if ([preferences writeToFile:path atomically:YES]) {
+        chmod(path.fileSystemRepresentation, 0666);
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
+                                             NULL, NULL, true);
+    }
+}
+
+- (void)promptToAddApplication {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加应用"
+                                                                   message:@"输入需要加载 FLEX 的应用 Bundle ID。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"com.example.app";
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.keyboardType = UIKeyboardTypeURL;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *bundleID = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (bundleID.length == 0) return;
+
+        NSMutableDictionary *preferences = FLEXingLoadMutablePreferences()
+            ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *applications = [preferences[@"Applications"] mutableCopy]
+            ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *settings = [applications[bundleID] isKindOfClass:NSDictionary.class]
+            ? [applications[bundleID] mutableCopy]
+            : [NSMutableDictionary dictionary];
+        settings[@"Enabled"] = @YES;
+        settings[@"AutoShow"] = @YES;
+        settings[@"PatchesEnabled"] = @YES;
+        applications[bundleID] = settings;
+        preferences[@"Applications"] = applications;
+        [self persistPreferences:preferences];
+
+        [self showAlert:@"已添加"
+                 message:[NSString stringWithFormat:@"%@ 已加入应用列表。请从后台退出目标 App 再打开，FLEX 面板才会加载。", bundleID]];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmDisableAllApplications {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"关闭所有应用的 FLEX"
+                         message:@"FLEX 面板将停止在所有应用中加载；各应用的补丁开关保持不变，已添加的规则仍按原开关生效。"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"全部关闭" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        NSMutableDictionary *preferences = FLEXingLoadMutablePreferences()
+            ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *applications = [preferences[@"Applications"] mutableCopy]
+            ?: [NSMutableDictionary dictionary];
+        for (NSString *bundleID in applications.allKeys) {
+            id existing = applications[bundleID];
+            NSMutableDictionary *settings = [existing isKindOfClass:NSDictionary.class]
+                ? [existing mutableCopy] : [NSMutableDictionary dictionary];
+            settings[@"Enabled"] = @NO;
+            applications[bundleID] = settings;
+        }
+        preferences[@"Applications"] = applications;
+        [self persistPreferences:preferences];
+        [self showAlert:@"已全部关闭" message:@"所有应用的 FLEX 面板已关闭，补丁开关未改动。"];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)importFromApplications {
     NSDictionary *report = [FLEXingRuleStore importRulesFromApplicationContainersDetailed];
     NSUInteger containers = [report[@"containers"] unsignedIntegerValue];
@@ -295,13 +384,14 @@
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case 0: return @"默认规则";
-        case 1: return @"数据与诊断";
-        case 2: return @"关于";
+        case 1: return @"应用列表";
+        case 2: return @"数据与诊断";
+        case 3: return @"关于";
         default: return nil;
     }
 }
@@ -309,8 +399,9 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return 2;
-        case 1: return 6;
-        case 2: return 2;
+        case 1: return 3;
+        case 2: return 6;
+        case 3: return 2;
         default: return 0;
     }
 }
@@ -345,6 +436,33 @@
     }
 
     if (indexPath.section == 1) {
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"显示系统应用";
+            if (!self.systemAppsSwitch) {
+                self.systemAppsSwitch = [[UISwitch alloc] init];
+                [self.systemAppsSwitch addTarget:self
+                                          action:@selector(systemAppsSwitchChanged:)
+                                forControlEvents:UIControlEventValueChanged];
+            }
+            self.systemAppsSwitch.on = [NSUserDefaults.standardUserDefaults
+                boolForKey:@"FLEXingPrefsShowSystemApps"];
+            cell.accessoryView = self.systemAppsSwitch;
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = @"添加应用";
+            cell.detailTextLabel.text = @"输入 Bundle ID 手动添加";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else {
+            cell.textLabel.text = @"全部关闭";
+            cell.detailTextLabel.text = @"关闭所有应用的 FLEX 面板，补丁开关保持不变";
+            cell.textLabel.textColor = UIColor.systemRedColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+        return cell;
+    }
+
+    if (indexPath.section == 2) {
         switch (indexPath.row) {
             case 0: {
                 NSUInteger localCount = [[FLEXingRuleStore sharedStore] allLocalRules].count;
@@ -392,6 +510,7 @@
         cell.detailTextLabel.text = [NSString stringWithFormat:@"FLEXing Manager %@ · FlexPatch", version];
     } else {
         cell.textLabel.text = @"使用说明";
+        cell.detailTextLabel.text = @"完整功能说明、操作步骤与常见问题";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     }
@@ -402,6 +521,12 @@
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
     if (indexPath.section == 1) {
+        if (indexPath.row == 1) [self promptToAddApplication];
+        else if (indexPath.row == 2) [self confirmDisableAllApplications];
+        return;
+    }
+
+    if (indexPath.section == 2) {
         if (indexPath.row == 1) [self importFromApplications];
         else if (indexPath.row == 2) {
             [self.navigationController pushViewController:[[FLEXingDiagnosticsViewController alloc] init]
@@ -417,11 +542,9 @@
         return;
     }
 
-    if (indexPath.section == 2 && indexPath.row == 1) {
-        [self showAlert:@"使用说明"
-                 message:@"1. 在「首页 → 选择目标应用」勾选应用。\n"
-                         @"2. 从后台退出目标应用后重新打开。\n"
-                         @"3. 规则修改后同样需要重启目标应用。"];
+    if (indexPath.section == 3 && indexPath.row == 1) {
+        [self.navigationController pushViewController:[[FLEXingUsageViewController alloc] init]
+                                             animated:YES];
     }
 }
 

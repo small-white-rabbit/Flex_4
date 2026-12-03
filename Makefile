@@ -135,6 +135,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingSettingsViewController.m \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
+	FLEXingManager/FLEXingUsageViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Shared/FLEXingAppEnumerator.m \

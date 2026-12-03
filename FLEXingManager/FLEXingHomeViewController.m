@@ -9,6 +9,7 @@
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/message.h>
 #import <sys/stat.h>
 
 static NSString * const FLEXingHomeCellIdentifier = @"FLEXingHomeCell";
@@ -200,6 +201,8 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 @property (nonatomic, copy) NSArray<NSString *> *appBundleIdentifiers;
 /// bundleID → 该应用下的规则数。
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *ruleCountsByBundle;
+/// 应用图标缓存，避免每次刷新都重新取图。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
 @end
 
 @implementation FLEXingHomeViewController
@@ -212,6 +215,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     [super viewDidLoad];
     self.title = @"首页";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.iconCache = [NSMutableDictionary dictionary];
     // 不注册 class：注册后 dequeue 出来的永远是 Default 样式，detailTextLabel 为 nil。
 
     // 固定高度的状态卡片直接作为表头，不参与行刷新，避免首屏出现重排闪烁。
@@ -311,6 +315,37 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     [self pushViewController:[[FLEXingAppsViewController alloc] init]];
 }
 
+/// 取真实应用图标：优先用私有 UIImage 接口，失败再退回 LSApplicationProxy。
+- (UIImage *)appIconForBundleIdentifier:(NSString *)bundleIdentifier {
+    if (bundleIdentifier.length == 0) return nil;
+    UIImage *cached = self.iconCache[bundleIdentifier];
+    if (cached) return cached;
+
+    UIImage *icon = nil;
+    SEL imageSelector = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:scale:");
+    if ([UIImage respondsToSelector:imageSelector]) {
+        typedef UIImage *(*IconFunction)(id, SEL, NSString *, CGFloat);
+        icon = ((IconFunction)objc_msgSend)([UIImage class], imageSelector,
+                                           bundleIdentifier, UIScreen.mainScreen.scale);
+    }
+
+    if (!icon) {
+        Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+        if (proxyClass) {
+            id proxy = [proxyClass performSelector:@selector(applicationProxyForIdentifier:)
+                                        withObject:bundleIdentifier];
+            SEL proxyIconSelector = NSSelectorFromString(@"iconForStyle:");
+            if ([proxy respondsToSelector:proxyIconSelector]) {
+                typedef UIImage *(*ProxyIconFunction)(id, SEL, NSInteger);
+                icon = ((ProxyIconFunction)objc_msgSend)(proxy, proxyIconSelector, 0);
+            }
+        }
+    }
+
+    if (icon) self.iconCache[bundleIdentifier] = icon;
+    return icon;
+}
+
 #pragma mark - 应用开关
 
 - (void)appSwitchChanged:(UISwitch *)sender {
@@ -399,8 +434,12 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     NSString *bundleID = self.appBundleIdentifiers[(NSUInteger)indexPath.row];
     NSInteger ruleCount = [self.ruleCountsByBundle[bundleID] integerValue];
 
-    cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
+    UIImage *appIcon = [self appIconForBundleIdentifier:bundleID];
+    cell.imageView.image = appIcon ?: [UIImage systemImageNamed:@"app.fill"];
     cell.imageView.tintColor = UIColor.systemBlueColor;
+    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    cell.imageView.layer.cornerRadius = 8.0;
+    cell.imageView.clipsToBounds = YES;
     cell.textLabel.text = FLEXingHomeAppDisplayName(bundleID);
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 条规则 · %@",
                                  (long)ruleCount, bundleID];

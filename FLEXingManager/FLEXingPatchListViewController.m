@@ -175,7 +175,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 50;
+    self.tableView.estimatedRowHeight = 64;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
 
     // 分组头抽屉 + 长按拖动排序
@@ -1025,11 +1025,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         ? [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"]
         : (rule.className ?: @"?");
 
-    // 值类型以英文括号前缀展示在主标题前，如 (void)xxx、(BOOL)xxx、(id)xxx
+    // 标题只保留目标/自定义名称，值类型和动作放到副标题，减少首行噪音。
     NSString *baseName = rule.name.length > 0 ? rule.name : target;
-    cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
-                           FLEXingRuleValueTypeShortName(rule.valueType), baseName];
+    cell.textLabel.text = baseName;
+    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     cell.textLabel.numberOfLines = 1;
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     if (rule.pinned && rule.enabled) {
         cell.textLabel.textColor = UIColor.systemOrangeColor;
     } else {
@@ -1046,6 +1047,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         || [failure isEqualToString:@"signatureMismatch"];
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    [parts addObject:[NSString stringWithFormat:@"(%@) %@",
+                      FLEXingRuleValueTypeShortName(rule.valueType),
+                      FLEXingRuleActionDisplayName(rule.action)]];
+    if (rule.name.length > 0) [parts addObject:target];
 
     // 命中统计 / 条件放在最前面：类名、方法名很长时单行副标题会把末尾截掉。
     NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
@@ -1066,16 +1071,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (rule.pinned) [parts insertObject:@"置顶" atIndex:0];
 
-    if (rule.name.length == 0) {
-        [parts addObject:FLEXingRuleActionDisplayName(rule.action)];
-    }
-    [parts addObject:target];
     [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (statusText.length > 0) [parts addObject:statusText];
 
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
-    cell.detailTextLabel.numberOfLines = 1;
+    cell.detailTextLabel.numberOfLines = 2;
 
     FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];
     toggle.ruleUUID = rule.ruleUUID;

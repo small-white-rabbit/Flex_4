@@ -75,6 +75,9 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
     self.title = @"应用加载";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    // 两行副标题需要自适应行高，固定 44pt 会把小字裁掉，造成"偶尔显示"的错觉。
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 68.0;
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
@@ -428,12 +431,6 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     [self applyFilter];
 }
 
-- (void)refreshSummaryRow {
-    if (self.tableView.numberOfSections < 1 || [self.tableView numberOfRowsInSection:0] < 1) return;
-    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:0 inSection:0]]
-                          withRowAnimation:UITableViewRowAnimationNone];
-}
-
 - (void)scheduleReorder {
     NSUInteger generation = ++self.reorderGeneration;
     __weak typeof(self) weakSelf = self;
@@ -455,7 +452,6 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 - (void)appSwitchChanged:(FLEXingAppSwitch *)sender {
     if (sender.bundleIdentifier.length == 0) return;
     [self setEnabled:sender.isOn forBundleIdentifier:sender.bundleIdentifier];
-    [self refreshSummaryRow];
     [self scheduleReorder];
 }
 
@@ -581,30 +577,23 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 1;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 4 : (NSInteger)self.visibleApplications.count;
+    return (NSInteger)self.visibleApplications.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"应用选择";
-    return self.enabledOnlyMode ? @"已选择应用" : @"选择应用";
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section != 0) {
-        if (self.visibleApplications.count > 0) return nil;
-        if (self.enabledOnlyMode) return @"当前没有已选择的应用。";
-        return @"没有匹配的应用。";
-    }
     return nil;
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) return [self infoCellForRow:indexPath.row];
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (self.visibleApplications.count > 0) return nil;
+    return @"没有匹配的应用。";
+}
 
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ApplicationCell"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"ApplicationCell"];
@@ -649,75 +638,10 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     return cell;
 }
 
-- (UITableViewCell *)infoCellForRow:(NSInteger)row {
-    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:@"InfoCell"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"InfoCell"];
-    }
-
-    cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    cell.textLabel.textColor = UIColor.labelColor;
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    cell.detailTextLabel.numberOfLines = 2;
-
-    if (row == 0) {
-        NSUInteger enabled = [self enabledApplicationCount];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        if (self.enabledOnlyMode) {
-            cell.textLabel.text = @"返回全部应用";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"仅显示已启用的 %lu 个应用",
-                                         (unsigned long)enabled];
-        } else {
-            cell.textLabel.text = @"已启用应用";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"共 %lu 个 · 已启用 %lu 个",
-                                         (unsigned long)self.allApplications.count, (unsigned long)enabled];
-        }
-        return cell;
-    }
-
-    if (row == 1) {
-        cell.textLabel.text = @"显示系统应用";
-        if (!self.systemSwitch) {
-            self.systemSwitch = [[UISwitch alloc] init];
-            [self.systemSwitch addTarget:self action:@selector(systemSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-        }
-        self.systemSwitch.on = self.showSystemApps;
-        cell.accessoryView = self.systemSwitch;
-        return cell;
-    }
-
-    if (row == 2) {
-        cell.textLabel.text = @"添加应用";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        return cell;
-    }
-
-    cell.textLabel.text = @"全部关闭";
-    cell.textLabel.textColor = UIColor.systemRedColor;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    return cell;
-}
-
 #pragma mark - UITableViewDelegate
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-
-    if (indexPath.section == 0) {
-        if (indexPath.row == 0) {
-            self.enabledOnlyMode = !self.enabledOnlyMode;
-            [self applyFilter];
-        } else if (indexPath.row == 2) {
-            [self promptForBundleIdentifier];
-        } else if (indexPath.row == 3) {
-            [self confirmDisableAll];
-        }
-        return;
-    }
 
     if (indexPath.row >= (NSInteger)self.visibleApplications.count) return;
     FLEXingAppInfo *application = self.visibleApplications[(NSUInteger)indexPath.row];
