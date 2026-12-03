@@ -5,6 +5,7 @@
 
 #import "FLEXingMethodAnalyzer.h"
 #import <objc/runtime.h>
+#include <string.h>
 
 @interface FLEXingMethodAnalyzer ()
 + (BOOL)_isSystemClass:(Class)cls;
@@ -158,6 +159,20 @@ static BOOL FLEXingSelectorIsSetter(NSString *selector, NSUInteger parameterCoun
 
 // ─── 返回类型 ────────────────────────────────────────────────────────────────
 
+/// NSMethodSignature 遇到 union / 位域 / 复杂指针编码时会抛 NSInvalidArgumentException
+/// （例如 App 里的 `(?=BiqIQfd@@@i)`），必须提前过滤并兜底，否则全局扫描会闪退。
+static NSMethodSignature *FLEXingSafeMethodSignature(const char *encoding) {
+    if (!encoding) return nil;
+    if (strchr(encoding, '(') || strchr(encoding, '^') || strchr(encoding, '[')) {
+        return nil;
+    }
+    @try {
+        return [NSMethodSignature signatureWithObjCTypes:encoding];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
 typedef NS_ENUM(NSInteger, FLEXingMethodReturnKind) {
     FLEXingMethodReturnKindVoid = 0,
     FLEXingMethodReturnKindBoolean,
@@ -273,7 +288,7 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
 
             const char *encoding = method_getTypeEncoding(method);
             if (!encoding) continue;
-            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:encoding];
+            NSMethodSignature *signature = FLEXingSafeMethodSignature(encoding);
             if (!signature) continue;
 
             NSUInteger parameterCount = signature.numberOfArguments >= 2
@@ -516,7 +531,7 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
 
             const char *encoding = method_getTypeEncoding(method);
             if (!encoding) continue;
-            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:encoding];
+            NSMethodSignature *signature = FLEXingSafeMethodSignature(encoding);
             if (!signature) continue;
 
             NSUInteger parameterCount = signature.numberOfArguments >= 2
