@@ -33,6 +33,9 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *localRules;
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *subscribedRules;
 @property (nonatomic, strong) NSLock *lock;
+/// 删除留痕索引缓存（bundle|dedupKey → 1），按文件 mtime 失效。
+@property (nonatomic, strong) NSDictionary<NSString *, NSNumber *> *historyIndexCache;
+@property (nonatomic, strong) NSDate *historyIndexMTime;
 + (NSString *)processLocalRulesPath;
 + (NSString *)processDiagnosticPath;
 + (void)relaxProcessLocalRuleFilePermissions;
@@ -49,8 +52,14 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
       toCandidates:(NSArray<NSString *> *)candidates
              error:(NSError *__autoreleasing *)error;
 - (BOOL)_writeData:(NSData *)data toPath:(NSString *)path error:(NSError *__autoreleasing *)error;
+- (BOOL)_writeData:(NSData *)data
+            toPath:(NSString *)path
+  postNotification:(BOOL)postNotification
+             error:(NSError *__autoreleasing *)error;
 - (BOOL)_upsertProcessLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error;
 - (BOOL)_removeProcessLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error;
++ (NSArray<NSDictionary *> *)_loadHistoryRecordsFromNewestCandidate;
+- (NSDictionary<NSString *, NSNumber *> *)_historyIndex;
 @end
 
 @implementation FLEXingRuleStore
@@ -82,6 +91,10 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 
 + (NSString *)subscribedRulesPath {
     return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.subscribed-rules.json");
+}
+
++ (NSString *)actionHistoryPath {
+    return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.roothide.flexpatch.action-history.json");
 }
 
 // roothide 的 jbroot() 只在“文件已经存在于 jbroot 内”时才重写路径；对尚未创建的
@@ -134,6 +147,22 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
 
 + (NSArray<NSString *> *)subscribedRulesPathCandidates {
     return FLEXingRulePathCandidates([self subscribedRulesPath]);
+}
+
++ (NSArray<NSString *> *)actionHistoryPathCandidates {
+    NSMutableArray<NSString *> *candidates =
+        [FLEXingRulePathCandidates([self actionHistoryPath]) mutableCopy];
+#ifndef FLEXING_MANAGER_APP
+    // 注入进程通常写不了共享目录，额外用本进程沙盒做镜像，至少让本 App 内的
+    // 评分器能看到自己的删除记录。
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+    if (library.length > 0) {
+        NSString *local = [library stringByAppendingPathComponent:
+                           @"Preferences/com.roothide.flexpatch.action-history.json"];
+        if (![candidates containsObject:local]) [candidates addObject:local];
+    }
+#endif
+    return candidates;
 }
 
 // 注入进程写不了共享目录，只能把规则写进目标 App 自己的沙盒；独立 App 有
@@ -380,6 +409,9 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSArray<NSString *> *targets = @[
         [self processLocalRulesPath],
         [self processDiagnosticPath],
+        [[[NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject]
+          stringByAppendingPathComponent:@"Preferences"]
+         stringByAppendingPathComponent:@"com.roothide.flexpatch.action-history.json"],
     ];
     for (NSString *path in targets) {
         if (path.length == 0 || ![fm fileExistsAtPath:path]) continue;
@@ -560,6 +592,13 @@ static NSString * const FLEXingContainerRulesRelativePath =
 }
 
 - (BOOL)_writeData:(NSData *)data toPath:(NSString *)path error:(NSError *__autoreleasing *)error {
+    return [self _writeData:data toPath:path postNotification:YES error:error];
+}
+
+- (BOOL)_writeData:(NSData *)data
+            toPath:(NSString *)path
+  postNotification:(BOOL)postNotification
+             error:(NSError *__autoreleasing *)error {
     NSString *tmpPath = [path stringByAppendingString:@".tmp"];
     NSFileManager *fileManager = [NSFileManager defaultManager];
 
@@ -602,12 +641,16 @@ static NSString * const FLEXingContainerRulesRelativePath =
     chmod(path.fileSystemRepresentation, 0666);
     chmod(directory.fileSystemRepresentation, 0777);
 
-    // Darwin 通知：让 tweak 侧热重载
-    CFNotificationCenterPostNotification(
-        CFNotificationCenterGetDarwinNotifyCenter(),
-        (__bridge CFStringRef)FLEXingRulesChangedNotification,
-        NULL, NULL, YES
-    );
+    // Darwin 通知：让 tweak 侧热重载。
+    // 删除留痕（history）用它写盘时必须跳过：它不是规则数据，广播会触发规则热
+    // 重载，形成无意义的重载循环。
+    if (postNotification) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingRulesChangedNotification,
+            NULL, NULL, YES
+        );
+    }
     return YES;
 }
 
@@ -767,6 +810,12 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     // 4. 当前 store 内存里有多少条
     [lines addObject:[NSString stringWithFormat:@"[内存] localRules 共 %lu 条",
                       (unsigned long)[[self sharedStore] allLocalRules].count]];
+
+    // 5. 删除留痕（评分器历史反馈）
+    NSArray<NSString *> *historyPaths = [self actionHistoryPathCandidates];
+    NSArray<NSDictionary *> *historyRecords = [self _loadHistoryRecordsFromNewestCandidate];
+    [lines addObject:[NSString stringWithFormat:@"[删除留痕] 共 %lu 条", (unsigned long)historyRecords.count]];
+    [lines addObject:[self _describeCandidates:historyPaths]];
 
     [lines addObject:@"==========================================="];
     return [lines componentsJoinedByString:@"\n"];
@@ -1057,9 +1106,19 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error {
     [_lock lock];
+    FLEXingRule *target = nil;
+    for (FLEXingRule *r in _localRules) {
+        if ([r.ruleUUID isEqualToString:uuid]) {
+            target = r;
+            break;
+        }
+    }
     [_localRules filterUsingPredicate:[NSPredicate predicateWithFormat:@"ruleUUID != %@", uuid]];
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
+
+    // 必须在内存过滤前拿到规则对象，过滤后无法再取到被删规则的内容。
+    if (target) [self recordDeletionForRule:target];
 
 #ifndef FLEXING_MANAGER_APP
     // 与 saveLocalRule 对称：无论共享写没写成功，都同步容器镜像（完整快照）。
@@ -1086,11 +1145,18 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     if (uuids.count == 0) return YES;
     NSSet<NSString *> *uuidSet = [NSSet setWithArray:uuids];
     [_lock lock];
+    NSMutableArray<FLEXingRule *> *targets = [NSMutableArray array];
+    for (FLEXingRule *r in _localRules) {
+        if ([uuidSet containsObject:r.ruleUUID]) [targets addObject:r];
+    }
     [_localRules filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(FLEXingRule *r, NSDictionary *bindings) {
         return ![uuidSet containsObject:r.ruleUUID];
     }]];
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
+
+    // 批量留痕一次落盘：逐条写会在几十条规则时产生几十次 JSON 序列化 + 写盘。
+    if (targets.count > 0) [self recordDeletionsForRules:targets];
 
 #ifndef FLEXING_MANAGER_APP
     [self _writeRules:snapshot toCandidates:@[[FLEXingRuleStore processLocalRulesPath]] error:nil];
@@ -1107,6 +1173,128 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     NSLog(@"[FlexPatch] 共享目录不可写，已批量移除 %lu 条规则", (unsigned long)uuids.count);
     return YES;
 #endif
+}
+
+// ─── 删除留痕（元素评分器的历史反馈） ─────────────────────────────────────────
+// 只追加 deleted 记录，用于给"曾被用户删过的同类元素"降权；不是规则数据，
+// 因此写盘时必须跳过 FLEXingRulesChangedNotification，避免触发规则热重载。
+
+static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
+
++ (NSArray<NSDictionary *> *)_loadHistoryRecordsFromNewestCandidate {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *newestPath = nil;
+    NSDate *newestDate = nil;
+    for (NSString *path in [self actionHistoryPathCandidates]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        if (!attrs) continue;
+        NSDate *modified = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+        if (newestPath == nil || [modified compare:newestDate] == NSOrderedDescending) {
+            newestPath = path;
+            newestDate = modified;
+        }
+    }
+    if (newestPath.length == 0) return @[];
+
+    NSData *data = [NSData dataWithContentsOfFile:newestPath];
+    if (!data) return @[];
+
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:NSArray.class]) return @[];
+
+    NSMutableArray<NSDictionary *> *records = [NSMutableArray array];
+    for (id item in (NSArray *)obj) {
+        if ([item isKindOfClass:NSDictionary.class]) [records addObject:item];
+    }
+    return records;
+}
+
+- (void)recordDeletionForRule:(FLEXingRule *)rule {
+    if (!rule) return;
+    [self recordDeletionsForRules:@[rule]];
+}
+
+- (void)recordDeletionsForRules:(NSArray<FLEXingRule *> *)rules {
+    if (rules.count == 0) return;
+
+    @try {
+        NSMutableArray<NSDictionary *> *records =
+            [[[self class] _loadHistoryRecordsFromNewestCandidate] mutableCopy];
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+
+        for (FLEXingRule *rule in rules) {
+            if (!rule) continue;
+            [records addObject:@{
+                @"schemaVersion": @1,
+                @"bundleIdentifier": rule.bundleIdentifier ?: @"",
+                @"deduplicationKey": [rule deduplicationKey] ?: @"",
+                @"className": rule.className ?: @"",
+                @"layer": @(rule.layer),
+                @"ruleAction": @(rule.action),
+                @"event": kFLEXingHistoryEventDeleted,
+                @"timestamp": @(now),
+            }];
+        }
+
+        NSData *data = [NSJSONSerialization dataWithJSONObject:records
+                                                       options:NSJSONWritingPrettyPrinted
+                                                         error:nil];
+        if (!data) return;
+
+        // 留痕写失败不阻断删除：删除是用户明确操作，优先保证规则本身被移除。
+        for (NSString *path in [[self class] actionHistoryPathCandidates]) {
+            if ([self _writeData:data toPath:path postNotification:NO error:nil]) break;
+        }
+
+        // 写入后让索引缓存立即失效。
+        self.historyIndexCache = nil;
+        self.historyIndexMTime = nil;
+    } @catch (NSException *exception) {
+        NSLog(@"[FlexPatch] 写入删除留痕失败：%@", exception.reason ?: @"未知异常");
+    }
+}
+
+- (BOOL)wasEverDeletedForDeduplicationKey:(NSString *)deduplicationKey bundleID:(NSString *)bundleID {
+    if (deduplicationKey.length == 0) return NO;
+    NSString *indexKey = [NSString stringWithFormat:@"%@|%@", bundleID ?: @"", deduplicationKey];
+    return [self _historyIndex][indexKey] != nil;
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)_historyIndex {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDate *newestMTime = nil;
+    for (NSString *path in [FLEXingRuleStore actionHistoryPathCandidates]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        if (!attrs) continue;
+        NSDate *modified = attrs[NSFileModificationDate];
+        if (modified && (!newestMTime || [modified compare:newestMTime] == NSOrderedDescending)) {
+            newestMTime = modified;
+        }
+    }
+
+    if (!newestMTime) {
+        self.historyIndexCache = nil;
+        self.historyIndexMTime = nil;
+        return @{};
+    }
+    if (self.historyIndexCache && self.historyIndexMTime &&
+        [self.historyIndexMTime isEqualToDate:newestMTime]) {
+        return self.historyIndexCache;
+    }
+
+    NSMutableDictionary<NSString *, NSNumber *> *index = [NSMutableDictionary dictionary];
+    for (NSDictionary *record in [[self class] _loadHistoryRecordsFromNewestCandidate]) {
+        NSString *event = record[@"event"];
+        if (![event isEqualToString:kFLEXingHistoryEventDeleted]) continue;
+        NSString *bundle = record[@"bundleIdentifier"] ?: @"";
+        NSString *key = record[@"deduplicationKey"] ?: @"";
+        if (key.length == 0) continue;
+        index[[NSString stringWithFormat:@"%@|%@", bundle, key]] = @1;
+    }
+
+    self.historyIndexCache = index;
+    self.historyIndexMTime = newestMTime;
+    return index;
 }
 
 

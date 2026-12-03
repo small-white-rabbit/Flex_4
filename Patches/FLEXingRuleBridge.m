@@ -10,7 +10,11 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingElementScorer.h"
+#import "FLEXingOcclusionAnalyzer.h"
 #import <objc/runtime.h>
+
+@class FLEXingChildViewItem;
 
 @interface FLEXingRuleBridge ()
 @property (nonatomic) BOOL entryRegistered;
@@ -19,6 +23,12 @@
 - (void)_collectChildViewsOfView:(UIView *)view
                            depth:(NSInteger)depth
                             into:(NSMutableArray *)items;
+- (void)_applyElementScoresToItems:(NSMutableArray<FLEXingChildViewItem *> *)items root:(UIView *)root;
+- (FLEXingRule *)_l3ReclaimRuleFromNode:(FLEXingOcclusionNode *)node bundleID:(NSString *)bundleID;
+- (void)_commitQuickRulePair:(NSArray<FLEXingRule *> *)rules
+                  sourceView:(UIView *)view
+                 reclaimView:(UIView *)reclaimView
+                        host:(UIViewController *)host;
 - (NSString *)_positionDescriptionForView:(UIView *)view;
 @end
 
@@ -29,6 +39,10 @@
 @interface FLEXingChildViewItem : NSObject
 @property (nonatomic, weak) UIView *view;
 @property (nonatomic) NSInteger depth;
+/// 智能评分（0~100），仅用于排序与展示，不影响点击行为。
+@property (nonatomic) CGFloat score;
+@property (nonatomic, copy, nullable) NSString *scoreReason;
+@property (nonatomic) BOOL protectedElement;
 @end
 
 @implementation FLEXingChildViewItem
@@ -43,10 +57,26 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"选择内部元素";
+    self.title = @"智能分析 · 关键元素";
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
                              target:self action:@selector(_cancel)];
+
+    // 说明排序口径，避免用户以为列表被随机打乱。
+    UILabel *header = [[UILabel alloc] init];
+    header.text = @"按可疑度从高到低排序：分数越高越可能是广告 / 弹窗 / 无用元素；缩进表示真实层级。";
+    header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    header.textColor = UIColor.secondaryLabelColor;
+    header.numberOfLines = 0;
+
+    CGFloat width = UIScreen.mainScreen.bounds.size.width - 40;
+    CGSize textSize = [header sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
+    header.frame = CGRectMake(20, 10, width, textSize.height);
+
+    UIView *headerContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width,
+                                                                       textSize.height + 20)];
+    [headerContainer addSubview:header];
+    self.tableView.tableHeaderView = headerContainer;
 }
 
 - (void)_cancel {
@@ -69,7 +99,7 @@
 
     if (self.items.count == 0) {
         cell.indentationLevel = 0;
-        cell.textLabel.text = @"当前视图没有可选子元素";
+        cell.textLabel.text = @"该视图没有可分析的下级元素";
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
@@ -77,18 +107,46 @@
 
     FLEXingChildViewItem *item = self.items[(NSUInteger)indexPath.row];
     UIView *view = item.view;
-    cell.indentationLevel = item.depth - 1;
-    cell.textLabel.text = view ? NSStringFromClass(view.class) : @"（已释放）";
+    cell.indentationLevel = item.depth > 0 ? item.depth - 1 : 0;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+
+    if (!view) {
+        cell.textLabel.text = @"（已释放）";
+        cell.detailTextLabel.text = @"视图已释放，无法再操作";
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+
+    // 分数徽章：>=70 红 / 40~69 橙 / 其余灰；保护名单固定灰且分数已被钳制。
+    NSString *badge = @"⚪";
+    if (!item.protectedElement) {
+        if (item.score >= 70) {
+            badge = @"🔴";
+        } else if (item.score >= 40) {
+            badge = @"🟠";
+        }
+    }
+    cell.textLabel.text = [NSString stringWithFormat:@"%@ %.0f · %@",
+                           badge, item.score, NSStringFromClass(view.class)];
 
     NSMutableArray<NSString *> *flags = [NSMutableArray array];
     if (view.hidden) [flags addObject:@"hidden"];
     if (view.alpha < 0.01) [flags addObject:@"alpha=0"];
     if (!view.userInteractionEnabled) [flags addObject:@"不可交互"];
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"第 %ld 层 · %.0f×%.0f · %@",
-                                 (long)item.depth,
-                                 CGRectGetWidth(view.bounds), CGRectGetHeight(view.bounds),
-                                 flags.count > 0 ? [flags componentsJoinedByString:@" / "] : @"可见"];
+
+    NSString *position = [NSString stringWithFormat:@"第 %ld 层 · %.0f×%.0f · %@",
+                          (long)item.depth,
+                          CGRectGetWidth(view.bounds), CGRectGetHeight(view.bounds),
+                          flags.count > 0 ? [flags componentsJoinedByString:@" / "] : @"可见"];
+
+    NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+    if (item.protectedElement && ![item.scoreReason isEqualToString:@"系统保护"]) {
+        [prefixes addObject:@"系统保护"];
+    }
+    if (item.scoreReason.length > 0) [prefixes addObject:item.scoreReason];
+    cell.detailTextLabel.text = prefixes.count > 0
+        ? [NSString stringWithFormat:@"%@ · %@", [prefixes componentsJoinedByString:@" · "], position]
+        : position;
     return cell;
 }
 
@@ -206,10 +264,48 @@
     FLEXingRule *draft = [self draftL2RuleFromView:view bundleID:bundleID];
     NSString *className = draft.className ?: NSStringFromClass([view class]);
 
+    // 占位链分析：找到离目标最近的、可以自动回收的父层。
+    NSArray<FLEXingOcclusionNode *> *chain =
+        [[FLEXingOcclusionAnalyzer sharedAnalyzer] analyzeChainForView:view maxDepth:5];
+    FLEXingOcclusionNode *reclaimNode = nil;
+    FLEXingOcclusionNode *manualNode = nil;
+    for (FLEXingOcclusionNode *node in chain) {
+        if (node.depth <= 0) continue;
+        if (reclaimNode == nil &&
+            (node.recommendation == FLEXingOcclusionRecommendationReclaimConstraints ||
+             node.recommendation == FLEXingOcclusionRecommendationReclaimFrame)) {
+            reclaimNode = node;
+        } else if (manualNode == nil &&
+                   node.recommendation == FLEXingOcclusionRecommendationManualConfirm) {
+            manualNode = node;
+        }
+    }
+
+    NSMutableArray<NSString *> *messageLines = [NSMutableArray array];
+    [messageLines addObject:[NSString stringWithFormat:@"位置：%@",
+                             [self _positionDescriptionForView:view]]];
+
+    // 先分析选中元素本身：它就是"显性 UI 模块"时，直接给出可疑度结论。
+    FLEXingElementScore *selfScore = [[FLEXingElementScorer sharedScorer] scoreView:view];
+    NSString *selfReason = selfScore.reasons.firstObject;
+    NSMutableString *scoreLine = [NSMutableString stringWithFormat:@"当前元素评分：%.0f",
+                                  selfScore.totalScore];
+    if (selfScore.isProtected) {
+        [scoreLine appendString:@"（系统保护）"];
+    } else if (selfReason.length > 0) {
+        [scoreLine appendFormat:@" · %@", selfReason];
+    }
+    [messageLines addObject:scoreLine];
+
+    [messageLines addObject:@"默认只作用于此处的元素；需要整类生效请选「所有同类」。"];
+    if (manualNode) {
+        [messageLines addObject:[NSString stringWithFormat:@"提示：第 %ld 层容器有可见内容，已跳过自动回收。",
+                                 (long)manualNode.depth]];
+    }
+
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:className
-                         message:[NSString stringWithFormat:@"位置：%@\n默认只作用于此处的元素；需要整类生效请选「所有同类」。",
-                                  [self _positionDescriptionForView:view]]
+                         message:[messageLines componentsJoinedByString:@"\n"]
                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     __weak typeof(self) weakSelf = self;
@@ -231,10 +327,32 @@
     addAction(@"设为透明（仅此处）", FLEXingRuleActionAlphaZero, YES);
     addAction(@"禁用交互（仅此处）", FLEXingRuleActionDisableInteraction, YES);
 
-    // 空容器 / 透明 / 不可交互的子视图在选点手势里点不到，给一条从当前视图向下
-    // 钻取的入口，保证「UI 层下的内部元素」也能加规则。
+    // 隐藏目标本身后，父链里的纯包裹容器仍会占住空间；这里提供一步到位的
+    // "隐藏 + 回收第 N 层占位" 组合动作。
+    UIView *reclaimView = reclaimNode.view;
+    if (reclaimView) {
+        NSString *title = [NSString stringWithFormat:@"隐藏并回收第 %ld 层 %@ 占位",
+                           (long)reclaimNode.depth, NSStringFromClass(reclaimView.class)];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            FLEXingRule *reclaimRule = [strongSelf _l3ReclaimRuleFromNode:reclaimNode bundleID:bundleID];
+            if (!reclaimRule) return;
+            draft.action = FLEXingRuleActionHidden;
+            draft.preciseTargeting = YES;
+            [strongSelf _commitQuickRulePair:@[draft, reclaimRule]
+                                  sourceView:view
+                                 reclaimView:reclaimView
+                                        host:host];
+        }]];
+    }
+
+    // 空容器 / 透明 / 不可交互的子视图在选点手势里点不到；同时这里也是
+    // "分析这个 UI 模块 → 找出关键元素" 的主入口。
     if (view.subviews.count > 0) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"选择内部的子元素…"
+        [sheet addAction:[UIAlertAction actionWithTitle:@"智能分析内部元素（按可疑度排序）…"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *alertAction) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -287,9 +405,11 @@
     NSMutableArray<FLEXingChildViewItem *> *items = [NSMutableArray array];
     [self _collectChildViewsOfView:view depth:1 into:items];
     if (items.count == 0) {
-        [self _showAlert:@"没有可选子元素" host:host];
+        [self _showAlert:@"该视图没有可分析的下级元素" host:host];
         return;
     }
+    // 智能排序：按"像广告/弹窗/无用元素"的程度降序，方便一眼找到关键目标。
+    [self _applyElementScoresToItems:items root:view];
 
     FLEXingChildViewPickerController *picker =
         [[FLEXingChildViewPickerController alloc] initWithStyle:UITableViewStyleInsetGrouped];
@@ -328,6 +448,72 @@
         [items addObject:item];
         [self _collectChildViewsOfView:subview depth:depth + 1 into:items];
     }
+}
+
+// 用评分器的结果给候选项排序：缩进仍取真实层级，顺序只反映推荐优先级。
+- (void)_applyElementScoresToItems:(NSMutableArray<FLEXingChildViewItem *> *)items root:(UIView *)root {
+    if (items.count == 0 || !root) return;
+
+    NSArray<FLEXingElementScore *> *scores =
+        [[FLEXingElementScorer sharedScorer] rankCandidatesUnderView:root maxDepth:6 maxCount:300];
+    NSMutableDictionary<NSValue *, FLEXingElementScore *> *scoreByView = [NSMutableDictionary dictionary];
+    for (FLEXingElementScore *score in scores) {
+        UIView *view = score.view;
+        if (!view) continue;
+        scoreByView[[NSValue valueWithNonretainedObject:view]] = score;
+    }
+
+    for (FLEXingChildViewItem *item in items) {
+        UIView *view = item.view;
+        if (!view) continue;
+        FLEXingElementScore *score = scoreByView[[NSValue valueWithNonretainedObject:view]];
+        if (!score) continue;
+        item.score = score.totalScore;
+        item.scoreReason = score.reasons.firstObject;
+        item.protectedElement = score.isProtected;
+    }
+
+    [items sortUsingComparator:^NSComparisonResult(FLEXingChildViewItem *a, FLEXingChildViewItem *b) {
+        if (a.score == b.score) return NSOrderedSame;
+        return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+    }];
+}
+
+// 分析器节点 → 第 N 层容器的 L3 回收规则。
+// 字段必须按容器层重新计算：沿用原视图的 className / 祖先链会导致规则永不生效。
+- (FLEXingRule *)_l3ReclaimRuleFromNode:(FLEXingOcclusionNode *)node bundleID:(NSString *)bundleID {
+    UIView *container = node.view;
+    if (!container) return nil;
+
+    FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID];
+    rule.layer = FLEXingRuleLayerL3;
+    rule.action = node.recommendation == FLEXingOcclusionRecommendationReclaimConstraints
+        ? FLEXingRuleActionReclaimConstraints
+        : FLEXingRuleActionReclaimFrame;
+    rule.className = NSStringFromClass(container.class);
+
+    NSMutableArray<NSString *> *ancestors = [NSMutableArray array];
+    UIView *current = container.superview;
+    NSInteger depth = 0;
+    while (current && depth < 4) {
+        [ancestors addObject:NSStringFromClass(current.class)];
+        current = current.superview;
+        depth++;
+    }
+    rule.ancestorSignature = [ancestors componentsJoinedByString:@">"];
+
+    UIWindow *window = container.window;
+    if (window) rule.windowClass = NSStringFromClass(window.class);
+
+    rule.preciseTargeting = YES;
+    rule.reclaimTargets = nil;   // 回收清单由引擎运行时现场计算，这里只做诊断展示。
+    if (rule.action == FLEXingRuleActionReclaimConstraints) {
+        rule.recoverable = node.constraintsRecoverable;
+    } else {
+        rule.recoverable = YES;
+    }
+    rule.name = [NSString stringWithFormat:@"回收占位 %@", rule.className];
+    return rule;
 }
 
 - (void)_commitQuickRule:(FLEXingRule *)rule sourceView:(UIView *)view host:(UIViewController *)host {
@@ -372,6 +558,71 @@
 
     [self _showAlert:[NSString stringWithFormat:@"已添加：%@\n其它同类视图会在重新出现时生效。", rule.name ?: @"规则"]
                 host:host];
+}
+
+// 一次提交两条规则（目标隐藏 + 容器回收）：只重载一次、只提示一次。
+// 不使用 saveLocalRules: 整体替换，避免清空现有规则。
+- (void)_commitQuickRulePair:(NSArray<FLEXingRule *> *)rules
+                  sourceView:(UIView *)view
+                 reclaimView:(UIView *)reclaimView
+                        host:(UIViewController *)host {
+    if (rules.count == 0) return;
+
+    NSString *bundleID = rules.firstObject.bundleIdentifier
+        ?: (NSBundle.mainBundle.bundleIdentifier ?: @"");
+    NSArray<FLEXingRule *> *existingRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+
+    BOOL updatedReclaimRule = NO;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+
+    for (FLEXingRule *rule in rules) {
+        if (!rule) continue;
+        rule.enabled = YES;
+
+        if (rule.name.length == 0) {
+            NSString *prefix = rule.layer == FLEXingRuleLayerL3 ? @"回收占位" : @"隐藏";
+            rule.name = [NSString stringWithFormat:@"%@ %@", prefix, rule.className ?: @""];
+        }
+        if (rule.layer == FLEXingRuleLayerL2 && rule.preciseTargeting &&
+            ![rule.name containsString:@"仅此处"]) {
+            rule.name = [rule.name stringByAppendingString:@"（仅此处）"];
+        }
+
+        // 同目标已存在时复用 UUID；L3 的去重键只含类名，命中说明是覆盖旧回收规则。
+        for (FLEXingRule *existing in existingRules) {
+            if ([[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
+                if (rule.layer == FLEXingRuleLayerL3) updatedReclaimRule = YES;
+                rule.ruleUUID = existing.ruleUUID;
+                break;
+            }
+        }
+        [names addObject:rule.name ?: @""];
+    }
+
+    NSError *error = nil;
+    for (FLEXingRule *rule in rules) {
+        if (!rule) continue;
+        if (![[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error]) {
+            [self _showAlert:(error.localizedDescription ?: @"规则保存失败") host:host];
+            return;
+        }
+    }
+
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    if (view) {
+        [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:view];
+    }
+    if (reclaimView) {
+        [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:reclaimView];
+    }
+
+    NSMutableString *message = [NSMutableString stringWithFormat:@"已添加：%@\n其它同类视图会在重新出现时生效。",
+                                [names componentsJoinedByString:@" + "]];
+    if (updatedReclaimRule) {
+        [message appendString:@"\n已更新该容器的回收规则（同一类名容器只保留一条）。"];
+    }
+    [self _showAlert:message host:host];
 }
 
 // ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────

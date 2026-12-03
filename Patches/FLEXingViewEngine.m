@@ -10,6 +10,55 @@
 /// 记录某个视图已经应用过哪些规则，避免重复触发（例如 removeFromSuperview 后重插）
 static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
 
+/// 与 ReclaimConstraints 清零范围保持一致的候选约束集合：
+/// 自身宽高约束 + 父视图上涉及该视图的宽高约束。
+static NSArray<NSLayoutConstraint *> *FLEXingCandidateSizeConstraintsForView(UIView *view) {
+    NSMutableArray<NSLayoutConstraint *> *result = [NSMutableArray array];
+    if (!view) return result;
+
+    for (NSLayoutConstraint *c in view.constraints) {
+        if (c.firstItem == view && c.secondItem == nil &&
+            (c.firstAttribute == NSLayoutAttributeWidth ||
+             c.firstAttribute == NSLayoutAttributeHeight)) {
+            [result addObject:c];
+        }
+    }
+
+    UIView *parent = view.superview;
+    if (parent) {
+        for (NSLayoutConstraint *c in parent.constraints) {
+            if ((c.firstItem == view || c.secondItem == view) &&
+                (c.firstAttribute == NSLayoutAttributeWidth ||
+                 c.firstAttribute == NSLayoutAttributeHeight)) {
+                [result addObject:c];
+            }
+        }
+    }
+    return result;
+}
+
+/// 约束是否引用了除目标视图之外的存活视图。
+/// window == nil 但仍在视图树中的视图（转场/复用中）同样视为存活。
+static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constraint, NSArray *excluding) {
+    NSMutableArray *items = [NSMutableArray array];
+    if (constraint.firstItem) [items addObject:constraint.firstItem];
+    if (constraint.secondItem) [items addObject:constraint.secondItem];
+
+    for (id item in items) {
+        if ([excluding containsObject:item]) continue;
+
+        if ([item isKindOfClass:UIView.class]) {
+            UIView *other = (UIView *)item;
+            if (other.window != nil || other.superview != nil) return YES;
+        } else if ([item isKindOfClass:UILayoutGuide.class]) {
+            UILayoutGuide *guide = (UILayoutGuide *)item;
+            UIView *owner = guide.owningView;
+            if (owner && ![excluding containsObject:owner]) return YES;
+        }
+    }
+    return NO;
+}
+
 @interface FLEXingViewEngine ()
 /// ruleUUID → 归档原值（用于 L3 恢复）
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<FLEXingReclaimTarget *> *> *archivedTargets;
@@ -117,6 +166,15 @@ static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
         // ── L3：约束归零 ───────────────────────────────────────────────────────
 
         case FLEXingRuleActionReclaimConstraints: {
+            // 同步二次校验：约束可能被其它存活兄弟共享，直接清零会误伤。
+            // 检测必须在 dispatch_async 之前完成，命中时本次规则不算生效。
+            for (NSLayoutConstraint *c in FLEXingCandidateSizeConstraintsForView(view)) {
+                if (FLEXingConstraintInvolvesOtherLiveView(c, @[view])) {
+                    rule.installStatus = nil;
+                    return FLEXingViewApplyResultConstraintShared;
+                }
+            }
+
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSMutableArray<FLEXingReclaimTarget *> *archived = [NSMutableArray array];
                 for (NSLayoutConstraint *c in view.constraints) {

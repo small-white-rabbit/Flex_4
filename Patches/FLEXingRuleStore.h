@@ -58,6 +58,19 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 批量删除：一次内存过滤 + 一次落盘，避免逐条写盘导致卡顿。
 - (BOOL)deleteLocalRulesWithUUIDs:(NSArray<NSString *> *)uuids error:(NSError *__autoreleasing _Nullable *)error;
 
+// ─── 删除留痕（元素评分器的历史反馈） ─────────────────────────────────────────
+
+/// 删除前调用，追加一条 deleted 记录。落盘失败不阻断删除。
+- (void)recordDeletionForRule:(FLEXingRule *)rule;
+/// 批量版本：一次落盘写完所有记录，避免批量删除时的重复 IO。
+- (void)recordDeletionsForRules:(NSArray<FLEXingRule *> *)rules;
+/// 该去重键在指定 bundle 下是否曾被删除过。
+- (BOOL)wasEverDeletedForDeduplicationKey:(NSString *)deduplicationKey bundleID:(NSString *)bundleID;
+
+/// 删除留痕文件路径
++ (NSString *)actionHistoryPath;
++ (NSArray<NSString *> *)actionHistoryPathCandidates;
+
 // ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
 
 /// 写入订阅拉取结果缓存（整体替换，非增量）
