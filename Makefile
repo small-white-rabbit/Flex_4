@@ -20,6 +20,13 @@ ifneq ($(wildcard $(FLEX_LOCAL_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_LOCAL_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_LOCAL_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 快照页空窗口崩溃修复：view.window == nil 时不要 NSParameterAssert / push nil。
+# 单独一个 patch，保证 CI 拉取干净子模块后也能带上这个修复。
+FLEX_SNAPSHOT_FIX_PATCH := $(CURDIR)/tools/flex-snapshot-nil-fix.patch
+ifneq ($(wildcard $(FLEX_SNAPSHOT_FIX_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 || true)
+endif
+
 ifneq ($(wildcard tools/flex4-autoflex-option-a.py),)
 $(shell python3 tools/flex4-autoflex-option-a.py >/dev/null 2>&1 || true)
 endif

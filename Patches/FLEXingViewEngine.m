@@ -101,9 +101,14 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<FLEXingReclaimTarget *> *> *archivedTargets;
 /// 延迟规则（L2/L3，待视图出现时匹配）
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *deferredRules;
+/// 视图规则命中统计（ruleUUID → 次数 / CFD 时间戳），与 L1 一起用于跨进程展示。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *ruleHitCounts;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *ruleLastHitTimes;
 @property (nonatomic, strong) NSLock *lock;
 - (BOOL)rule:(FLEXingRule *)rule matchesView:(UIView *)view;
 - (BOOL)_installPersistentHiddenForView:(UIView *)view rule:(FLEXingRule *)rule;
+- (FLEXingViewApplyResult)_applyRuleCore:(FLEXingRule *)rule toView:(UIView *)view;
+- (void)_tickRuleHit:(FLEXingRule *)rule;
 @end
 
 @implementation FLEXingViewEngine
@@ -119,6 +124,8 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
     self = [super init];
     _archivedTargets = [NSMutableDictionary dictionary];
     _deferredRules   = [NSMutableArray array];
+    _ruleHitCounts   = [NSMutableDictionary dictionary];
+    _ruleLastHitTimes = [NSMutableDictionary dictionary];
     _lock            = [NSLock new];
     return self;
 }
@@ -126,6 +133,38 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
 // ─── 应用规则到视图 ───────────────────────────────────────────────────────────
 
 - (FLEXingViewApplyResult)applyRule:(FLEXingRule *)rule toView:(UIView *)view {
+    FLEXingViewApplyResult result = [self _applyRuleCore:rule toView:view];
+    // 命中成功或不可恢复（如 removeFromSuperview）都算这条规则真的作用到了视图。
+    if (result == FLEXingViewApplyResultSuccess ||
+        result == FLEXingViewApplyResultUnrecoverable) {
+        [self _tickRuleHit:rule];
+    }
+    return result;
+}
+
+- (void)_tickRuleHit:(FLEXingRule *)rule {
+    NSString *uuid = rule.ruleUUID;
+    if (uuid.length == 0) return;
+    [_lock lock];
+    _ruleHitCounts[uuid] = @([_ruleHitCounts[uuid] integerValue] + 1);
+    _ruleLastHitTimes[uuid] = @(CFAbsoluteTimeGetCurrent());
+    [_lock unlock];
+}
+
+- (NSDictionary<NSString *, NSDictionary<NSString *, id> *> *)hitSnapshot {
+    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+    [_lock lock];
+    for (NSString *uuid in _ruleHitCounts) {
+        snapshot[uuid] = @{
+            @"count": _ruleHitCounts[uuid],
+            @"last":  _ruleLastHitTimes[uuid] ?: @(0),
+        };
+    }
+    [_lock unlock];
+    return snapshot;
+}
+
+- (FLEXingViewApplyResult)_applyRuleCore:(FLEXingRule *)rule toView:(UIView *)view {
     if (!view) return FLEXingViewApplyResultViewNil;
 
     switch (rule.action) {

@@ -620,12 +620,18 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
-    // 规则行保持添加顺序：不按启用状态 / 名称重排，开关只改变状态不改变位置。
+    // 规则行保持添加顺序：不按启用状态 / 名称重排，开关只改变状态不改变位置；
+    // 仅把「置顶」的规则整体提到本组最前面。
     for (NSString *bundleID in bundleOrder) {
+        NSArray<FLEXingRule *> *original = groups[bundleID];
+        NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:original.count];
+        for (FLEXingRule *rule in original) if (rule.pinned) [ordered addObject:rule];
+        for (FLEXingRule *rule in original) if (!rule.pinned) [ordered addObject:rule];
+
         [sections addObject:@{
             FLEXingBundleIDKey: bundleID,
             FLEXingAppNameKey: [self displayNameForBundle:bundleID],
-            FLEXingRulesKey: [groups[bundleID] copy]
+            FLEXingRulesKey: [ordered copy]
         }];
     }
 
@@ -1024,7 +1030,15 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
                            FLEXingRuleValueTypeShortName(rule.valueType), baseName];
     cell.textLabel.numberOfLines = 1;
-    cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
+    if (rule.pinned && rule.enabled) {
+        cell.textLabel.textColor = UIColor.systemOrangeColor;
+    } else {
+        cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
+    }
+    // 置顶行用浅橙底标识，和普通规则区分，降低误删概率。
+    cell.backgroundColor = rule.pinned
+        ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
+        : UIColor.secondarySystemGroupedBackgroundColor;
 
     NSString *failure = rule.installStatus ?: @"";
     NSString *statusText = [self _installStatusTextForRule:rule];
@@ -1050,6 +1064,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             : rule.conditionKeyPath;
         [parts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
     }
+    if (rule.pinned) [parts insertObject:@"置顶" atIndex:0];
 
     if (rule.name.length == 0) {
         [parts addObject:FLEXingRuleActionDisplayName(rule.action)];
@@ -1373,6 +1388,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         completionHandler(YES);
     }];
 
+    UIContextualAction *pinAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+                            title:(rule.pinned ? @"取消置顶" : @"置顶")
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+        rule.pinned = !rule.pinned;
+        [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+        [self reloadRules];
+        completionHandler(YES);
+    }];
+    pinAction.backgroundColor = UIColor.systemOrangeColor;
+
     UIContextualAction *copyAction = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleNormal
                             title:@"副本"
@@ -1382,7 +1408,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
     copyAction.backgroundColor = UIColor.systemBlueColor;
 
-    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, copyAction]];
+    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, pinAction, copyAction]];
 }
 
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView

@@ -71,6 +71,54 @@ static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
     holder.lastHitTime = CFAbsoluteTimeGetCurrent();
 }
 
+// ─── 同一次运行内的命中累计 ───────────────────────────────────────────────────
+// 热重载会销毁并重建 IMP holder，命中数原本会清零，导致"明明生效却显示未命中"。
+// 这里在卸载时把计数存起来，重新安装同 UUID 的规则时再种回新 holder。
+
+static NSMutableDictionary<NSString *, NSDictionary *> *FLEXingCumulativeHitsMap(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+static NSLock *FLEXingCumulativeHitsLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static void FLEXingCumulativeSeedHolder(NSString *uuid, FLEXingUnitIMPHolder *holder) {
+    if (uuid.length == 0 || !holder) return;
+    [FLEXingCumulativeHitsLock() lock];
+    NSDictionary *entry = FLEXingCumulativeHitsMap()[uuid];
+    if (entry) {
+        holder.hitCount = [entry[@"count"] integerValue];
+        holder.lastHitTime = [entry[@"last"] doubleValue];
+    }
+    [FLEXingCumulativeHitsLock() unlock];
+}
+
+static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRecord *> *records) {
+    [FLEXingCumulativeHitsLock() lock];
+    for (FLEXingUnitRecord *record in records.allValues) {
+        NSString *uuid = record.ruleUUID;
+        FLEXingUnitIMPHolder *holder = record.impHolder;
+        if (uuid.length == 0 || !holder) continue;
+
+        NSInteger count = holder.hitCount;
+        NSTimeInterval last = holder.lastHitTime;
+        NSDictionary *existing = FLEXingCumulativeHitsMap()[uuid];
+        if (existing) {
+            count = MAX(count, [existing[@"count"] integerValue]);
+            last = MAX(last, [existing[@"last"] doubleValue]);
+        }
+        FLEXingCumulativeHitsMap()[uuid] = @{@"count": @(count), @"last": @(last)};
+    }
+    [FLEXingCumulativeHitsLock() unlock];
+}
+
 // ─── FLEXingUnitEngine ────────────────────────────────────────────────────────
 
 @class FLEXingUnitIMPHolder;
@@ -208,6 +256,8 @@ static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
 
     // 生成替换 IMP
     FLEXingUnitIMPHolder *impHolder = [FLEXingUnitIMPHolder new];
+    // 热重载后沿用本次运行之前的命中数，避免列表误报"未命中"。
+    FLEXingCumulativeSeedHolder(rule.ruleUUID, impHolder);
     IMP newIMP = [self _makeIMPForRule:rule method:method holder:impHolder];
     if (!newIMP) {
         rule.installStatus = @"hookFailed";
@@ -894,6 +944,8 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
             }
         }
     }
+    // 卸载前把命中数存进本次运行的累计表，重装后可以继续累计。
+    FLEXingCumulativeStoreRecords(_installed);
     [_installed removeAllObjects];
     [_byUUID removeAllObjects];
     [_lock unlock];

@@ -181,6 +181,8 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 @property (nonatomic) NSInteger hitCount;
 /// 最近命中时间（跨进程统计回填；0 表示本次运行还没命中/未上报）
 @property (nonatomic) NSTimeInterval lastHitTime;
+/// 置顶：确认有效后固定在列表最前面，防止误删；会随规则持久化。
+@property (nonatomic) BOOL pinned;
 
 // ─── 工厂方法 ───────────────────────────────────────────────────────────────
 

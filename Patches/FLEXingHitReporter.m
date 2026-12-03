@@ -10,6 +10,7 @@
 #import "FLEXingHitReporter.h"
 #import "FLEXingHitStats.h"
 #import "FLEXingUnitEngine.h"
+#import "FLEXingViewEngine.h"
 #import <UIKit/UIKit.h>
 
 static NSString *gFLEXingHitBundleID;
@@ -76,8 +77,23 @@ static dispatch_source_t gFLEXingHitTimer;
 
     if (bundleID.length == 0) return;
 
-    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *snapshot =
-        [[FLEXingUnitEngine sharedEngine] hitSnapshot];
+    // L1 方法规则 + L2/L3 视图规则都要统计，否则"隐藏类"规则永远显示未命中。
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *snapshot =
+        [[[FLEXingUnitEngine sharedEngine] hitSnapshot] mutableCopy];
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *viewSnapshot =
+        [[FLEXingViewEngine sharedEngine] hitSnapshot];
+    for (NSString *uuid in viewSnapshot) {
+        NSDictionary *viewEntry = viewSnapshot[uuid];
+        NSDictionary *unitEntry = snapshot[uuid];
+        if (!unitEntry) {
+            snapshot[uuid] = viewEntry;
+            continue;
+        }
+        NSInteger count = [unitEntry[@"count"] integerValue] + [viewEntry[@"count"] integerValue];
+        NSTimeInterval last = MAX([unitEntry[@"last"] doubleValue],
+                                  [viewEntry[@"last"] doubleValue]);
+        snapshot[uuid] = @{@"count": @(count), @"last": @(last)};
+    }
 
     NSMutableString *fingerprint = [NSMutableString string];
     for (NSString *uuid in [snapshot.allKeys sortedArrayUsingSelector:@selector(compare:)]) {

@@ -303,7 +303,12 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
     if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
         [[FLEXingRuleStore sharedStore] reloadFromDisk];
     }
-    self.rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID];
+    NSArray<FLEXingRule *> *loaded = [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID];
+    // 置顶规则整体移到最前面，其余保持原顺序。
+    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:loaded.count];
+    for (FLEXingRule *rule in loaded) if (rule.pinned) [ordered addObject:rule];
+    for (FLEXingRule *rule in loaded) if (!rule.pinned) [ordered addObject:rule];
+    self.rules = ordered;
     [self _applyHitStats];
     [self.tableView reloadData];
 }
@@ -420,16 +425,22 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
             : rule.conditionKeyPath;
         [detailParts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
     }
+    if (rule.pinned) [detailParts insertObject:@"置顶" atIndex:0];
     cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
 
-    // 颜色：已安装正常色，禁用灰，错误红
-    if ([rule.installStatus isEqualToString:@"installed"]) {
+    // 颜色：置顶橙色 + 浅橙底；已安装正常色，禁用灰，错误红
+    if (rule.pinned && rule.enabled) {
+        cell.textLabel.textColor = UIColor.systemOrangeColor;
+    } else if ([rule.installStatus isEqualToString:@"installed"]) {
         cell.textLabel.textColor = UIColor.labelColor;
     } else if (!rule.enabled) {
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
     } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] || [status containsString:@"不一致"]) {
         cell.textLabel.textColor = UIColor.systemRedColor;
     }
+    cell.backgroundColor = rule.pinned
+        ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
+        : UIColor.secondarySystemGroupedBackgroundColor;
 
     // 行内开关：不进入详情页即可启停，满足「快速修改」。
     FLEXingRuleListSwitch *toggle = [[FLEXingRuleListSwitch alloc] init];
@@ -536,6 +547,36 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self.navigationController presentViewController:sheet animated:YES completion:nil];
 }
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != 1 || self.rules.count == 0 ||
+        indexPath.row >= (NSInteger)self.rules.count) return nil;
+
+    FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+
+    UIContextualAction *deleteAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+                            title:@"删除"
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^done)(BOOL)) {
+        [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
+        [self reload];
+        done(YES);
+    }];
+
+    UIContextualAction *pinAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+                            title:(rule.pinned ? @"取消置顶" : @"置顶")
+                          handler:^(UIContextualAction *action, UIView *sourceView, void (^done)(BOOL)) {
+        rule.pinned = !rule.pinned;
+        [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+        [self reload];
+        done(YES);
+    }];
+    pinAction.backgroundColor = UIColor.systemOrangeColor;
+
+    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, pinAction]];
+}
+
 - (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle == UITableViewCellEditingStyleDelete && indexPath.section == 1 && self.rules.count > 0) {

@@ -1,0 +1,76 @@
+diff --git a/Classes/ViewHierarchy/FLEXHierarchyViewController.m b/Classes/ViewHierarchy/FLEXHierarchyViewController.m
+index eb47b53..354005c 100644
+--- a/Classes/ViewHierarchy/FLEXHierarchyViewController.m
++++ b/Classes/ViewHierarchy/FLEXHierarchyViewController.m
+@@ -131,9 +131,14 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyViewMode) {
+                 self.treeViewController.selectedView = self.selectedView;
+                 break;
+             case FLEXHierarchyViewMode3DSnapshot:
+-                [self pushViewController:self.snapshotViewController animated:NO];
+-                self.toolbarHidden = NO;
+-                self.snapshotViewController.selectedView = self.selectedView;
++                // 视图已被移出窗口时 snapshotViewController 可能为 nil，不能 push nil。
++                if (self.snapshotViewController) {
++                    [self pushViewController:self.snapshotViewController animated:NO];
++                    self.toolbarHidden = NO;
++                    self.snapshotViewController.selectedView = self.selectedView;
++                } else {
++                    self.toolbarHidden = YES;
++                }
+                 break;
+         }
+ 
+diff --git a/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m b/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
+index 5e9b08d..da0981b 100644
+--- a/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
++++ b/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
+@@ -145,7 +145,8 @@
+ }
+ 
+ + (UIImage *)_snapshotVisualEffectBackdropView:(UIView *)view {
+-    NSParameterAssert(view.window);
++    // 视图已不在窗口里时无法做整窗截图，返回 nil 而不是 NSParameterAssert 崩溃。
++    if (!view.window) return nil;
+ 
+     // UIVisualEffectView is a special case that cannot be snapshotted
+     // the same way as any other view. From Apple docs:
+diff --git a/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m b/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m
+index 6fbc933..d28adbc 100644
+--- a/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m
++++ b/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m
+@@ -46,15 +46,31 @@ BOOL const kFHSViewControllerExcludeFLEXWindows = YES;
+ }
+ 
+ + (instancetype)snapshotViewsAtTap:(NSArray<UIView *> *)viewsAtTap selectedView:(UIView *)view {
+-    NSParameterAssert(viewsAtTap.count);
+-    NSParameterAssert(view.window);
+-    return [[self alloc] initWithViews:@[view.window] viewsAtTap:viewsAtTap selectedView:view];
++    if (viewsAtTap.count == 0) return nil;
++
++    // 视图可能在弹窗关闭 / cell 复用 / 转场中被移出窗口，直接 NSParameterAssert(view.window)
++    // 会把整个 App 打断。这里优先找同批仍在窗口里的视图，找不到就退化为全部窗口。
++    UIWindow *window = view.window;
++    if (!window) {
++        for (UIView *candidate in viewsAtTap) {
++            if (candidate.window) {
++                window = candidate.window;
++                break;
++            }
++        }
++    }
++    if (!window) {
++        NSArray<UIWindow *> *windows = UIApplication.sharedApplication.windows;
++        if (windows.count == 0) return nil;
++        return [[self alloc] initWithViews:windows viewsAtTap:nil selectedView:nil];
++    }
++    return [[self alloc] initWithViews:@[window] viewsAtTap:viewsAtTap selectedView:view];
+ }
+ 
+ - (id)initWithViews:(NSArray<UIView *> *)views
+          viewsAtTap:(NSArray<UIView *> *)viewsAtTap
+        selectedView:(UIView *)view {
+-    NSParameterAssert(views.count);
++    if (views.count == 0) return nil;
+ 
+     self = [super init];
+     if (self) {
