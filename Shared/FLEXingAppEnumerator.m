@@ -176,6 +176,7 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
     application.systemApplication = [bundleIdentifier hasPrefix:@"com.apple."];
     NSString *executable = info[@"CFBundleExecutable"];
     application.executableName = [executable isKindOfClass:NSString.class] ? executable : fileName;
+    application.bundlePath = path;
     return application;
 }
 
@@ -241,6 +242,11 @@ static NSString *FLEXingCleanDisplayName(NSArray<NSString *> *candidates, NSStri
             application.displayName = displayName;
             application.bundleIdentifier = bundleIdentifier;
             application.systemApplication = [applicationType isEqualToString:@"System"] || [bundleIdentifier hasPrefix:@"com.apple."];
+            SEL urlSelector = NSSelectorFromString(@"bundleURL");
+            if ([proxy respondsToSelector:urlSelector]) {
+                id url = [proxy performSelector:urlSelector];
+                if ([url isKindOfClass:NSURL.class]) application.bundlePath = [(NSURL *)url path];
+            }
             results[bundleIdentifier] = application;
         }
     } @catch (NSException *exception) {

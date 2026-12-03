@@ -16,6 +16,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, getter=isSystemApplication) BOOL systemApplication;
 /// 可执行文件名，用于匹配进程列表中的运行状态（LSApplicationWorkspace 来源可能为空）。
 @property (nonatomic, copy, nullable) NSString *executableName;
+/// .app 目录路径，用于读取应用图标（LSApplicationWorkspace 来源可能为空）。
+@property (nonatomic, copy, nullable) NSString *bundlePath;
 /// True for entries that only exist because they were hand-typed in "添加应用"
 /// (or are already saved but no longer installed). These can be swipe-deleted.
 @property (nonatomic, assign) BOOL userAdded;

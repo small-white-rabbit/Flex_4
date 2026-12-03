@@ -5,11 +5,14 @@
 
 #import "FLEXingHomeViewController.h"
 #import "FLEXingAppsViewController.h"
+#import "FLEXingAppSettingsViewController.h"
+#import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 #import <sys/stat.h>
 
 static NSString * const FLEXingHomeCellIdentifier = @"FLEXingHomeCell";
@@ -65,6 +68,75 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
                                              NULL, NULL, true);
     }
     return saved;
+}
+
+/// 从 .app 目录里的传统 PNG 图标文件读图；资源目录（Assets.car）型应用会读不到。
+static UIImage *FLEXingIconFromBundlePath(NSString *bundlePath) {
+    if (bundlePath.length == 0) return nil;
+
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                          [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+    if ([info isKindOfClass:NSDictionary.class]) {
+        NSDictionary *icons = info[@"CFBundleIcons"];
+        if (![icons isKindOfClass:NSDictionary.class]) icons = info[@"CFBundleIcons~ipad"];
+        if ([icons isKindOfClass:NSDictionary.class]) {
+            NSDictionary *primary = icons[@"CFBundlePrimaryIcon"];
+            if ([primary isKindOfClass:NSDictionary.class]) {
+                NSArray *files = primary[@"CFBundleIconFiles"];
+                if ([files isKindOfClass:NSArray.class]) [names addObjectsFromArray:files];
+                NSString *iconName = primary[@"CFBundleIconName"];
+                if ([iconName isKindOfClass:NSString.class]) [names addObject:iconName];
+            }
+        }
+        NSString *legacy = info[@"CFBundleIconFile"];
+        if ([legacy isKindOfClass:NSString.class] && legacy.length > 0) [names addObject:legacy];
+    }
+    [names addObjectsFromArray:@[@"AppIcon60x60", @"AppIcon76x76", @"Icon-60", @"Icon", @"AppIcon"]];
+
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSArray<NSString *> *suffixes = @[@"@3x.png", @"@2x.png", @".png"];
+    for (NSString *name in names) {
+        if (![name isKindOfClass:NSString.class] || name.length == 0) continue;
+        NSString *base = name;
+        if ([base.pathExtension.lowercaseString isEqualToString:@"png"]) {
+            base = base.stringByDeletingPathExtension;
+        }
+        for (NSString *suffix in suffixes) {
+            NSString *path = [bundlePath stringByAppendingPathComponent:[base stringByAppendingString:suffix]];
+            if ([manager fileExistsAtPath:path]) {
+                UIImage *image = [UIImage imageWithContentsOfFile:path];
+                if (image) return image;
+            }
+        }
+    }
+    return nil;
+}
+
+/// SpringBoardServices 的图标接口，兼容资源目录型应用（Assets.car）。
+static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+
+    static void *handle = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        handle = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+                        RTLD_LAZY);
+    });
+    if (!handle) return nil;
+
+    typedef CFTypeRef (*IconFunction)(CFStringRef);
+    IconFunction function = (IconFunction)dlsym(handle, "SBSCopyIconImagePNGDataForDisplayIdentifier");
+    if (!function) return nil;
+
+    CFTypeRef data = function((__bridge CFStringRef)bundleIdentifier);
+    if (!data) return nil;
+    if (CFGetTypeID(data) != CFDataGetTypeID()) {
+        CFRelease(data);
+        return nil;
+    }
+    NSData *pngData = (__bridge_transfer NSData *)data;
+    return [UIImage imageWithData:pngData];
 }
 
 #pragma mark - 状态卡片
@@ -203,6 +275,8 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *ruleCountsByBundle;
 /// 应用图标缓存，避免每次刷新都重新取图。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
+/// bundleID → 已安装应用信息（用于图标路径和名称）。
+@property (nonatomic, copy) NSDictionary<NSString *, FLEXingAppInfo *> *appInfoByBundle;
 @end
 
 @implementation FLEXingHomeViewController
@@ -252,6 +326,15 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 }
 
 - (void)refreshData {
+    // 已安装应用信息用于显示真实名称和图标；只在首次刷新时扫描一次。
+    if (!self.appInfoByBundle) {
+        NSMutableDictionary<NSString *, FLEXingAppInfo *> *map = [NSMutableDictionary dictionary];
+        for (FLEXingAppInfo *info in [FLEXingAppEnumerator installedApplications]) {
+            if (info.bundleIdentifier.length > 0) map[info.bundleIdentifier] = info;
+        }
+        self.appInfoByBundle = map;
+    }
+
     // 与规则页保持同一套同步路径：先把目标 App 沙盒里的规则拉回共享列表，
     // 导入 0 条时才重载磁盘，避免覆盖刚刚导入的内存结果。
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
@@ -315,18 +398,21 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     [self pushViewController:[[FLEXingAppsViewController alloc] init]];
 }
 
-/// 取真实应用图标：优先用私有 UIImage 接口，失败再退回 LSApplicationProxy。
+/// 取真实应用图标：优先从 .app 目录读 PNG，再依次尝试系统私有接口和 SpringBoard。
 - (UIImage *)appIconForBundleIdentifier:(NSString *)bundleIdentifier {
     if (bundleIdentifier.length == 0) return nil;
     UIImage *cached = self.iconCache[bundleIdentifier];
     if (cached) return cached;
 
-    UIImage *icon = nil;
-    SEL imageSelector = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:scale:");
-    if ([UIImage respondsToSelector:imageSelector]) {
-        typedef UIImage *(*IconFunction)(id, SEL, NSString *, CGFloat);
-        icon = ((IconFunction)objc_msgSend)([UIImage class], imageSelector,
-                                           bundleIdentifier, UIScreen.mainScreen.scale);
+    UIImage *icon = FLEXingIconFromBundlePath(self.appInfoByBundle[bundleIdentifier].bundlePath);
+
+    if (!icon) {
+        SEL imageSelector = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:scale:");
+        if ([UIImage respondsToSelector:imageSelector]) {
+            typedef UIImage *(*IconFunction)(id, SEL, NSString *, CGFloat);
+            icon = ((IconFunction)objc_msgSend)([UIImage class], imageSelector,
+                                               bundleIdentifier, UIScreen.mainScreen.scale);
+        }
     }
 
     if (!icon) {
@@ -341,6 +427,8 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
             }
         }
     }
+
+    if (!icon) icon = FLEXingSpringBoardIcon(bundleIdentifier);
 
     if (icon) self.iconCache[bundleIdentifier] = icon;
     return icon;
@@ -436,11 +524,14 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 
     UIImage *appIcon = [self appIconForBundleIdentifier:bundleID];
     cell.imageView.image = appIcon ?: [UIImage systemImageNamed:@"app.fill"];
-    cell.imageView.tintColor = UIColor.systemBlueColor;
+    cell.imageView.tintColor = appIcon ? nil : UIColor.systemBlueColor;
     cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
     cell.imageView.layer.cornerRadius = 8.0;
     cell.imageView.clipsToBounds = YES;
-    cell.textLabel.text = FLEXingHomeAppDisplayName(bundleID);
+    NSString *applicationName = self.appInfoByBundle[bundleID].displayName
+        ?: FLEXingHomeAppDisplayName(bundleID);
+    cell.textLabel.text = applicationName;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 条规则 · %@",
                                  (long)ruleCount, bundleID];
 
@@ -454,7 +545,22 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.appBundleIdentifiers.count == 0) [self openApps];
+    if (self.appBundleIdentifiers.count == 0) {
+        [self openApps];
+        return;
+    }
+    if (indexPath.row >= (NSInteger)self.appBundleIdentifiers.count) return;
+
+    NSString *bundleID = self.appBundleIdentifiers[(NSUInteger)indexPath.row];
+    NSString *name = self.appInfoByBundle[bundleID].displayName
+        ?: FLEXingHomeAppDisplayName(bundleID);
+    NSDictionary *applicationInfo = @{
+        @"name": name ?: bundleID,
+        @"bundleIdentifier": bundleID,
+    };
+    FLEXingAppSettingsViewController *settings =
+        [[FLEXingAppSettingsViewController alloc] initWithApplicationInfo:applicationInfo running:NO];
+    [self.navigationController pushViewController:settings animated:YES];
 }
 
 @end
