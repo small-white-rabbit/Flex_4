@@ -180,7 +180,7 @@
 
 // ─── FLEXingMethodListController（方法列表页）────────────────────────────────
 
-@interface FLEXingMethodListController () <UISearchResultsUpdating>
+@interface FLEXingMethodListController () <UISearchResultsUpdating, UIGestureRecognizerDelegate>
 @property (nonatomic, assign) Class       targetClass;
 @property (nonatomic, copy)   NSString   *bundleID;
 @property (nonatomic, strong) NSArray<_FLEXingMethodEntry *> *allMethods;
@@ -193,10 +193,17 @@
 @property (nonatomic, strong) UIBarButtonItem *doneButton;
 @property (nonatomic, strong) UIBarButtonItem *addButton;
 @property (nonatomic, assign) BOOL bridgeAvailable;
-// 全选 / 系统两指拖选
+// 全选 / 两指拖选
 /// 选择模式下的「全选 / 全不选」，放在导航栏左侧。
 @property (nonatomic, strong) UIBarButtonItem *selectAllNavButton;
 @property (nonatomic, assign) BOOL allSelected;
+// 自定义多选：不依赖系统 editing 选择，单点/两指拖动都由自己的手势驱动。
+@property (nonatomic, assign) BOOL selecting;
+@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *selectedIndexPaths;
+@property (nonatomic, strong) UITapGestureRecognizer *selectionTapRecognizer;
+@property (nonatomic, strong) UIPanGestureRecognizer *selectionPanRecognizer;
+@property (nonatomic, assign) NSInteger lastDragRow;
+@property (nonatomic, assign) BOOL dragSelectState;
 - (void)_showBatchAlert:(NSString *)message;
 @end
 
@@ -214,9 +221,27 @@
 
     self.title = [NSString stringWithFormat:@"%s", class_getName(_targetClass)];
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
-    self.tableView.allowsSelectionDuringEditing = YES;
-    self.tableView.allowsMultipleSelectionDuringEditing = YES;
     // 不用 registerClass，直接在 cellForRow 里创建 Subtitle 样式的 cell
+
+    self.selectionTapRecognizer = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_handleSelectionTap:)];
+    self.selectionTapRecognizer.cancelsTouchesInView = NO;
+    self.selectionTapRecognizer.delegate = self;
+    self.selectionTapRecognizer.enabled = NO;
+    // 挂在导航控制器视图上而不是 tableView：即使列表底部有浮层 / 空白带遮挡，
+    // 单点也能落到手势上；坐标仍换算到 tableView，非行区域会返回 nil 自然忽略。
+    UIView *tapHost = self.navigationController.view ?: self.tableView;
+    [tapHost addGestureRecognizer:self.selectionTapRecognizer];
+
+    // 两指拖动多选：自己按行区间补齐，避免快速拖动漏选。
+    self.selectionPanRecognizer = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_handleSelectionPan:)];
+    self.selectionPanRecognizer.minimumNumberOfTouches = 2;
+    self.selectionPanRecognizer.maximumNumberOfTouches = 2;
+    self.selectionPanRecognizer.cancelsTouchesInView = NO;
+    self.selectionPanRecognizer.delegate = self;
+    self.selectionPanRecognizer.enabled = NO;
+    [self.tableView addGestureRecognizer:self.selectionPanRecognizer];
 
     // 导航栏空间有限：固定宽度 + 短标题，避免 modal / 窄屏下标题视图被挤压导致整页变形。
     _segControl = [[UISegmentedControl alloc]
@@ -265,10 +290,28 @@
     [self _reloadMethods];
 }
 
+// 手势挂在 navigationController.view 上，离开页面时必须关掉，避免返回后
+// 残留的手势继续响应（target 失效）或误触其他页面。
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.selectionTapRecognizer.enabled = self.selecting;
+    self.selectionPanRecognizer.enabled = self.selecting;
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    self.selectionTapRecognizer.enabled = NO;
+    self.selectionPanRecognizer.enabled = NO;
+}
+
 // ─── 批量多选模式 ─────────────────────────────────────────────────────────────
 
 - (void)_enterSelectMode {
-    [self.tableView setEditing:YES animated:YES];
+    // 完全自管选择：不进入系统 editing，避免模态/浮层里系统选择手势吞掉单点。
+    self.selecting = YES;
+    [self.selectedIndexPaths removeAllObjects];
+    self.selectionTapRecognizer.enabled = YES;
+    self.selectionPanRecognizer.enabled = YES;
     self.allSelected = NO;
     self.selectAllNavButton.title = @"全选";
 
@@ -279,8 +322,7 @@
     self.navigationItem.leftBarButtonItem = self.selectAllNavButton;
     self.navigationItem.rightBarButtonItems = @[self.doneButton, self.addButton];
 
-    // 已创建的 cell 不会自动重算 accessoryType；等编辑动画开始后再重载，
-    // 既能让勾选态生效，又不会打断 setEditing 动画。
+    // 已创建的 cell 不会自动重算 accessoryType；这里重载一次让勾选态生效。
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.tableView reloadData];
     });
@@ -288,7 +330,10 @@
 }
 
 - (void)_exitSelectMode {
-    [self.tableView setEditing:NO animated:YES];
+    self.selecting = NO;
+    [self.selectedIndexPaths removeAllObjects];
+    self.selectionTapRecognizer.enabled = NO;
+    self.selectionPanRecognizer.enabled = NO;
     self.allSelected = NO;
     self.selectAllNavButton.title = @"全选";
 
@@ -300,6 +345,72 @@
     [self.tableView reloadData];
 }
 
+- (NSMutableSet<NSIndexPath *> *)selectedIndexPaths {
+    if (!_selectedIndexPaths) _selectedIndexPaths = [NSMutableSet set];
+    return _selectedIndexPaths;
+}
+
+- (BOOL)_isRowSelectable:(NSIndexPath *)indexPath {
+    return self.selecting && _filteredMethods.count > 0 &&
+        indexPath.row >= 0 && indexPath.row < (NSInteger)_filteredMethods.count;
+}
+
+- (void)_setSelected:(BOOL)selected forIndexPath:(NSIndexPath *)indexPath {
+    if (![self _isRowSelectable:indexPath]) return;
+    if (selected) [self.selectedIndexPaths addObject:indexPath];
+    else [self.selectedIndexPaths removeObject:indexPath];
+
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+    if (cell) {
+        cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark
+                                      : UITableViewCellAccessoryNone;
+        _FLEXingMethodEntry *entry = _filteredMethods[(NSUInteger)indexPath.row];
+        BOOL unsupported = [FLEXingTypeEncoding
+            unsupportedReasonForTypeEncoding:entry.typeEncoding] != nil;
+        cell.textLabel.textColor = (selected || unsupported)
+            ? UIColor.secondaryLabelColor : UIColor.labelColor;
+    }
+}
+
+- (void)_handleSelectionTap:(UITapGestureRecognizer *)gesture {
+    if (!self.selecting) return;
+    CGPoint point = [gesture locationInView:self.tableView];
+    NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:point];
+    if (![self _isRowSelectable:indexPath]) return;
+
+    BOOL selected = ![self.selectedIndexPaths containsObject:indexPath];
+    [self _setSelected:selected forIndexPath:indexPath];
+    [self _updateAddButton];
+}
+
+- (void)_handleSelectionPan:(UIPanGestureRecognizer *)gesture {
+    if (!self.selecting) return;
+    CGPoint point = [gesture locationInView:self.tableView];
+    NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:point];
+    if (![self _isRowSelectable:indexPath]) return;
+
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        // 初始行的反向状态决定整段拖动是“选”还是“取消选”。
+        self.dragSelectState = ![self.selectedIndexPaths containsObject:indexPath];
+        self.lastDragRow = indexPath.row;
+        [self _setSelected:self.dragSelectState forIndexPath:indexPath];
+    } else if (gesture.state == UIGestureRecognizerStateChanged) {
+        NSInteger from = MIN(self.lastDragRow, indexPath.row);
+        NSInteger to = MAX(self.lastDragRow, indexPath.row);
+        for (NSInteger row = from; row <= to; row++) {
+            [self _setSelected:self.dragSelectState
+                  forIndexPath:[NSIndexPath indexPathForRow:row inSection:0]];
+        }
+        self.lastDragRow = indexPath.row;
+    }
+    [self _updateAddButton];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
+}
+
 - (void)_toggleSelectAll {
     if (_filteredMethods.count == 0) {
         [self _showBatchAlert:@"当前没有可添加的方法。"];
@@ -308,13 +419,13 @@
     BOOL selectAll = !self.allSelected;
     self.allSelected = selectAll;
     self.selectAllNavButton.title = selectAll ? @"全不选" : @"全选";
-    NSInteger rows = (NSInteger)_filteredMethods.count;
-    for (NSInteger r = 0; r < rows; r++) {
-        NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:0];
-        if (selectAll) {
-            [self.tableView selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-        } else {
-            [self.tableView deselectRowAtIndexPath:ip animated:NO];
+
+    [self.selectedIndexPaths removeAllObjects];
+    if (selectAll) {
+        NSInteger rows = (NSInteger)_filteredMethods.count;
+        for (NSInteger row = 0; row < rows; row++) {
+            [self.selectedIndexPaths addObject:
+                [NSIndexPath indexPathForRow:row inSection:0]];
         }
     }
     [self.tableView reloadData];
@@ -329,7 +440,7 @@ shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)tableView:(UITableView *)tableView
 didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
-    if (!self.tableView.isEditing) {
+    if (!self.selecting) {
         [self _enterSelectMode];
     }
 }
@@ -339,7 +450,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)_updateAddButton {
-    NSUInteger count = self.tableView.indexPathsForSelectedRows.count;
+    NSUInteger count = self.selectedIndexPaths.count;
+    // 手动点选可能让「全选」状态失真，这里统一同步按钮文案。
+    BOOL allSelected = _filteredMethods.count > 0 &&
+        count == _filteredMethods.count;
+    self.allSelected = allSelected;
+    self.selectAllNavButton.title = allSelected ? @"全不选" : @"全选";
     self.addButton.enabled = count > 0;
     self.addButton.title = count > 0
         ? [NSString stringWithFormat:@"添加所选（%lu）", (unsigned long)count]
@@ -347,7 +463,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)_addSelected {
-    NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;
+    NSArray<NSIndexPath *> *selected = [[self.selectedIndexPaths allObjects]
+        sortedArrayUsingComparator:^NSComparisonResult(NSIndexPath *a, NSIndexPath *b) {
+            return [a compare:b];
+        }];
     if (selected.count == 0) {
         [self _showBatchAlert:@"请先勾选要添加的方法。"];
         return;
@@ -385,7 +504,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
 
-    // 等编辑态退场动画开始后的下一轮主循环再调用桥接，避免在 setEditing 过渡中
+    // 等退出选择态的界面更新完成后的下一轮主循环再调用桥接，避免过渡中
     // present 被系统丢弃，表现为点击「添加所选」没有任何反应。
     dispatch_async(dispatch_get_main_queue(), ^{
         ((void(*)(id, SEL, NSArray *, UIViewController *))
@@ -405,7 +524,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)_segChanged {
     // 切换段时退出多选（实例/类方法的选择互不相干）
-    if (self.tableView.isEditing) [self _exitSelectMode];
+    if (self.selecting) [self _exitSelectMode];
     // 切换段时清空搜索并重载
     _searchController.searchBar.text = @"";
     [self _reloadMethods];
@@ -445,7 +564,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     _allMethods      = [entries copy];
     _filteredMethods = _allMethods;
+    // 数据换了，旧 indexPath 全部失效，必须清空选择。
+    [self.selectedIndexPaths removeAllObjects];
+    self.allSelected = NO;
+    self.selectAllNavButton.title = @"全选";
     [self.tableView reloadData];
+    if (self.selecting) [self _updateAddButton];
 }
 
 // ─── UISearchResultsUpdating ──────────────────────────────────────────────────
@@ -459,9 +583,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             @"selectorName CONTAINS[cd] %@", q];
         _filteredMethods = [_allMethods filteredArrayUsingPredicate:pred];
     }
+    // 过滤后行号变化，旧 indexPath 不再指向原方法，必须清空。
+    [self.selectedIndexPaths removeAllObjects];
+    self.allSelected = NO;
+    self.selectAllNavButton.title = @"全选";
     [self.tableView reloadData];
-    // 过滤会清空勾选，同步按钮计数
-    if (self.tableView.isEditing) [self _updateAddButton];
+    if (self.selecting) [self _updateAddButton];
 }
 
 // ─── UITableViewDataSource / Delegate ────────────────────────────────────────
@@ -501,17 +628,24 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     } else {
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  %@", readable, e.typeEncoding];
     }
-    // 编辑态交给系统在左侧显示勾选圈；这里再挂 DisclosureIndicator 会让用户
-    // 看不到任何选中反馈，误以为「全选 / 添加所选」没生效。
-    cell.accessoryType = tv.isEditing ? UITableViewCellAccessoryNone
-                                      : UITableViewCellAccessoryDisclosureIndicator;
+    // 选择态由 selectedIndexPaths 驱动；非选择态才显示右侧箭头。
+    BOOL rowSelected = [self.selectedIndexPaths containsObject:ip];
+    if (self.selecting) {
+        cell.accessoryType = rowSelected ? UITableViewCellAccessoryCheckmark
+                                         : UITableViewCellAccessoryNone;
+        if (rowSelected && !unsupported) {
+            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        }
+    } else {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
     return cell;
 }
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    // 多选模式下只切换勾选，不推入确认页
-    if (tv.isEditing) {
-        [self _updateAddButton];
+    // 选择模式下由自定义手势负责勾选；这里只清掉系统高亮，避免误入确认页。
+    if (self.selecting) {
+        [tv deselectRowAtIndexPath:ip animated:NO];
         return;
     }
     [tv deselectRowAtIndexPath:ip animated:YES];
@@ -535,12 +669,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     [self _pushConfirmWithEntry:e];
-}
-
-- (void)tableView:(UITableView *)tv didDeselectRowAtIndexPath:(NSIndexPath *)ip {
-    if (tv.isEditing) {
-        [self _updateAddButton];
-    }
 }
 
 - (void)_pushConfirmWithEntry:(_FLEXingMethodEntry *)e {
