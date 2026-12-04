@@ -34,6 +34,49 @@ static NSArray<NSDictionary<NSString *, id> *> *FLEXingSDKGroups(void) {
             @{@"sdkKey": @"baidu", @"displayName": @"百度",
               @"classPrefixes": @[@"BaiduMob", @"BDM"],
               @"frameworkHints": @[@"BaiduMobAdSDK"]},
+
+            // ── 海外 / 聚合 ─────────────────────────────────────────────────
+            @{@"sdkKey": @"applovin", @"displayName": @"AppLovin MAX",
+              @"classPrefixes": @[@"ALSdk", @"MAAd", @"MAInterstitial", @"MARewarded",
+                                  @"MAAdView", @"ALInterstitial", @"ALIncentivized"],
+              @"frameworkHints": @[@"AppLovinSDK", @"AppLovin"]},
+            @{@"sdkKey": @"mintegral", @"displayName": @"Mintegral",
+              @"classPrefixes": @[@"MTG"],
+              @"frameworkHints": @[@"MintegralAdSDK", @"MTGSDK"]},
+            @{@"sdkKey": @"sigmob", @"displayName": @"Sigmob",
+              @"classPrefixes": @[@"Sigmob"],
+              @"frameworkHints": @[@"SigmobAdSDK", @"Sigmob"]},
+            @{@"sdkKey": @"unityads", @"displayName": @"Unity Ads",
+              @"classPrefixes": @[@"UnityAds", @"UADS"],
+              @"frameworkHints": @[@"UnityAds", @"UnityAdsSDK"]},
+            @{@"sdkKey": @"ironsource", @"displayName": @"ironSource",
+              @"classPrefixes": @[@"IronSource", @"ISInterstitial", @"ISRewardedVideo",
+                                  @"ISBanner", @"ISNativeAd"],
+              @"frameworkHints": @[@"IronSource", @"IronSourceSDK"]},
+            @{@"sdkKey": @"chartboost", @"displayName": @"Chartboost",
+              @"classPrefixes": @[@"CHB", @"Chartboost"],
+              @"frameworkHints": @[@"Chartboost"]},
+            @{@"sdkKey": @"inmobi", @"displayName": @"InMobi",
+              @"classPrefixes": @[@"IMInterstitial", @"IMBanner", @"IMNative", @"InMobi"],
+              @"frameworkHints": @[@"InMobi"]},
+            @{@"sdkKey": @"vungle", @"displayName": @"Vungle / Liftoff",
+              @"classPrefixes": @[@"Vungle"],
+              @"frameworkHints": @[@"VungleSDK", @"Vungle"]},
+            @{@"sdkKey": @"topon", @"displayName": @"TopOn",
+              @"classPrefixes": @[@"ATInterstitial", @"ATRewarded", @"ATBanner",
+                                  @"ATNative", @"ATAdManager"],
+              @"frameworkHints": @[@"AnyThinkSDK", @"TopOn"]},
+            @{@"sdkKey": @"gromore", @"displayName": @"穿山甲 GroMore",
+              @"classPrefixes": @[@"ABU"],
+              @"frameworkHints": @[@"Ads-CN", @"ABUAdSDK"]},
+
+            // ── 国内厂商 ────────────────────────────────────────────────────
+            @{@"sdkKey": @"huawei", @"displayName": @"华为广告",
+              @"classPrefixes": @[@"PPS", @"HwAds"],
+              @"frameworkHints": @[@"HMSAds", @"HiAd"]},
+            @{@"sdkKey": @"xiaomi", @"displayName": @"小米广告",
+              @"classPrefixes": @[@"MiAd"],
+              @"frameworkHints": @[@"MiAdSDK"]},
         ];
     });
     return groups;
@@ -140,6 +183,100 @@ static void FLEXingLoadRuntimeSnapshot(void) {
           @"selector": @"requestNativeAds", @"note": @"信息流广告请求"},
         @{@"sdk": @"百度", @"sdkKey": @"baidu", @"className": @"BaiduMobAdInterstitial",
           @"selector": @"loadAd", @"note": @"插屏广告加载"},
+
+        // ── AppLovin MAX ────────────────────────────────────────────────────
+        @{@"sdk": @"AppLovin MAX", @"sdkKey": @"applovin", @"className": @"MAInterstitialAd",
+          @"selector": @"loadAd", @"note": @"插屏广告加载"},
+        @{@"sdk": @"AppLovin MAX", @"sdkKey": @"applovin", @"className": @"MARewardedAd",
+          @"selector": @"loadAd", @"note": @"激励视频加载"},
+        @{@"sdk": @"AppLovin MAX", @"sdkKey": @"applovin", @"className": @"MAAdView",
+          @"selector": @"loadAd", @"note": @"横幅 / 自适应广告加载"},
+        @{@"sdk": @"AppLovin MAX", @"sdkKey": @"applovin", @"className": @"ALInterstitialAd",
+          @"selector": @"show", @"note": @"旧版插屏展示"},
+
+        // ── Mintegral ───────────────────────────────────────────────────────
+        @{@"sdk": @"Mintegral", @"sdkKey": @"mintegral", @"className": @"MTGInterstitialAd",
+          @"selector": @"loadAd", @"note": @"插屏广告加载"},
+        @{@"sdk": @"Mintegral", @"sdkKey": @"mintegral", @"className": @"MTGSplashAD",
+          @"selector": @"loadAd", @"note": @"开屏广告加载"},
+
+        // ── Sigmob ──────────────────────────────────────────────────────────
+        @{@"sdk": @"Sigmob", @"sdkKey": @"sigmob", @"className": @"SigmobInterstitialAd",
+          @"selector": @"loadAd", @"note": @"插屏广告加载"},
+        @{@"sdk": @"Sigmob", @"sdkKey": @"sigmob", @"className": @"SigmobRewardedVideoAd",
+          @"selector": @"loadAd", @"note": @"激励视频加载"},
+        @{@"sdk": @"Sigmob", @"sdkKey": @"sigmob", @"className": @"SigmobSplashAd",
+          @"selector": @"loadAd", @"note": @"开屏广告加载"},
+
+        // ── Unity Ads ───────────────────────────────────────────────────────
+        @{@"sdk": @"Unity Ads", @"sdkKey": @"unityads", @"className": @"UnityAds",
+          @"selector": @"show:", @"note": @"广告展示（类方法）"},
+        @{@"sdk": @"Unity Ads", @"sdkKey": @"unityads", @"className": @"UnityAds",
+          @"selector": @"isReady:", @"note": @"广告就绪判断（类方法，返回 NO）"},
+
+        // ── ironSource ──────────────────────────────────────────────────────
+        @{@"sdk": @"ironSource", @"sdkKey": @"ironsource", @"className": @"IronSource",
+          @"selector": @"showInterstitialWithViewController:", @"note": @"插屏展示（类方法）"},
+        @{@"sdk": @"ironSource", @"sdkKey": @"ironsource", @"className": @"IronSource",
+          @"selector": @"showRewardedVideoWithViewController:", @"note": @"激励视频展示（类方法）"},
+        @{@"sdk": @"ironSource", @"sdkKey": @"ironsource", @"className": @"IronSource",
+          @"selector": @"isInterstitialReady", @"note": @"插屏就绪判断（返回 NO）"},
+        @{@"sdk": @"ironSource", @"sdkKey": @"ironsource", @"className": @"IronSource",
+          @"selector": @"isRewardedVideoAvailable", @"note": @"激励视频就绪判断（返回 NO）"},
+
+        // ── Chartboost ──────────────────────────────────────────────────────
+        @{@"sdk": @"Chartboost", @"sdkKey": @"chartboost", @"className": @"CHBInterstitial",
+          @"selector": @"cache", @"note": @"插屏预加载"},
+        @{@"sdk": @"Chartboost", @"sdkKey": @"chartboost", @"className": @"CHBRewarded",
+          @"selector": @"cache", @"note": @"激励视频预加载"},
+        @{@"sdk": @"Chartboost", @"sdkKey": @"chartboost", @"className": @"Chartboost",
+          @"selector": @"showInterstitial:", @"note": @"插屏展示（类方法）"},
+        @{@"sdk": @"Chartboost", @"sdkKey": @"chartboost", @"className": @"Chartboost",
+          @"selector": @"showRewardedVideo:", @"note": @"激励视频展示（类方法）"},
+
+        // ── InMobi ──────────────────────────────────────────────────────────
+        @{@"sdk": @"InMobi", @"sdkKey": @"inmobi", @"className": @"IMInterstitial",
+          @"selector": @"load", @"note": @"插屏广告加载"},
+        @{@"sdk": @"InMobi", @"sdkKey": @"inmobi", @"className": @"IMBanner",
+          @"selector": @"load", @"note": @"横幅广告加载"},
+        @{@"sdk": @"InMobi", @"sdkKey": @"inmobi", @"className": @"IMNative",
+          @"selector": @"load", @"note": @"原生广告加载"},
+
+        // ── Vungle / Liftoff ────────────────────────────────────────────────
+        @{@"sdk": @"Vungle / Liftoff", @"sdkKey": @"vungle", @"className": @"VungleSDK",
+          @"selector": @"loadAd:options:", @"note": @"广告预加载"},
+
+        // ── TopOn ───────────────────────────────────────────────────────────
+        @{@"sdk": @"TopOn", @"sdkKey": @"topon", @"className": @"ATInterstitial",
+          @"selector": @"loadAd", @"note": @"插屏广告加载"},
+        @{@"sdk": @"TopOn", @"sdkKey": @"topon", @"className": @"ATRewardedVideo",
+          @"selector": @"loadAd", @"note": @"激励视频加载"},
+        @{@"sdk": @"TopOn", @"sdkKey": @"topon", @"className": @"ATBannerView",
+          @"selector": @"loadAd", @"note": @"横幅广告加载"},
+
+        // ── 穿山甲 GroMore ──────────────────────────────────────────────────
+        @{@"sdk": @"穿山甲 GroMore", @"sdkKey": @"gromore", @"className": @"ABUInterstitialAd",
+          @"selector": @"loadAdData", @"note": @"插屏广告加载"},
+        @{@"sdk": @"穿山甲 GroMore", @"sdkKey": @"gromore", @"className": @"ABURewardedVideoAd",
+          @"selector": @"loadAdData", @"note": @"激励视频加载"},
+        @{@"sdk": @"穿山甲 GroMore", @"sdkKey": @"gromore", @"className": @"ABUSplashAd",
+          @"selector": @"loadAdData", @"note": @"开屏广告加载"},
+        @{@"sdk": @"穿山甲 GroMore", @"sdkKey": @"gromore", @"className": @"ABUNativeAdsManager",
+          @"selector": @"loadAdData", @"note": @"信息流广告加载"},
+
+        // ── 华为广告 ────────────────────────────────────────────────────────
+        @{@"sdk": @"华为广告", @"sdkKey": @"huawei", @"className": @"PPSSplashAdLoader",
+          @"selector": @"loadAd", @"note": @"开屏广告加载"},
+        @{@"sdk": @"华为广告", @"sdkKey": @"huawei", @"className": @"PPSInterstitialAd",
+          @"selector": @"loadAd", @"note": @"插屏广告加载"},
+        @{@"sdk": @"华为广告", @"sdkKey": @"huawei", @"className": @"PPSNativeAd",
+          @"selector": @"loadAd", @"note": @"原生广告加载"},
+
+        // ── 小米广告 ────────────────────────────────────────────────────────
+        @{@"sdk": @"小米广告", @"sdkKey": @"xiaomi", @"className": @"MiAdInterstitialAd",
+          @"selector": @"loadAd", @"note": @"插屏广告加载"},
+        @{@"sdk": @"小米广告", @"sdkKey": @"xiaomi", @"className": @"MiAdSplashAd",
+          @"selector": @"loadAd", @"note": @"开屏广告加载"},
     ];
 }
 

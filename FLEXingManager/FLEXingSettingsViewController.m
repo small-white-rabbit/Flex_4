@@ -192,12 +192,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 @interface FLEXingSettingsViewController ()
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
-/// 「检查更新」右侧状态：检查中 / 已是最新 / 发现新版本 / 失败。
-@property (nonatomic, copy, nullable) NSString *updateStatusText;
-@property (nonatomic, strong, nullable) UIColor *updateStatusColor;
-@property (nonatomic, strong, nullable) UILabel *updateStatusLabel;
-@property (nonatomic, strong, nullable) UIActivityIndicatorView *updateSpinner;
-@property (nonatomic, assign) BOOL updateCheckInFlight;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -409,7 +403,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         case 0: return 2;
         case 1: return 3;
         case 2: return 6;
-        case 3: return 4;
+        case 3: return 3;
         default: return 0;
     }
 }
@@ -517,34 +511,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         cell.textLabel.text = @"版本";
         cell.detailTextLabel.text = [NSString stringWithFormat:@"FLEXing Manager %@ · FlexPatch", version];
     } else if (indexPath.row == 1) {
-        cell.textLabel.text = @"检查更新";
-        cell.detailTextLabel.text = @"从 GitHub 获取最新版本与安装包";
-        cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-
-        if (self.updateCheckInFlight) {
-            if (!self.updateSpinner) {
-                self.updateSpinner = [[UIActivityIndicatorView alloc]
-                    initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-            }
-            [self.updateSpinner startAnimating];
-            cell.accessoryView = self.updateSpinner;
-        } else if (self.updateStatusText.length > 0) {
-            // 右侧显示最近一次检查结果，避免“点了没说明”。
-            if (!self.updateStatusLabel) {
-                self.updateStatusLabel = [[UILabel alloc] init];
-                self.updateStatusLabel.font = [UIFont systemFontOfSize:13.0
-                                                                weight:UIFontWeightRegular];
-                self.updateStatusLabel.textAlignment = NSTextAlignmentRight;
-                self.updateStatusLabel.lineBreakMode = NSLineBreakByTruncatingHead;
-            }
-            self.updateStatusLabel.text = self.updateStatusText;
-            self.updateStatusLabel.textColor =
-                self.updateStatusColor ?: UIColor.secondaryLabelColor;
-            [self.updateStatusLabel sizeToFit];
-            cell.accessoryView = self.updateStatusLabel;
-        }
-    } else if (indexPath.row == 2) {
         cell.textLabel.text = @"GitHub 仓库";
         cell.detailTextLabel.text = FLEXingGitHubRepository;
         cell.textLabel.textColor = UIColor.systemBlueColor;
@@ -585,29 +551,15 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     }
 
     if (indexPath.section == 3) {
-        if (indexPath.row == 1) [self checkForUpdates];
-        else if (indexPath.row == 2) [self openGitHubRepository];
-        else if (indexPath.row == 3) {
+        if (indexPath.row == 1) [self openGitHubRepository];
+        else if (indexPath.row == 2) {
             [self.navigationController pushViewController:[[FLEXingUsageViewController alloc] init]
                                                  animated:YES];
         }
     }
 }
 
-#pragma mark - GitHub / 更新
-
-- (NSString *)currentVersion {
-    return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0";
-}
-
-/// 去掉前缀 v，便于比较 tag 与 CFBundleShortVersionString。
-- (NSString *)normalizedVersion:(NSString *)version {
-    NSString *trimmed = [version stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([trimmed hasPrefix:@"v"] || [trimmed hasPrefix:@"V"]) {
-        return [trimmed substringFromIndex:1];
-    }
-    return trimmed ?: @"";
-}
+#pragma mark - GitHub
 
 - (void)openURLString:(NSString *)urlString {
     NSURL *url = [NSURL URLWithString:urlString];
@@ -617,215 +569,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (void)openGitHubRepository {
     [self openURLString:[NSString stringWithFormat:@"https://github.com/%@", FLEXingGitHubRepository]];
-}
-
-- (void)openGitHubReleases {
-    [self openURLString:[NSString stringWithFormat:@"https://github.com/%@/releases/latest", FLEXingGitHubRepository]];
-}
-
-/// 从 tag 中提取版本号：roothide-v1.1.60-r123 → 1.1.60；rootless-123 → nil。
-- (NSString *)versionFromTag:(NSString *)tag {
-    if (tag.length == 0) return nil;
-    NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:@"v(\\d+(?:\\.\\d+)+)"
-                             options:NSRegularExpressionCaseInsensitive
-                               error:nil];
-    NSTextCheckingResult *match = [regex firstMatchInString:tag
-                                                    options:0
-                                                      range:NSMakeRange(0, tag.length)];
-    if (!match || match.numberOfRanges < 2) return nil;
-    return [tag substringWithRange:[match rangeAtIndex:1]];
-}
-
-- (void)reloadUpdateRow {
-    NSIndexPath *indexPath = [NSIndexPath indexPathForRow:1 inSection:3];
-    if (indexPath.section < [self.tableView numberOfSections] &&
-        indexPath.row < [self.tableView numberOfRowsInSection:indexPath.section]) {
-        [self.tableView reloadRowsAtIndexPaths:@[indexPath]
-                              withRowAnimation:UITableViewRowAnimationNone];
-    }
-}
-
-- (void)checkForUpdates {
-    if (self.updateCheckInFlight) return;
-    self.updateCheckInFlight = YES;
-    self.updateStatusText = @"检查中…";
-    self.updateStatusColor = UIColor.secondaryLabelColor;
-    [self reloadUpdateRow];
-
-    // 仓库同时发布 rootless / roothide 两种包，tag 不是纯版本号，
-    // 因此拉取 Release 列表，取第一个能解析出版本号且带 .deb 的版本。
-    NSString *api = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", FLEXingGitHubRepository];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:api]];
-    request.timeoutInterval = 20.0;
-    request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"FLEXingManager" forHTTPHeaderField:@"User-Agent"];
-
-    // 不要用 sharedSession：某些越狱/网络环境下系统会短暂返回
-    // “A data connection is not currently allowed.”（-1020）。
-    // 显式允许蜂窝/昂贵网络，并开启 waitsForConnectivity，等系统恢复再发请求。
-    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration defaultSessionConfiguration];
-    configuration.timeoutIntervalForRequest = 20.0;
-    configuration.timeoutIntervalForResource = 30.0;
-    configuration.allowsCellularAccess = YES;
-    configuration.allowsExpensiveNetworkAccess = YES;
-    configuration.allowsConstrainedNetworkAccess = YES;
-    configuration.waitsForConnectivity = YES;
-    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
-
-    // 状态直接显示在「检查更新」行右侧，不改导航栏高度。
-    __weak typeof(self) weakSelf = self;
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            [session finishTasksAndInvalidate];
-            id json = nil;
-            if (data.length > 0) {
-                json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                strongSelf.updateCheckInFlight = NO;
-                [strongSelf.updateSpinner stopAnimating];
-
-                if (error || ![json isKindOfClass:NSArray.class]) {
-                    NSString *reason = nil;
-                    if (error) {
-                        if (error.code == NSURLErrorDataNotAllowed) {
-                            reason = @"系统不允许本 App 使用蜂窝数据（错误 -1020）。\n越狱平台应用通常不会出现在「蜂窝网络」列表中，请改用 Wi-Fi 后重试；或点下方按钮用 Safari 打开 Releases 页面下载。";
-                        } else if (error.code == NSURLErrorNotConnectedToInternet) {
-                            reason = @"当前设备没有网络连接，请联网后重试。";
-                        } else if (error.code == NSURLErrorTimedOut) {
-                            reason = @"请求超时，请检查网络或代理设置后重试。";
-                        } else if (error.code == NSURLErrorCancelled) {
-                            reason = @"检查超时（12 秒内没有收到 GitHub 响应）。请确认网络可用后重试。";
-                        } else {
-                            reason = error.localizedDescription;
-                        }
-                    }
-                    if (reason.length == 0 && [json isKindOfClass:NSDictionary.class] &&
-                        [json[@"message"] isKindOfClass:NSString.class]) {
-                        reason = json[@"message"];
-                    }
-                    [strongSelf showUpdateFailure:reason.length > 0 ? reason : @"GitHub 返回数据格式异常"];
-                    return;
-                }
-
-                NSDictionary *candidate = nil;
-                NSString *candidateVersion = nil;
-                for (NSDictionary *release in (NSArray *)json) {
-                    if (![release isKindOfClass:NSDictionary.class]) continue;
-                    NSString *tag = [release[@"tag_name"] isKindOfClass:NSString.class] ? release[@"tag_name"] : @"";
-                    NSString *version = [strongSelf versionFromTag:tag];
-                    if (version.length > 0) {
-                        candidate = release;
-                        candidateVersion = version;
-                        break;
-                    }
-                }
-
-                if (!candidate) {
-                    [strongSelf showUpdateFailure:@"没有找到带版本号的 Release"];
-                    return;
-                }
-                [strongSelf presentLatestRelease:candidate version:candidateVersion];
-            });
-        }];
-    [task resume];
-
-    // waitsForConnectivity 在系统持续拒绝联网时可能一直不回调；12 秒后主动取消，
-    // 确保行内状态和弹窗一定会给出结果。
-    __weak typeof(session) weakSession = session;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.updateCheckInFlight) return;
-        [weakSession invalidateAndCancel];
-    });
-}
-
-- (void)showUpdateFailure:(NSString *)reason {
-    self.updateStatusText = @"检查失败，点此重试";
-    self.updateStatusColor = UIColor.systemOrangeColor;
-    [self reloadUpdateRow];
-
-    NSString *message = [NSString stringWithFormat:@"%@\n\n也可以直接打开 Releases 页面手动下载。",
-                         reason.length > 0 ? reason : @"无法从 GitHub 获取版本信息。"];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"检查更新失败"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"打开 Releases 页面" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) { [self openGitHubReleases]; }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)presentLatestRelease:(NSDictionary *)release version:(NSString *)latest {
-    NSString *current = [self normalizedVersion:[self currentVersion]];
-    NSString *pageURL = [release[@"html_url"] isKindOfClass:NSString.class] ? release[@"html_url"] : nil;
-
-    if (latest.length == 0) {
-        [self showUpdateFailure:@"Release 中没有版本号"];
-        return;
-    }
-
-    BOOL newer = [latest compare:current options:NSNumericSearch] == NSOrderedDescending;
-    if (!newer) {
-        self.updateStatusText = [NSString stringWithFormat:@"已是最新版 %@", latest];
-        self.updateStatusColor = UIColor.systemGreenColor;
-        [self reloadUpdateRow];
-
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"已是最新版本"
-                             message:[NSString stringWithFormat:@"当前 %@，GitHub 最新 %@。", current, latest]
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"打开 Releases" style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) { [self openGitHubReleases]; }]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-
-    // 优先找 GitHub Release 里上传的 .deb 安装包。
-    NSString *assetURL = nil;
-    NSArray *assets = [release[@"assets"] isKindOfClass:NSArray.class] ? release[@"assets"] : @[];
-    for (NSDictionary *asset in assets) {
-        if (![asset isKindOfClass:NSDictionary.class]) continue;
-        id assetName = asset[@"name"];
-        NSString *name = [assetName isKindOfClass:NSString.class]
-            ? [(NSString *)assetName lowercaseString] : @"";
-        NSString *url = asset[@"browser_download_url"];
-        if ([name hasSuffix:@".deb"] && [url isKindOfClass:NSString.class]) {
-            assetURL = url;
-            break;
-        }
-    }
-
-    NSString *notes = [release[@"body"] isKindOfClass:NSString.class] ? release[@"body"] : @"";
-    if (notes.length > 1200) notes = [[notes substringToIndex:1200] stringByAppendingString:@"…"];
-    NSString *message = [NSString stringWithFormat:@"当前 %@ → 最新 %@\n\n%@", current, latest,
-                         notes.length > 0 ? notes : @"（该版本没有填写更新说明）"];
-
-    self.updateStatusText = [NSString stringWithFormat:@"发现新版本 %@", latest];
-    self.updateStatusColor = UIColor.systemBlueColor;
-    [self reloadUpdateRow];
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"发现新版本"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    if (assetURL.length > 0) {
-        [alert addAction:[UIAlertAction actionWithTitle:@"下载安装包（.deb）" style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) { [self openURLString:assetURL]; }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"打开 Release 页面" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [self openURLString:pageURL.length > 0 ? pageURL
-                                               : [NSString stringWithFormat:@"https://github.com/%@/releases/latest", FLEXingGitHubRepository]];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end
