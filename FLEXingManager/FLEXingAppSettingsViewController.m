@@ -76,6 +76,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     ];
 
     // 规则列表支持多选；非规则行通过 canEditRow 排除。
+    // allowsSelectionDuringEditing 与规则页保持一致，确保两指拖动多选手势可用。
+    self.tableView.allowsSelectionDuringEditing = YES;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
 
     self.enableSelectedButton = [[UIBarButtonItem alloc]
@@ -99,6 +101,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
     [self.stateControl addTarget:self action:@selector(stateControlChanged:)
                 forControlEvents:UIControlEventValueChanged];
+    [self updateStateControlAppearance];
 
     self.adjustmentsTextView = [[UITextView alloc] initWithFrame:CGRectZero];
     self.adjustmentsTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
@@ -159,7 +162,36 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                                         self.adjustmentsTextView.text ?: @"");
 }
 
+/// 三段式状态对应的强调色：关闭=中性白，开启=绿色，自动打开=蓝色。
+- (UIColor *)stateAccentColor {
+    switch (self.stateControl.selectedSegmentIndex) {
+        case 1:  return UIColor.systemGreenColor;
+        case 2:  return UIColor.systemBlueColor;
+        default: return UIColor.secondaryLabelColor;
+    }
+}
+
+- (void)updateStateControlAppearance {
+    NSInteger index = self.stateControl.selectedSegmentIndex;
+    UIColor *accent = [self stateAccentColor];
+
+    // 选中段背景：关闭用白色（浅色分组背景下仍可见），开启绿、自动打开蓝。
+    self.stateControl.selectedSegmentTintColor =
+        index == 0 ? UIColor.systemBackgroundColor : accent;
+    // 选中段文字：彩色背景上用白色，白色背景上用次级灰色，避免刺眼。
+    [self.stateControl setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: index == 0 ? UIColor.secondaryLabelColor : UIColor.whiteColor,
+    } forState:UIControlStateSelected];
+
+    // 同步左侧标题颜色，弱化/强调状态但不改变字号。
+    UITableViewCell *cell = [self.tableView
+        cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0
+                                                inSection:FLEXingAppSettingsSectionControl]];
+    cell.textLabel.textColor = index == 0 ? UIColor.labelColor : accent;
+}
+
 - (void)stateControlChanged:(UISegmentedControl *)sender {
+    [self updateStateControlAppearance];
     [self saveCurrentSettings];
 }
 
@@ -320,7 +352,18 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         [self showAlertWithTitle:@"暂无规则" message:@"当前应用还没有可批量操作的规则。"];
         return;
     }
+    // 规则行本身已是可选中样式，直接进入编辑模式即可；
+    // 不要在这里 reloadData，否则会打断两指拖动多选的手势。
     [self.tableView setEditing:YES animated:YES];
+
+    // setEditing 不会重新走 cellForRow，已显示的规则行仍挂着 UISwitch，
+    // 会拦截点击/滑动手势；这里只清掉可见规则行的 accessoryView。
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        NSIndexPath *visibleIndexPath = [self.tableView indexPathForCell:cell];
+        if (visibleIndexPath.section == FLEXingAppSettingsSectionRules) {
+            cell.accessoryView = nil;
+        }
+    }
     self.navigationItem.rightBarButtonItems = @[self.doneBarButton];
     self.navigationItem.leftBarButtonItem = nil;
 
@@ -332,8 +375,43 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [self updateBatchButtonsState];
 }
 
+#pragma mark - 两指拖动多选（与规则页一致）
+
+- (BOOL)tableView:(UITableView *)tableView
+shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    // 只允许从规则行开始两指拖选；顶部状态/Hook 行不参与。
+    return indexPath.section == FLEXingAppSettingsSectionRules &&
+           indexPath.row < (NSInteger)self.rules.count;
+}
+
+- (void)tableView:(UITableView *)tableView
+didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
+    if (!self.tableView.isEditing) {
+        [self enterSelectMode];
+    }
+}
+
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
+    [self updateBatchButtonsState];
+}
+
 - (void)exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
+
+    // 恢复可见规则行的开关；屏幕外的行会在复用/下次刷新时自动带上。
+    NSMutableArray<NSIndexPath *> *rulePaths = [NSMutableArray array];
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        NSIndexPath *visibleIndexPath = [self.tableView indexPathForCell:cell];
+        if (visibleIndexPath.section == FLEXingAppSettingsSectionRules &&
+            visibleIndexPath.row < (NSInteger)self.rules.count) {
+            [rulePaths addObject:visibleIndexPath];
+        }
+    }
+    if (rulePaths.count > 0) {
+        [self.tableView reloadRowsAtIndexPaths:rulePaths
+                              withRowAnimation:UITableViewRowAnimationNone];
+    }
+
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                       target:self action:@selector(openTargetApp)],
@@ -360,11 +438,11 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     self.deleteSelectedButton.enabled = enabled;
     self.setActionSelectedButton.enabled = enabled;
 
-    NSString *suffix = enabled ? [NSString stringWithFormat:@"（%lu）", (unsigned long)count] : @"";
-    self.enableSelectedButton.title = [@"启用" stringByAppendingString:suffix];
-    self.disableSelectedButton.title = [@"停用" stringByAppendingString:suffix];
-    self.deleteSelectedButton.title = [@"删除" stringByAppendingString:suffix];
-    self.setActionSelectedButton.title = [@"设置" stringByAppendingString:suffix];
+    // 按钮标题保持固定，不显示选中数量，避免工具栏文字过长/跳动。
+    self.enableSelectedButton.title = @"启用";
+    self.disableSelectedButton.title = @"停用";
+    self.deleteSelectedButton.title = @"删除";
+    self.setActionSelectedButton.title = @"设置";
 }
 
 - (void)setSelectedRulesEnabled:(BOOL)enabled {
@@ -536,7 +614,13 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
     }
 
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    // 规则行始终使用系统默认选中样式（与规则页一致）：普通点击有短暂高亮，
+    // 编辑模式下显示勾选和多选高亮；其余行保持不可选中。
+    BOOL selectableRuleRow = indexPath.section == FLEXingAppSettingsSectionRules &&
+        self.rules.count > 0;
+    cell.selectionStyle = selectableRuleRow
+        ? UITableViewCellSelectionStyleDefault
+        : UITableViewCellSelectionStyleNone;
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
@@ -551,6 +635,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
     if (indexPath.section == FLEXingAppSettingsSectionControl) {
         cell.textLabel.text = @"FLEX 状态";
+        cell.textLabel.textColor = self.stateControl.selectedSegmentIndex == 0
+            ? UIColor.labelColor : [self stateAccentColor];
         cell.accessoryView = self.stateControl;
         return cell;
     }

@@ -310,12 +310,11 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 - (void)updateDeleteButtonTitle {
     NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
     BOOL hasSelection = selected.count > 0;
-    NSString *suffix = hasSelection
-        ? [NSString stringWithFormat:@"（%lu）", (unsigned long)selected.count] : @"";
 
-    self.enableSelectedButton.title = [@"启用" stringByAppendingString:suffix];
-    self.disableSelectedButton.title = [@"停用" stringByAppendingString:suffix];
-    self.deleteSelectedButton.title = [@"删除" stringByAppendingString:suffix];
+    // 标题固定，不追加选中数量，避免工具栏文字抖动。
+    self.enableSelectedButton.title = @"启用";
+    self.disableSelectedButton.title = @"停用";
+    self.deleteSelectedButton.title = @"删除";
 
     self.enableSelectedButton.enabled = hasSelection;
     self.disableSelectedButton.enabled = hasSelection;

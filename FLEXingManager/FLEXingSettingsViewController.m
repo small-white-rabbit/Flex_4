@@ -613,17 +613,31 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     // 因此拉取 Release 列表，取第一个能解析出版本号且带 .deb 的版本。
     NSString *api = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", FLEXingGitHubRepository];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:api]];
-    request.timeoutInterval = 15.0;
+    request.timeoutInterval = 20.0;
+    request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     [request setValue:@"FLEXingManager" forHTTPHeaderField:@"User-Agent"];
 
-    // 用一个轻量提示代替导航栏转圈，失败也不会卡住界面。
-    self.tableView.userInteractionEnabled = NO;
+    // 不要用 sharedSession：某些越狱/网络环境下系统会短暂返回
+    // “A data connection is not currently allowed.”（-1020）。
+    // 显式允许蜂窝/昂贵网络，并开启 waitsForConnectivity，等系统恢复再发请求。
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration defaultSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 20.0;
+    configuration.timeoutIntervalForResource = 30.0;
+    configuration.allowsCellularAccess = YES;
+    configuration.allowsExpensiveNetworkAccess = YES;
+    configuration.allowsConstrainedNetworkAccess = YES;
+    configuration.waitsForConnectivity = YES;
+    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+
+    // 只用导航栏提示，不禁用列表交互，避免看起来像卡死。
     self.navigationItem.prompt = @"正在检查更新…";
 
     __weak typeof(self) weakSelf = self;
-    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            [session finishTasksAndInvalidate];
             id json = nil;
             if (data.length > 0) {
                 json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -631,11 +645,21 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
-                strongSelf.tableView.userInteractionEnabled = YES;
                 strongSelf.navigationItem.prompt = nil;
 
                 if (error || ![json isKindOfClass:NSArray.class]) {
-                    NSString *reason = error.localizedDescription;
+                    NSString *reason = nil;
+                    if (error) {
+                        if (error.code == NSURLErrorDataNotAllowed) {
+                            reason = @"系统当前不允许本 App 使用数据网络（错误 -1020）。\n请连接 Wi-Fi，或在「设置 → 蜂窝网络」中允许 FLEXing 使用数据后重试。";
+                        } else if (error.code == NSURLErrorNotConnectedToInternet) {
+                            reason = @"当前设备没有网络连接，请联网后重试。";
+                        } else if (error.code == NSURLErrorTimedOut) {
+                            reason = @"请求超时，请检查网络或代理设置后重试。";
+                        } else {
+                            reason = error.localizedDescription;
+                        }
+                    }
                     if (reason.length == 0 && [json isKindOfClass:NSDictionary.class] &&
                         [json[@"message"] isKindOfClass:NSString.class]) {
                         reason = json[@"message"];
@@ -668,8 +692,8 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 }
 
 - (void)showUpdateFailure:(NSString *)reason {
-    NSString *message = [NSString stringWithFormat:@"无法从 GitHub 获取版本信息。%@\n请检查网络，或直接打开 Releases 页面手动下载。",
-                         reason.length > 0 ? [NSString stringWithFormat:@"\n（%@）", reason] : @""];
+    NSString *message = [NSString stringWithFormat:@"%@\n\n也可以直接打开 Releases 页面手动下载。",
+                         reason.length > 0 ? reason : @"无法从 GitHub 获取版本信息。"];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"检查更新失败"
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
