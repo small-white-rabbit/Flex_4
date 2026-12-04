@@ -18,6 +18,7 @@
 #import "FLEXingSmartReport.h"
 #import "FLEXingSmartCenterController.h"
 #import "FLEXingGlobalClassPickerController.h"
+#import "FLEXingGlobalAdScoutController.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -2396,7 +2397,8 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         return;
     }
 
-    UIViewController *scout = [(id)scoutClass scoutController];
+    // 直接引用同 dylib 内已声明的类方法；NSClassFromString 仅用于给出友好提示。
+    UIViewController *scout = [FLEXingGlobalAdScoutController scoutController];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:scout];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
     [host presentViewController:nav animated:YES completion:nil];
