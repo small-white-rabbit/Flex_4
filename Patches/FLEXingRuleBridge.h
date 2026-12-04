@@ -28,6 +28,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 选完即落地保存。供 FLEX 视图选择器上的「＋规则」按钮调用。
 - (void)presentQuickAddForView:(UIView *)view host:(UIViewController *)host;
 
+/// 统一「智能识别中心」：概览 / 元素地图 / 方法候选 / 全局类 / 广告 SDK。
+/// 这是选中元素后的唯一智能分析入口。
+- (void)presentSmartCenterForView:(UIView *)view host:(UIViewController *)host;
+
 /// 入口2：从 Heap Objects 实例 → 类 → 方法列表，让用户选择 selector，生成 L1 规则草稿
 /// 返回该实例所在类的方法列表（供 UI 展示），userInfo 含 className
 - (NSArray<NSDictionary *> *)methodListForObject:(id)object;

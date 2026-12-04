@@ -111,6 +111,9 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingElementScorer.m \
 	Patches/FLEXingMethodAnalyzer.m \
 	Patches/FLEXingAdSDKPresets.m \
+	Patches/FLEXingSmartReport.m \
+	Patches/FLEXingSmartCenterController.m \
+	Patches/FLEXingGlobalClassPickerController.m \
 	Patches/FLEXingNetworkAdBlocker.m \
 	Patches/FLEXingHitStats.m \
 	Patches/FLEXingHitReporter.m

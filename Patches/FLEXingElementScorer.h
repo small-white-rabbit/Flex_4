@@ -40,6 +40,13 @@ extern NSString * const FLEXingElementScoreDimensionHistory;
                                                     maxDepth:(NSInteger)maxDepth
                                                     maxCount:(NSInteger)maxCount;
 
+/// 与 draftL2RuleFromView 完全一致的去重键（含祖先签名与同类序号），
+/// 供元素地图 / 规则联动判断「已添加」。
+- (NSString *)deduplicationKeyForView:(nullable UIView *)view bundleID:(NSString *)bundleID;
+
+/// 批量评分，复用同一份规则快照；返回顺序与入参一致，不做排序。
+- (NSArray<FLEXingElementScore *> *)scoreViews:(NSArray<UIView *> *)views;
+
 @end
 
 NS_ASSUME_NONNULL_END

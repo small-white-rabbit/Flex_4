@@ -33,6 +33,22 @@ NS_ASSUME_NONNULL_BEGIN
 /// SetArgument 用：1 = 第一个参数（0 保留给返回值）
 @property (nonatomic) NSInteger suggestedArgumentIndex;
 @property (nonatomic, assign) BOOL returnsUnsupportedStruct;
+
+/// 全局类扫描用：方法是否为类方法（+）。
+@property (nonatomic) BOOL isClassMethod;
+/// 全局类扫描用：所属镜像路径。
+@property (nonatomic, copy, nullable) NSString *imagePath;
+/// 分组标题：主程序 / 内嵌 Framework / 广告 SDK。
+@property (nonatomic, copy, nullable) NSString *groupTitle;
+/// 命中广告 SDK 时的 SDK 展示名。
+@property (nonatomic, copy, nullable) NSString *sdkName;
+/// 命中的关键词（类名 / 方法名），用于 UI 说明。
+@property (nonatomic, copy, nullable) NSArray<NSString *> *matchedKeywords;
+
+/// 规则联动（由识别报告 / 选择器回填）。
+@property (nonatomic) BOOL hasRule;
+@property (nonatomic) BOOL ruleEnabled;
+@property (nonatomic, copy, nullable) NSString *ruleUUID;
 @end
 
 @interface FLEXingMethodAnalyzer : NSObject
@@ -46,6 +62,22 @@ NS_ASSUME_NONNULL_BEGIN
 /// 全局扫描主 App 二进制内的非视图类（Manager / Config / Service 等），
 /// 找出与广告、隐藏、占位空间相关的方法。耗时较长，建议在后台线程调用。
 + (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount;
+
+/// 进度回调：scanned / total 为已扫描与总类数；partial 为当前已得候选（未排序）。
+typedef void (^FLEXingGlobalScanProgress)(NSUInteger scanned,
+                                          NSUInteger total,
+                                          NSArray<FLEXingMethodCandidate *> *partial);
+/// 取消回调：返回 YES 时扫描尽快结束并返回已得结果。
+typedef BOOL (^FLEXingGlobalScanShouldCancel)(void);
+
+/// 全局深度扫描：maxCount <= 0 表示不截断。
+/// 额外覆盖内嵌 Framework、_TtC Swift 类、类方法、广告 SDK 父类。
++ (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount
+                                                             progress:(nullable FLEXingGlobalScanProgress)progress
+                                                            cancelled:(nullable FLEXingGlobalScanShouldCancel)cancelled;
+
+/// 清空进程内全局类扫描缓存。
++ (void)invalidateGlobalClassCache;
 
 @end
 

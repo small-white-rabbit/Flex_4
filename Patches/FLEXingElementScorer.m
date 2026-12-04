@@ -173,6 +173,23 @@ NSString * const FLEXingElementScoreDimensionHistory     = @"history";
     return scores;
 }
 
+- (NSString *)deduplicationKeyForView:(UIView *)view bundleID:(NSString *)bundleID {
+    if (!view) return @"";
+    return [self _deduplicationKeyForView:view bundleID:bundleID ?: @""];
+}
+
+- (NSArray<FLEXingElementScore *> *)scoreViews:(NSArray<UIView *> *)views {
+    if (views.count == 0) return @[];
+
+    NSSet<NSString *> *keys = [self _activeRuleKeysForBundle:NSBundle.mainBundle.bundleIdentifier ?: @""];
+    NSMutableArray<FLEXingElementScore *> *scores = [NSMutableArray arrayWithCapacity:views.count];
+    for (UIView *view in views) {
+        if (!view) continue;
+        [scores addObject:[self _scoreView:view activeRuleKeys:keys]];
+    }
+    return scores;
+}
+
 - (void)_collectSubviewsOfView:(UIView *)view
                          depth:(NSInteger)depth
                       maxDepth:(NSInteger)maxDepth

@@ -1,0 +1,142 @@
+//
+//  FLEXingSmartReport.h
+//  FlexPatch — 智能识别中心的数据模型与规则联动查询
+//
+//  统一入口需要一份「识别报告」：
+//    · 当前元素评分与兄弟关系
+//    · 父链 → 当前 → 子树关键点的元素地图
+//    · 方法候选
+//    · 广告 SDK 真实集成情况
+//    · 当前 App 已有规则的快照（用于「已添加」标识）
+//
+//  纯运行时读取，不修改任何视图或规则。
+//
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import "FLEXingRuleModel.h"
+
+@class FLEXingElementScore;
+@class FLEXingSiblingRelation;
+@class FLEXingMethodCandidate;
+
+NS_ASSUME_NONNULL_BEGIN
+
+// ─── 广告 SDK 集成度 ─────────────────────────────────────────────────────────
+
+typedef NS_ENUM(NSInteger, FLEXingSDKConfidence) {
+    FLEXingSDKConfidenceNone = 0,   // 未检测到
+    FLEXingSDKConfidenceWeak,       // 仅命中 1 个类
+    FLEXingSDKConfidenceMedium,     // 命中 ≥2 个类，但无框架镜像
+    FLEXingSDKConfidenceStrong,     // 框架镜像 + ≥2 个类
+};
+
+/// 一个广告 SDK 在当前进程内的真实存在情况。
+@interface FLEXingSDKPresence : NSObject
+
+@property (nonatomic, copy) NSString *sdkKey;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic) FLEXingSDKConfidence confidence;
+/// 运行时命中的类名（最多 40 个，避免 UI 过大）。
+@property (nonatomic, copy) NSArray<NSString *> *matchedClasses;
+@property (nonatomic) NSInteger classCount;
+/// 命中的镜像路径（内嵌 Framework / 主程序）。
+@property (nonatomic, copy) NSArray<NSString *> *frameworkPaths;
+/// 该类 + 方法 + 签名均可用、可安装的全部预设。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *presets;
+/// 上述预设中尚未添加为规则的项。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *pendingPresets;
+@property (nonatomic) NSInteger addedCount;
+@property (nonatomic) BOOL isIntegrated;
+
+- (NSString *)confidenceText;
+
+@end
+
+// ─── 元素地图节点 ────────────────────────────────────────────────────────────
+
+typedef NS_ENUM(NSInteger, FLEXingElementMapRelation) {
+    FLEXingElementMapRelationAncestor = 0,
+    FLEXingElementMapRelationSelf,
+    FLEXingElementMapRelationDescendant,
+};
+
+@interface FLEXingElementMapNode : NSObject
+
+@property (nonatomic, weak, nullable) UIView *view;
+@property (nonatomic) FLEXingElementMapRelation relation;
+/// 相对当前元素：父链为负、当前为 0、子树为正。
+@property (nonatomic) NSInteger depth;
+@property (nonatomic) CGFloat score;
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *dimensionScores;
+@property (nonatomic, copy) NSString *roleText;
+@property (nonatomic, copy) NSString *recommendationText;
+@property (nonatomic, copy) NSArray<NSString *> *reasons;
+@property (nonatomic) BOOL protectedElement;
+
+/// 规则联动
+@property (nonatomic) BOOL hasRule;
+@property (nonatomic, copy, nullable) NSString *ruleUUID;
+@property (nonatomic, copy, nullable) NSString *ruleActionText;
+@property (nonatomic) BOOL ruleEnabled;
+
+@property (nonatomic) BOOL isKeyPoint;
+@property (nonatomic, copy, nullable) NSString *sdkName;
+@property (nonatomic, copy) NSArray<FLEXingElementMapNode *> *children;
+
+- (NSString *)classNameText;
+
+@end
+
+// ─── 识别报告 ────────────────────────────────────────────────────────────────
+
+@interface FLEXingSmartReport : NSObject
+
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, weak, nullable) UIView *targetView;
+@property (nonatomic, strong, nullable) FLEXingElementScore *selfScore;
+@property (nonatomic, strong, nullable) FLEXingSiblingRelation *siblingRelation;
+/// root → target（含当前元素）。
+@property (nonatomic, copy) NSArray<FLEXingElementMapNode *> *ancestorNodes;
+@property (nonatomic, strong, nullable) FLEXingElementMapNode *targetNode;
+/// 当前元素的直接子树树根（已按分数排序）。
+@property (nonatomic, copy) NSArray<FLEXingElementMapNode *> *descendantRoots;
+@property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *methodCandidates;
+@property (nonatomic, copy) NSArray<FLEXingSDKPresence *> *sdkPresences;
+/// 去重键 → 规则快照。
+@property (nonatomic, copy) NSDictionary<NSString *, FLEXingRule *> *rulesByKey;
+@property (nonatomic, copy) NSArray<NSString *> *warnings;
+@property (nonatomic, strong) NSDate *createdAt;
+
+/// 关键点数量（父链 + 当前 + 子树中 isKeyPoint 的节点）。
+- (NSUInteger)keyPointCount;
+
+@end
+
+/// 报告构建器：只在后台线程调用，内部不做 UI。
+@interface FLEXingSmartReportBuilder : NSObject
+
++ (FLEXingSmartReport *)buildReportForView:(UIView *)view bundleID:(NSString *)bundleID;
+
+@end
+
+// ─── 规则联动查询 ────────────────────────────────────────────────────────────
+
+/// 统一读取一次本地规则，按 deduplicationKey 建索引，供各识别分区复用。
+@interface FLEXingRuleLookup : NSObject
+
++ (NSDictionary<NSString *, FLEXingRule *> *)rulesByDeduplicationKeyForBundle:(NSString *)bundleID;
+
++ (nullable FLEXingRule *)ruleForClass:(NSString *)className
+                              selector:(NSString *)selector
+                         isClassMethod:(BOOL)isClassMethod
+                              bundleID:(NSString *)bundleID;
+
++ (nullable FLEXingRule *)ruleForView:(UIView *)view bundleID:(NSString *)bundleID;
+
+/// 与该视图相关的规则：精确 L2 去重键 + 同类的 L3 回收规则。
++ (NSArray<FLEXingRule *> *)rulesMatchingView:(UIView *)view bundleID:(NSString *)bundleID;
+
+@end
+
+NS_ASSUME_NONNULL_END

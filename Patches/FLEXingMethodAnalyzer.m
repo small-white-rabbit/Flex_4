@@ -4,11 +4,29 @@
 //
 
 #import "FLEXingMethodAnalyzer.h"
+#import "FLEXingAdSDKPresets.h"
 #import <objc/runtime.h>
 #include <string.h>
 
+// 全局类扫描结果缓存（按进程 + bundleID）。
+static NSArray<FLEXingMethodCandidate *> *gFLEXingGlobalCache;
+static NSString *gFLEXingGlobalCacheBundleID;
+
 @interface FLEXingMethodAnalyzer ()
 + (BOOL)_isSystemClass:(Class)cls;
++ (NSArray<FLEXingMethodCandidate *> *)_scanGlobalClassesWithProgress:(FLEXingGlobalScanProgress)progress
+                                                            cancelled:(FLEXingGlobalScanShouldCancel)cancelled;
++ (void)_collectGlobalCandidatesFromClass:(Class)target
+                                classMeta:(BOOL)classMeta
+                                className:(NSString *)className
+                                imagePath:(NSString *)imagePath
+                                  sdkName:(NSString *)sdkName
+                              classStrong:(NSString *)classStrong
+                                classWeak:(NSString *)classWeak
+                            businessClass:(BOOL)businessClass
+                               candidates:(NSMutableArray<FLEXingMethodCandidate *> *)candidates
+                                    byKey:(NSMutableDictionary<NSString *, FLEXingMethodCandidate *> *)byKey;
++ (NSString *)_groupTitleForImagePath:(NSString *)imagePath sdkName:(NSString *)sdkName;
 @end
 
 @implementation FLEXingMethodCandidate
@@ -513,7 +531,48 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
 // Flex3 里大量有效补丁打在非视图类上（广告管理器、开关配置、启动流程）。
 // 这里只扫主 App 二进制内的类，避免系统类和 tweak 自身混进来。
 
++ (void)invalidateGlobalClassCache {
+    @synchronized (self) {
+        gFLEXingGlobalCache = nil;
+        gFLEXingGlobalCacheBundleID = nil;
+    }
+}
+
 + (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount {
+    return [self rankCandidatesForGlobalClasses:maxCount progress:nil cancelled:nil];
+}
+
++ (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount
+                                                             progress:(FLEXingGlobalScanProgress)progress
+                                                            cancelled:(FLEXingGlobalScanShouldCancel)cancelled {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingMethodCandidate *> *cached = nil;
+    @synchronized (self) {
+        if (gFLEXingGlobalCache && [gFLEXingGlobalCacheBundleID isEqualToString:bundleID]) {
+            cached = gFLEXingGlobalCache;
+        }
+    }
+    if (!cached) {
+        cached = [self _scanGlobalClassesWithProgress:progress cancelled:cancelled];
+        @synchronized (self) {
+            gFLEXingGlobalCache = cached;
+            gFLEXingGlobalCacheBundleID = bundleID;
+        }
+    }
+    if (maxCount > 0 && cached.count > (NSUInteger)maxCount) {
+        return [cached subarrayWithRange:NSMakeRange(0, (NSUInteger)maxCount)];
+    }
+    return cached;
+}
+
++ (NSString *)_groupTitleForImagePath:(NSString *)imagePath sdkName:(NSString *)sdkName {
+    if (sdkName.length > 0) return @"广告 SDK";
+    if ([imagePath rangeOfString:@"/Frameworks/"].location != NSNotFound) return @"内嵌 Framework";
+    return @"主程序";
+}
+
++ (NSArray<FLEXingMethodCandidate *> *)_scanGlobalClassesWithProgress:(FLEXingGlobalScanProgress)progress
+                                                            cancelled:(FLEXingGlobalScanShouldCancel)cancelled {
     NSMutableArray<FLEXingMethodCandidate *> *candidates = [NSMutableArray array];
     NSMutableDictionary<NSString *, FLEXingMethodCandidate *> *byKey = [NSMutableDictionary dictionary];
 
@@ -526,222 +585,307 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
     classCount = objc_getClassList(classes, classCount);
 
     for (int i = 0; i < classCount; i++) {
-        Class cls = classes[i];
-        if (!cls) continue;
+        if (cancelled && cancelled()) break;
 
-        // 先按二进制路径过滤，再转字符串，减少无谓开销。
-        const char *image = class_getImageName(cls);
-        if (!image) continue;
-        NSString *imagePath = [NSString stringWithUTF8String:image];
-        if (bundlePath.length > 0 && ![imagePath hasPrefix:bundlePath]) continue;
+        @autoreleasepool {
+            Class cls = classes[i];
+            if (!cls) continue;
 
-        NSString *className = NSStringFromClass(cls);
-        if (className.length == 0) continue;
-        if ([className hasPrefix:@"_"]) continue;
-        if ([self _isSystemClass:cls]) continue;
+            // 先按二进制路径过滤，再转字符串，减少无谓开销。
+            const char *image = class_getImageName(cls);
+            if (!image) continue;
+            NSString *imagePath = [NSString stringWithUTF8String:image];
+            if (bundlePath.length > 0 && ![imagePath hasPrefix:bundlePath]) continue;
 
-        NSSet<NSString *> *classTokens = FLEXingTokensInSelector(className);
-        NSString *classStrong = nil;
-        NSString *classWeak = nil;
-        for (NSString *token in classTokens) {
-            if ([FLEXingRemoveTokens() containsObject:token]) { classStrong = token; break; }
-            if (!classWeak && [FLEXingWeakRemoveTokens() containsObject:token]) classWeak = token;
+            NSString *className = NSStringFromClass(cls);
+            if (className.length == 0) continue;
+            // 允许 _TtC 等 Swift 类；只排除 FLEX 自身。
+            if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FlexPatch"]) continue;
+            if ([self _isSystemClass:cls]) continue;
+
+            NSSet<NSString *> *classTokens = FLEXingTokensInSelector(className);
+            NSString *classStrong = nil;
+            NSString *classWeak = nil;
+            for (NSString *token in classTokens) {
+                if ([FLEXingRemoveTokens() containsObject:token]) { classStrong = token; break; }
+                if (!classWeak && [FLEXingWeakRemoveTokens() containsObject:token]) classWeak = token;
+            }
+
+            // 类名无关时，只继续看 Manager/Config/Service 这类业务类。
+            NSString *lowerClass = className.lowercaseString;
+            BOOL businessClass = [lowerClass containsString:@"manager"] ||
+                                 [lowerClass containsString:@"config"] ||
+                                 [lowerClass containsString:@"service"] ||
+                                 [lowerClass containsString:@"helper"] ||
+                                 [lowerClass containsString:@"util"] ||
+                                 [lowerClass containsString:@"center"] ||
+                                 [lowerClass containsString:@"controller"] ||
+                                 [lowerClass containsString:@"viewmodel"] ||
+                                 [lowerClass containsString:@"model"];
+            if (!classStrong && !classWeak && !businessClass) continue;
+
+            NSString *sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
+
+            // 广告 SDK 类额外扫描父类（很多加载入口声明在基类里）。
+            NSMutableArray<Class> *targets = [NSMutableArray arrayWithObject:cls];
+            if (sdkName.length > 0) {
+                Class superCls = class_getSuperclass(cls);
+                NSInteger depth = 0;
+                while (superCls && depth < 3) {
+                    [targets addObject:superCls];
+                    superCls = class_getSuperclass(superCls);
+                    depth++;
+                }
+            }
+
+            for (Class target in targets) {
+                NSString *targetName = NSStringFromClass(target);
+                if (targetName.length == 0) continue;
+
+                // 实例方法
+                [self _collectGlobalCandidatesFromClass:target
+                                              classMeta:NO
+                                              className:targetName
+                                              imagePath:imagePath
+                                                sdkName:sdkName
+                                            classStrong:classStrong
+                                              classWeak:classWeak
+                                          businessClass:businessClass
+                                             candidates:candidates
+                                                  byKey:byKey];
+                // 类方法
+                [self _collectGlobalCandidatesFromClass:target
+                                              classMeta:YES
+                                              className:targetName
+                                              imagePath:imagePath
+                                                sdkName:sdkName
+                                            classStrong:classStrong
+                                              classWeak:classWeak
+                                          businessClass:businessClass
+                                             candidates:candidates
+                                                  byKey:byKey];
+            }
         }
 
-        // 类名无关时，只继续看 Manager/Config/Service 这类业务类。
-        NSString *lowerClass = className.lowercaseString;
-        BOOL businessClass = [lowerClass containsString:@"manager"] ||
-                             [lowerClass containsString:@"config"] ||
-                             [lowerClass containsString:@"service"] ||
-                             [lowerClass containsString:@"helper"] ||
-                             [lowerClass containsString:@"util"] ||
-                             [lowerClass containsString:@"center"] ||
-                             [lowerClass containsString:@"controller"] ||
-                             [lowerClass containsString:@"viewmodel"] ||
-                             [lowerClass containsString:@"model"];
-        if (!classStrong && !classWeak && !businessClass) continue;
-
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        if (!methods) continue;
-
-        for (unsigned int j = 0; j < methodCount; j++) {
-            Method method = methods[j];
-            NSString *selector = NSStringFromSelector(method_getName(method));
-            if (selector.length == 0) continue;
-
-            NSString *lower = selector.lowercaseString;
-            if ([FLEXingDangerSelectors() containsObject:lower]) continue;
-            if ([lower hasPrefix:@"init"] || [lower hasPrefix:@"copy"] ||
-                [lower hasPrefix:@"mutablecopy"] || [lower hasPrefix:@"_xct"]) {
-                continue;
-            }
-
-            const char *encoding = method_getTypeEncoding(method);
-            if (!encoding) continue;
-            NSMethodSignature *signature = FLEXingSafeMethodSignature(encoding);
-            if (!signature) continue;
-
-            NSUInteger parameterCount = signature.numberOfArguments >= 2
-                ? signature.numberOfArguments - 2 : 0;
-            if (parameterCount > 2) continue;
-
-            FLEXingMethodReturnKind returnKind = FLEXingReturnKindForSignature(signature);
-            if (returnKind == FLEXingMethodReturnKindStruct) continue;
-            BOOL returnsNumber = (returnKind == FLEXingMethodReturnKindBoolean ||
-                                  returnKind == FLEXingMethodReturnKindInteger ||
-                                  returnKind == FLEXingMethodReturnKindFloating);
-
-            NSSet<NSString *> *tokens = FLEXingTokensInSelector(selector);
-            NSString *strongKeyword = nil;
-            NSString *weakKeyword = nil;
-            for (NSString *token in tokens) {
-                if ([FLEXingRemoveTokens() containsObject:token]) {
-                    strongKeyword = token;
-                    break;
-                }
-                if (!weakKeyword && [FLEXingWeakRemoveTokens() containsObject:token]) {
-                    weakKeyword = token;
-                }
-            }
-            NSString *removeKeyword = strongKeyword ?: weakKeyword;
-            NSString *spaceKeyword = nil;
-            for (NSString *token in tokens) {
-                if ([FLEXingSpaceTokens() containsObject:token]) {
-                    spaceKeyword = token;
-                    break;
-                }
-            }
-
-            BOOL containerHeuristic = NO;
-            BOOL feedDataGetter = NO;
-            if (!removeKeyword && !spaceKeyword && (classStrong || classWeak) &&
-                returnKind == FLEXingMethodReturnKindObject) {
-                for (NSString *token in tokens) {
-                    if ([FLEXingDataContainerTokens() containsObject:token]) {
-                        removeKeyword = token;
-                        containerHeuristic = YES;
-                        if ([FLEXingFeedDataTokens() containsObject:token]) {
-                            feedDataGetter = YES;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if (!removeKeyword && !spaceKeyword) continue;
-            if (FLEXingSelectorIsSetter(selector, parameterCount) && !removeKeyword) continue;
-
-            BOOL weakRemove = removeKeyword != nil &&
-                ([FLEXingWeakRemoveTokens() containsObject:removeKeyword] || containerHeuristic);
-
-            CGFloat score = 10;
-            if (removeKeyword) score += weakRemove ? 20 : 38;
-            if (spaceKeyword) score += 28;
-            if (removeKeyword && spaceKeyword) score = MAX(score, 60);
-            if (classStrong) score += 18;
-            else if (classWeak || businessClass) score += 8;
-            if (returnsNumber) score += 10;
-            if (parameterCount == 0) score += 3;
-            if ([selector hasPrefix:@"_"]) score -= 10;
-            if ([lower containsString:@"layout"]) score -= 20;
-            if (score < 30) continue;
-
-            NSString *key = [NSString stringWithFormat:@"%@#%@", className, selector];
-            if (byKey[key]) continue;
-
-            NSMutableString *reason = [NSMutableString string];
-            if (classStrong) {
-                [reason appendFormat:@"类名命中「%@」", classStrong];
-            } else if (classWeak) {
-                [reason appendFormat:@"类名命中「%@」", classWeak];
-            } else {
-                [reason appendString:@"业务类"];
-            }
-            if (removeKeyword) [reason appendFormat:@" · 方法命中「%@」", removeKeyword];
-            if (spaceKeyword) [reason appendFormat:@" · 尺寸词「%@」", spaceKeyword];
-            if (containerHeuristic) [reason appendString:@" · 容器 getter"];
-
-            FLEXingMethodCandidate *candidate = [FLEXingMethodCandidate new];
-            candidate.className = className;
-            candidate.ownerClassName = className;
-            candidate.selector = selector;
-            candidate.typeEncoding = [NSString stringWithUTF8String:encoding] ?: @"";
-            candidate.superclassDepth = 0;
-            candidate.score = MAX(0, MIN(95, score));
-            candidate.reasonText = reason;
-            candidate.returnTypeName = FLEXingReturnKindName(returnKind);
-
-            BOOL isSetter = FLEXingSelectorIsSetter(selector, parameterCount);
-            BOOL settableBool = NO;
-            if (isSetter && parameterCount == 1) {
-                const char *argType = [signature getArgumentTypeAtIndex:2];
-                char argChar = argType ? argType[0] : '\0';
-                settableBool = (argChar == 'B' || argChar == 'c');
-            }
-
-            if (isSetter && settableBool &&
-                returnKind == FLEXingMethodReturnKindVoid && removeKeyword) {
-                BOOL hideIntent = NO;
-                for (NSString *token in tokens) {
-                    if ([FLEXingHideIntentTokens() containsObject:token]) { hideIntent = YES; break; }
-                }
-                BOOL showIntent = NO;
-                for (NSString *token in tokens) {
-                    if ([FLEXingShowIntentTokens() containsObject:token]) { showIntent = YES; break; }
-                }
-                BOOL forceValue = hideIntent ? YES : (showIntent ? NO : YES);
-
-                candidate.suggestedAction = FLEXingRuleActionSetArgument;
-                candidate.suggestedArgumentIndex = 1;
-                candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-                candidate.suggestedValue = forceValue ? @"1" : @"0";
-            } else if (parameterCount == 0 &&
-                       returnKind == FLEXingMethodReturnKindBoolean &&
-                       FLEXingSelectorIsAdMarkerGetter(selector)) {
-                candidate.suggestedAction = FLEXingRuleActionReturnValue;
-                candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-                candidate.suggestedValue = @"0";
-                candidate.reasonText = [NSString stringWithFormat:
-                    @"%@ · 广告标记 getter：返回 NO 后该条不再被识别为广告",
-                    candidate.reasonText];
-            } else if (feedDataGetter) {
-                candidate.suggestedAction = FLEXingRuleActionFilterAdItems;
-                candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
-                candidate.reasonText = [NSString stringWithFormat:
-                    @"%@ · 列表数据 getter：过滤 isAd/adType 条目，行数同步减少",
-                    candidate.reasonText];
-            } else if (returnsNumber) {
-                candidate.suggestedAction = FLEXingRuleActionReturnValue;
-                candidate.suggestedValue = @"0";
-                if (returnKind == FLEXingMethodReturnKindBoolean) {
-                    candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-                } else if (returnKind == FLEXingMethodReturnKindFloating) {
-                    candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
-                } else {
-                    candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
-                }
-            } else {
-                candidate.suggestedAction = FLEXingRuleActionSkip;
-                candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
-            }
-
-            byKey[key] = candidate;
-            [candidates addObject:candidate];
+        if (progress && (i % 500 == 0 || i == classCount - 1)) {
+            progress((NSUInteger)(i + 1), (NSUInteger)classCount, [candidates copy]);
         }
-        free(methods);
     }
     free(classes);
 
     [candidates sortUsingComparator:^NSComparisonResult(FLEXingMethodCandidate *a, FLEXingMethodCandidate *b) {
-        if (a.score == b.score) return [a.selector compare:b.selector];
-        return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+        if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+        // 同分时主程序优先，其次按类名 / 方法名稳定排序。
+        NSInteger aGroup = [a.groupTitle isEqualToString:@"主程序"] ? 0 : 1;
+        NSInteger bGroup = [b.groupTitle isEqualToString:@"主程序"] ? 0 : 1;
+        if (aGroup != bGroup) return aGroup < bGroup ? NSOrderedAscending : NSOrderedDescending;
+        NSComparisonResult classResult = [a.className compare:b.className];
+        if (classResult != NSOrderedSame) return classResult;
+        return [a.selector compare:b.selector];
     }];
-
-    if (maxCount > 0 && candidates.count > (NSUInteger)maxCount) {
-        return [candidates subarrayWithRange:NSMakeRange(0, (NSUInteger)maxCount)];
-    }
     return candidates;
+}
+
++ (void)_collectGlobalCandidatesFromClass:(Class)target
+                                classMeta:(BOOL)classMeta
+                                className:(NSString *)className
+                                imagePath:(NSString *)imagePath
+                                  sdkName:(NSString *)sdkName
+                              classStrong:(NSString *)classStrong
+                                classWeak:(NSString *)classWeak
+                            businessClass:(BOOL)businessClass
+                               candidates:(NSMutableArray<FLEXingMethodCandidate *> *)candidates
+                                    byKey:(NSMutableDictionary<NSString *, FLEXingMethodCandidate *> *)byKey {
+    Class methodOwner = classMeta ? object_getClass(target) : target;
+    if (!methodOwner) return;
+
+    unsigned int methodCount = 0;
+    Method *methods = class_copyMethodList(methodOwner, &methodCount);
+    if (!methods) return;
+
+    for (unsigned int j = 0; j < methodCount; j++) {
+        Method method = methods[j];
+        NSString *selector = NSStringFromSelector(method_getName(method));
+        if (selector.length == 0) continue;
+
+        NSString *lower = selector.lowercaseString;
+        if ([FLEXingDangerSelectors() containsObject:lower]) continue;
+        if ([lower hasPrefix:@"init"] || [lower hasPrefix:@"copy"] ||
+            [lower hasPrefix:@"mutablecopy"] || [lower hasPrefix:@"_xct"]) {
+            continue;
+        }
+
+        // 先用分词做低成本预筛，明显无关的方法就不构造 NSMethodSignature。
+        NSSet<NSString *> *tokens = FLEXingTokensInSelector(selector);
+        NSString *strongKeyword = nil;
+        NSString *weakKeyword = nil;
+        for (NSString *token in tokens) {
+            if ([FLEXingRemoveTokens() containsObject:token]) {
+                strongKeyword = token;
+                break;
+            }
+            if (!weakKeyword && [FLEXingWeakRemoveTokens() containsObject:token]) {
+                weakKeyword = token;
+            }
+        }
+        NSString *removeKeyword = strongKeyword ?: weakKeyword;
+        NSString *spaceKeyword = nil;
+        for (NSString *token in tokens) {
+            if ([FLEXingSpaceTokens() containsObject:token]) {
+                spaceKeyword = token;
+                break;
+            }
+        }
+        if (!removeKeyword && !spaceKeyword && !classStrong && !classWeak) continue;
+
+        const char *encoding = method_getTypeEncoding(method);
+        if (!encoding) continue;
+        NSMethodSignature *signature = FLEXingSafeMethodSignature(encoding);
+        if (!signature) continue;
+
+        NSUInteger parameterCount = signature.numberOfArguments >= 2
+            ? signature.numberOfArguments - 2 : 0;
+        if (parameterCount > 2) continue;
+
+        FLEXingMethodReturnKind returnKind = FLEXingReturnKindForSignature(signature);
+        if (returnKind == FLEXingMethodReturnKindStruct) continue;
+        BOOL returnsNumber = (returnKind == FLEXingMethodReturnKindBoolean ||
+                              returnKind == FLEXingMethodReturnKindInteger ||
+                              returnKind == FLEXingMethodReturnKindFloating);
+
+        BOOL containerHeuristic = NO;
+        BOOL feedDataGetter = NO;
+        if (!removeKeyword && !spaceKeyword && (classStrong || classWeak) &&
+            returnKind == FLEXingMethodReturnKindObject) {
+            for (NSString *token in tokens) {
+                if ([FLEXingDataContainerTokens() containsObject:token]) {
+                    removeKeyword = token;
+                    containerHeuristic = YES;
+                    if ([FLEXingFeedDataTokens() containsObject:token]) {
+                        feedDataGetter = YES;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (!removeKeyword && !spaceKeyword) continue;
+        if (FLEXingSelectorIsSetter(selector, parameterCount) && !removeKeyword) continue;
+
+        BOOL weakRemove = removeKeyword != nil &&
+            ([FLEXingWeakRemoveTokens() containsObject:removeKeyword] || containerHeuristic);
+
+        CGFloat score = 10;
+        if (removeKeyword) score += weakRemove ? 20 : 38;
+        if (spaceKeyword) score += 28;
+        if (removeKeyword && spaceKeyword) score = MAX(score, 60);
+        if (classStrong) score += 18;
+        else if (classWeak || businessClass) score += 8;
+        if (returnsNumber) score += 10;
+        if (parameterCount == 0) score += 3;
+        if ([selector hasPrefix:@"_"]) score -= 10;
+        if ([lower containsString:@"layout"]) score -= 20;
+        if (classMeta) score += 4;
+        if (score < 20) continue;
+
+        NSString *key = [NSString stringWithFormat:@"%@#%@%@",
+                         className, classMeta ? @"+" : @"-", selector];
+        if (byKey[key]) continue;
+
+        NSMutableString *reason = [NSMutableString string];
+        if (classMeta) [reason appendString:@"类方法 · "];
+        if (classStrong) {
+            [reason appendFormat:@"类名命中「%@」", classStrong];
+        } else if (classWeak) {
+            [reason appendFormat:@"类名命中「%@」", classWeak];
+        } else {
+            [reason appendString:@"业务类"];
+        }
+        if (removeKeyword) [reason appendFormat:@" · 方法命中「%@」", removeKeyword];
+        if (spaceKeyword) [reason appendFormat:@" · 尺寸词「%@」", spaceKeyword];
+        if (containerHeuristic) [reason appendString:@" · 容器 getter"];
+
+        FLEXingMethodCandidate *candidate = [FLEXingMethodCandidate new];
+        candidate.className = className;
+        candidate.ownerClassName = className;
+        candidate.selector = selector;
+        candidate.typeEncoding = [NSString stringWithUTF8String:encoding] ?: @"";
+        candidate.superclassDepth = 0;
+        candidate.isClassMethod = classMeta;
+        candidate.imagePath = imagePath;
+        candidate.sdkName = sdkName;
+        candidate.groupTitle = [self _groupTitleForImagePath:imagePath sdkName:sdkName];
+        candidate.score = MAX(0, MIN(95, score));
+        candidate.reasonText = reason;
+        candidate.returnTypeName = FLEXingReturnKindName(returnKind);
+
+        NSMutableArray<NSString *> *matched = [NSMutableArray array];
+        for (NSString *keyword in @[classStrong ?: @"", classWeak ?: @"",
+                                    removeKeyword ?: @"", spaceKeyword ?: @""]) {
+            if (keyword.length > 0 && ![matched containsObject:keyword]) {
+                [matched addObject:keyword];
+            }
+        }
+        candidate.matchedKeywords = matched;
+
+        BOOL isSetter = FLEXingSelectorIsSetter(selector, parameterCount);
+        BOOL settableBool = NO;
+        if (isSetter && parameterCount == 1) {
+            const char *argType = [signature getArgumentTypeAtIndex:2];
+            char argChar = argType ? argType[0] : '\0';
+            settableBool = (argChar == 'B' || argChar == 'c');
+        }
+
+        if (isSetter && settableBool &&
+            returnKind == FLEXingMethodReturnKindVoid && removeKeyword) {
+            BOOL hideIntent = NO;
+            for (NSString *token in tokens) {
+                if ([FLEXingHideIntentTokens() containsObject:token]) { hideIntent = YES; break; }
+            }
+            BOOL showIntent = NO;
+            for (NSString *token in tokens) {
+                if ([FLEXingShowIntentTokens() containsObject:token]) { showIntent = YES; break; }
+            }
+            BOOL forceValue = hideIntent ? YES : (showIntent ? NO : YES);
+
+            candidate.suggestedAction = FLEXingRuleActionSetArgument;
+            candidate.suggestedArgumentIndex = 1;
+            candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+            candidate.suggestedValue = forceValue ? @"1" : @"0";
+        } else if (parameterCount == 0 &&
+                   returnKind == FLEXingMethodReturnKindBoolean &&
+                   FLEXingSelectorIsAdMarkerGetter(selector)) {
+            candidate.suggestedAction = FLEXingRuleActionReturnValue;
+            candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+            candidate.suggestedValue = @"0";
+            candidate.reasonText = [NSString stringWithFormat:
+                @"%@ · 广告标记 getter：返回 NO 后该条不再被识别为广告",
+                candidate.reasonText];
+        } else if (feedDataGetter) {
+            candidate.suggestedAction = FLEXingRuleActionFilterAdItems;
+            candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
+            candidate.reasonText = [NSString stringWithFormat:
+                @"%@ · 列表数据 getter：过滤 isAd/adType 条目，行数同步减少",
+                candidate.reasonText];
+        } else if (returnsNumber) {
+            candidate.suggestedAction = FLEXingRuleActionReturnValue;
+            candidate.suggestedValue = @"0";
+            if (returnKind == FLEXingMethodReturnKindBoolean) {
+                candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
+            } else if (returnKind == FLEXingMethodReturnKindFloating) {
+                candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
+            } else {
+                candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
+            }
+        } else {
+            candidate.suggestedAction = FLEXingRuleActionSkip;
+            candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
+        }
+
+        byKey[key] = candidate;
+        [candidates addObject:candidate];
+    }
+    free(methods);
 }
 
 @end
