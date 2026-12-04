@@ -5,6 +5,7 @@
 
 #import "FLEXingSmartCenterController.h"
 #import "FLEXingSmartReport.h"
+#import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingElementScorer.h"
 #import "FLEXingAdSDKPresets.h"
 #import "FLEXingRuleStore.h"
