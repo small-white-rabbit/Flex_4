@@ -80,6 +80,8 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
     self.searchController.obscuresBackgroundDuringPresentation = NO;
+    // 搜索激活时保持导航栏可见，避免搜索框上移盖住右侧「+」按钮。
+    self.searchController.hidesNavigationBarDuringPresentation = NO;
     self.searchController.searchBar.placeholder = @"搜索应用或 Bundle ID";
     self.searchController.searchBar.delegate = self;
     self.navigationItem.searchController = self.searchController;

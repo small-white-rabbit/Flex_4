@@ -17,7 +17,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     return 3;
 }
 
-@interface FLEXingGlobalClassPickerController () <UISearchResultsUpdating>
+@interface FLEXingGlobalClassPickerController () <UISearchResultsUpdating, UISearchControllerDelegate>
 
 @property (nonatomic, copy) NSString *bundleID;
 @property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *allCandidates;
@@ -63,7 +63,11 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
+    self.searchController.delegate = self;
     self.searchController.obscuresBackgroundDuringPresentation = NO;
+    // 默认值为 YES：搜索激活时会把整条导航栏收起，搜索框上移盖住左右两侧的
+    // 「关闭 / 批量」按钮。保持导航栏可见，搜索框只占用导航栏下方的位置。
+    self.searchController.hidesNavigationBarDuringPresentation = NO;
     self.searchController.searchBar.placeholder = @"搜索类名 / 方法名 / SDK";
     self.navigationItem.searchController = self.searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
@@ -154,8 +158,9 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     self.scanning = NO;
     [self _applyRuleLinkage:candidates];
     self.allCandidates = candidates ?: @[];
-    self.filteredCandidates = self.allCandidates;
-    self.displayedCount = MIN((NSUInteger)100, self.allCandidates.count);
+    // 扫描期间用户可能已经在搜索框里输入了关键词，这里必须沿用当前关键词重新过滤，
+    // 否则扫描结束会把筛选结果重置成全量，看起来就像搜索没生效。
+    [self updateSearchResultsForSearchController:self.searchController];
     self.batchToggleItem.enabled = (self.allCandidates.count > 0);
     self.scanItem.title = @"关闭";
     self.progressText = [NSString stringWithFormat:@"已找到 %lu 条候选（搜索 / 分批加载可查看全部）",
@@ -187,6 +192,8 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 }
 
 - (void)_applyProgress {
+    // 搜索激活期间不挂 prompt：它会在导航栏上方再占一行，把左右按钮挤出可视区。
+    if (self.searchController.isActive) return;
     self.navigationItem.prompt = self.progressText;
 }
 
@@ -250,7 +257,8 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 // ─── 表格 ────────────────────────────────────────────────────────────────────
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return (NSInteger)self._visibleSections.count;
+    // 空结果也保留一个占位 section，避免用户看到一片空白误以为搜索失效。
+    return MAX((NSInteger)self._visibleSections.count, 1);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -263,6 +271,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     NSArray *sections = [self _visibleSections];
+    if (sections.count == 0) return 1;
     if (section >= (NSInteger)sections.count) return 0;
     NSArray *candidates = sections[(NSUInteger)section][@"candidates"];
     BOOL isLast = (section == (NSInteger)sections.count - 1);
@@ -272,6 +281,26 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *sections = [self _visibleSections];
+    if (sections.count == 0) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"EmptyCell"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                          reuseIdentifier:@"EmptyCell"];
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        }
+        NSString *query = self.searchController.searchBar.text ?: @"";
+        if (self.scanning) {
+            cell.textLabel.text = @"正在扫描…";
+        } else if (query.length > 0) {
+            cell.textLabel.text = [NSString stringWithFormat:@"没有匹配「%@」的候选", query];
+        } else {
+            cell.textLabel.text = @"没有找到候选";
+        }
+        return cell;
+    }
     if (indexPath.section >= (NSInteger)sections.count) return [UITableViewCell new];
 
     NSArray<FLEXingMethodCandidate *> *candidates = sections[(NSUInteger)indexPath.section][@"candidates"];
@@ -442,25 +471,82 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
 // ─── 搜索 ────────────────────────────────────────────────────────────────────
 
+- (BOOL)_candidate:(FLEXingMethodCandidate *)candidate matchesQuery:(NSString *)query {
+    // 列表里展示的是 ownerClassName / SDK / 推荐理由，只匹配 selector 和 className
+    // 会让用户按界面上看到的文字搜索时全部落空。
+    NSMutableArray<NSString *> *fields = [NSMutableArray arrayWithCapacity:12];
+    if (candidate.selector.length > 0) [fields addObject:candidate.selector];
+    if (candidate.className.length > 0) [fields addObject:candidate.className];
+    if (candidate.ownerClassName.length > 0) [fields addObject:candidate.ownerClassName];
+    if (candidate.sdkName.length > 0) [fields addObject:candidate.sdkName];
+    if (candidate.reasonText.length > 0) [fields addObject:candidate.reasonText];
+    if (candidate.groupTitle.length > 0) [fields addObject:candidate.groupTitle];
+    if (candidate.matchedKeywords.count > 0) [fields addObjectsFromArray:candidate.matchedKeywords];
+
+    // 完整路径兜底：除了单字段子串匹配，还支持把「类名 + 方法名」当成一个整体搜索，
+    // 例如 owner.selector、owner-selector，或按空格拆成多个片段分别命中不同字段。
+    NSString *owner = candidate.ownerClassName.length > 0
+        ? candidate.ownerClassName : (candidate.className ?: @"");
+    NSString *selector = candidate.selector ?: @"";
+    NSString *sign = candidate.isClassMethod ? @"+" : @"-";
+    if (owner.length > 0 || selector.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"%@.%@%@", owner, sign, selector]];
+        [fields addObject:[NSString stringWithFormat:@"%@%@%@", owner, sign, selector]];
+        [fields addObject:[NSString stringWithFormat:@"%@.%@", owner, selector]];
+    }
+    if (candidate.sdkName.length > 0 && selector.length > 0) {
+        [fields addObject:[NSString stringWithFormat:@"%@.%@", candidate.sdkName, selector]];
+    }
+
+    // 多个关键词按 AND 匹配：每个片段都要能在任一字段里找到，允许片段分布在不同字段。
+    NSArray<NSString *> *tokens = [query componentsSeparatedByCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    for (NSString *token in tokens) {
+        if (token.length == 0) continue;
+        BOOL hit = NO;
+        for (NSString *field in fields) {
+            if ([field rangeOfString:token options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                hit = YES;
+                break;
+            }
+        }
+        if (!hit) return NO;
+    }
+    return YES;
+}
+
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
-    NSString *query = searchController.searchBar.text ?: @"";
+    NSString *query = [searchController.searchBar.text
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
     if (query.length == 0) {
         self.filteredCandidates = self.allCandidates;
     } else {
         NSMutableArray<FLEXingMethodCandidate *> *filtered = [NSMutableArray array];
         for (FLEXingMethodCandidate *candidate in self.allCandidates) {
-            BOOL hit = [candidate.selector rangeOfString:query
-                                                 options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                       [candidate.className rangeOfString:query
-                                                  options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                       [candidate.sdkName rangeOfString:query
-                                                 options:NSCaseInsensitiveSearch].location != NSNotFound;
-            if (hit) [filtered addObject:candidate];
+            if ([self _candidate:candidate matchesQuery:query]) [filtered addObject:candidate];
         }
         self.filteredCandidates = filtered;
     }
     self.displayedCount = MIN((NSUInteger)100, self.filteredCandidates.count);
+    // 过滤会改变行索引，保留旧选择会让批量提交取到错的候选。
+    if (self.tableView.isEditing && self.tableView.indexPathsForSelectedRows.count > 0) {
+        for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {
+            [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
+        }
+        [self _updateBatchState];
+    }
     [self _reloadAll];
+}
+
+// ─── UISearchControllerDelegate ──────────────────────────────────────────────
+
+- (void)willPresentSearchController:(UISearchController *)searchController {
+    // prompt 会在导航栏上方额外加一行；与搜索栏叠加时会把左右按钮顶出可视区。
+    self.navigationItem.prompt = nil;
+}
+
+- (void)didDismissSearchController:(UISearchController *)searchController {
+    [self _applyProgress];
 }
 
 @end

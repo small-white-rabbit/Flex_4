@@ -29,6 +29,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, copy, nullable) NSString *sdkName;
 /// 强引用：清扫需要立即操作这些视图，页面关闭前不让它们被回收。
 @property (nonatomic, strong) NSMutableArray<UIView *> *views;
+/// 是否已经存在同类生效规则（规则页联动标识）。
+@property (nonatomic) BOOL hasExistingRule;
 @end
 
 @implementation FLEXingGlobalAdGroup
@@ -47,6 +49,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) FLEXingAdControlRole role;
 @property (nonatomic) NSInteger authority;
 @property (nonatomic, strong) NSMutableArray<FLEXingAdControlSuggestion *> *suggestions;
+/// 已存在于规则页的条数（联动标识）。
+@property (nonatomic) NSInteger addedCount;
 @end
 
 @implementation FLEXingGlobalAdMethodGroup
@@ -63,6 +67,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *groups;
 /// 全局方法/数据控制点（来自运行时类扫描，权限高于普通视图）。
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdMethodGroup *> *methodGroups;
+/// 类扫描得到的潜在广告类（当前界面未出现）：启动广告、未滚到的信息流广告等。
+@property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *staticGroups;
 @property (nonatomic, copy) NSString *bundleID;
 @property (nonatomic) NSInteger scannedViewCount;
 @property (nonatomic) NSInteger scannedClassCount;
@@ -70,6 +76,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) BOOL didShowEmptyAlert;
 @property (nonatomic, strong) UIBarButtonItem *cleanItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
+- (void)_refreshAppliedState;
+- (BOOL)_hasExistingViewRuleForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
+- (BOOL)_isStaticSection:(NSInteger)section;
 @end
 
 @implementation FLEXingGlobalAdScoutController
@@ -94,6 +103,32 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
         return YES;
     }
     return NO;
+}
+
+/// 沿父类链判断是否 UIView 子类；不向类对象发消息，避免触发 +initialize。
+static BOOL FLEXingScoutClassIsView(Class cls) {
+    Class cursor = cls;
+    while (cursor) {
+        if (cursor == [UIView class]) return YES;
+        cursor = class_getSuperclass(cursor);
+    }
+    return NO;
+}
+
+/// 启动广告优先，其次信息流 / 原生 / 横幅。
+static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
+    NSString *lower = className.lowercaseString;
+    if ([lower containsString:@"splash"] || [lower containsString:@"launch"] ||
+        [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
+        [lower containsString:@"welcome"]) {
+        return 0;
+    }
+    if ([lower containsString:@"feed"] || [lower containsString:@"native"] ||
+        [lower containsString:@"banner"] || [lower containsString:@"cell"] ||
+        [lower containsString:@"stream"]) {
+        return 1;
+    }
+    return 2;
 }
 
 - (void)_scanAllWindows {
@@ -152,7 +187,7 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
 
     // ── 全局方法 / 数据控制点：从运行时类表里找出更高权限的广告控制类 ──────
     NSArray<FLEXingAdControlSuggestion *> *suggestions =
-        [FLEXingAdControlHeuristics scanGlobalControlSuggestionsWithLimit:60];
+        [FLEXingAdControlHeuristics scanGlobalControlSuggestionsWithLimit:120];
     NSMutableDictionary<NSString *, FLEXingGlobalAdMethodGroup *> *groupByClass =
         [NSMutableDictionary dictionary];
     for (FLEXingAdControlSuggestion *suggestion in suggestions) {
@@ -174,6 +209,108 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
             }
             return [a.className compare:b.className];
         }];
+
+    // ── 潜在广告类：从类表里找当前界面还没出现的 UIView 子类 ────────────────
+    // 启动广告在打开本页前已经消失，信息流广告也可能还没滚到；只扫视图树会漏掉。
+    // 这里生成类级规则，等实例将来出现时由 L2 持久隐藏接管。
+    NSMutableSet<NSString *> *liveClassNames = [NSMutableSet set];
+    for (FLEXingGlobalAdGroup *group in self.groups) {
+        [liveClassNames addObject:group.className];
+    }
+
+    NSMutableArray<FLEXingGlobalAdGroup *> *staticGroups = [NSMutableArray array];
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    if (classes) {
+        for (unsigned int i = 0; i < classCount; i++) {
+            @autoreleasepool {
+                Class cls = classes[i];
+                if (!cls) continue;
+                NSString *className = NSStringFromClass(cls);
+                if (className.length == 0) continue;
+                if (FLEXingScoutClassExcluded(className)) continue;
+                if ([liveClassNames containsObject:className]) continue;
+                if (!FLEXingScoutClassIsView(cls)) continue;
+
+                const char *imageName = class_getImageName(cls);
+                if (!imageName) continue;
+                NSString *imagePath = @(imageName);
+                if ([imagePath hasPrefix:@"/System/Library/"] ||
+                    [imagePath hasPrefix:@"/usr/lib/"]) continue;
+
+                NSString *sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
+                if (![FLEXingElementPriors isSuspiciousClassName:className] &&
+                    sdkName.length == 0) {
+                    continue;
+                }
+                FLEXingGlobalAdGroup *group = [FLEXingGlobalAdGroup new];
+                group.className = className;
+                group.sdkName = sdkName;
+                [staticGroups addObject:group];
+                if (staticGroups.count >= 80) break;
+            }
+        }
+        free(classes);
+    }
+    self.staticGroups = [staticGroups sortedArrayUsingComparator:
+        ^NSComparisonResult(FLEXingGlobalAdGroup *a, FLEXingGlobalAdGroup *b) {
+            NSInteger pa = FLEXingScoutStaticClassPriority(a.className);
+            NSInteger pb = FLEXingScoutStaticClassPriority(b.className);
+            if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+            return [a.className compare:b.className];
+        }];
+
+    [self _refreshAppliedState];
+}
+
+/// 与规则页联动：已有同类/同方法规则的项加「已添加」标识。
+- (void)_refreshAppliedState {
+    NSArray<FLEXingRule *> *rules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID ?: @""];
+
+    for (FLEXingGlobalAdGroup *group in self.groups) {
+        group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
+    }
+    for (FLEXingGlobalAdGroup *group in self.staticGroups) {
+        group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
+    }
+
+    for (FLEXingGlobalAdMethodGroup *group in self.methodGroups) {
+        NSInteger added = 0;
+        for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
+            FLEXingRule *draft = [FLEXingAdControlHeuristics draftRuleFromSuggestion:suggestion
+                                                                           bundleID:self.bundleID ?: @""];
+            if (!draft) continue;
+            for (FLEXingRule *existing in rules) {
+                if (existing.layer != FLEXingRuleLayerL1) continue;
+                if (![existing.className isEqualToString:draft.className]) continue;
+                if (![existing.selector isEqualToString:draft.selector]) continue;
+                if (existing.isClassMethod != draft.isClassMethod) continue;
+                if (existing.enabled && FLEXingRuleMatchesSuggestion(existing, draft)) {
+                    added++;
+                    break;
+                }
+            }
+        }
+        group.addedCount = added;
+    }
+}
+
+- (BOOL)_hasExistingViewRuleForClass:(NSString *)className
+                              rules:(NSArray<FLEXingRule *> *)rules {
+    if (className.length == 0) return NO;
+    for (FLEXingRule *rule in rules) {
+        if (rule.layer != FLEXingRuleLayerL2) continue;
+        if (![rule.className isEqualToString:className]) continue;
+        if (!rule.enabled) continue;
+        // 只认类级规则；单实例精确规则不算“全局已添加”。
+        if (rule.preciseTargeting) continue;
+        if (rule.action == FLEXingRuleActionPersistentHidden ||
+            rule.action == FLEXingRuleActionHidden) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 #pragma mark - 生命周期
@@ -205,6 +342,8 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
     // SDK 管理器拦截权限最高、风险也最高，默认不勾选，需用户手动开启。
     for (NSIndexPath *indexPath in [self _allIndexPaths]) {
         BOOL select = YES;
+        // 潜在广告类（当前界面未出现）属于推测项，默认不勾选，避免误伤普通界面。
+        if ([self _isStaticSection:indexPath.section]) select = NO;
         if ([self _isMethodSection:indexPath.section]) {
             FLEXingGlobalAdMethodGroup *group = self.methodGroups[indexPath.row];
             // 只默认勾选数据层/页面级；容器级与 SDK 管理器交给用户手动确认。
@@ -223,13 +362,14 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (self.groups.count == 0 && self.methodGroups.count == 0 && !self.didShowEmptyAlert) {
+    if (self.groups.count == 0 && self.methodGroups.count == 0 &&
+        self.staticGroups.count == 0 && !self.didShowEmptyAlert) {
         self.didShowEmptyAlert = YES;
-        [self _showAlertWithTitle:@"未发现广告视图"
+        [self _showAlertWithTitle:@"未发现广告特征"
                           message:[NSString stringWithFormat:
-                              @"已扫描 %ld 个视图，未命中广告类名或广告 SDK 特征。\n"
+                              @"已扫描 %ld 个视图和 %ld 个广告类，均未命中。\n"
                               @"可先让广告出现在屏幕上，再重新打开本页扫描。",
-                              (long)self.scannedViewCount]
+                              (long)self.scannedViewCount, (long)self.scannedClassCount]
                            onClose:NO];
     }
 }
@@ -243,6 +383,12 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
     return section == 1 && self.methodGroups.count > 0;
 }
 
+- (BOOL)_isStaticSection:(NSInteger)section {
+    if (self.staticGroups.count == 0) return NO;
+    NSInteger expected = self.methodGroups.count > 0 ? 2 : 1;
+    return section == expected;
+}
+
 - (NSArray<NSIndexPath *> *)_allIndexPaths {
     NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
     for (NSInteger row = 0; row < (NSInteger)self.groups.count; row++) {
@@ -253,17 +399,25 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
             [paths addObject:[NSIndexPath indexPathForRow:row inSection:1]];
         }
     }
+    if (self.staticGroups.count > 0) {
+        NSInteger section = self.methodGroups.count > 0 ? 2 : 1;
+        for (NSInteger row = 0; row < (NSInteger)self.staticGroups.count; row++) {
+            [paths addObject:[NSIndexPath indexPathForRow:row inSection:section]];
+        }
+    }
     return paths;
 }
 
 #pragma mark - Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return self.methodGroups.count > 0 ? 2 : 1;
+    return 1 + (self.methodGroups.count > 0 ? 1 : 0) + (self.staticGroups.count > 0 ? 1 : 0);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [self _isMethodSection:section] ? self.methodGroups.count : self.groups.count;
+    if ([self _isMethodSection:section]) return self.methodGroups.count;
+    if ([self _isStaticSection:section]) return self.staticGroups.count;
+    return self.groups.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -271,6 +425,11 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
         return [NSString stringWithFormat:
             @"全局方法 / 数据控制点（权限更高，默认不勾选）· %lu 类 · 扫描 %ld 个广告类",
             (unsigned long)self.methodGroups.count, (long)self.scannedClassCount];
+    }
+    if ([self _isStaticSection:section]) {
+        return [NSString stringWithFormat:
+            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类",
+            (unsigned long)self.staticGroups.count];
     }
     NSInteger total = 0;
     for (FLEXingGlobalAdGroup *group in self.groups) total += group.views.count;
@@ -293,26 +452,48 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
     if ([self _isMethodSection:indexPath.section]) {
         FLEXingGlobalAdMethodGroup *group = self.methodGroups[indexPath.row];
         cell.textLabel.text = group.className;
+        cell.textLabel.textColor = group.addedCount > 0
+            ? [UIColor secondaryLabelColor] : [UIColor labelColor];
+        cell.accessoryType = group.addedCount >= (NSInteger)group.suggestions.count
+            && group.suggestions.count > 0
+            ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
         NSMutableArray<NSString *> *selectors = [NSMutableArray array];
         for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
             [selectors addObject:[NSString stringWithFormat:@"%@%@",
                                   suggestion.isClassMethod ? @"+" : @"-", suggestion.selector]];
         }
         NSString *scope = [FLEXingAdControlHeuristics scopeTextForRole:group.role];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · 权威 %ld · %@\n%@",
+        NSString *added = group.addedCount > 0
+            ? [NSString stringWithFormat:@"已添加 %ld/%lu · ",
+               (long)group.addedCount, (unsigned long)group.suggestions.count]
+            : @"";
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · 权威 %ld · %@\n%@",
+                                     added,
                                      [FLEXingAdControlHeuristics roleDisplayName:group.role],
                                      (long)group.authority, scope,
                                      [selectors componentsJoinedByString:@" / "]];
         cell.detailTextLabel.textColor = group.role == FLEXingAdControlRoleManager
             ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
     } else {
-        FLEXingGlobalAdGroup *group = self.groups[indexPath.row];
+        BOOL isStatic = [self _isStaticSection:indexPath.section];
+        FLEXingGlobalAdGroup *group = isStatic
+            ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
         cell.textLabel.text = group.className;
+        cell.textLabel.textColor = group.hasExistingRule
+            ? [UIColor secondaryLabelColor] : [UIColor labelColor];
+        cell.accessoryType = group.hasExistingRule
+            ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
         NSString *source = group.sdkName.length > 0
             ? [NSString stringWithFormat:@"广告 SDK：%@", group.sdkName]
             : @"类名广告特征命中";
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu 个视图 · %@",
-                                     (unsigned long)group.views.count, source];
+        NSString *added = group.hasExistingRule ? @"已添加 · " : @"";
+        if (isStatic) {
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@当前界面未出现 · %@",
+                                         added, source];
+        } else {
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%lu 个视图 · %@",
+                                         added, (unsigned long)group.views.count, source];
+        }
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     }
     return cell;
@@ -376,7 +557,9 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
             [methodGroups addObject:group];
             methodCount += group.suggestions.count;
         } else {
-            FLEXingGlobalAdGroup *group = self.groups[indexPath.row];
+            BOOL isStatic = [self _isStaticSection:indexPath.section];
+            FLEXingGlobalAdGroup *group = isStatic
+                ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
             [viewGroups addObject:group];
             viewCount += group.views.count;
         }
@@ -386,10 +569,11 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
     UIAlertController *confirm = [UIAlertController
         alertControllerWithTitle:@"确认全局清扫"
                          message:[NSString stringWithFormat:
-                             @"将隐藏 %ld 个广告视图，并为 %lu 个类生成 %ld 条持久规则。\n"
+                             @"将隐藏 %ld 个当前视图，并为 %lu 个类生成最多 %ld 条持久规则。\n"
+                             @"潜在广告类的规则会在实例出现时自动生效；"
                              @"高权限的 SDK 管理器规则可能影响广告以外的逻辑，建议先少量启用验证。",
                              (long)viewCount, (unsigned long)(viewGroups.count + methodGroups.count),
-                             (long)methodCount]
+                             (long)(viewGroups.count + methodCount)]
                   preferredStyle:UIAlertControllerStyleAlert];
     [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [confirm addAction:[UIAlertAction actionWithTitle:@"清扫" style:UIAlertActionStyleDestructive
@@ -488,6 +672,8 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
         saved = [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:&error];
     }
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+    [self _refreshAppliedState];
+    [self.tableView reloadData];
 
     NSString *message = saved
         ? [NSString stringWithFormat:

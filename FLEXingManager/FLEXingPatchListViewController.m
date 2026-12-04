@@ -206,6 +206,8 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     self.searchController.searchResultsUpdater = self;
     self.searchController.obscuresBackgroundDuringPresentation = NO;
+    // 搜索激活时保持导航栏可见，避免搜索框上移盖住左右两侧的导航按钮。
+    self.searchController.hidesNavigationBarDuringPresentation = NO;
     self.searchController.searchBar.placeholder = @"搜索规则、类名或应用";
     self.searchController.searchBar.delegate = self;
     self.navigationItem.searchController = self.searchController;

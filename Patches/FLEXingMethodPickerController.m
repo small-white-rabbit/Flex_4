@@ -53,6 +53,8 @@
     _searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     _searchController.searchResultsUpdater = self;
     _searchController.obscuresBackgroundDuringPresentation = NO;
+    // 搜索激活时保持导航栏可见，否则搜索框上移会盖住左侧「取消」按钮。
+    _searchController.hidesNavigationBarDuringPresentation = NO;
     _searchController.searchBar.placeholder = @"输入类名（如 UIView）";
     _searchController.searchBar.delegate = self;
     self.navigationItem.searchController = _searchController;
@@ -87,9 +89,10 @@
         [names sortUsingSelector:@selector(compare:)];
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_allClasses      = [names copy];
-            self->_filteredClasses = self->_allClasses;
-            [self.tableView reloadData];
+            self->_allClasses = [names copy];
+            // 类列表是异步枚举的，期间用户可能已经输入了关键词；沿用当前关键词重新过滤，
+            // 避免加载完成时把搜索结果覆盖成全量。
+            [self updateSearchResultsForSearchController:self->_searchController];
         });
     });
 }
@@ -229,6 +232,8 @@
     _searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
     _searchController.searchResultsUpdater = self;
     _searchController.obscuresBackgroundDuringPresentation = NO;
+    // 搜索激活时保持导航栏可见，否则分段控件和右侧「选择」按钮会一起被盖掉。
+    _searchController.hidesNavigationBarDuringPresentation = NO;
     _searchController.searchBar.placeholder = @"搜索方法名";
     self.navigationItem.searchController = _searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = YES;
@@ -303,6 +308,11 @@
     self.tableView.scrollIndicatorInsets = indicatorInsets;
     self.batchToolbar.hidden = NO;
     [self.navigationController.view bringSubviewToFront:self.batchToolbar];
+    // 已创建的 cell 不会自动重算 accessoryType；等编辑动画开始后再重载，
+    // 既能让勾选态生效，又不会打断 setEditing 动画。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.tableView reloadData];
+    });
     [self _updateAddButton];
 }
 
@@ -317,9 +327,14 @@
         self.batchInsetSaved = NO;
     }
     self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
+    [self.tableView reloadData];
 }
 
 - (void)_toggleSelectAll {
+    if (_filteredMethods.count == 0) {
+        [self _showBatchAlert:@"当前没有可添加的方法。"];
+        return;
+    }
     BOOL selectAll = !self.allSelected;
     self.allSelected = selectAll;
     self.selectAllButton.title = selectAll ? @"全不选" : @"全选";
@@ -332,6 +347,7 @@
             [self.tableView deselectRowAtIndexPath:ip animated:NO];
         }
     }
+    [self.tableView reloadData];
     [self _updateAddButton];
 }
 
@@ -515,7 +531,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     } else {
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  %@", readable, e.typeEncoding];
     }
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    // 编辑态交给系统在左侧显示勾选圈；这里再挂 DisclosureIndicator 会让用户
+    // 看不到任何选中反馈，误以为「全选 / 添加所选」没生效。
+    cell.accessoryType = tv.isEditing ? UITableViewCellAccessoryNone
+                                      : UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 
