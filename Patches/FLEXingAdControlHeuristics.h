@@ -66,6 +66,11 @@ typedef NS_ENUM(NSInteger, FLEXingAdControlRole) {
 /// 全局扫描：遍历 App 自身镜像里的广告相关类，按权威度降序返回建议。
 + (NSArray<FLEXingAdControlSuggestion *> *)scanGlobalControlSuggestionsWithLimit:(NSUInteger)limit;
 
+/// 信息流专用：即使类名不含广告词，只要它是数据源 / 页面 / 模型，
+/// 也为其返回数组的 getter 生成「过滤广告条目」建议（行数减少，不留空行）。
++ (NSArray<FLEXingAdControlSuggestion *> *)dataFilterSuggestionsForClass:(Class)cls
+                                                                maxCount:(NSUInteger)maxCount;
+
 /// 生成一条与建议对应的规则（未落盘）。
 + (FLEXingRule *)draftRuleFromSuggestion:(FLEXingAdControlSuggestion *)suggestion
                                 bundleID:(NSString *)bundleID;

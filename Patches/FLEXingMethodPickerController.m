@@ -194,13 +194,9 @@
 @property (nonatomic, strong) UIBarButtonItem *addButton;
 @property (nonatomic, assign) BOOL bridgeAvailable;
 // 全选 / 系统两指拖选
-@property (nonatomic, strong) UIBarButtonItem *selectAllButton;
+/// 选择模式下的「全选 / 全不选」，放在导航栏左侧。
+@property (nonatomic, strong) UIBarButtonItem *selectAllNavButton;
 @property (nonatomic, assign) BOOL allSelected;
-// 固定在页面底部的多选操作条，避免模态页面的 navigation toolbar 触摸失效
-@property (nonatomic, strong) UIToolbar *batchToolbar;
-@property (nonatomic, assign) UIEdgeInsets contentInsetBeforeBatch;
-@property (nonatomic, assign) UIEdgeInsets indicatorInsetsBeforeBatch;
-@property (nonatomic, assign) BOOL batchInsetSaved;
 - (void)_showBatchAlert:(NSString *)message;
 @end
 
@@ -218,14 +214,19 @@
 
     self.title = [NSString stringWithFormat:@"%s", class_getName(_targetClass)];
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    self.tableView.allowsSelectionDuringEditing = YES;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     // 不用 registerClass，直接在 cellForRow 里创建 Subtitle 样式的 cell
 
+    // 导航栏空间有限：固定宽度 + 短标题，避免 modal / 窄屏下标题视图被挤压导致整页变形。
     _segControl = [[UISegmentedControl alloc]
-        initWithItems:@[@"实例方法 (-)", @"类方法 (+)"]];
+        initWithItems:@[@"实例 (-)", @"类 (+)"]];
     _segControl.selectedSegmentIndex = 0;
     [_segControl addTarget:self action:@selector(_segChanged)
         forControlEvents:UIControlEventValueChanged];
+    _segControl.apportionsSegmentWidthsByContent = NO;
+    // titleView 由导航栏按 frame 布局；这里直接给固定宽度，避免与导航栏自动布局冲突。
+    _segControl.frame = CGRectMake(0, 0, 176, 32);
     self.navigationItem.titleView = _segControl;
 
     // 搜索
@@ -256,58 +257,28 @@
                 target:self action:@selector(_addSelected)];
     self.addButton.enabled = NO;
 
-    // 全选 / 全不选
-    self.selectAllButton = [[UIBarButtonItem alloc]
+    // 全选 / 全不选（导航栏左侧，选择模式显示）
+    self.selectAllNavButton = [[UIBarButtonItem alloc]
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
                target:self action:@selector(_toggleSelectAll)];
 
-    // 操作条由当前 VC 持有并固定到导航层，不依赖 form sheet 的 navigation toolbar。
-    self.batchToolbar = [[UIToolbar alloc] init];
-    self.batchToolbar.translatesAutoresizingMaskIntoConstraints = NO;
-    self.batchToolbar.hidden = YES;
-    [self.batchToolbar setItems:@[
-        self.selectAllButton,
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
-        self.addButton,
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
-    ] animated:NO];
-    UIView *toolbarHost = self.navigationController.view;
-    [toolbarHost addSubview:self.batchToolbar];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.batchToolbar.leadingAnchor constraintEqualToAnchor:toolbarHost.leadingAnchor],
-        [self.batchToolbar.trailingAnchor constraintEqualToAnchor:toolbarHost.trailingAnchor],
-        [self.batchToolbar.bottomAnchor constraintEqualToAnchor:toolbarHost.safeAreaLayoutGuide.bottomAnchor],
-        [self.batchToolbar.heightAnchor constraintEqualToConstant:52.0],
-    ]];
-
     [self _reloadMethods];
-}
-
-- (void)dealloc {
-    [_batchToolbar removeFromSuperview];
 }
 
 // ─── 批量多选模式 ─────────────────────────────────────────────────────────────
 
 - (void)_enterSelectMode {
     [self.tableView setEditing:YES animated:YES];
-    self.navigationItem.rightBarButtonItem = self.doneButton;
     self.allSelected = NO;
-    self.selectAllButton.title = @"全选";
+    self.selectAllNavButton.title = @"全选";
 
-    if (!self.batchInsetSaved) {
-        self.contentInsetBeforeBatch = self.tableView.contentInset;
-        self.indicatorInsetsBeforeBatch = self.tableView.scrollIndicatorInsets;
-        self.batchInsetSaved = YES;
-    }
-    UIEdgeInsets contentInset = self.contentInsetBeforeBatch;
-    contentInset.bottom += 52.0;
-    self.tableView.contentInset = contentInset;
-    UIEdgeInsets indicatorInsets = self.indicatorInsetsBeforeBatch;
-    indicatorInsets.bottom += 52.0;
-    self.tableView.scrollIndicatorInsets = indicatorInsets;
-    self.batchToolbar.hidden = NO;
-    [self.navigationController.view bringSubviewToFront:self.batchToolbar];
+    // 选择模式全部走导航栏：左侧全选，右侧完成 + 添加所选。
+    // 不再使用底部自定义操作条，彻底避开 form sheet / 浮层裁剪导致点不到的问题。
+    self.navigationItem.titleView = nil;
+    self.title = @"选择方法";
+    self.navigationItem.leftBarButtonItem = self.selectAllNavButton;
+    self.navigationItem.rightBarButtonItems = @[self.doneButton, self.addButton];
+
     // 已创建的 cell 不会自动重算 accessoryType；等编辑动画开始后再重载，
     // 既能让勾选态生效，又不会打断 setEditing 动画。
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -319,14 +290,13 @@
 - (void)_exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
     self.allSelected = NO;
-    self.selectAllButton.title = @"全选";
-    self.batchToolbar.hidden = YES;
-    if (self.batchInsetSaved) {
-        self.tableView.contentInset = self.contentInsetBeforeBatch;
-        self.tableView.scrollIndicatorInsets = self.indicatorInsetsBeforeBatch;
-        self.batchInsetSaved = NO;
-    }
+    self.selectAllNavButton.title = @"全选";
+
+    self.navigationItem.leftBarButtonItem = nil;
+    self.navigationItem.rightBarButtonItems = nil;
     self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
+    self.navigationItem.titleView = self.segControl;
+    self.title = NSStringFromClass(self.targetClass);
     [self.tableView reloadData];
 }
 
@@ -337,7 +307,7 @@
     }
     BOOL selectAll = !self.allSelected;
     self.allSelected = selectAll;
-    self.selectAllButton.title = selectAll ? @"全不选" : @"全选";
+    self.selectAllNavButton.title = selectAll ? @"全不选" : @"全选";
     NSInteger rows = (NSInteger)_filteredMethods.count;
     for (NSInteger r = 0; r < rows; r++) {
         NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:0];
@@ -359,7 +329,7 @@ shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)tableView:(UITableView *)tableView
 didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
-    if (self.batchToolbar.hidden) {
+    if (!self.tableView.isEditing) {
         [self _enterSelectMode];
     }
 }

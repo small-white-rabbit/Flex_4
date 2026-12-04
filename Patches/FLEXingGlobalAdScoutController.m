@@ -79,6 +79,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (void)_refreshAppliedState;
 - (BOOL)_hasExistingViewRuleForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
 - (BOOL)_isStaticSection:(NSInteger)section;
+- (void)_addListHostClass:(id)object to:(NSMutableOrderedSet<NSString *> *)set;
 @end
 
 @implementation FLEXingGlobalAdScoutController
@@ -131,6 +132,17 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
     return 2;
 }
 
+- (void)_addListHostClass:(id)object to:(NSMutableOrderedSet<NSString *> *)set {
+    if (!object) return;
+    NSString *name = NSStringFromClass([object class]);
+    if (name.length == 0) return;
+    NSArray<NSString *> *badPrefixes = @[@"UI", @"_UI", @"NS", @"FLEX", @"FHS", @"FlexPatch", @"__"];
+    for (NSString *prefix in badPrefixes) {
+        if ([name hasPrefix:prefix]) return;
+    }
+    [set addObject:name];
+}
+
 - (void)_scanAllWindows {
     self.bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
 
@@ -139,6 +151,8 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
     NSHashTable<UIView *> *seen = [NSHashTable hashTableWithOptions:
         NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
     NSMutableArray<UIView *> *stack = [NSMutableArray array];
+    // 信息流根节点：列表的 dataSource / delegate（类名通常不含广告词）。
+    NSMutableOrderedSet<NSString *> *listHostClasses = [NSMutableOrderedSet orderedSet];
 
     for (UIWindow *window in UIApplication.sharedApplication.windows) {
         if ([NSStringFromClass(window.class) hasPrefix:@"FLEX"]) continue;
@@ -171,6 +185,17 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
             }
         }
 
+        // 记录列表/表格的数据源与代理类：信息流广告的“根治点”通常在这里。
+        if ([view isKindOfClass:UITableView.class]) {
+            UITableView *tableView = (UITableView *)view;
+            [self _addListHostClass:tableView.dataSource to:listHostClasses];
+            [self _addListHostClass:tableView.delegate to:listHostClasses];
+        } else if ([view isKindOfClass:UICollectionView.class]) {
+            UICollectionView *collectionView = (UICollectionView *)view;
+            [self _addListHostClass:collectionView.dataSource to:listHostClasses];
+            [self _addListHostClass:collectionView.delegate to:listHostClasses];
+        }
+
         for (UIView *subview in view.subviews) {
             [stack addObject:subview];
         }
@@ -186,8 +211,29 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
         }];
 
     // ── 全局方法 / 数据控制点：从运行时类表里找出更高权限的广告控制类 ──────
-    NSArray<FLEXingAdControlSuggestion *> *suggestions =
+    NSArray<FLEXingAdControlSuggestion *> *globalSuggestions =
         [FLEXingAdControlHeuristics scanGlobalControlSuggestionsWithLimit:120];
+    NSMutableArray<FLEXingAdControlSuggestion *> *suggestions = [globalSuggestions mutableCopy];
+    NSMutableSet<NSString *> *suggestionKeys = [NSMutableSet set];
+    for (FLEXingAdControlSuggestion *s in globalSuggestions) {
+        [suggestionKeys addObject:[NSString stringWithFormat:@"%d|%@|%@",
+                                   s.isClassMethod ? 1 : 0, s.className, s.selector]];
+    }
+    // 信息流：即使 dataSource / delegate 类名不含广告词，也给出“过滤广告条目”建议。
+    for (NSString *className in listHostClasses) {
+        Class cls = NSClassFromString(className);
+        if (!cls) continue;
+        NSArray<FLEXingAdControlSuggestion *> *filters =
+            [FLEXingAdControlHeuristics dataFilterSuggestionsForClass:cls maxCount:3];
+        for (FLEXingAdControlSuggestion *s in filters) {
+            NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                             s.isClassMethod ? 1 : 0, s.className, s.selector];
+            if ([suggestionKeys containsObject:key]) continue;
+            [suggestionKeys addObject:key];
+            [suggestions addObject:s];
+        }
+    }
+
     NSMutableDictionary<NSString *, FLEXingGlobalAdMethodGroup *> *groupByClass =
         [NSMutableDictionary dictionary];
     for (FLEXingAdControlSuggestion *suggestion in suggestions) {

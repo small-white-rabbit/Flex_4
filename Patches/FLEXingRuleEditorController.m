@@ -153,16 +153,26 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
             actionWithTitle:@"从 Explorer 选取方法"
             style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *a) {
-                FLEXingMethodPickerController *picker =
-                    [[FLEXingMethodPickerController alloc] initForBundle:weak.bundleID];
-                picker.onSaved = ^(FLEXingRule *rule) {
-                    __strong typeof(weak) strongSelf = weak;
-                    [strongSelf.ruleListVC reload];
-                };
-                UINavigationController *nav =
-                    [[UINavigationController alloc] initWithRootViewController:picker];
-                nav.modalPresentationStyle = UIModalPresentationFormSheet;
-                [weak presentViewController:nav animated:YES completion:nil];
+                __strong typeof(weak) strongSelf = weak;
+                if (!strongSelf) return;
+                // 等 action sheet 完全收起后再 present。边收起边 present 时，
+                // 模态导航控制器可能停留在转场中间态，表现为页面变形、底部按钮点不到。
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    __strong typeof(weak) presenter = weak;
+                    if (!presenter) return;
+
+                    FLEXingMethodPickerController *picker =
+                        [[FLEXingMethodPickerController alloc] initForBundle:presenter.bundleID];
+                    __weak typeof(presenter) weakPresenter = presenter;
+                    picker.onSaved = ^(FLEXingRule *rule) {
+                        [weakPresenter.ruleListVC reload];
+                    };
+                    UINavigationController *nav =
+                        [[UINavigationController alloc] initWithRootViewController:picker];
+                    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+                    [presenter presentViewController:nav animated:YES completion:nil];
+                });
             }]];
 
         // 方案B：手动填写（适用于未运行的 App 或离线填写）

@@ -462,6 +462,104 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
     return result;
 }
 
+/// 信息流数据源常见 getter：返回数组，供列表按条取数据。
+static BOOL FLEXingSelectorLooksLikeDataArrayGetter(NSString *selector) {
+    if (selector.length == 0 || [selector containsString:@":"]) return NO;
+    NSString *lower = FLEXingLower(selector);
+    if ([lower hasPrefix:@"set"] || [lower hasPrefix:@"_"]) return NO;
+
+    NSArray<NSString *> *hints = @[
+        @"array", @"list", @"items", @"datas", @"models", @"feeddata",
+        @"feedlist", @"feeditems", @"listdata", @"dataarray", @"datalist",
+        @"adlist", @"aditems", @"nativeads", @"feedads", @"sponsored",
+        @"promoted", @"recommendlist"
+    ];
+    for (NSString *hint in hints) {
+        if ([lower containsString:hint]) return YES;
+    }
+    return NO;
+}
+
++ (NSArray<FLEXingAdControlSuggestion *> *)dataFilterSuggestionsForClass:(Class)cls
+                                                                maxCount:(NSUInteger)maxCount {
+    if (!cls || maxCount == 0) return @[];
+
+    const char *image = class_getImageName(cls);
+    if (image && (strstr(image, "/System/Library/") || strstr(image, "/usr/lib"))) {
+        return @[];
+    }
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return @[];
+    if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"] ||
+        [className hasPrefix:@"FlexPatch"]) {
+        return @[];
+    }
+
+    // 视图类自己的数组属性不是信息流数据源，避免生成无关规则。
+    Class viewCursor = cls;
+    while (viewCursor) {
+        if (viewCursor == [UIView class]) return @[];
+        viewCursor = class_getSuperclass(viewCursor);
+    }
+
+    FLEXingAdControlRole role = [self classNameLooksLikePageController:className]
+        ? FLEXingAdControlRolePage : FLEXingAdControlRoleDataModel;
+
+    NSMutableArray<FLEXingAdControlSuggestion *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+    Class cursor = cls;
+    for (NSInteger depth = 0; cursor && depth < 3; depth++, cursor = class_getSuperclass(cursor)) {
+        if (cursor == [NSObject class]) break;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cursor, &count);
+        if (!methods) continue;
+
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *selector = NSStringFromSelector(method_getName(methods[i]));
+            if ([seen containsObject:selector]) continue;
+            if (!FLEXingSelectorLooksLikeDataArrayGetter(selector)) continue;
+            if (FLEXingSuggestionSelectorUnsafe(selector)) continue;
+
+            const char *enc = method_getTypeEncoding(methods[i]);
+            NSString *encoding = enc ? [NSString stringWithUTF8String:enc] : @"";
+            char ret = encoding.length > 0 ? [encoding characterAtIndex:0] : 'v';
+            if (ret != '@') continue;
+            // 排除返回 block 的签名（@?）。
+            if (encoding.length > 1 && [encoding characterAtIndex:1] == '?') continue;
+
+            FLEXingAdControlSuggestion *s = [FLEXingAdControlSuggestion new];
+            s.className = className;
+            s.selector = selector;
+            s.typeEncoding = encoding;
+            s.isClassMethod = NO;
+            s.role = role;
+            s.authority = [self authorityForRole:role];
+            s.action = FLEXingRuleActionFilterAdItems;
+            s.valueType = FLEXingRuleValueTypeNull;
+            s.value = nil;
+            s.argumentIndex = 0;
+            s.explanation = @"这是信息流的数据源数组：在这里按 isAd/adType 等字段过滤条目，广告行会直接从列表消失，不留空白行（数据层，最接近根治）。";
+            s.riskText = @"中：只移除带广告标记的条目；没有广告时原样返回数组";
+
+            [seen addObject:selector];
+            [result addObject:s];
+            if (result.count >= maxCount) break;
+        }
+        free(methods);
+        if (result.count >= maxCount) break;
+    }
+
+    [result sortUsingComparator:^NSComparisonResult(FLEXingAdControlSuggestion *a,
+                                                    FLEXingAdControlSuggestion *b) {
+        NSInteger pa = FLEXingSelectorPriority(a.selector);
+        NSInteger pb = FLEXingSelectorPriority(b.selector);
+        if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+        return [a.selector compare:b.selector];
+    }];
+    return result;
+}
+
 + (NSArray<FLEXingAdControlSuggestion *> *)scanGlobalControlSuggestionsWithLimit:(NSUInteger)limit {
     unsigned int classCount = 0;
     Class *classes = objc_copyClassList(&classCount);

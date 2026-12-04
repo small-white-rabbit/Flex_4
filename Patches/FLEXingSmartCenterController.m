@@ -475,7 +475,10 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     cell.textLabel.textColor = candidate.hasRule ? UIColor.secondaryLabelColor : UIColor.labelColor;
 
     NSString *suggestion = [self _suggestionTextForCandidate:candidate];
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@",
+    NSString *groupTag = candidate.groupTitle.length > 0
+        ? [NSString stringWithFormat:@"[%@] ", candidate.groupTitle] : @"";
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@",
+                                 groupTag,
                                  suggestion,
                                  candidate.reasonText ?: @"",
                                  candidate.ownerClassName ?: candidate.className];
