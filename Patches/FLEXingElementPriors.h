@@ -18,8 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isProtectedView:(UIView *)view;
 
 /// 类名是否符合广告/弹窗类 SDK 的命名习惯。
-/// 使用 CamelCase 分词后按「整词」匹配，避免把 Load / Add / Address / Adapter
-/// 里的字母组合误判成广告（ad）。
+/// 先按 CamelCase 分词，再匹配「广告整词 / ad 前缀+业务词 / 以 ad 结尾」，
+/// 只对 Load、Add、Address、Thread 等明确英文单词做排除，避免 ad 子串误伤。
 + (BOOL)isSuspiciousClassName:(NSString *)className;
 
 /// 把类名按 CamelCase / 下划线 / 数字边界分词并转小写。

@@ -706,7 +706,9 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     NSArray *assets = [release[@"assets"] isKindOfClass:NSArray.class] ? release[@"assets"] : @[];
     for (NSDictionary *asset in assets) {
         if (![asset isKindOfClass:NSDictionary.class]) continue;
-        NSString *name = [asset[@"name"] isKindOfClass:NSString.class] ? asset[@"name"].lowercaseString : @"";
+        id assetName = asset[@"name"];
+        NSString *name = [assetName isKindOfClass:NSString.class]
+            ? [(NSString *)assetName lowercaseString] : @"";
         NSString *url = asset[@"browser_download_url"];
         if ([name hasSuffix:@".deb"] && [url isKindOfClass:NSString.class]) {
             assetURL = url;

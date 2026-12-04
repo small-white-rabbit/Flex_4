@@ -59,16 +59,40 @@ static NSSet<NSString *> *FLEXingAdSDKTokens(void) {
     return tokens;
 }
 
-/// 无歧义的连写复合词：只保留不会由两个普通单词拼接产生的词。
-/// 反例：adview 会被 LoadView 命中、admanager 会被 downloadManager 命中，
-/// 这些一律交给 CamelCase 分词（AdView → ad + view）判断。
-static NSArray<NSString *> *FLEXingAdCompoundSubstrings(void) {
-    return @[
-        @"nativead", @"feedad", @"splashad", @"launchad", @"rewardad",
-        @"expressad", @"advert", @"interstitial", @"preroll",
-        @"sponsored", @"promoted", @"floatball", @"floatwindow",
-        @"unityads", @"bunative", @"bufeed", @"mtgsdk",
-    ];
+/// ad 作为前缀时，后面只有接这些业务词才算广告（AdView / AdLoader / AdSlot ...）。
+/// 这样 Address / Adapter / Admin / Adult 这类单词天然被排除，不用维护超长黑名单。
+static NSSet<NSString *> *FLEXingAdLeadingSuffixes(void) {
+    static NSSet *suffixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        suffixes = [NSSet setWithArray:@[
+            @"view", @"cell", @"slot", @"unit", @"banner", @"container",
+            @"manager", @"loader", @"sdk", @"request", @"item", @"list",
+            @"feed", @"config", @"policy", @"service", @"provider", @"engine",
+            @"cache", @"handler", @"controller", @"page", @"layer", @"window",
+            @"panel", @"helper", @"space", @"holder", @"presenter",
+            @"interactor", @"model", @"data", @"info", @"source",
+        ]];
+    });
+    return suffixes;
+}
+
+/// 英文里以 ad 结尾、但不是广告的常见单词。
+/// 只在这个明确的词表里排除，其余以 ad 结尾的 token（NativeAd / MyAd ...）仍然算广告。
+static NSSet<NSString *> *FLEXingAdTrailingFalseWords(void) {
+    static NSSet *words;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        words = [NSSet setWithArray:@[
+            @"load", @"download", @"upload", @"payload", @"overload", @"reload",
+            @"thread", @"spread", @"read", @"head", @"ahead", @"dead", @"lead",
+            @"bread", @"dread", @"broad", @"abroad", @"road", @"toad", @"goad",
+            @"bad", @"dad", @"sad", @"mad", @"glad", @"pad", @"quad", @"squad",
+            @"cad", @"wad", @"shad", @"clad", @"grad", @"brad", @"bead", @"mead",
+            @"plead", @"tread", @"stead", @"instead",
+        ]];
+    });
+    return words;
 }
 
 /// CamelCase / 下划线 / 数字分词并转小写。
@@ -243,16 +267,25 @@ static NSString *FLEXingLevelName(NSInteger level) {
         return NO;
     }
 
-    // 1) 分词后整词匹配：ad / banner / gdt ... 只有真正作为单词出现才算。
+    // 1) 分词后整词匹配：ad / ads / banner / gdt ...
     NSSet<NSString *> *adWords = FLEXingAdWordTokens();
     NSSet<NSString *> *sdkWords = FLEXingAdSDKTokens();
-    for (NSString *token in [self classTokensForName:className]) {
-        if ([adWords containsObject:token] || [sdkWords containsObject:token]) return YES;
-    }
+    NSSet<NSString *> *leadingSuffixes = FLEXingAdLeadingSuffixes();
+    NSSet<NSString *> *trailingFalseWords = FLEXingAdTrailingFalseWords();
 
-    // 2) 无歧义连写复合词兜底（nativead / adloader / splashad ...）。
-    for (NSString *compound in FLEXingAdCompoundSubstrings()) {
-        if ([lower containsString:compound]) return YES;
+    for (NSString *token in [self classTokensForName:className]) {
+        // AdView / AdLoader / AdSlot：ad 前缀 + 业务词。
+        if ([adWords containsObject:token] || [sdkWords containsObject:token]) return YES;
+
+        if (token.length > 2 && [token hasPrefix:@"ad"]) {
+            NSString *rest = [token substringFromIndex:2];
+            if ([leadingSuffixes containsObject:rest]) return YES;
+        }
+
+        // NativeAd / MyAd / RewardAd：以 ad 结尾；只排除明确的英文单词。
+        if (token.length > 2 && [token hasSuffix:@"ad"]) {
+            if (![trailingFalseWords containsObject:token]) return YES;
+        }
     }
     return NO;
 }
