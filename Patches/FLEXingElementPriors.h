@@ -18,8 +18,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isProtectedView:(UIView *)view;
 
 /// 类名是否符合广告/弹窗类 SDK 的命名习惯。
-/// 使用「前缀 + 复合词」匹配，并先排除 Load/Shadow/Gradient 等误判词。
+/// 使用 CamelCase 分词后按「整词」匹配，避免把 Load / Add / Address / Adapter
+/// 里的字母组合误判成广告（ad）。
 + (BOOL)isSuspiciousClassName:(NSString *)className;
+
+/// 把类名按 CamelCase / 下划线 / 数字边界分词并转小写。
+/// 例：GDTUnifiedBannerView → ["gdt", "unified", "banner", "view"]。
+/// 供其他启发式模块复用，保证广告命名判定口径一致。
++ (NSArray<NSString *> *)classTokensForName:(NSString *)className;
 
 /// 系统类判定：类名以 UI / _UI 开头。用于"自定义类 + 单子视图"的保守判定。
 + (BOOL)isSystemClassName:(NSString *)className;

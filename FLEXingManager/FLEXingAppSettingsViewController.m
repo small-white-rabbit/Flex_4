@@ -33,10 +33,17 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 @interface FLEXingAppSettingsViewController () <UITextViewDelegate>
 @property (nonatomic, copy) NSDictionary *applicationInfo;
-@property (nonatomic, strong) UISwitch *enabledSwitch;
-@property (nonatomic, strong) UISwitch *autoShowSwitch;
+/// 三段式状态：0=关闭，1=开启，2=开启并自动打开（对应 Enabled / AutoShow 两个持久化字段）。
+@property (nonatomic, strong) UISegmentedControl *stateControl;
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
+// 批量选择
+@property (nonatomic, strong) UIBarButtonItem *selectBarButton;
+@property (nonatomic, strong) UIBarButtonItem *doneBarButton;
+@property (nonatomic, strong) UIBarButtonItem *enableSelectedButton;
+@property (nonatomic, strong) UIBarButtonItem *disableSelectedButton;
+@property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
+@property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
 @end
 
 @implementation FLEXingAppSettingsViewController
@@ -54,23 +61,44 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
     self.title = self.applicationInfo[FLEXingAppNameKey] ?: @"应用";
 
-    // 所有修改即时保存，导航栏留出「+」用于直接打开目标 App。
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-                             target:self
-                             action:@selector(openTargetApp)];
+    // 所有修改即时保存，导航栏「+」用于直接打开目标 App，「选择」进入批量模式。
+    self.selectBarButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"选择" style:UIBarButtonItemStylePlain
+               target:self action:@selector(enterSelectMode)];
+    self.doneBarButton = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self action:@selector(exitSelectMode)];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                      target:self
+                                                      action:@selector(openTargetApp)],
+        self.selectBarButton,
+    ];
+
+    // 规则列表支持多选；非规则行通过 canEditRow 排除。
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+
+    self.enableSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"启用" style:UIBarButtonItemStylePlain
+               target:self action:@selector(enableSelectedRules)];
+    self.disableSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"停用" style:UIBarButtonItemStylePlain
+               target:self action:@selector(disableSelectedRules)];
+    self.deleteSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"删除" style:UIBarButtonItemStylePlain
+               target:self action:@selector(deleteSelectedRules)];
+    self.deleteSelectedButton.tintColor = UIColor.systemRedColor;
+    self.setActionSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"设置" style:UIBarButtonItemStylePlain
+               target:self action:@selector(setActionForSelectedRules)];
 
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey];
 
-    self.enabledSwitch = [[UISwitch alloc] init];
-    self.enabledSwitch.on = FLEXingIsBundleEnabled(bundleIdentifier);
-    [self.enabledSwitch addTarget:self action:@selector(settingsSwitchChanged:)
-                 forControlEvents:UIControlEventValueChanged];
-
-    self.autoShowSwitch = [[UISwitch alloc] init];
-    self.autoShowSwitch.on = FLEXingShouldAutoShowBundle(bundleIdentifier);
-    [self.autoShowSwitch addTarget:self action:@selector(settingsSwitchChanged:)
-                  forControlEvents:UIControlEventValueChanged];
+    // 三段式：关闭 / 开启 / 开启并自动打开。
+    self.stateControl = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"开启", @"自动打开"]];
+    self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
+    [self.stateControl addTarget:self action:@selector(stateControlChanged:)
+                forControlEvents:UIControlEventValueChanged];
 
     self.adjustmentsTextView = [[UITextView alloc] initWithFrame:CGRectZero];
     self.adjustmentsTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
@@ -103,6 +131,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    if (self.tableView.isEditing) [self exitSelectMode];
     [self saveCurrentSettings];
 }
 
@@ -112,17 +141,25 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 #pragma mark - 自动保存
 
+- (NSInteger)stateIndexForBundle:(NSString *)bundleIdentifier {
+    if (!FLEXingIsBundleEnabled(bundleIdentifier)) return 0;
+    return FLEXingShouldAutoShowBundle(bundleIdentifier) ? 2 : 1;
+}
+
 - (BOOL)saveCurrentSettings {
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleIdentifier.length == 0) return NO;
 
+    NSInteger state = self.stateControl.selectedSegmentIndex;
+    BOOL enabled = state >= 1;
+    BOOL autoShow = state >= 2;
     return FLEXingSaveSettingsForBundle(bundleIdentifier,
-                                        self.enabledSwitch.isOn,
-                                        self.autoShowSwitch.isOn,
+                                        enabled,
+                                        autoShow,
                                         self.adjustmentsTextView.text ?: @"");
 }
 
-- (void)settingsSwitchChanged:(UISwitch *)sender {
+- (void)stateControlChanged:(UISegmentedControl *)sender {
     [self saveCurrentSettings];
 }
 
@@ -139,9 +176,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         return;
     }
 
-    // 点「+」的默认意图就是进入目标 App 用 FLEX，顺手把两个开关打开并保存。
-    self.enabledSwitch.on = YES;
-    self.autoShowSwitch.on = YES;
+    // 点「+」的默认意图就是进入目标 App 用 FLEX，顺手切到「开启并自动打开」。
+    self.stateControl.selectedSegmentIndex = 2;
     [self saveCurrentSettings];
 
     if ([self openApplicationWithBundleID:bundleIdentifier]) {
@@ -253,6 +289,13 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 
     [self.tableView reloadData];
+    if (self.tableView.isEditing) {
+        if (self.rules.count == 0) {
+            [self exitSelectMode];
+        } else {
+            [self updateBatchButtonsState];
+        }
+    }
 }
 
 - (FLEXingRule *)ruleForUUID:(NSString *)uuid {
@@ -270,6 +313,182 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
 }
 
+#pragma mark - 批量选择
+
+- (void)enterSelectMode {
+    if (self.rules.count == 0) {
+        [self showAlertWithTitle:@"暂无规则" message:@"当前应用还没有可批量操作的规则。"];
+        return;
+    }
+    [self.tableView setEditing:YES animated:YES];
+    self.navigationItem.rightBarButtonItems = @[self.doneBarButton];
+    self.navigationItem.leftBarButtonItem = nil;
+
+    UIBarButtonItem *flex1 = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *flex2 = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    self.toolbarItems = @[flex1, self.enableSelectedButton, self.disableSelectedButton,
+                          self.deleteSelectedButton, self.setActionSelectedButton, flex2];
+    [self.navigationController setToolbarHidden:NO animated:YES];
+    [self updateBatchButtonsState];
+}
+
+- (void)exitSelectMode {
+    [self.tableView setEditing:NO animated:YES];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                      target:self action:@selector(openTargetApp)],
+        self.selectBarButton,
+    ];
+    [self.navigationController setToolbarHidden:YES animated:YES];
+}
+
+- (NSArray<FLEXingRule *> *)selectedRules {
+    NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    for (NSIndexPath *indexPath in self.tableView.indexPathsForSelectedRows ?: @[]) {
+        if (indexPath.section != FLEXingAppSettingsSectionRules) continue;
+        if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.rules.count) continue;
+        [result addObject:self.rules[(NSUInteger)indexPath.row]];
+    }
+    return result;
+}
+
+- (void)updateBatchButtonsState {
+    NSUInteger count = [self selectedRules].count;
+    BOOL enabled = count > 0;
+    self.enableSelectedButton.enabled = enabled;
+    self.disableSelectedButton.enabled = enabled;
+    self.deleteSelectedButton.enabled = enabled;
+    self.setActionSelectedButton.enabled = enabled;
+
+    NSString *suffix = enabled ? [NSString stringWithFormat:@"（%lu）", (unsigned long)count] : @"";
+    self.enableSelectedButton.title = [@"启用" stringByAppendingString:suffix];
+    self.disableSelectedButton.title = [@"停用" stringByAppendingString:suffix];
+    self.deleteSelectedButton.title = [@"删除" stringByAppendingString:suffix];
+    self.setActionSelectedButton.title = [@"设置" stringByAppendingString:suffix];
+}
+
+- (void)setSelectedRulesEnabled:(BOOL)enabled {
+    NSArray<FLEXingRule *> *targets = [self selectedRules];
+    if (targets.count == 0) return;
+
+    for (FLEXingRule *rule in targets) rule.enabled = enabled;
+    NSError *error = nil;
+    [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
+
+    [self exitSelectMode];
+    [self reloadRules];
+    if (error) {
+        [self showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
+    }
+}
+
+- (void)enableSelectedRules  { [self setSelectedRulesEnabled:YES]; }
+- (void)disableSelectedRules { [self setSelectedRulesEnabled:NO]; }
+
+- (void)deleteSelectedRules {
+    NSArray<FLEXingRule *> *targets = [self selectedRules];
+    if (targets.count == 0) return;
+
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"批量删除"
+                         message:[NSString stringWithFormat:@"确认删除 %lu 条规则？此操作不可撤销。",
+                                  (unsigned long)targets.count]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        NSMutableArray<NSString *> *uuids = [NSMutableArray arrayWithCapacity:targets.count];
+        for (FLEXingRule *rule in targets) {
+            if (rule.ruleUUID.length > 0) [uuids addObject:rule.ruleUUID];
+        }
+        [[FLEXingRuleStore sharedStore] deleteLocalRulesWithUUIDs:uuids error:nil];
+        [strongSelf exitSelectMode];
+        [strongSelf reloadRules];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+/// 与规则页一致的批量动作列表。requiredLayer 表示该动作兼容的规则层级。
+- (void)setActionForSelectedRules {
+    NSArray<FLEXingRule *> *targets = [self selectedRules];
+    if (targets.count == 0) return;
+
+    NSArray<NSArray *> *options = @[
+        @[@(FLEXingRuleActionHidden),              @"隐藏元素（自动回收空白）",     @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionAlphaZero),           @"透明并禁用交互",              @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionDisableInteraction),  @"禁用元素交互",               @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionRemoveFromSuperview), @"从父视图移除（高风险）",      @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionFinishCountdown),     @"结束倒计时（启动）",          @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionActivateControl),     @"触发跳过控件（启动）",        @(FLEXingRuleLayerL2)],
+        @[@(FLEXingRuleActionReclaimConstraints),  @"约束归零（布局回收）",        @(FLEXingRuleLayerL3)],
+        @[@(FLEXingRuleActionReclaimFrame),        @"frame 归零（布局回收）",      @(FLEXingRuleLayerL3)],
+        @[@(FLEXingRuleActionReclaimRowHeight),    @"行高归零（布局回收）",        @(FLEXingRuleLayerL3)],
+        @[@(FLEXingRuleActionSkip),                @"跳过方法（L1）",             @(FLEXingRuleLayerL1)],
+        @[@(FLEXingRuleActionReturnValue),         @"覆盖返回值（L1）",           @(FLEXingRuleLayerL1)],
+        @[@(FLEXingRuleActionSetArgument),         @"修改参数（L1）",             @(FLEXingRuleLayerL1)],
+        @[@(FLEXingRuleActionCallOrigThenOverride),@"调用后覆盖（L1）",           @(FLEXingRuleLayerL1)],
+    ];
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"批量设置动作（%lu 条）", (unsigned long)targets.count]
+                         message:@"不兼容当前规则 layer 的动作将自动跳过"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSArray *option in options) {
+        FLEXingRuleAction newAction = (FLEXingRuleAction)[option[0] integerValue];
+        NSString *title = option[1];
+        FLEXingRuleLayer requiredLayer = (FLEXingRuleLayer)[option[2] integerValue];
+
+        NSUInteger eligible = 0;
+        for (FLEXingRule *rule in targets) if (rule.layer == requiredLayer) eligible++;
+        NSString *fullTitle = eligible == targets.count
+            ? title
+            : [NSString stringWithFormat:@"%@ · 仅 %lu/%lu 条兼容", title,
+               (unsigned long)eligible, (unsigned long)targets.count];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:fullTitle
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *a) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf applyBatchAction:newAction requiredLayer:requiredLayer toRules:targets];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.setActionSelectedButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)applyBatchAction:(FLEXingRuleAction)newAction
+           requiredLayer:(FLEXingRuleLayer)requiredLayer
+                 toRules:(NSArray<FLEXingRule *> *)rules {
+    NSMutableArray<FLEXingRule *> *changed = [NSMutableArray array];
+    NSUInteger skipped = 0;
+    for (FLEXingRule *rule in rules) {
+        if (rule.layer != requiredLayer) { skipped++; continue; }
+        rule.action = newAction;
+        [changed addObject:rule];
+    }
+
+    NSError *error = nil;
+    if (changed.count > 0) {
+        [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:changed error:&error];
+    }
+    [self exitSelectMode];
+    [self reloadRules];
+
+    NSMutableString *message = [NSMutableString stringWithFormat:
+        @"已将 %lu 条规则的动作改为「%@」。", (unsigned long)changed.count,
+        FLEXingRuleActionDisplayName(newAction)];
+    if (skipped > 0) {
+        [message appendFormat:@"\n\n跳过 %lu 条：动作与规则层级不兼容。", (unsigned long)skipped];
+    }
+    if (error) [message appendFormat:@"\n\n保存失败：%@", error.localizedDescription];
+    [self showAlertWithTitle:@"批量修改完成" message:message];
+}
+
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -278,7 +497,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case FLEXingAppSettingsSectionControl: return 2;
+        case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch:  return 2;
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -298,7 +517,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FLEXingAppSettingsSectionControl) {
-        return @"启用后，目标应用启动时会加载 FLEX 面板：三指长按屏幕约 0.5 秒呼出，可查看视图层级、选取元素；关闭后不加载面板，已启用的去广告规则仍然生效。\n「自动打开 FLEX」开启时进入应用即自动显示面板，关闭则只能三指长按手动呼出。";
+        return @"关闭：不加载 FLEX 面板；开启：面板随 App 加载，三指长按屏幕约 0.5 秒呼出；自动打开：进入 App 即自动显示面板。\n\n无论 FLEX 状态如何，已启用的去广告规则都会继续生效。";
     }
     if (section == FLEXingAppSettingsSectionRules) {
         return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。";
@@ -331,13 +550,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     cell.detailTextLabel.numberOfLines = 1;
 
     if (indexPath.section == FLEXingAppSettingsSectionControl) {
-        if (indexPath.row == 0) {
-            cell.textLabel.text = @"FLEX 状态";
-            cell.accessoryView = self.enabledSwitch;
-        } else {
-            cell.textLabel.text = @"自动打开 FLEX";
-            cell.accessoryView = self.autoShowSwitch;
-        }
+        cell.textLabel.text = @"FLEX 状态";
+        cell.accessoryView = self.stateControl;
         return cell;
     }
 
@@ -408,6 +622,11 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
             ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
             : UIColor.secondarySystemGroupedBackgroundColor;
 
+        if (tableView.isEditing) {
+            // 多选模式下隐藏开关，让系统勾选框正常显示。
+            cell.accessoryView = nil;
+            return cell;
+        }
         FLEXingAppRuleSwitch *toggle = [[FLEXingAppRuleSwitch alloc] init];
         toggle.ruleUUID = rule.ruleUUID;
         toggle.on = rule.enabled;
@@ -426,7 +645,30 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     return cell;
 }
 
+/// 只有规则行可编辑/多选，其它分区不显示勾选框。
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath.section == FLEXingAppSettingsSectionRules &&
+           indexPath.row < (NSInteger)self.rules.count;
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView
+           editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != FLEXingAppSettingsSectionRules ||
+        indexPath.row >= (NSInteger)self.rules.count) {
+        return UITableViewCellEditingStyleNone;
+    }
+    return UITableViewCellEditingStyleDelete;
+}
+
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath.section == FLEXingAppSettingsSectionRules;
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) {
+        [self updateBatchButtonsState];
+        return;
+    }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) return;
 
@@ -441,8 +683,13 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [self.navigationController pushViewController:detail animated:YES];
 }
 
+- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) [self updateBatchButtonsState];
+}
+
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.isEditing) return [UISwipeActionsConfiguration configurationWithActions:@[]];
     if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0 ||
         indexPath.row >= (NSInteger)self.rules.count) {
         return nil;

@@ -5,6 +5,7 @@
 
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingUnitEngine.h"
+#import "FLEXingElementPriors.h"
 #import <objc/runtime.h>
 
 @implementation FLEXingAdControlSuggestion
@@ -65,6 +66,13 @@ static NSArray<NSString *> *FLEXingContainerTokens(void) {
     return tokens;
 }
 
+static NSSet<NSString *> *FLEXingAdTokenSet(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSSet setWithArray:FLEXingAdTokens()]; });
+    return set;
+}
+
 static BOOL FLEXingNameContainsAny(NSString *lower, NSArray<NSString *> *tokens) {
     for (NSString *token in tokens) {
         if ([lower containsString:token]) return YES;
@@ -99,13 +107,22 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
         [lower hasPrefix:@"fhs"]) {
         return NO;
     }
-    return FLEXingNameContainsAny(lower, FLEXingAdTokens());
+    // 先按 CamelCase 整词匹配（ad / gdt / banner / recommend ...），
+    // 避免 "ad" 子串把 Load / Add / Address 误判成广告。
+    NSArray<NSString *> *tokens = [FLEXingElementPriors classTokensForName:className];
+    NSSet<NSString *> *adTokens = FLEXingAdTokenSet();
+    for (NSString *token in tokens) {
+        if ([adTokens containsObject:token]) return YES;
+    }
+    // 连写复合词（adloader / nativead / splashad ...）交由统一规则兜底。
+    return [FLEXingElementPriors isSuspiciousClassName:className];
 }
 
 + (BOOL)classNameLooksLikeAdManager:(NSString *)className {
     NSString *lower = FLEXingLower(className);
-    if (![self classNameLooksLikeAdRelated:lower]) return NO;
-    if ([self classNameLooksLikePageController:lower]) return NO;
+    // 传原始类名：分词依赖 CamelCase 边界，传小写串会丢掉边界。
+    if (![self classNameLooksLikeAdRelated:className]) return NO;
+    if ([self classNameLooksLikePageController:className]) return NO;
     // 只认真正的控制/加载器命名，避免把 GDTSplashAd 这类广告对象误判成管理器。
     NSArray<NSString *> *strict = @[@"manager", @"service", @"provider", @"preloader",
                                     @"loader", @"engine", @"policy", @"handler",
@@ -117,7 +134,7 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
 
 + (BOOL)classNameLooksLikeAdData:(NSString *)className {
     NSString *lower = FLEXingLower(className);
-    if (![self classNameLooksLikeAdRelated:lower]) return NO;
+    if (![self classNameLooksLikeAdRelated:className]) return NO;
     if (FLEXingNameContainsAny(lower, FLEXingViewTokens()) ||
         FLEXingNameContainsAny(lower, FLEXingContainerTokens())) {
         return NO;
@@ -134,7 +151,7 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
                        [lower hasSuffix:@"controller"] ||
                        [lower hasSuffix:@"vc"];
     if (!looksLikeVC) return NO;
-    return [self classNameLooksLikeAdRelated:lower] ||
+    return [self classNameLooksLikeAdRelated:className] ||
            [lower containsString:@"splash"] ||
            [lower containsString:@"fullscreen"] ||
            [lower containsString:@"interstitial"] ||
@@ -145,16 +162,16 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
     NSString *lower = FLEXingLower(className);
     if (lower.length == 0) return FLEXingAdControlRoleUnknown;
 
-    if ([self classNameLooksLikePageController:lower]) {
+    if ([self classNameLooksLikePageController:className]) {
         return FLEXingAdControlRolePage;
     }
-    if ([self classNameLooksLikeAdManager:lower]) {
+    if ([self classNameLooksLikeAdManager:className]) {
         return FLEXingAdControlRoleManager;
     }
-    if ([self classNameLooksLikeAdData:lower]) {
+    if ([self classNameLooksLikeAdData:className]) {
         return FLEXingAdControlRoleDataModel;
     }
-    if ([self classNameLooksLikeAdRelated:lower]) {
+    if ([self classNameLooksLikeAdRelated:className]) {
         if (FLEXingNameContainsAny(lower, FLEXingContainerTokens())) {
             return FLEXingAdControlRoleAdContainer;
         }

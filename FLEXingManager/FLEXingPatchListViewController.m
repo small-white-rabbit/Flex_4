@@ -154,6 +154,8 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 // 多选编辑模式
 @property (nonatomic, strong) UIBarButtonItem *selectBarButton;
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
+@property (nonatomic, strong) UIBarButtonItem *enableSelectedButton;
+@property (nonatomic, strong) UIBarButtonItem *disableSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
 /// bundleID → (ruleUUID → 命中快照)，跨进程从各 App 容器读取。
@@ -229,6 +231,12 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.doneBarButton = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                              target:self action:@selector(exitSelectMode)];
+    self.enableSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"启用" style:UIBarButtonItemStylePlain
+               target:self action:@selector(enableSelectedRules)];
+    self.disableSelectedButton = [[UIBarButtonItem alloc]
+        initWithTitle:@"停用" style:UIBarButtonItemStylePlain
+               target:self action:@selector(disableSelectedRules)];
     self.deleteSelectedButton = [[UIBarButtonItem alloc]
         initWithTitle:@"删除" style:UIBarButtonItemStylePlain
                target:self action:@selector(deleteSelectedRules)];
@@ -272,9 +280,12 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.navigationItem.leftBarButtonItem = nil;
 
     self.toolbarItems = @[
-        self.deleteSelectedButton,
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+        self.enableSelectedButton,
+        self.disableSelectedButton,
+        self.deleteSelectedButton,
         self.setActionSelectedButton,
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
     ];
     [self.navigationController setToolbarHidden:NO animated:YES];
     [self updateDeleteButtonTitle];
@@ -298,16 +309,46 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 
 - (void)updateDeleteButtonTitle {
     NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows ?: @[];
-    if (selected.count == 0) {
-        self.deleteSelectedButton.title = @"删除";
-        self.deleteSelectedButton.enabled = NO;
-        self.setActionSelectedButton.enabled = NO;
-    } else {
-        self.deleteSelectedButton.title = [NSString stringWithFormat:@"删除（%lu）", (unsigned long)selected.count];
-        self.deleteSelectedButton.enabled = YES;
-        self.setActionSelectedButton.enabled = YES;
+    BOOL hasSelection = selected.count > 0;
+    NSString *suffix = hasSelection
+        ? [NSString stringWithFormat:@"（%lu）", (unsigned long)selected.count] : @"";
+
+    self.enableSelectedButton.title = [@"启用" stringByAppendingString:suffix];
+    self.disableSelectedButton.title = [@"停用" stringByAppendingString:suffix];
+    self.deleteSelectedButton.title = [@"删除" stringByAppendingString:suffix];
+
+    self.enableSelectedButton.enabled = hasSelection;
+    self.disableSelectedButton.enabled = hasSelection;
+    self.deleteSelectedButton.enabled = hasSelection;
+    self.setActionSelectedButton.enabled = hasSelection;
+}
+
+- (NSArray<FLEXingRule *> *)selectedRules {
+    NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    for (NSIndexPath *indexPath in self.tableView.indexPathsForSelectedRows ?: @[]) {
+        FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
+        if (rule) [result addObject:rule];
+    }
+    return result;
+}
+
+- (void)setSelectedRulesEnabled:(BOOL)enabled {
+    NSArray<FLEXingRule *> *targets = [self selectedRules];
+    if (targets.count == 0) return;
+
+    for (FLEXingRule *rule in targets) rule.enabled = enabled;
+    NSError *error = nil;
+    [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
+
+    [self exitSelectMode];
+    [self reloadRules];
+    if (error) {
+        [self showAlert:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
     }
 }
+
+- (void)enableSelectedRules  { [self setSelectedRulesEnabled:YES]; }
+- (void)disableSelectedRules { [self setSelectedRulesEnabled:NO]; }
 
 - (void)deleteSelectedRules {
     NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;

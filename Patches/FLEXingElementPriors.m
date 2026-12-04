@@ -26,35 +26,99 @@ static NSArray<NSString *> *FLEXingProtectedSubclassClasses(void) {
     return @[@"UITableView", @"UICollectionView"];
 }
 
-/// 可疑命名的高误判词：先排除，避免 Ad 命中 LoadView / ShadowView / GradientView
-/// 以及 AddressView 这类正常业务类。
-static NSArray<NSString *> *FLEXingSuspiciousFalsePositiveTokens(void) {
-    return @[@"Load", @"Shadow", @"Gradient", @"Navigation", @"Header", @"Thread", @"Add"];
+/// 作为「独立单词」出现才成立的广告词。
+/// 关键：不再用 ad 做子串匹配，load / add / address / adapter / admin 都不会命中。
+static NSSet<NSString *> *FLEXingAdWordTokens(void) {
+    static NSSet *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = [NSSet setWithArray:@[
+            @"ad", @"ads", @"advert", @"advertisement", @"advertising",
+            @"advertiser", @"advertorial", @"banner", @"splash",
+            @"interstitial", @"rewarded", @"reward", @"sponsor",
+            @"sponsored", @"promotion", @"promoted", @"commercial",
+            @"monetize", @"monetization", @"preroll", @"popup",
+            @"floatball", @"floatwindow",
+        ]];
+    });
+    return tokens;
 }
 
-/// 复合词命中优先（大小写不敏感包含）。
-/// 后两行是信息流里最常见的广告 SDK 容器类名，命中后可直接隐藏该子视图兜底。
-static NSArray<NSString *> *FLEXingSuspiciousCompositeWords(void) {
+/// 广告 SDK 名称：必须整词匹配，避免 gad 命中 gadget、gdt 命中普通缩写。
+static NSSet<NSString *> *FLEXingAdSDKTokens(void) {
+    static NSSet *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = [NSSet setWithArray:@[
+            @"gdt", @"gad", @"csj", @"ksad", @"pangle", @"applovin",
+            @"vungle", @"ironsource", @"mintegral", @"sigmob", @"baidumob",
+            @"inmobi", @"mopub", @"chartboost", @"tapjoy", @"adcolony",
+            @"fyber", @"kwai", @"unityads",
+        ]];
+    });
+    return tokens;
+}
+
+/// 无歧义的连写复合词：只保留不会由两个普通单词拼接产生的词。
+/// 反例：adview 会被 LoadView 命中、admanager 会被 downloadManager 命中，
+/// 这些一律交给 CamelCase 分词（AdView → ad + view）判断。
+static NSArray<NSString *> *FLEXingAdCompoundSubstrings(void) {
     return @[
-        @"AdBanner", @"AdView", @"AdCell", @"SplashView", @"PopupView",
-        @"RewardAd", @"InterstitialAd", @"FloatBall", @"FloatWindow",
-        @"Advert", @"Sponsored", @"Promoted",
-        @"GADBanner", @"GADNative", @"GDTUnified", @"BUNative", @"BUFeed",
-        @"CSJNative", @"KSAd", @"BaiduMobAds", @"Sigmob", @"Mintegral",
-        @"Pangle", @"AppLovin", @"Mopub", @"InMobi", @"Vungle", @"Chartboost",
-        @"NativeAd", @"ExpressAd",
+        @"nativead", @"feedad", @"splashad", @"launchad", @"rewardad",
+        @"expressad", @"advert", @"interstitial", @"preroll",
+        @"sponsored", @"promoted", @"floatball", @"floatwindow",
+        @"unityads", @"bunative", @"bufeed", @"mtgsdk",
     ];
 }
 
-/// 类名前缀命中（大小写不敏感）。
-static NSArray<NSString *> *FLEXingSuspiciousPrefixes(void) {
-    return @[
-        @"Ad", @"Banner", @"Splash", @"Popup", @"Interstitial",
-        @"Reward", @"FloatBall", @"FloatWindow", @"Guide", @"Tip",
-        @"GAD", @"GDT", @"CSJ", @"KSAd", @"BaiduMobAds", @"Sigmob",
-        @"Mintegral", @"Pangle", @"AppLovin", @"Mopub", @"InMobi",
-        @"Vungle", @"Chartboost",
-    ];
+/// CamelCase / 下划线 / 数字分词并转小写。
+/// GDTUnifiedBannerView → gdt / unified / banner / view；AddFriendView → add / friend / view。
+static NSArray<NSString *> *FLEXingClassTokens(NSString *className) {
+    if (className.length == 0) return @[];
+
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    NSMutableString *current = [NSMutableString string];
+    NSUInteger length = className.length;
+
+    for (NSUInteger index = 0; index < length; index++) {
+        unichar ch = [className characterAtIndex:index];
+        BOOL isUpper = (ch >= 'A' && ch <= 'Z');
+        BOOL isLower = (ch >= 'a' && ch <= 'z');
+        BOOL isDigit = (ch >= '0' && ch <= '9');
+
+        if (!isUpper && !isLower && !isDigit) {
+            if (current.length > 0) {
+                [tokens addObject:current.lowercaseString];
+                [current setString:@""];
+            }
+            continue;
+        }
+
+        unichar previous = current.length > 0
+            ? [current characterAtIndex:current.length - 1] : 0;
+        BOOL prevUpper = (previous >= 'A' && previous <= 'Z');
+        BOOL prevLower = (previous >= 'a' && previous <= 'z');
+        BOOL prevDigit = (previous >= '0' && previous <= '9');
+        unichar next = (index + 1 < length) ? [className characterAtIndex:index + 1] : 0;
+        BOOL nextLower = (next >= 'a' && next <= 'z');
+
+        if (current.length > 0) {
+            // 小写/数字 → 大写：Ad|View
+            BOOL lowerToUpper = isUpper && (prevLower || prevDigit);
+            // 连续大写后接小写：GDT|Unified
+            BOOL acronymEnd = isUpper && prevUpper && nextLower;
+            // 字母 → 数字：Ad|2
+            BOOL letterToDigit = isDigit && !prevDigit;
+            if (lowerToUpper || acronymEnd || letterToDigit) {
+                [tokens addObject:current.lowercaseString];
+                [current setString:@""];
+            }
+        }
+        [current appendFormat:@"%C", ch];
+    }
+
+    if (current.length > 0) [tokens addObject:current.lowercaseString];
+    return tokens;
 }
 
 // ─── 分级关键词 ──────────────────────────────────────────────────────────────
@@ -172,19 +236,29 @@ static NSString *FLEXingLevelName(NSInteger level) {
 + (BOOL)isSuspiciousClassName:(NSString *)className {
     if (className.length == 0) return NO;
 
-    for (NSString *token in FLEXingSuspiciousFalsePositiveTokens()) {
-        if (FLEXingStringContains(className, token)) return NO;
+    NSString *lower = className.lowercaseString;
+    // 本工程自身的类不参与广告判定。
+    if ([lower hasPrefix:@"flexing"] || [lower hasPrefix:@"flexpatch"] ||
+        [lower hasPrefix:@"flex"] || [lower hasPrefix:@"fhs"]) {
+        return NO;
     }
-    for (NSString *word in FLEXingSuspiciousCompositeWords()) {
-        if (FLEXingStringContains(className, word)) return YES;
+
+    // 1) 分词后整词匹配：ad / banner / gdt ... 只有真正作为单词出现才算。
+    NSSet<NSString *> *adWords = FLEXingAdWordTokens();
+    NSSet<NSString *> *sdkWords = FLEXingAdSDKTokens();
+    for (NSString *token in [self classTokensForName:className]) {
+        if ([adWords containsObject:token] || [sdkWords containsObject:token]) return YES;
     }
-    for (NSString *prefix in FLEXingSuspiciousPrefixes()) {
-        if ([className rangeOfString:prefix
-                             options:NSCaseInsensitiveSearch | NSAnchoredSearch].location != NSNotFound) {
-            return YES;
-        }
+
+    // 2) 无歧义连写复合词兜底（nativead / adloader / splashad ...）。
+    for (NSString *compound in FLEXingAdCompoundSubstrings()) {
+        if ([lower containsString:compound]) return YES;
     }
     return NO;
+}
+
++ (NSArray<NSString *> *)classTokensForName:(NSString *)className {
+    return FLEXingClassTokens(className);
 }
 
 + (CGFloat)keywordScoreForText:(NSString *)text hitReason:(NSString * _Nullable * _Nullable)hitReason {
