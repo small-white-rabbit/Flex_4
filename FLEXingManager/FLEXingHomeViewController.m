@@ -113,6 +113,63 @@ static UIImage *FLEXingIconFromBundlePath(NSString *bundlePath) {
     return nil;
 }
 
+/// 从 Assets.car 资源目录里按常见图标名取图（纯资源目录型 App 没有独立 PNG 文件）。
+static UIImage *FLEXingIconFromBundleAssets(NSString *bundlePath) {
+    if (bundlePath.length == 0) return nil;
+    NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
+    if (!bundle) return nil;
+
+    NSArray<NSString *> *candidates = @[
+        @"AppIcon60x60", @"AppIcon76x76", @"AppIcon",
+        @"AppIcon60x60@2x", @"AppIcon60x60@3x",
+    ];
+    for (NSString *name in candidates) {
+        UIImage *image = [UIImage imageNamed:name
+                                    inBundle:bundle
+               compatibleWithTraitCollection:nil];
+        if (image) return image;
+    }
+    return nil;
+}
+
+/// LSApplicationProxy 的 iconDataForVariant:，不依赖 App 自身进程能否读图标资源。
+static UIImage *FLEXingIconFromProxyData(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    if (!proxyClass) return nil;
+    id proxy = [proxyClass performSelector:@selector(applicationProxyForIdentifier:)
+                                withObject:bundleIdentifier];
+    if (!proxy) return nil;
+
+    // iconDataForVariant: 0 通常是默认样式；部分系统还会有 1/2/3（深色/着色）。
+    SEL variantSelector = NSSelectorFromString(@"iconDataForVariant:");
+    if ([proxy respondsToSelector:variantSelector]) {
+        typedef id (*IconDataFunction)(id, SEL, unsigned int);
+        IconDataFunction function = (IconDataFunction)[proxy methodForSelector:variantSelector];
+        for (unsigned int variant = 0; variant <= 3; variant++) {
+            id result = function(proxy, variantSelector, variant);
+            if ([result isKindOfClass:NSData.class] && ((NSData *)result).length > 0) {
+                UIImage *image = [UIImage imageWithData:(NSData *)result];
+                if (image) return image;
+            }
+        }
+    }
+
+    SEL optionsSelector = NSSelectorFromString(@"iconDataForVariant:withOptions:");
+    if ([proxy respondsToSelector:optionsSelector]) {
+        typedef id (*IconDataOptionsFunction)(id, SEL, unsigned int, id);
+        IconDataOptionsFunction function = (IconDataOptionsFunction)[proxy methodForSelector:optionsSelector];
+        for (unsigned int variant = 0; variant <= 3; variant++) {
+            id result = function(proxy, optionsSelector, variant, nil);
+            if ([result isKindOfClass:NSData.class] && ((NSData *)result).length > 0) {
+                UIImage *image = [UIImage imageWithData:(NSData *)result];
+                if (image) return image;
+            }
+        }
+    }
+    return nil;
+}
+
 /// 把图标缩到固定尺寸并切圆角，避免真图标撑满 cell 的 imageView 显得拥挤。
 static UIImage *FLEXingRoundedIcon(UIImage *image, CGFloat side) {
     if (!image) return nil;
@@ -123,6 +180,31 @@ static UIImage *FLEXingRoundedIcon(UIImage *image, CGFloat side) {
         UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:side * 0.22];
         [path addClip];
         [image drawInRect:rect];
+    }];
+}
+
+/// 图标实在取不到时，用应用名首字生成中性灰底占位图，避免出现突兀的蓝色色块。
+static UIImage *FLEXingInitialIcon(NSString *name, CGFloat side) {
+    NSString *initial = name.length > 0
+        ? [[name substringToIndex:1] uppercaseString] : @"?";
+
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGRect rect = CGRectMake(0, 0, side, side);
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect
+                                                            cornerRadius:side * 0.22];
+        [UIColor.tertiarySystemFillColor setFill];
+        [path fill];
+
+        NSDictionary<NSAttributedStringKey, id> *attributes = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:side * 0.42 weight:UIFontWeightSemibold],
+            NSForegroundColorAttributeName: UIColor.secondaryLabelColor,
+        };
+        CGSize textSize = [initial sizeWithAttributes:attributes];
+        [initial drawAtPoint:CGPointMake((side - textSize.width) / 2.0,
+                                         (side - textSize.height) / 2.0)
+              withAttributes:attributes];
     }];
 }
 
@@ -432,8 +514,12 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
     UIImage *cached = self.iconCache[bundleIdentifier];
     if (cached) return cached;
 
-    UIImage *icon = FLEXingIconFromBundlePath(self.appInfoByBundle[bundleIdentifier].bundlePath);
+    NSString *bundlePath = self.appInfoByBundle[bundleIdentifier].bundlePath;
+    UIImage *icon = FLEXingIconFromBundlePath(bundlePath);
+    if (!icon) icon = FLEXingIconFromBundleAssets(bundlePath);
+    if (!icon) icon = FLEXingIconFromProxyData(bundleIdentifier);
 
+    // UIKit 私有接口：老版本用 scale，新版本再尝试 format 变体（默认/深色/着色）。
     if (!icon) {
         SEL imageSelector = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:scale:");
         if ([UIImage respondsToSelector:imageSelector]) {
@@ -444,14 +530,27 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
     }
 
     if (!icon) {
+        SEL formatSelector = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
+        if ([UIImage respondsToSelector:formatSelector]) {
+            typedef UIImage *(*IconFormatFunction)(id, SEL, NSString *, NSInteger, CGFloat);
+            IconFormatFunction function = (IconFormatFunction)[UIImage methodForSelector:formatSelector];
+            for (NSInteger format = 0; format <= 3 && !icon; format++) {
+                icon = function([UIImage class], formatSelector,
+                                bundleIdentifier, format, UIScreen.mainScreen.scale);
+            }
+        }
+    }
+
+    if (!icon) {
         Class proxyClass = NSClassFromString(@"LSApplicationProxy");
         if (proxyClass) {
             id proxy = [proxyClass performSelector:@selector(applicationProxyForIdentifier:)
                                         withObject:bundleIdentifier];
             SEL proxyIconSelector = NSSelectorFromString(@"iconForStyle:");
             if ([proxy respondsToSelector:proxyIconSelector]) {
-                typedef UIImage *(*ProxyIconFunction)(id, SEL, NSInteger);
-                icon = ((ProxyIconFunction)objc_msgSend)(proxy, proxyIconSelector, 0);
+                typedef id (*ProxyIconFunction)(id, SEL, NSInteger);
+                id styleIcon = ((ProxyIconFunction)objc_msgSend)(proxy, proxyIconSelector, 0);
+                if ([styleIcon isKindOfClass:UIImage.class]) icon = styleIcon;
             }
         }
     }
@@ -557,13 +656,14 @@ static UIImage *FLEXingSpringBoardIcon(NSString *bundleIdentifier) {
     NSString *bundleID = self.appBundleIdentifiers[(NSUInteger)indexPath.row];
     NSInteger ruleCount = [self.ruleCountsByBundle[bundleID] integerValue];
 
-    UIImage *appIcon = [self appIconForBundleIdentifier:bundleID];
-    cell.imageView.image = appIcon ?: [UIImage systemImageNamed:@"app.fill"];
-    cell.imageView.tintColor = appIcon ? nil : UIColor.systemBlueColor;
-    // 30pt 图标在默认图标区域内居中，避免撑满行高。
-    cell.imageView.contentMode = UIViewContentModeCenter;
     NSString *applicationName = self.appInfoByBundle[bundleID].displayName
         ?: FLEXingHomeAppDisplayName(bundleID);
+
+    UIImage *appIcon = [self appIconForBundleIdentifier:bundleID];
+    cell.imageView.image = appIcon ?: FLEXingInitialIcon(applicationName, 36.0);
+    cell.imageView.tintColor = nil;
+    // 30pt 图标在默认图标区域内居中，避免撑满行高。
+    cell.imageView.contentMode = UIViewContentModeCenter;
     cell.textLabel.text = applicationName;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 条规则 · %@",

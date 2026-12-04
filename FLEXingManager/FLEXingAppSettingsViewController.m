@@ -79,6 +79,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     // allowsSelectionDuringEditing 与规则页保持一致，确保两指拖动多选手势可用。
     self.tableView.allowsSelectionDuringEditing = YES;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    // 规则很少时列表内容可能不满一屏；保持可滚动，两指拖动多选更稳定。
+    self.tableView.alwaysBounceVertical = YES;
 
     self.enableSelectedButton = [[UIBarButtonItem alloc]
         initWithTitle:@"启用" style:UIBarButtonItemStylePlain
@@ -348,31 +350,45 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 #pragma mark - 批量选择
 
 - (void)enterSelectMode {
+    [self enterSelectModeShowingToolbar:YES animated:YES];
+}
+
+/// showToolbar=NO 用于两指拖动自动进入：手势进行中不要改变表格 frame，
+/// 否则行会跟着位移，表现为划过的行漏选或状态错乱。
+- (void)enterSelectModeShowingToolbar:(BOOL)showToolbar animated:(BOOL)animated {
     if (self.rules.count == 0) {
         [self showAlertWithTitle:@"暂无规则" message:@"当前应用还没有可批量操作的规则。"];
         return;
     }
     // 规则行本身已是可选中样式，直接进入编辑模式即可；
     // 不要在这里 reloadData，否则会打断两指拖动多选的手势。
-    [self.tableView setEditing:YES animated:YES];
+    [self.tableView setEditing:YES animated:animated];
 
     // setEditing 不会重新走 cellForRow，已显示的规则行仍挂着 UISwitch，
-    // 会拦截点击/滑动手势；这里只清掉可见规则行的 accessoryView。
+    // 会拦截点击/滑动手势。这里只隐藏并禁用开关，不移除视图，避免重新布局
+    // 打乱正在进行的拖动多选。
     for (UITableViewCell *cell in self.tableView.visibleCells) {
         NSIndexPath *visibleIndexPath = [self.tableView indexPathForCell:cell];
         if (visibleIndexPath.section == FLEXingAppSettingsSectionRules) {
-            cell.accessoryView = nil;
+            cell.accessoryView.hidden = YES;
+            cell.accessoryView.userInteractionEnabled = NO;
         }
     }
     self.navigationItem.rightBarButtonItems = @[self.doneBarButton];
     self.navigationItem.leftBarButtonItem = nil;
 
-    UIBarButtonItem *flex1 = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem *flex2 = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    self.toolbarItems = @[flex1, self.enableSelectedButton, self.disableSelectedButton,
-                          self.deleteSelectedButton, self.setActionSelectedButton, flex2];
-    [self.navigationController setToolbarHidden:NO animated:YES];
+    if (showToolbar) [self showBatchToolbarAnimated:animated];
     [self updateBatchButtonsState];
+}
+
+- (void)showBatchToolbarAnimated:(BOOL)animated {
+    if (self.toolbarItems.count == 0) {
+        UIBarButtonItem *flex1 = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+        UIBarButtonItem *flex2 = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+        self.toolbarItems = @[flex1, self.enableSelectedButton, self.disableSelectedButton,
+                              self.deleteSelectedButton, self.setActionSelectedButton, flex2];
+    }
+    [self.navigationController setToolbarHidden:NO animated:animated];
 }
 
 #pragma mark - 两指拖动多选（与规则页一致）
@@ -387,11 +403,14 @@ shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (void)tableView:(UITableView *)tableView
 didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.tableView.isEditing) {
-        [self enterSelectMode];
+        // 手势过程中不显示工具栏、不做动画，避免表格 frame 变化导致漏选。
+        [self enterSelectModeShowingToolbar:NO animated:NO];
     }
 }
 
 - (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tableView {
+    // 手势结束后再显示底部操作栏。
+    if (self.tableView.isEditing) [self showBatchToolbarAnimated:YES];
     [self updateBatchButtonsState];
 }
 

@@ -192,6 +192,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 @interface FLEXingSettingsViewController ()
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
+/// 「检查更新」右侧状态：检查中 / 已是最新 / 发现新版本 / 失败。
+@property (nonatomic, copy, nullable) NSString *updateStatusText;
+@property (nonatomic, strong, nullable) UIColor *updateStatusColor;
+@property (nonatomic, strong, nullable) UILabel *updateStatusLabel;
+@property (nonatomic, strong, nullable) UIActivityIndicatorView *updateSpinner;
+@property (nonatomic, assign) BOOL updateCheckInFlight;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -515,6 +521,29 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         cell.detailTextLabel.text = @"从 GitHub 获取最新版本与安装包";
         cell.textLabel.textColor = UIColor.systemBlueColor;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+
+        if (self.updateCheckInFlight) {
+            if (!self.updateSpinner) {
+                self.updateSpinner = [[UIActivityIndicatorView alloc]
+                    initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            }
+            [self.updateSpinner startAnimating];
+            cell.accessoryView = self.updateSpinner;
+        } else if (self.updateStatusText.length > 0) {
+            // 右侧显示最近一次检查结果，避免“点了没说明”。
+            if (!self.updateStatusLabel) {
+                self.updateStatusLabel = [[UILabel alloc] init];
+                self.updateStatusLabel.font = [UIFont systemFontOfSize:13.0
+                                                                weight:UIFontWeightRegular];
+                self.updateStatusLabel.textAlignment = NSTextAlignmentRight;
+                self.updateStatusLabel.lineBreakMode = NSLineBreakByTruncatingHead;
+            }
+            self.updateStatusLabel.text = self.updateStatusText;
+            self.updateStatusLabel.textColor =
+                self.updateStatusColor ?: UIColor.secondaryLabelColor;
+            [self.updateStatusLabel sizeToFit];
+            cell.accessoryView = self.updateStatusLabel;
+        }
     } else if (indexPath.row == 2) {
         cell.textLabel.text = @"GitHub 仓库";
         cell.detailTextLabel.text = FLEXingGitHubRepository;
@@ -608,7 +637,22 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     return [tag substringWithRange:[match rangeAtIndex:1]];
 }
 
+- (void)reloadUpdateRow {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForRow:1 inSection:3];
+    if (indexPath.section < [self.tableView numberOfSections] &&
+        indexPath.row < [self.tableView numberOfRowsInSection:indexPath.section]) {
+        [self.tableView reloadRowsAtIndexPaths:@[indexPath]
+                              withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
+
 - (void)checkForUpdates {
+    if (self.updateCheckInFlight) return;
+    self.updateCheckInFlight = YES;
+    self.updateStatusText = @"检查中…";
+    self.updateStatusColor = UIColor.secondaryLabelColor;
+    [self reloadUpdateRow];
+
     // 仓库同时发布 rootless / roothide 两种包，tag 不是纯版本号，
     // 因此拉取 Release 列表，取第一个能解析出版本号且带 .deb 的版本。
     NSString *api = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", FLEXingGitHubRepository];
@@ -631,9 +675,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
 
-    // 只用导航栏提示，不禁用列表交互，避免看起来像卡死。
-    self.navigationItem.prompt = @"正在检查更新…";
-
+    // 状态直接显示在「检查更新」行右侧，不改导航栏高度。
     __weak typeof(self) weakSelf = self;
     NSURLSessionDataTask *task = [session dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -645,17 +687,20 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
-                strongSelf.navigationItem.prompt = nil;
+                strongSelf.updateCheckInFlight = NO;
+                [strongSelf.updateSpinner stopAnimating];
 
                 if (error || ![json isKindOfClass:NSArray.class]) {
                     NSString *reason = nil;
                     if (error) {
                         if (error.code == NSURLErrorDataNotAllowed) {
-                            reason = @"系统当前不允许本 App 使用数据网络（错误 -1020）。\n请连接 Wi-Fi，或在「设置 → 蜂窝网络」中允许 FLEXing 使用数据后重试。";
+                            reason = @"系统不允许本 App 使用蜂窝数据（错误 -1020）。\n越狱平台应用通常不会出现在「蜂窝网络」列表中，请改用 Wi-Fi 后重试；或点下方按钮用 Safari 打开 Releases 页面下载。";
                         } else if (error.code == NSURLErrorNotConnectedToInternet) {
                             reason = @"当前设备没有网络连接，请联网后重试。";
                         } else if (error.code == NSURLErrorTimedOut) {
                             reason = @"请求超时，请检查网络或代理设置后重试。";
+                        } else if (error.code == NSURLErrorCancelled) {
+                            reason = @"检查超时（12 秒内没有收到 GitHub 响应）。请确认网络可用后重试。";
                         } else {
                             reason = error.localizedDescription;
                         }
@@ -689,9 +734,23 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             });
         }];
     [task resume];
+
+    // waitsForConnectivity 在系统持续拒绝联网时可能一直不回调；12 秒后主动取消，
+    // 确保行内状态和弹窗一定会给出结果。
+    __weak typeof(session) weakSession = session;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.updateCheckInFlight) return;
+        [weakSession invalidateAndCancel];
+    });
 }
 
 - (void)showUpdateFailure:(NSString *)reason {
+    self.updateStatusText = @"检查失败，点此重试";
+    self.updateStatusColor = UIColor.systemOrangeColor;
+    [self reloadUpdateRow];
+
     NSString *message = [NSString stringWithFormat:@"%@\n\n也可以直接打开 Releases 页面手动下载。",
                          reason.length > 0 ? reason : @"无法从 GitHub 获取版本信息。"];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"检查更新失败"
@@ -714,6 +773,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
     BOOL newer = [latest compare:current options:NSNumericSearch] == NSOrderedDescending;
     if (!newer) {
+        self.updateStatusText = [NSString stringWithFormat:@"已是最新版 %@", latest];
+        self.updateStatusColor = UIColor.systemGreenColor;
+        [self reloadUpdateRow];
+
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:@"已是最新版本"
                              message:[NSString stringWithFormat:@"当前 %@，GitHub 最新 %@。", current, latest]
@@ -744,6 +807,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     if (notes.length > 1200) notes = [[notes substringToIndex:1200] stringByAppendingString:@"…"];
     NSString *message = [NSString stringWithFormat:@"当前 %@ → 最新 %@\n\n%@", current, latest,
                          notes.length > 0 ? notes : @"（该版本没有填写更新说明）"];
+
+    self.updateStatusText = [NSString stringWithFormat:@"发现新版本 %@", latest];
+    self.updateStatusColor = UIColor.systemBlueColor;
+    [self reloadUpdateRow];
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"发现新版本"
                                                                    message:message
