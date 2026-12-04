@@ -1,0 +1,105 @@
+diff --git a/Classes/ExplorerInterface/FLEXExplorerViewController.m b/Classes/ExplorerInterface/FLEXExplorerViewController.m
+index d3d514f..2ba442d 100644
+--- a/Classes/ExplorerInterface/FLEXExplorerViewController.m
++++ b/Classes/ExplorerInterface/FLEXExplorerViewController.m
+@@ -422,6 +422,7 @@ typedef NS_ENUM(NSUInteger, FLEXExplorerMode) {
+     NSDictionary<NSString *, FLEXExplorerToolbarItem *> *actionsToItems = @{
+         NSStringFromSelector(@selector(selectButtonTapped:)):        toolbar.selectItem,
+         NSStringFromSelector(@selector(hierarchyButtonTapped:)):     toolbar.hierarchyItem,
++        NSStringFromSelector(@selector(globalAdsButtonTapped:)):     toolbar.globalAdsItem,
+         NSStringFromSelector(@selector(recentButtonTapped:)):        toolbar.recentItem,
+         NSStringFromSelector(@selector(moveButtonTapped:)):          toolbar.moveItem,
+         NSStringFromSelector(@selector(globalsButtonTapped:)):       toolbar.globalsItem,
+@@ -441,6 +442,24 @@ typedef NS_ENUM(NSUInteger, FLEXExplorerMode) {
+     [self toggleViewsTool];
+ }
+ 
++/// FlexPatch 全局广告探索：libFLEX 与注入侧是两个 dylib，用运行时桥接调用。
++- (void)globalAdsButtonTapped:(FLEXExplorerToolbarItem *)sender {
++    Class bridgeClass = NSClassFromString(@"FLEXingRuleBridge");
++    SEL bridgeSelector = NSSelectorFromString(@"presentGlobalAdScoutFromHost:");
++    if (bridgeClass && [bridgeClass respondsToSelector:bridgeSelector]) {
++        ((void (*)(id, SEL, UIViewController *))
++            [bridgeClass methodForSelector:bridgeSelector])(bridgeClass, bridgeSelector, self);
++        return;
++    }
++
++    UIAlertController *alert = [UIAlertController
++        alertControllerWithTitle:@"全局广告探索"
++                         message:@"未检测到 FlexPatch 注入模块，请确认已启用 FLEXing 后重试。"
++                  preferredStyle:UIAlertControllerStyleAlert];
++    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
++    [self presentViewController:alert animated:YES completion:nil];
++}
++
+ - (UIWindow *)statusWindow {
+     if (!@available(iOS 16, *)) {
+         NSString *statusBarString = [NSString stringWithFormat:@"%@arWindow", @"_statusB"];
+diff --git a/Classes/Toolbar/FLEXExplorerToolbar.h b/Classes/Toolbar/FLEXExplorerToolbar.h
+index f6cd0f9..21d6412 100644
+--- a/Classes/Toolbar/FLEXExplorerToolbar.h
++++ b/Classes/Toolbar/FLEXExplorerToolbar.h
+@@ -26,6 +26,10 @@ NS_ASSUME_NONNULL_BEGIN
+ /// Toolbar item for presenting a list with the view hierarchy.
+ @property (nonatomic, readonly) FLEXExplorerToolbarItem *hierarchyItem;
+ 
++/// Toolbar item for the global ad scout (FlexPatch).
++/// Sits right after the hierarchy item; provided by the FlexPatch injection layer.
++@property (nonatomic, readonly) FLEXExplorerToolbarItem *globalAdsItem;
++
+ /// Toolbar item for moving views.
+ /// Its \c sibling is the \c lastTabItem
+ @property (nonatomic, readonly) FLEXExplorerToolbarItem *moveItem;
+diff --git a/Classes/Toolbar/FLEXExplorerToolbar.m b/Classes/Toolbar/FLEXExplorerToolbar.m
+index b9050a6..6bdc20a 100644
+--- a/Classes/Toolbar/FLEXExplorerToolbar.m
++++ b/Classes/Toolbar/FLEXExplorerToolbar.m
+@@ -22,6 +22,7 @@
+ 
+ @property (nonatomic, readwrite) FLEXExplorerToolbarItem *globalsItem;
+ @property (nonatomic, readwrite) FLEXExplorerToolbarItem *hierarchyItem;
++@property (nonatomic, readwrite) FLEXExplorerToolbarItem *globalAdsItem;
+ @property (nonatomic, readwrite) FLEXExplorerToolbarItem *selectItem;
+ @property (nonatomic, readwrite) FLEXExplorerToolbarItem *recentItem;
+ @property (nonatomic, readwrite) FLEXExplorerToolbarItem *moveItem;
+@@ -73,6 +74,7 @@
+             UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightMedium];
+             self.globalsItem   = [FLEXExplorerToolbarItem itemWithTitle:@"menu" image:[UIImage systemImageNamed:@"wrench.fill" withConfiguration:config]];
+             self.hierarchyItem = [FLEXExplorerToolbarItem itemWithTitle:@"views" image:[UIImage systemImageNamed:@"square.3.layers.3d.top.filled" withConfiguration:config]];
++            self.globalAdsItem = [FLEXExplorerToolbarItem itemWithTitle:@"ads" image:[UIImage systemImageNamed:@"shield.lefthalf.filled" withConfiguration:config]];
+             self.selectItem    = [FLEXExplorerToolbarItem itemWithTitle:@"select" image:[UIImage systemImageNamed:@"rectangle.and.hand.point.up.left.filled" withConfiguration:config]];
+             self.recentItem    = [FLEXExplorerToolbarItem itemWithTitle:@"recent" image:[UIImage systemImageNamed:@"clock.fill" withConfiguration:config]];
+             self.moveItem      = [FLEXExplorerToolbarItem itemWithTitle:@"move" image:[UIImage systemImageNamed:@"arrow.up.and.down.and.arrow.left.and.right" withConfiguration:config] sibling:self.recentItem];
+@@ -80,6 +82,10 @@
+         } else {
+             self.globalsItem   = [FLEXExplorerToolbarItem itemWithTitle:@"menu" image:FLEXResources.globalsIcon];
+             self.hierarchyItem = [FLEXExplorerToolbarItem itemWithTitle:@"views" image:FLEXResources.hierarchyIcon];
++            // FlexPatch 全局广告探索：views 之后新增一个入口，图标优先用 SF Symbol。
++            UIImage *globalAdsIcon = [UIImage systemImageNamed:@"shield.lefthalf.filled"];
++            self.globalAdsItem = [FLEXExplorerToolbarItem itemWithTitle:@"ads"
++                                                                  image:globalAdsIcon ?: FLEXResources.globalsIcon];
+             self.selectItem    = [FLEXExplorerToolbarItem itemWithTitle:@"select" image:FLEXResources.selectIcon];
+             self.recentItem    = [FLEXExplorerToolbarItem itemWithTitle:@"recent" image:FLEXResources.recentIcon];
+             self.moveItem      = [FLEXExplorerToolbarItem itemWithTitle:@"move" image:FLEXResources.moveIcon sibling:self.recentItem];
+@@ -121,7 +127,7 @@
+         [self.selectedViewDescriptionSafeAreaContainer addSubview:self.selectedViewDescriptionLabel];
+         
+         // toolbarItems
+-        self.toolbarItems = @[_globalsItem, _hierarchyItem, _selectItem, _moveItem, _closeItem];
++        self.toolbarItems = @[_globalsItem, _hierarchyItem, _globalAdsItem, _selectItem, _moveItem, _closeItem];
+     }
+ 
+     return self;
+@@ -239,9 +245,9 @@
+         [item.currentItem removeFromSuperview];
+     }
+     
+-    // Trim to 5 items if necessary
+-    if (toolbarItems.count > 5) {
+-        toolbarItems = [toolbarItems subarrayWithRange:NSMakeRange(0, 5)];
++    // Trim to 6 items if necessary (menu / views / ads / select / move / close)
++    if (toolbarItems.count > 6) {
++        toolbarItems = [toolbarItems subarrayWithRange:NSMakeRange(0, 6)];
+     }
+ 
+     for (FLEXExplorerToolbarItem *item in toolbarItems) {

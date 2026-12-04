@@ -27,6 +27,13 @@ ifneq ($(wildcard $(FLEX_SNAPSHOT_FIX_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 全局广告探索入口：在 FLEX 底部工具栏 views 后插入「ads」按钮（第六个 item，
+# 重新均分宽度），点击后桥接注入侧的 FLEXingGlobalAdScoutController。
+FLEX_GLOBAL_AD_PATCH := $(CURDIR)/tools/flex-global-ad-scout.patch
+ifneq ($(wildcard $(FLEX_GLOBAL_AD_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_GLOBAL_AD_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_GLOBAL_AD_PATCH) >/dev/null 2>&1 || true)
+endif
+
 ifneq ($(wildcard tools/flex4-autoflex-option-a.py),)
 $(shell python3 tools/flex4-autoflex-option-a.py >/dev/null 2>&1 || true)
 endif
@@ -114,6 +121,8 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingSmartReport.m \
 	Patches/FLEXingSmartCenterController.m \
 	Patches/FLEXingGlobalClassPickerController.m \
+	Patches/FLEXingGlobalAdScoutController.m \
+	Patches/FLEXingAdControlHeuristics.m \
 	Patches/FLEXingNetworkAdBlocker.m \
 	Patches/FLEXingHitStats.m \
 	Patches/FLEXingHitReporter.m

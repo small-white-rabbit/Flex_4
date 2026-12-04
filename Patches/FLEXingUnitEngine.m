@@ -9,6 +9,7 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingTypeEncoding.h"
 #import "FLEXingElementPriors.h"
+#import "FLEXingViewEngine.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -730,7 +731,11 @@ static NSArray<NSString *> *FLEXingCleanupKeywordsForRule(FLEXingRule *rule) {
 
 static BOOL FLEXingClassNameLooksLikeAd(NSString *className, NSArray<NSString *> *extraKeywords) {
     if (className.length == 0) return NO;
-    if ([className hasPrefix:@"FLEXing"] || [className hasPrefix:@"FlexPatch"]) return NO;
+    if ([className hasPrefix:@"FLEXing"] || [className hasPrefix:@"FlexPatch"] ||
+        [className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"]) return NO;
+    // 系统类一律不清扫：避免把 UITableViewCell / UIAlertController 等公共组件误伤。
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||
+        [className hasPrefix:@"WK"] || [className hasPrefix:@"NS"]) return NO;
 
     for (NSString *keyword in extraKeywords) {
         if ([className rangeOfString:keyword options:NSCaseInsensitiveSearch].location != NSNotFound) {
@@ -742,21 +747,34 @@ static BOOL FLEXingClassNameLooksLikeAd(NSString *className, NSArray<NSString *>
     return [FLEXingElementPriors isSuspiciousClassName:className];
 }
 
-static void FLEXingSweepAdSubviews(UIView *container, NSArray<NSString *> *extraKeywords, NSInteger depth) {
-    if (!container || depth > 5) return;
+static void FLEXingSweepAdSubviews(UIView *container, NSArray<NSString *> *extraKeywords,
+                                   NSInteger depth, NSInteger *budget,
+                                   NSMutableArray<UIView *> *matched) {
+    if (!container || depth > 4 || !budget || *budget <= 0) return;
 
     // 复制一份，避免隐藏/修改子树时枚举被改动的数组。
     NSArray<UIView *> *subviews = [container.subviews copy];
     for (UIView *subview in subviews) {
+        if (*budget <= 0) return;
+        (*budget)--;
+
         if (FLEXingClassNameLooksLikeAd(NSStringFromClass(subview.class), extraKeywords)) {
-            subview.hidden = YES;
-            subview.alpha = 0.0;
-            subview.userInteractionEnabled = NO;
+            // 只在值真正变化时赋值：重复 setHidden/alpha 会不断让 UIKit 重新布局，
+            // 与 layoutSubviews 钩子形成“布局 → 清扫 → 再布局”的死循环。
+            if (!subview.hidden) subview.hidden = YES;
+            if (subview.alpha != 0.0) subview.alpha = 0.0;
+            if (subview.userInteractionEnabled) subview.userInteractionEnabled = NO;
+            // 记下来，布局结束后统一回收占位（不能在 layoutSubviews 内部改约束）。
+            if (matched && matched.count < 32) [matched addObject:subview];
             continue;
         }
-        FLEXingSweepAdSubviews(subview, extraKeywords, depth + 1);
+        FLEXingSweepAdSubviews(subview, extraKeywords, depth + 1, budget, matched);
     }
 }
+
+/// 防重入：setHidden/alpha 在部分 iOS 版本会同步触发父视图 layoutSubviews，
+/// 若钩子再次进入会递归到卡死。这里用线程局部标记直接短路内层调用。
+static __thread BOOL gFLEXingAutoCleanSweeping = NO;
 
 - (IMP)_makeAutoCleanIMPForRule:(FLEXingRule *)rule
                           method:(Method)method
@@ -768,6 +786,18 @@ static void FLEXingSweepAdSubviews(UIView *container, NSArray<NSString *> *extra
 
     if (method_getNumberOfArguments(method) - 2 > 0) return nil;
 
+    // 系统公共基类禁止安装：钩到 UIView 一类会让整个 App 的每次布局都做全子树清扫。
+    NSString *className = rule.className ?: @"";
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||
+        [className hasPrefix:@"WK"] || [className hasPrefix:@"NS"]) {
+        return nil;
+    }
+    Class targetClass = objc_getClass(className.UTF8String);
+    const char *imageName = targetClass ? class_getImageName(targetClass) : NULL;
+    if (imageName && strstr(imageName, "/System/Library/")) {
+        return nil;
+    }
+
     NSArray<NSString *> *keywords = FLEXingCleanupKeywordsForRule(rule);
     SEL sel = NSSelectorFromString(rule.selector);
 
@@ -775,8 +805,24 @@ static void FLEXingSweepAdSubviews(UIView *container, NSArray<NSString *> *extra
         FLEXingTickHit(holder);
         IMP orig = holder.imp;
         if (orig) ((void (*)(id, SEL))orig)(self, sel);
-        if ([self isKindOfClass:[UIView class]]) {
-            FLEXingSweepAdSubviews((UIView *)self, keywords, 0);
+
+        if (![self isKindOfClass:[UIView class]]) return;
+        if (gFLEXingAutoCleanSweeping) return; // 内层布局调用直接跳过，防止嵌套死循环
+
+        gFLEXingAutoCleanSweeping = YES;
+        NSInteger budget = 1200; // 单次布局最多检查 1200 个子视图，避免超大页面卡顿
+        NSMutableArray<UIView *> *matched = [NSMutableArray array];
+        FLEXingSweepAdSubviews((UIView *)self, keywords, 0, &budget, matched);
+        gFLEXingAutoCleanSweeping = NO;
+
+        // 清扫只负责隐藏；占位回收必须等这次布局结束、回到主循环再做，否则会死循环。
+        if (matched.count > 0) {
+            NSArray<UIView *> *targets = [matched copy];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                for (UIView *v in targets) {
+                    [FLEXingViewEngine collapseSpaceForView:v];
+                }
+            });
         }
     });
 }

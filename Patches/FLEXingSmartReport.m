@@ -8,6 +8,7 @@
 #import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingMethodAnalyzer.h"
 #import "FLEXingAdSDKPresets.h"
+#import "FLEXingAdControlHeuristics.h"
 #import "FLEXingRuleStore.h"
 
 @implementation FLEXingSDKPresence
@@ -266,6 +267,42 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
     node.sdkName = occNode.view
         ? [FLEXingAdSDKPresets sdkNameForClassName:NSStringFromClass(occNode.view.class)]
         : nil;
+
+    // ── 控制链路理解：这一层是什么、能控制什么、为什么子元素会一起生效 ──
+    UIView *layerView = occNode.view;
+    if (layerView) {
+        NSString *layerClassName = NSStringFromClass(layerView.class);
+        BOOL adRelated = [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:layerClassName];
+        FLEXingAdControlRole controlRole =
+            [FLEXingAdControlHeuristics roleForClassName:layerClassName];
+
+        if (adRelated && controlRole != FLEXingAdControlRoleGenericContainer) {
+            node.roleText = [NSString stringWithFormat:@"%@ · %@",
+                             [FLEXingAdControlHeuristics roleDisplayName:controlRole],
+                             [FLEXingAdControlHeuristics scopeTextForRole:controlRole]];
+            NSString *explanation = [FLEXingAdControlHeuristics explanationForRole:controlRole];
+            NSMutableArray<NSString *> *reasons = [node.reasons mutableCopy] ?: [NSMutableArray array];
+            if (explanation.length > 0) [reasons insertObject:explanation atIndex:0];
+            node.reasons = reasons;
+            node.isKeyPoint = YES;
+            if (node.recommendationText.length == 0) {
+                node.recommendationText = @"建议优先在这一层生成规则，可覆盖其下所有广告子元素";
+            }
+        } else if ([layerView.nextResponder isKindOfClass:[UIViewController class]]) {
+            // 该层是页面控制器的根视图：整条链路里权限最高的可操作层级。
+            UIViewController *hostController = (UIViewController *)layerView.nextResponder;
+            NSString *controllerName = NSStringFromClass(hostController.class);
+            node.roleText = [NSString stringWithFormat:@"页面控制点 · %@", controllerName];
+            NSMutableArray<NSString *> *reasons = [node.reasons mutableCopy] ?: [NSMutableArray array];
+            [reasons insertObject:@"该层挂载页面控制器，是这条链路里权限最高的可操作层级；在此处理可覆盖整页广告"
+                          atIndex:0];
+            node.reasons = reasons;
+            node.isKeyPoint = YES;
+            if (node.recommendationText.length == 0) {
+                node.recommendationText = @"页面级控制点：优先在此生成规则";
+            }
+        }
+    }
     return node;
 }
 
@@ -285,6 +322,19 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
         ? [FLEXingAdSDKPresets sdkNameForClassName:NSStringFromClass(score.view.class)]
         : nil;
     [self _applyRuleLinkageToNode:node bundleID:bundleID rulesByKey:rulesByKey];
+
+    // 广告相关子元素：直接标注它是什么、能控制的范围。
+    if (!score.isProtected && score.view) {
+        NSString *className = NSStringFromClass(score.view.class);
+        if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:className]) {
+            FLEXingAdControlRole role = [FLEXingAdControlHeuristics roleForClassName:className];
+            node.roleText = [NSString stringWithFormat:@"%@ · %@",
+                             [FLEXingAdControlHeuristics roleDisplayName:role],
+                             [FLEXingAdControlHeuristics scopeTextForRole:role]];
+            node.reasons = @[[FLEXingAdControlHeuristics explanationForRole:role]];
+        }
+    }
+
     node.isKeyPoint = (score.totalScore >= 60.0 || score.isProtected ||
                        node.hasRule || node.sdkName.length > 0);
     return node;

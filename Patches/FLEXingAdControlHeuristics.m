@@ -1,0 +1,529 @@
+//
+//  FLEXingAdControlHeuristics.m
+//  FlexPatch — 广告控制点识别经验库
+//
+
+#import "FLEXingAdControlHeuristics.h"
+#import "FLEXingUnitEngine.h"
+#import <objc/runtime.h>
+
+@implementation FLEXingAdControlSuggestion
+@end
+
+// ─── 词表（从真实 Flex3 补丁中归纳）─────────────────────────────────────────
+
+static NSArray<NSString *> *FLEXingAdTokens(void) {
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"advert", @"advertis", @"advertise", @"admanager", @"adsdk",
+                   @"nativead", @"feedad", @"splashad", @"launchad", @"bannerad",
+                   @"rewarded", @"rewardad", @"interstitial", @"preroll",
+                   @"sponsor", @"promote", @"promotion", @"commercial",
+                   @"monetiz", @"recommend", @"adsplash", @"adview", @"adcell",
+                   @"adcontainer", @"adslot", @"adtype", @"adloader", @"adloader",
+                   @"adrequest", @"adhandler", @"adconfig", @"adpolicy",
+                   @"adservice", @"adprovider", @"adengine", @"adcache",
+                   @"splash", @"adunit", @"aditem", @"adlist", @"adfeed",
+                   @"gdt", @"gad", @"csj", @"pangle", @"applovin", @"unityads",
+                   @"vungle", @"ironsource", @"mintegral", @"sigmob",
+                   @"baidumob", @"inmobi", @"mopub", @"chartboost", @"tapjoy",
+                   @"adcolony", @"fyber", @"kwai", @"ksad"];
+    });
+    return tokens;
+}
+
+static NSArray<NSString *> *FLEXingDataTokens(void) {
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"model", @"item", @"info", @"data", @"response", @"result",
+                   @"entity", @"dto", @"card", @"list", @"array", @"feed",
+                   @"config", @"slot", @"unit", @"advert", @"object"];
+    });
+    return tokens;
+}
+
+static NSArray<NSString *> *FLEXingViewTokens(void) {
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"view", @"cell", @"banner", @"button", @"label", @"imageview",
+                   @"webview", @"player"];
+    });
+    return tokens;
+}
+
+static NSArray<NSString *> *FLEXingContainerTokens(void) {
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"container", @"layout", @"section", @"header", @"footer",
+                   @"panel", @"overlay", @"mask", @"wrapper", @"holder", @"area",
+                   @"zone", @"box", @"card"];
+    });
+    return tokens;
+}
+
+static BOOL FLEXingNameContainsAny(NSString *lower, NSArray<NSString *> *tokens) {
+    for (NSString *token in tokens) {
+        if ([lower containsString:token]) return YES;
+    }
+    return NO;
+}
+
+static NSString *FLEXingLower(NSString *text) {
+    return text.lowercaseString ?: @"";
+}
+
+/// 从 typeEncoding 里取第一个参数的类型字符，例如 "v24@0:8B16" → 'B'。
+static char FLEXingFirstArgumentType(NSString *encoding) {
+    if (encoding.length == 0) return 0;
+    NSRange colon = [encoding rangeOfString:@":"];
+    if (colon.location == NSNotFound) return 0;
+    NSUInteger index = colon.location + 1;
+    while (index < encoding.length) {
+        unichar ch = [encoding characterAtIndex:index];
+        if (ch < '0' || ch > '9') break;
+        index++;
+    }
+    return index < encoding.length ? (char)[encoding characterAtIndex:index] : 0;
+}
+
+@implementation FLEXingAdControlHeuristics
+
++ (BOOL)classNameLooksLikeAdRelated:(NSString *)className {
+    NSString *lower = FLEXingLower(className);
+    if (lower.length == 0) return NO;
+    if ([lower hasPrefix:@"flexing"] || [lower hasPrefix:@"flexpatch"] ||
+        [lower hasPrefix:@"fhs"]) {
+        return NO;
+    }
+    return FLEXingNameContainsAny(lower, FLEXingAdTokens());
+}
+
++ (BOOL)classNameLooksLikeAdManager:(NSString *)className {
+    NSString *lower = FLEXingLower(className);
+    if (![self classNameLooksLikeAdRelated:lower]) return NO;
+    if ([self classNameLooksLikePageController:lower]) return NO;
+    // 只认真正的控制/加载器命名，避免把 GDTSplashAd 这类广告对象误判成管理器。
+    NSArray<NSString *> *strict = @[@"manager", @"service", @"provider", @"preloader",
+                                    @"loader", @"engine", @"policy", @"handler",
+                                    @"request", @"config", @"api", @"helper",
+                                    @"downloader", @"scheduler", @"dispatcher",
+                                    @"mediator", @"coordinator", @"tracker"];
+    return FLEXingNameContainsAny(lower, strict);
+}
+
++ (BOOL)classNameLooksLikeAdData:(NSString *)className {
+    NSString *lower = FLEXingLower(className);
+    if (![self classNameLooksLikeAdRelated:lower]) return NO;
+    if (FLEXingNameContainsAny(lower, FLEXingViewTokens()) ||
+        FLEXingNameContainsAny(lower, FLEXingContainerTokens())) {
+        return NO;
+    }
+    if (FLEXingNameContainsAny(lower, FLEXingDataTokens())) return YES;
+    // 形如 GDTSplashAd / MTGSplashAD 这类「广告对象」也归入数据层。
+    return [lower hasSuffix:@"ad"] || [lower hasSuffix:@"ads"];
+}
+
++ (BOOL)classNameLooksLikePageController:(NSString *)className {
+    NSString *lower = FLEXingLower(className);
+    if (lower.length == 0) return NO;
+    BOOL looksLikeVC = [lower containsString:@"viewcontroller"] ||
+                       [lower hasSuffix:@"controller"] ||
+                       [lower hasSuffix:@"vc"];
+    if (!looksLikeVC) return NO;
+    return [self classNameLooksLikeAdRelated:lower] ||
+           [lower containsString:@"splash"] ||
+           [lower containsString:@"fullscreen"] ||
+           [lower containsString:@"interstitial"] ||
+           [lower containsString:@"reward"];
+}
+
++ (FLEXingAdControlRole)roleForClassName:(NSString *)className {
+    NSString *lower = FLEXingLower(className);
+    if (lower.length == 0) return FLEXingAdControlRoleUnknown;
+
+    if ([self classNameLooksLikePageController:lower]) {
+        return FLEXingAdControlRolePage;
+    }
+    if ([self classNameLooksLikeAdManager:lower]) {
+        return FLEXingAdControlRoleManager;
+    }
+    if ([self classNameLooksLikeAdData:lower]) {
+        return FLEXingAdControlRoleDataModel;
+    }
+    if ([self classNameLooksLikeAdRelated:lower]) {
+        if (FLEXingNameContainsAny(lower, FLEXingContainerTokens())) {
+            return FLEXingAdControlRoleAdContainer;
+        }
+        if (FLEXingNameContainsAny(lower, FLEXingViewTokens())) {
+            return FLEXingAdControlRoleAdView;
+        }
+        return FLEXingAdControlRoleDataModel;
+    }
+    return FLEXingAdControlRoleGenericContainer;
+}
+
++ (NSInteger)authorityForRole:(FLEXingAdControlRole)role {
+    switch (role) {
+        case FLEXingAdControlRoleManager:          return 100;
+        case FLEXingAdControlRoleDataModel:        return 80;
+        case FLEXingAdControlRolePage:             return 60;
+        case FLEXingAdControlRoleAdContainer:      return 45;
+        case FLEXingAdControlRoleAdView:           return 30;
+        case FLEXingAdControlRoleGenericContainer: return 20;
+        case FLEXingAdControlRoleLeafView:         return 10;
+        case FLEXingAdControlRoleUnknown:          return 0;
+    }
+    return 0;
+}
+
++ (NSString *)roleDisplayName:(FLEXingAdControlRole)role {
+    switch (role) {
+        case FLEXingAdControlRoleManager:          return @"广告控制器";
+        case FLEXingAdControlRoleDataModel:        return @"广告数据层";
+        case FLEXingAdControlRolePage:             return @"广告页面";
+        case FLEXingAdControlRoleAdContainer:      return @"广告容器";
+        case FLEXingAdControlRoleAdView:           return @"广告视图";
+        case FLEXingAdControlRoleGenericContainer: return @"自定义容器";
+        case FLEXingAdControlRoleLeafView:         return @"普通视图";
+        case FLEXingAdControlRoleUnknown:          return @"未知";
+    }
+    return @"未知";
+}
+
++ (NSString *)scopeTextForRole:(FLEXingAdControlRole)role {
+    switch (role) {
+        case FLEXingAdControlRoleManager:   return @"全局 · 阻止载入/展示";
+        case FLEXingAdControlRoleDataModel: return @"数据层 · 不创建广告对象";
+        case FLEXingAdControlRolePage:      return @"页面级 · 影响整页广告子树";
+        case FLEXingAdControlRoleAdContainer: return @"子树级 · 隐藏容器即清理全部子元素";
+        case FLEXingAdControlRoleAdView:    return @"视图级 · 抗复用持久隐藏";
+        case FLEXingAdControlRoleGenericContainer: return @"子树级";
+        case FLEXingAdControlRoleLeafView:  return @"单元素级";
+        case FLEXingAdControlRoleUnknown:   return @"";
+    }
+    return @"";
+}
+
++ (NSString *)explanationForRole:(FLEXingAdControlRole)role {
+    switch (role) {
+        case FLEXingAdControlRoleManager:
+            return @"它管理广告的请求/展示，权限最高：拦住它，App 内所有由该 SDK 派生的广告都不会出现。";
+        case FLEXingAdControlRoleDataModel:
+            return @"它是广告数据来源：让数组为空/数量为 0，列表与容器就不会创建广告子元素。";
+        case FLEXingAdControlRolePage:
+            return @"它是广告页面/控制器：在它这一层处理，页面内所有广告子元素一起失效。";
+        case FLEXingAdControlRoleAdContainer:
+            return @"它是承载广告的容器：隐藏/清扫这一层，其下所有广告子元素同时消失。";
+        case FLEXingAdControlRoleAdView:
+            return @"它是广告视图本身：持久隐藏该类可防止复用后重新出现。";
+        case FLEXingAdControlRoleGenericContainer:
+            return @"自定义容器，可能承载广告子树；如需整体处理，优先在它这一层生成规则。";
+        case FLEXingAdControlRoleLeafView:
+            return @"普通叶子视图，只能影响自身，容易被重建覆盖。";
+        case FLEXingAdControlRoleUnknown:
+            return @"";
+    }
+    return @"";
+}
+
+// ─── 选择器学习 ─────────────────────────────────────────────────────────────
+
++ (BOOL)selectorLooksLikeAdControl:(NSString *)selector {
+    NSString *lower = FLEXingLower(selector);
+    if (lower.length == 0) return NO;
+    NSArray<NSString *> *hints = @[
+        @"loadad", @"loadadwith", @"loadrequest", @"requestad", @"requesturl",
+        @"requestbanner", @"preload", @"downloadimages", @"showad", @"showstartad",
+        @"showsplash", @"displaysplash", @"attemp", @"canpresent", @"toleratetimeout",
+        @"setupviews", @"setupview", @"setupsplash", @"setuplaunchad", @"initcontrols",
+        @"refreshrecommend", @"checkshow", @"shouldshow", @"setupdata",
+        @"visibleviewarray", @"bannerview", @"numberofsections", @"numberofrows",
+        @"succ", @"isshowad", @"adtime", @"launchadtype", @"shouldshowads",
+        @"sponsoredpost", @"istracking", @"canpopupdate", @"isvip", @"ispremium",
+        @"adtype", @"adslot", @"adview", @"aditem", @"adlist", @"recommendlist",
+        @"setadtype", @"setadslot", @"setadsize", @"settimeout", @"sethiderecommend",
+        @"setbannerview", @"setisshowad", @"setadtime", @"setlaunchadtype",
+        @"show", @"dismiss"
+    ];
+    for (NSString *hint in hints) {
+        if ([lower containsString:hint]) return YES;
+    }
+    return NO;
+}
+
+/// 这些选择器要么会让对象失效、要么会破坏基础布局，绝不能批量生成规则。
+static BOOL FLEXingSuggestionSelectorUnsafe(NSString *selector) {
+    NSString *lower = FLEXingLower(selector);
+    NSArray<NSString *> *blocked = @[
+        @"init", @"shared", @"default", @"dealloc", @"cxx_destruct",
+        @"setdelegate", @"setframe", @"sethidden", @"setalpha", @"setuserinteraction",
+        @"addsubview", @"removefromsuperview", @"layoutsubviews", @"didmoveto",
+        @"awakefromnib", @"encodewith", @"copywithzone", @"isEqual",
+        @"description", @"hash", @"class", @"superclass"
+    ];
+    for (NSString *b in blocked) {
+        if ([lower hasPrefix:b]) return YES;
+    }
+    return NO;
+}
+
+static NSInteger FLEXingSelectorPriority(NSString *selector) {
+    NSString *lower = FLEXingLower(selector);
+    if ([lower containsString:@"load"] || [lower containsString:@"request"] ||
+        [lower containsString:@"preload"] || [lower containsString:@"download"]) return 0;
+    if ([lower containsString:@"show"] || [lower containsString:@"present"] ||
+        [lower containsString:@"display"] || [lower containsString:@"attemp"]) return 1;
+    if ([lower containsString:@"numberof"] || [lower containsString:@"array"] ||
+        [lower containsString:@"list"] || [lower containsString:@"succ"] ||
+        [lower containsString:@"showad"] || [lower containsString:@"adtime"]) return 2;
+    if ([lower hasPrefix:@"set"]) return 3;
+    return 4;
+}
+
++ (nullable FLEXingAdControlSuggestion *)_suggestionForClassName:(NSString *)className
+                                                        selector:(NSString *)selector
+                                                     encodingStr:(NSString *)encoding
+                                                   isClassMethod:(BOOL)isClassMethod
+                                                            role:(FLEXingAdControlRole)role {
+    if (className.length == 0 || selector.length == 0) return nil;
+    NSString *lower = FLEXingLower(selector);
+    char ret = encoding.length > 0 ? [encoding characterAtIndex:0] : 'v';
+
+    FLEXingAdControlSuggestion *s = [FLEXingAdControlSuggestion new];
+    s.className = className;
+    s.selector = selector;
+    s.typeEncoding = encoding;
+    s.isClassMethod = isClassMethod;
+    s.role = role;
+    s.authority = [self authorityForRole:role];
+    s.argumentIndex = 1;
+
+    if ([lower hasPrefix:@"set"] && [selector containsString:@":"]) {
+        // 配置型方法：强制写入“关闭/隐藏”参数。只处理 BOOL / 整数参数，
+        // 对象/结构体参数无法安全构造字面量，直接跳过。
+        char argType = FLEXingFirstArgumentType(encoding);
+        BOOL boolArg = (argType == 'B' || argType == 'c');
+        BOOL intArg = (argType == 'q' || argType == 'i' || argType == 'I' ||
+                       argType == 'Q' || argType == 'l' || argType == 'L' ||
+                       argType == 's' || argType == 'S');
+        if (!boolArg && !intArg) return nil;
+
+        s.action = FLEXingRuleActionSetArgument;
+        s.valueType = boolArg ? FLEXingRuleValueTypeBoolean : FLEXingRuleValueTypeInteger;
+        if ([lower containsString:@"hide"] || [lower containsString:@"recommend"]) {
+            s.value = boolArg ? @"YES" : @"1";
+        } else {
+            s.value = boolArg ? @"NO" : @"0";
+        }
+        s.explanation = @"改写广告配置参数，让广告开关/尺寸/超时等配置失效（配置层，影响该配置所管理的广告子树）。";
+        s.riskText = @"低：只改配置值";
+        return s;
+    }
+
+    switch (ret) {
+        case 'v':
+            s.action = FLEXingRuleActionSkip;
+            s.valueType = FLEXingRuleValueTypeVoid;
+            s.value = nil;
+            break;
+        case '@':
+            s.action = FLEXingRuleActionReturnValue;
+            s.valueType = FLEXingRuleValueTypeNull;
+            s.value = nil;
+            break;
+        case 'B':
+        case 'c':
+            s.action = FLEXingRuleActionReturnValue;
+            s.valueType = FLEXingRuleValueTypeBoolean;
+            s.value = @"NO";
+            break;
+        case 'f':
+        case 'd':
+            s.action = FLEXingRuleActionReturnValue;
+            s.valueType = FLEXingRuleValueTypeFloating;
+            s.value = @"0";
+            break;
+        case 'q': case 'i': case 'I': case 'Q': case 'l': case 'L': case 's': case 'S':
+            s.action = FLEXingRuleActionReturnValue;
+            s.valueType = FLEXingRuleValueTypeInteger;
+            s.value = @"0";
+            break;
+        default:
+            return nil; // 结构体/联合体/函数指针等复杂签名不自动生成
+    }
+
+    if ([lower containsString:@"load"] || [lower containsString:@"request"] ||
+        [lower containsString:@"preload"] || [lower containsString:@"download"]) {
+        s.explanation = @"在广告请求阶段直接拦截：广告对象不会创建，App 内所有由它派生的广告视图都不会出现（全局）。";
+    } else if ([lower containsString:@"show"] || [lower containsString:@"present"] ||
+               [lower containsString:@"display"] || [lower containsString:@"attemp"]) {
+        s.explanation = @"拦截广告展示：素材/弹窗/开屏不会出现，但不会影响页面其它内容（展示层）。";
+    } else if ([lower containsString:@"numberof"] || [lower containsString:@"array"] ||
+               [lower containsString:@"list"] || [lower containsString:@"succ"] ||
+               [lower containsString:@"isshowad"] || [lower containsString:@"adtime"]) {
+        s.explanation = @"让数据源返回空/0：列表或容器根本不会创建广告子元素，是最稳定的去广告方式（数据层）。";
+    } else if ([lower containsString:@"setup"] || [lower containsString:@"initcontrols"] ||
+               [lower containsString:@"refresh"] || [lower containsString:@"layout"]) {
+        s.explanation = @"跳过构建设置流程：该容器及其所有子元素都不会被创建或更新（子树级）。";
+    } else {
+        s.explanation = @"拦截该控制方法，影响它所管理的广告子树。";
+    }
+
+    switch (role) {
+        case FLEXingAdControlRoleManager:
+            s.riskText = @"高：全局拦截 SDK 行为，建议单条启用并验证";
+            break;
+        case FLEXingAdControlRoleDataModel:
+            s.riskText = @"中：通常最安全，建议优先使用";
+            break;
+        case FLEXingAdControlRolePage:
+            s.riskText = @"中：影响整页广告子树";
+            break;
+        default:
+            s.riskText = @"低";
+            break;
+    }
+    return s;
+}
+
++ (NSArray<FLEXingAdControlSuggestion *> *)suggestionsForClass:(Class)cls
+                                                      maxCount:(NSUInteger)maxCount {
+    if (!cls || maxCount == 0) return @[];
+    const char *image = class_getImageName(cls);
+    if (image && (strstr(image, "/System/Library/") || strstr(image, "/usr/lib"))) {
+        return @[];
+    }
+    NSString *className = NSStringFromClass(cls);
+    if (![self classNameLooksLikeAdRelated:className]) return @[];
+    FLEXingAdControlRole role = [self roleForClassName:className];
+
+    NSMutableArray<FLEXingAdControlSuggestion *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+    for (NSInteger pass = 0; pass < 2; pass++) {
+        Class target = pass == 0 ? cls : object_getClass(cls);
+        BOOL isClassMethod = (pass == 1);
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(target, &count);
+        if (!methods) continue;
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *selector = NSStringFromSelector(method_getName(methods[i]));
+            if (selector.length == 0) continue;
+            if (![self selectorLooksLikeAdControl:selector]) continue;
+            if (FLEXingSuggestionSelectorUnsafe(selector)) continue;
+            if ([seen containsObject:selector]) continue;
+
+            const char *enc = method_getTypeEncoding(methods[i]);
+            NSString *encoding = enc ? [NSString stringWithUTF8String:enc] : @"";
+            FLEXingAdControlSuggestion *s = [self _suggestionForClassName:className
+                                                                 selector:selector
+                                                              encodingStr:encoding
+                                                            isClassMethod:isClassMethod
+                                                                     role:role];
+            if (!s) continue;
+            [seen addObject:selector];
+            [result addObject:s];
+        }
+        free(methods);
+    }
+
+    [result sortUsingComparator:^NSComparisonResult(FLEXingAdControlSuggestion *a,
+                                                    FLEXingAdControlSuggestion *b) {
+        NSInteger pa = FLEXingSelectorPriority(a.selector);
+        NSInteger pb = FLEXingSelectorPriority(b.selector);
+        if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+        return [a.selector compare:b.selector];
+    }];
+
+    if (result.count > maxCount) {
+        return [result subarrayWithRange:NSMakeRange(0, maxCount)];
+    }
+    return result;
+}
+
++ (NSArray<FLEXingAdControlSuggestion *> *)scanGlobalControlSuggestionsWithLimit:(NSUInteger)limit {
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    if (!classes) return @[];
+
+    NSMutableArray<FLEXingAdControlSuggestion *> *all = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenClass = [NSMutableSet set];
+
+    for (unsigned int i = 0; i < classCount; i++) {
+        @autoreleasepool {
+            Class cls = classes[i];
+            if (!cls) continue;
+            NSString *className = NSStringFromClass(cls);
+            if (className.length == 0) continue;
+            if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"] ||
+                [className hasPrefix:@"FlexPatch"]) {
+                continue;
+            }
+            if (![self classNameLooksLikeAdRelated:className]) continue;
+            if ([seenClass containsObject:className]) continue;
+            [seenClass addObject:className];
+
+            FLEXingAdControlRole role = [self roleForClassName:className];
+            if (role != FLEXingAdControlRoleManager &&
+                role != FLEXingAdControlRoleDataModel &&
+                role != FLEXingAdControlRolePage &&
+                role != FLEXingAdControlRoleAdContainer) {
+                continue;
+            }
+            NSArray<FLEXingAdControlSuggestion *> *items =
+                [self suggestionsForClass:cls maxCount:3];
+            if (items.count > 0) {
+                [all addObjectsFromArray:items];
+            }
+        }
+    }
+    free(classes);
+
+    [all sortUsingComparator:^NSComparisonResult(FLEXingAdControlSuggestion *a,
+                                                 FLEXingAdControlSuggestion *b) {
+        if (a.authority != b.authority) {
+            return a.authority > b.authority ? NSOrderedAscending : NSOrderedDescending;
+        }
+        NSComparisonResult classCompare = [a.className compare:b.className];
+        if (classCompare != NSOrderedSame) return classCompare;
+        NSInteger pa = FLEXingSelectorPriority(a.selector);
+        NSInteger pb = FLEXingSelectorPriority(b.selector);
+        if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+        return [a.selector compare:b.selector];
+    }];
+
+    if (limit > 0 && all.count > limit) {
+        return [all subarrayWithRange:NSMakeRange(0, limit)];
+    }
+    return all;
+}
+
++ (FLEXingRule *)draftRuleFromSuggestion:(FLEXingAdControlSuggestion *)suggestion
+                                bundleID:(NSString *)bundleID {
+    if (!suggestion) return nil;
+    FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID ?: @""];
+    rule.layer = FLEXingRuleLayerL1;
+    rule.className = suggestion.className;
+    rule.selector = suggestion.selector;
+    rule.isClassMethod = suggestion.isClassMethod;
+    rule.typeEncoding = suggestion.typeEncoding;
+    rule.action = suggestion.action;
+    rule.valueType = suggestion.valueType;
+    rule.value = suggestion.value;
+    rule.argumentIndex = suggestion.argumentIndex;
+    rule.name = [NSString stringWithFormat:@"%@ %@", suggestion.isClassMethod ? @"+" : @"-",
+                 suggestion.selector];
+    rule.note = suggestion.explanation;
+    rule.abiValidated = YES;
+    NSString *unsupported = [FLEXingUnitEngine unsupportedReasonForTypeEncoding:suggestion.typeEncoding];
+    if (unsupported) {
+        rule.installStatus = [NSString stringWithFormat:@"⚠ %@", unsupported];
+    }
+    return rule;
+}
+
+@end

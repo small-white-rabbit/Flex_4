@@ -1801,6 +1801,19 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     Class cls = view.class;
     if (!cls) return nil;
 
+    // 系统类绝不能做“布局后全子树清扫”：一旦把 layoutSubviews 钩到 UIView /
+    // UIImageView / UITableViewCell 这类公共基类上，App 里每次布局都会触发整棵
+    // 子树的扫描与隐藏，主线程会被无限拖住，表现为点完弹窗后彻底卡死。
+    NSString *className = NSStringFromClass(cls);
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||
+        [className hasPrefix:@"WK"] || [className hasPrefix:@"NS"]) {
+        return nil;
+    }
+    const char *imageName = class_getImageName(cls);
+    if (imageName && strstr(imageName, "/System/Library/")) {
+        return nil;
+    }
+
     SEL candidates[] = { NSSelectorFromString(@"layoutSubviews"),
                          NSSelectorFromString(@"didMoveToSuperview") };
     for (NSUInteger i = 0; i < sizeof(candidates) / sizeof(SEL); i++) {
@@ -2366,6 +2379,27 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             [presenter presentViewController:alert animated:YES completion:nil];
         });
     });
+}
+
+// ─── 全局广告探索入口（FLEX 底部工具栏「ads」）────────────────────────────────
+
++ (void)presentGlobalAdScoutFromHost:(UIViewController *)host {
+    if (!host) return;
+    Class scoutClass = NSClassFromString(@"FLEXingGlobalAdScoutController");
+    if (!scoutClass) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"全局广告探索"
+                             message:@"当前版本未包含全局探索模块，请更新 FLEXing 后重试。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [host presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    UIViewController *scout = [(id)scoutClass scoutController];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:scout];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [host presentViewController:nav animated:YES completion:nil];
 }
 
 @end

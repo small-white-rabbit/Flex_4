@@ -28,7 +28,7 @@ typedef NS_ENUM(NSInteger, FLEXingRuleAction) {
     FLEXingRuleActionSetArgument,           // 修改指定参数后调用原实现
     FLEXingRuleActionCallOrigThenOverride,  // 调用原实现后覆盖返回值
     // L2
-    FLEXingRuleActionHidden,                // hidden = YES（保留占位）
+    FLEXingRuleActionHidden,                // hidden = YES + 回收占位（去掉广告留下的空白）
     FLEXingRuleActionAlphaZero,             // alpha = 0 + 禁用交互
     FLEXingRuleActionDisableInteraction,    // 仅禁用交互
     FLEXingRuleActionRemoveFromSuperview,   // 从视图树移除（不可恢复）

@@ -49,6 +49,12 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 由 Tweak 侧 hook UIView -didMoveToSuperview 触发；同一视图对同一规则只应用一次。
 - (void)applyDeferredRulesToView:(UIView *)view;
 
+/// 回收被隐藏视图的占位空间（主线程安全，内部自动切主线程）。
+/// 会按顺序尝试：UIStackView 自动收拢 → 折叠广告专用父容器 →
+/// 归零已有高度约束 → 追加 height=0 必选约束 → 非 Auto Layout 时归零 frame。
+/// 同一视图实例只执行一次，避免 layoutSubviews 反复调用造成布局死循环。
++ (void)collapseSpaceForView:(UIView *)view;
+
 @end
 
 NS_ASSUME_NONNULL_END

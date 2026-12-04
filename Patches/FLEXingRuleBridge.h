@@ -51,6 +51,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)batchAddRuleDrafts:(NSArray<NSDictionary *> *)drafts
         fromViewController:(UIViewController *)host;
 
+/// 全局广告探索：扫描 App 内所有窗口的视图树，按广告类聚合并一键清扫 + 生成持久规则。
+/// 由 FLEX 底部工具栏的「ads」入口调用（libFLEX 与注入侧分属两个 dylib，运行时桥接）。
++ (void)presentGlobalAdScoutFromHost:(UIViewController *)host;
+
 @end
 
 NS_ASSUME_NONNULL_END

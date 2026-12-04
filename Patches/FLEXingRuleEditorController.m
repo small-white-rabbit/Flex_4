@@ -1010,7 +1010,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                                     message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     // 按用途分组排列：元素 → 布局回收 → 启动 → 方法（高级）。
     NSArray<NSArray *> *options = @[
-        @[@(FLEXingRuleActionHidden),              @"隐藏元素（保留占位）"],
+        @[@(FLEXingRuleActionHidden),              @"隐藏元素（自动回收空白）"],
         @[@(FLEXingRuleActionAlphaZero),           @"透明并禁用交互"],
         @[@(FLEXingRuleActionDisableInteraction),  @"禁用元素交互"],
         @[@(FLEXingRuleActionRemoveFromSuperview), @"从父视图移除（高风险）"],
