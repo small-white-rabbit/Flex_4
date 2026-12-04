@@ -33,8 +33,22 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 @interface FLEXingRuleInstaller ()
 @property (nonatomic) BOOL installed;
 @property (nonatomic, copy, nullable) NSString *currentBundleID;
+/// 热重载去抖：每次请求自增，串行队列执行前比对，只有最新一次真正执行。
+@property (nonatomic) NSUInteger reloadGeneration;
 - (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules;
+- (void)_performReloadRules;
 @end
+
+// 规则热重载专用串行队列：卸载/重装全部 hook 是重活，绝不能放在主线程。
+static dispatch_queue_t FLEXingRuleReloadQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.roothide.flexpatch.rule-reload", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    });
+    return queue;
+}
 
 @implementation FLEXingRuleInstaller
 
@@ -165,6 +179,25 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 // ─── 热重载 ───────────────────────────────────────────────────────────────────
 
 - (void)reloadRules {
+    if (!self.currentBundleID) return;
+
+    // 保存一条规则会同时触发「容器镜像 + 共享文件」多次 Darwin 通知，
+    // 若每次都同步卸载/重装全部 hook，主线程会被明显拖住（表现为弹窗前后卡死）。
+    // 这里只登记一次请求，短时间内的重复通知自动合并，真正的重活在后台串行队列执行。
+    NSUInteger generation;
+    @synchronized (self) {
+        generation = ++self.reloadGeneration;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   FLEXingRuleReloadQueue(), ^{
+        @synchronized (self) {
+            if (generation != self.reloadGeneration) return; // 有更新的请求，留给它执行
+        }
+        [self _performReloadRules];
+    });
+}
+
+- (void)_performReloadRules {
     NSString *bundleID = self.currentBundleID;
     if (!bundleID) return;
 

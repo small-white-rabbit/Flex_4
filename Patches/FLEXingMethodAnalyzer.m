@@ -627,18 +627,24 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
             NSString *sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
 
             // 广告 SDK 类额外扫描父类（很多加载入口声明在基类里）。
-            NSMutableArray<Class> *targets = [NSMutableArray arrayWithObject:cls];
+            // 不能用 NSMutableArray 装 Class：容器会对类对象发送 retain，进而触发
+            // 该类的 +initialize。部分 App 的 +initialize 会创建 UIKit 视图，而本方法
+            // 运行在后台队列上，UIKit 的主队列断言会直接 SIGTRAP 闪退。
+            // 这里改用 C 数组只保存指针，不产生任何消息发送。
+            Class targets[4] = { cls, Nil, Nil, Nil };
+            NSUInteger targetCount = 1;
             if (sdkName.length > 0) {
                 Class superCls = class_getSuperclass(cls);
                 NSInteger depth = 0;
-                while (superCls && depth < 3) {
-                    [targets addObject:superCls];
+                while (superCls && depth < 3 && targetCount < 4) {
+                    targets[targetCount++] = superCls;
                     superCls = class_getSuperclass(superCls);
                     depth++;
                 }
             }
 
-            for (Class target in targets) {
+            for (NSUInteger targetIndex = 0; targetIndex < targetCount; targetIndex++) {
+                Class target = targets[targetIndex];
                 NSString *targetName = NSStringFromClass(target);
                 if (targetName.length == 0) continue;
 

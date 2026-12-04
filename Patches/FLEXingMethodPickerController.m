@@ -198,6 +198,7 @@
 @property (nonatomic, assign) UIEdgeInsets contentInsetBeforeBatch;
 @property (nonatomic, assign) UIEdgeInsets indicatorInsetsBeforeBatch;
 @property (nonatomic, assign) BOOL batchInsetSaved;
+- (void)_showBatchAlert:(NSString *)message;
 @end
 
 @implementation FLEXingMethodListController
@@ -361,7 +362,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)_addSelected {
     NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;
-    if (selected.count == 0) return;
+    if (selected.count == 0) {
+        [self _showBatchAlert:@"请先勾选要添加的方法。"];
+        return;
+    }
 
     NSString *className = [NSString stringWithFormat:@"%s", class_getName(_targetClass)];
     NSMutableArray<NSDictionary *> *drafts = [NSMutableArray arrayWithCapacity:selected.count];
@@ -376,18 +380,41 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             @"typeEncoding": e.typeEncoding ?: @"",
         }];
     }
-    if (drafts.count == 0) return;
-
-    [self _exitSelectMode];
+    if (drafts.count == 0) {
+        [self _showBatchAlert:@"所选方法无法生成规则草稿。"];
+        return;
+    }
 
     // 动态调用 +[FLEXingRuleBridge batchAddRuleDrafts:fromViewController:]，
     // 避免在未链接该类的 Manager 目标里产生未定义符号。
     Class bridgeClass = NSClassFromString(@"FLEXingRuleBridge");
     SEL batchSel = NSSelectorFromString(@"batchAddRuleDrafts:fromViewController:");
-    if (bridgeClass && [bridgeClass respondsToSelector:batchSel]) {
+    BOOL bridgeAvailable = (bridgeClass != Nil) && [bridgeClass respondsToSelector:batchSel];
+
+    [self _exitSelectMode];
+
+    if (!bridgeAvailable) {
+        // 以前这里直接跳过，用户只会看到「点了没反应」。
+        [self _showBatchAlert:@"当前运行环境不支持批量添加规则，请在目标 App 的 FLEX 面板中操作。"];
+        return;
+    }
+
+    // 等编辑态退场动画开始后的下一轮主循环再调用桥接，避免在 setEditing 过渡中
+    // present 被系统丢弃，表现为点击「添加所选」没有任何反应。
+    dispatch_async(dispatch_get_main_queue(), ^{
         ((void(*)(id, SEL, NSArray *, UIViewController *))
             [bridgeClass methodForSelector:batchSel])(bridgeClass, batchSel, drafts, self);
-    }
+    });
+}
+
+- (void)_showBatchAlert:(NSString *)message {
+    if (self.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"批量添加"
+                         message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)_segChanged {

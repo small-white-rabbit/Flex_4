@@ -1537,6 +1537,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     }
 
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSUInteger savedCount = 0;
     NSUInteger skippedCount = 0;
 
@@ -1578,10 +1579,16 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             }
         }
 
-        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) {
-            savedCount++;
+        [rulesToSave addObject:rule];
+    }
+
+    // 整批一次落盘：逐条 saveLocalRule 会为每条规则序列化整表并重写诊断文件，
+    // 多选几十个元素时主线程会明显卡住。
+    if (rulesToSave.count > 0) {
+        if ([[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:nil]) {
+            savedCount = rulesToSave.count;
         } else {
-            skippedCount++;
+            skippedCount += rulesToSave.count;
         }
     }
 
@@ -1659,6 +1666,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     NSArray<FLEXingRule *> *existingRules =
         [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
 
+    NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSUInteger savedCount = 0;
     NSUInteger updatedCount = 0;
     NSUInteger zeroCount = 0;
@@ -1738,11 +1746,22 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             reactivated = YES;
         }
 
-        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) {
-            savedCount++;
-            if (reactivated) updatedCount++;
+        [rulesToSave addObject:rule];
+        if (reactivated) updatedCount++;
+    }
+
+    // 整批一次落盘，避免逐条序列化整表 + 写诊断文件导致主线程卡顿。
+    if (rulesToSave.count > 0) {
+        if ([[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:nil]) {
+            savedCount = rulesToSave.count;
         } else {
-            skippedCount++;
+            skippedCount += rulesToSave.count;
+            updatedCount = 0;
+            zeroCount = 0;
+            skipCount = 0;
+            argumentCount = 0;
+            filterCount = 0;
+            cleanCount = 0;
         }
     }
 
@@ -1920,7 +1939,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 - (void)_reactivateDisabledSDKRulesWithPresences:(NSArray<FLEXingSDKPresence *> *)presences
                                             host:(UIViewController *)host {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSUInteger reactivated = 0;
+    NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     for (FLEXingSDKPresence *presence in presences) {
         for (NSDictionary<NSString *, id> *preset in presence.presets) {
             FLEXingRule *probe = [FLEXingRule newLocalRuleForBundle:bundleID];
@@ -1933,11 +1952,16 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
                 if ([[rule deduplicationKey] isEqualToString:key] && !rule.enabled) {
                     rule.enabled = YES;
-                    if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) reactivated++;
+                    [rulesToSave addObject:rule];
                     break;
                 }
             }
         }
+    }
+    NSUInteger reactivated = 0;
+    if (rulesToSave.count > 0 &&
+        [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:nil]) {
+        reactivated = rulesToSave.count;
     }
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
     [self _showAlert:reactivated > 0
@@ -1952,6 +1976,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     NSArray<FLEXingRule *> *existingRules =
         [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
 
+    NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSUInteger savedCount = 0;
     NSUInteger reactivatedCount = 0;
     NSUInteger skippedCount = 0;
@@ -1984,7 +2009,16 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             rule.enabled = YES;
             reactivatedCount++;
         }
-        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) savedCount++;
+        [rulesToSave addObject:rule];
+    }
+
+    if (rulesToSave.count > 0) {
+        if ([[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:nil]) {
+            savedCount = rulesToSave.count;
+        } else {
+            skippedCount += rulesToSave.count;
+            reactivatedCount = 0;
+        }
     }
 
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
@@ -2285,9 +2319,20 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         if (rule) [rules addObject:rule];
     }
 
-    if (rules.count == 0) return;
+    if (rules.count == 0) {
+        // 不再静默返回：让用户知道是“一条都没生成”，而不是按钮没反应。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"批量添加"
+                                 message:@"未生成任何规则：所选条目的类名或方法名为空。"
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [host presentViewController:alert animated:YES completion:nil];
+        });
+        return;
+    }
 
-    // 推入 FLEXingImportPreviewViewController（若存在），否则直接保存并提示
+    // 推入 FLEXingImportPreviewViewController（仅独立 App 编译了该类），否则直接保存并提示
     Class previewClass = NSClassFromString(@"FLEXingImportPreviewViewController");
     SEL initSel = NSSelectorFromString(@"initWithRules:sourceName:skippedCount:");
     if (previewClass && [previewClass instancesRespondToSelector:initSel]) {
@@ -2298,17 +2343,29 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         return;
     }
 
-    // 兜底：直接保存并弹窗提示
-    NSUInteger saved = 0;
-    for (FLEXingRule *rule in rules) {
-        if ([[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil]) saved++;
-    }
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"已添加到规则"
-                         message:[NSString stringWithFormat:@"成功添加 %lu 条规则，重启目标 App 后生效。", (unsigned long)saved]
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [host presentViewController:alert animated:YES completion:nil];
+    // 注入侧兜底：整批规则一次合并落盘，并放到后台执行。
+    // 之前逐条 saveLocalRule 会在主线程反复序列化整表 + 写诊断文件，条数一多就
+    // 表现为「点了添加所选没反应」或长时间卡死。
+    NSArray<FLEXingRule *> *rulesToSave = [rules copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *saveError = nil;
+        BOOL savedOK = [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave
+                                                                      error:&saveError];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *presenter = host.presentedViewController ?: host;
+            if (!presenter.view.window) return;
+            NSString *message = savedOK
+                ? [NSString stringWithFormat:@"成功添加 %lu 条规则，重启目标 App 后生效。",
+                   (unsigned long)rulesToSave.count]
+                : (saveError.localizedDescription ?: @"规则保存失败");
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"已添加到规则"
+                                 message:message
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [presenter presentViewController:alert animated:YES completion:nil];
+        });
+    });
 }
 
 @end

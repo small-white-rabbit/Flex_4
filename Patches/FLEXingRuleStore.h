@@ -53,6 +53,10 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 /// 批量写入，用于订阅合并后一次性刷新缓存
 - (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
 
+/// 批量合并写入：按 ruleUUID 更新/追加，只做一次整表落盘和一次 Darwin 通知。
+/// 批量添加规则时必须用这个，避免逐条写盘（每条都要序列化整表 + 写诊断）卡住主线程。
+- (BOOL)saveLocalRulesMerged:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
+
 /// 删除指定 ruleUUID 的本地规则
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing _Nullable *)error;
 /// 批量删除：一次内存过滤 + 一次落盘，避免逐条写盘导致卡顿。

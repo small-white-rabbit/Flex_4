@@ -1154,6 +1154,54 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
 }
 
+- (BOOL)saveLocalRulesMerged:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
+    if (rules.count == 0) return YES;
+
+    [_lock lock];
+    for (FLEXingRule *rule in rules) {
+        if (!rule) continue;
+        NSUInteger idx = [_localRules indexOfObjectPassingTest:^BOOL(FLEXingRule *r, NSUInteger i, BOOL *stop) {
+            return [r.ruleUUID isEqualToString:rule.ruleUUID];
+        }];
+        if (idx != NSNotFound) {
+            [_localRules replaceObjectAtIndex:idx withObject:rule];
+        } else {
+            [_localRules addObject:rule];
+        }
+    }
+    NSArray *snapshot = [_localRules copy];
+    [_lock unlock];
+
+#ifndef FLEXING_MANAGER_APP
+    // 与 saveLocalRule 一致：同步容器镜像，独立 App 才能从目标 App 沙盒导入。
+    [self _writeRules:snapshot
+        toCandidates:@[[FLEXingRuleStore processLocalRulesPath]]
+               error:nil];
+#endif
+
+    NSError *sharedError = nil;
+    BOOL sharedOK = [self _writeRules:snapshot
+                        toCandidates:[FLEXingRuleStore localRulesPathCandidates]
+                               error:&sharedError];
+
+#ifndef FLEXING_MANAGER_APP
+    [FLEXingRuleStore appendProcessDiagnostic:[NSString stringWithFormat:
+        @"[saveLocalRulesMerged] bundle=%@\n  条数=%lu\n  共享写入=%@",
+        rules.firstObject.bundleIdentifier ?: @"", (unsigned long)rules.count,
+        sharedOK ? @"成功" : [NSString stringWithFormat:@"失败：%@",
+                              sharedError.localizedDescription ?: @"未知"]]];
+#endif
+
+    if (sharedOK) return YES;
+#ifdef FLEXING_MANAGER_APP
+    if (error) *error = sharedError;
+    return NO;
+#else
+    NSLog(@"[FlexPatch] 共享目录不可写，批量规则已镜像到本进程沙盒");
+    return YES;
+#endif
+}
+
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error {
     [_lock lock];
     FLEXingRule *target = nil;

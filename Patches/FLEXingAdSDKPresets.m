@@ -163,10 +163,13 @@ static void FLEXingLoadRuntimeSnapshot(void) {
     if (!cls) return nil;
 
     SEL sel = NSSelectorFromString(selectorName);
-    BOOL isClassMethod = [cls respondsToSelector:sel];
-    Method method = isClassMethod
-        ? class_getClassMethod(cls, sel)
-        : class_getInstanceMethod(cls, sel);
+    // 不要用 [cls respondsToSelector:]，它会向类对象发消息并触发 +initialize；
+    // 智能分析在后台队列调用本方法，若 SDK 类的 +initialize 里创建了 UIKit 视图，
+    // 会因主队列断言直接闪退。直接查方法列表即可，语义与类方法判断一致。
+    Method classMethod = class_getClassMethod(cls, sel);
+    Method instanceMethod = class_getInstanceMethod(cls, sel);
+    BOOL isClassMethod = (classMethod != NULL);
+    Method method = isClassMethod ? classMethod : instanceMethod;
     if (!method) return nil;
 
     const char *encoding = method_getTypeEncoding(method);
