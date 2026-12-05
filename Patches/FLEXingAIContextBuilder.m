@@ -59,7 +59,7 @@ static NSString *FLEXingAIClassImagePath(Class cls) {
     if (!cls) return @"";
     const char *imageName = class_getImageName(cls);
     NSString *path = imageName ? ([NSString stringWithUTF8String:imageName] ?: @"") : @"";
-    return path.length > 0 ? path : FLEXingAIImagePathForAddress((const void *)cls);
+    return path.length > 0 ? path : FLEXingAIImagePathForAddress((__bridge const void *)cls);
 }
 
 static BOOL FLEXingAIIsSystemImage(NSString *path) {
