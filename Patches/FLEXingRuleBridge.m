@@ -1215,6 +1215,25 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [strongSelf _toggleNetworkAdBlockWithHost:host];
     }]];
 
+    // WKCompositingView 以下的广告是 DOM，不是 UIView，FLEX 视图选择器选不到。
+    // 改用只读 DOM 探针读出真实选择器与域名，自动写回注入脚本。
+    [sheet addAction:[UIAlertAction actionWithTitle:@"探测网页广告（WKWebView / 底部）…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _probeWebAdsWithHost:host];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清除网页广告探测结果"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *alertAction) {
+        [FLEXingNetworkAdBlocker resetCustomProbeResult];
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _showAlert:@"已清除探测到的精确选择器与域名，注入脚本恢复为内置规则。\n当前页面可能需要刷新才会恢复被隐藏的元素。" host:host];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"完整编辑…"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *alertAction) {
@@ -2106,6 +2125,99 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
     [self _showAlert:@"已开启广告域名拦截。\n命中内置广告域名（穿山甲 / 优量汇 / Google 等）的请求会直接失败；WKWebView 会额外注入隐藏广告容器的 CSS。\n可在规则列表里关闭。" host:host];
+}
+
+/// WKWebView 内 DOM 广告定位：FLEX 选不到 WKCompositingView 以下，
+/// 改用只读 JS 探针读出真实元素选择器与第三方域名，自动写回注入脚本。
+- (void)_probeWebAdsWithHost:(UIViewController *)host {
+    __weak typeof(self) weakSelf = self;
+    [FLEXingNetworkAdBlocker probeAdsWithCompletion:^(NSArray<NSDictionary *> *candidates,
+                                                      NSArray<NSString *> *hosts,
+                                                      NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error && candidates.count == 0 && hosts.count == 0) {
+            [strongSelf _showAlert:[NSString stringWithFormat:
+                @"探测失败：%@\n\n请确认：① 广告所在的内容页已打开、广告已渲染出来；② 页面确实由 WKWebView 渲染（原生广告请改用视图选择器）。",
+                error.localizedDescription] host:host];
+            return;
+        }
+
+        NSMutableArray<NSString *> *selectors = [NSMutableArray array];
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (NSDictionary *c in candidates) {
+            NSString *sel = c[@"selector"];
+            if (![sel isKindOfClass:NSString.class] || sel.length == 0) continue;
+            if (selectors.count < 12) [selectors addObject:sel];
+            if (lines.count < 5) {
+                NSDictionary *rect = [c[@"rect"] isKindOfClass:NSDictionary.class] ? c[@"rect"] : @{};
+                NSString *pos = [c[@"position"] isKindOfClass:NSString.class] ? c[@"position"] : @"";
+                [lines addObject:[NSString stringWithFormat:
+                    @"%@\n  <%@> y=%@ h=%@ %@%@%@",
+                    sel, c[@"tag"] ?: @"?", rect[@"y"] ?: @"?", rect[@"h"] ?: @"?",
+                    [c[@"adWordHit"] boolValue] ? @"[广告词]" : @"",
+                    [c[@"hasIframe"] boolValue] ? @"[iframe]" : @"",
+                    pos.length > 0 ? @"[浮层]" : @""]];
+            }
+        }
+
+        // 精确选择器写回注入脚本并立即对在屏 WebView 重新注入；域名同时落到规则里，
+        // 保证重启 App 后仍生效。
+        [FLEXingNetworkAdBlocker applyProbeSelectors:selectors hosts:hosts];
+        [strongSelf _mergeProbeHosts:hosts];
+
+        NSString *detail = lines.count > 0
+            ? [lines componentsJoinedByString:@"\n\n"]
+            : @"(没找到符合条件元素：滚动到广告出现后再探测一次)";
+        NSString *hostText = hosts.count > 0
+            ? [hosts componentsJoinedByString:@", "] : @"(无第三方域名)";
+        NSString *applied = selectors.count > 0
+            ? [NSString stringWithFormat:
+                @"已将 %lu 个精确选择器写回注入脚本并立即生效：广告会变为不可见、不可触控。",
+                (unsigned long)selectors.count]
+            : @"本次没探到新元素，已有精确规则保持不变。可滚动到广告出现后再探测一次。";
+        [strongSelf _showAlert:[NSString stringWithFormat:
+            @"探测完成：%lu 个疑似广告元素 / %lu 个第三方域名\n\n%@\n\n域名：%@\n\n%@\n若误伤正文，点「清除网页广告探测结果」即可回退。",
+            (unsigned long)candidates.count, (unsigned long)hosts.count,
+            detail, hostText, applied] host:host];
+    }];
+}
+
+/// 把探测到的域名追加到 action=16 规则；规则不存在则新建，并确保它处于启用状态。
+/// 这样「点一次探测」就能自动开启 WKWebView 注入，避免写回了却没生效。
+- (void)_mergeProbeHosts:(NSArray<NSString *> *)hosts {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    FLEXingRule *marker = nil;
+    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
+        if (rule.action == FLEXingRuleActionBlockAdHosts) { marker = rule; break; }
+    }
+    if (!marker) {
+        marker = [FLEXingRule newLocalRuleForBundle:bundleID];
+        marker.layer = FLEXingRuleLayerL1;
+        marker.className = @"FLEXingAdHostBlocker";
+        marker.selector = @"blockAdHosts";
+        marker.typeEncoding = @"v@:";
+        marker.action = FLEXingRuleActionBlockAdHosts;
+        marker.valueType = FLEXingRuleValueTypeVoid;
+        marker.name = @"广告域名拦截（网络层 / H5）";
+    }
+    marker.enabled = YES;
+
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (marker.adFilterKeys.length > 0) {
+        [parts addObjectsFromArray:[marker.adFilterKeys componentsSeparatedByString:@","]];
+    }
+    for (NSString *h in hosts) [parts addObject:h];
+    NSMutableArray<NSString *> *uniq = [NSMutableArray array];
+    for (NSString *p in parts) {
+        NSString *t = [p stringByTrimmingCharactersInSet:
+                       NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (t.length > 0 && ![uniq containsObject:t]) [uniq addObject:t];
+    }
+    if (uniq.count > 0) marker.adFilterKeys = [uniq componentsJoinedByString:@", "];
+    marker.note = @"由「探测网页广告」自动生成/更新：精确 CSS 选择器保存在 FLEXingNetworkAdBlocker，域名关键词见 adFilterKeys。";
+    [[FLEXingRuleStore sharedStore] saveLocalRule:marker error:nil];
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
 }
 
 // ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────

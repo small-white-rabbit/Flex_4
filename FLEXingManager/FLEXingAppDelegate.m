@@ -11,7 +11,7 @@
 #import "../Shared/FLEXingAppEnumerator.h"
 
 // 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
-// 有新增时再广播 App 内通知，让首页 / 规则页 / App 详情页自动刷新（无需手动下拉）。
+// 有新增时再广播 App 内通知，让首页 / 测试台 / App 详情页自动刷新（无需手动下拉）。
 static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
                                                void *observer,
                                                CFStringRef name,
@@ -36,9 +36,9 @@ static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     // P7 路径一致性：FLEXingManager 不硬链 libroothide（否则 dyld 启动崩溃），
     // 改由 FLEXingResolveRootPath 运行时解析 jbroot，与注入侧读写同一份规则。
-    // 设置项已合并进本 App：根控制器为三页 Tab（首页 / 规则 / 设置）。
+    // 设置项已合并进本 App：根控制器为四页 Tab（首页 / 测试台 / 导入导出 / 设置）。
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    // 与三页列表的底色一致，避免启动屏结束到首帧之间闪一下白屏。
+    // 与列表页底色一致，避免启动屏结束到首帧之间闪一下白屏。
     self.window.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.window.rootViewController = [[FLEXingTabBarController alloc] init];
     [self.window makeKeyAndVisible];

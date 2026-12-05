@@ -4,7 +4,6 @@
 //
 
 #import "FLEXingSettingsViewController.h"
-#import "FLEXingSubscriptionsViewController.h"
 #import "FLEXingUsageViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
@@ -208,7 +207,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 }
 
 - (void)reloadData {
-    // 与规则页同一套同步路径：先导入目标 App 沙盒里的规则，再回读磁盘。
+    // 与测试台同一套同步路径：先导入目标 App 沙盒里的规则，再回读磁盘。
     if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
         [[FLEXingRuleStore sharedStore] reloadFromDisk];
     }
@@ -402,7 +401,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     switch (section) {
         case 0: return 2;
         case 1: return 3;
-        case 2: return 6;
+        case 2: return 5;
         case 3: return 3;
         default: return 0;
     }
@@ -476,6 +475,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             }
             case 1:
                 cell.textLabel.text = @"从目标 App 导入";
+                cell.detailTextLabel.text = @"扫描目标 App 沙盒，同步其新建规则";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
@@ -497,10 +497,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
             default:
-                cell.textLabel.text = @"订阅与导入";
-                cell.textLabel.textColor = UIColor.systemBlueColor;
-                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
         }
         return cell;
@@ -542,11 +538,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         }
         else if (indexPath.row == 3) [self copyPath:[FLEXingRuleStore localRulesPath]];
         else if (indexPath.row == 4) [self copyPath:FLEXingPreferencesPath()];
-        else if (indexPath.row == 5) {
-            [self.navigationController pushViewController:
-                [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
-                                             animated:YES];
-        }
         return;
     }
 

@@ -9,6 +9,7 @@
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
+#import "../Shared/FLEXingPathSearch.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/sysctl.h>
 
@@ -82,7 +83,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     self.searchController.obscuresBackgroundDuringPresentation = NO;
     // 搜索激活时保持导航栏可见，避免搜索框上移盖住右侧「+」按钮。
     self.searchController.hidesNavigationBarDuringPresentation = NO;
-    self.searchController.searchBar.placeholder = @"搜索应用或 Bundle ID";
+    self.searchController.searchBar.placeholder = @"空格分层：应用名 Bundle ID";
     self.searchController.searchBar.delegate = self;
     self.navigationItem.searchController = self.searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
@@ -371,7 +372,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 }
 
 - (void)applyFilter {
-    NSString *needle = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:self.query];
 
     // 有规则的应用即使关闭了 FLEX 也保留在「已选择」列表里：补丁与 FLEX UI 相互独立，
     // 取消 FLEX 不应让整个应用从选择列表消失、连带看不到它的规则。
@@ -388,10 +389,14 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
 
         if (!self.showSystemApps && application.isSystemApplication && !enabled && !hasRules) continue;
 
-        if (needle.length > 0) {
-            NSString *haystack = [NSString stringWithFormat:@"%@ %@",
-                                  application.displayName ?: @"", application.bundleIdentifier ?: @""].lowercaseString;
-            if (![haystack containsString:needle]) continue;
+        if (tokens.count > 0) {
+            // 一级应用名 → 二级 Bundle ID → 三级可执行文件名，可跳级但不可倒序。
+            NSArray<NSString *> *levels = @[
+                application.displayName ?: @"",
+                application.bundleIdentifier ?: @"",
+                application.executableName ?: @"",
+            ];
+            if (![FLEXingPathSearch matchesTokens:tokens levels:levels]) continue;
         }
 
         [filtered addObject:application];

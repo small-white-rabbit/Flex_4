@@ -6,6 +6,7 @@
 #import "FLEXingTabBarController.h"
 #import "FLEXingHomeViewController.h"
 #import "FLEXingPatchListViewController.h"
+#import "FLEXingSubscriptionsViewController.h"
 #import "FLEXingSettingsViewController.h"
 
 @implementation FLEXingTabBarController
@@ -22,19 +23,26 @@
 
     FLEXingHomeViewController *home =
         [[FLEXingHomeViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    FLEXingPatchListViewController *patches =
+    FLEXingPatchListViewController *testBench =
         [[FLEXingPatchListViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    FLEXingSubscriptionsViewController *transfer =
+        [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     FLEXingSettingsViewController *settings =
         [[FLEXingSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
 
-    // 首页承载状态与常用入口；订阅与导入收进规则/首页的二级页面，避免底部四页过于分散。
+    // 底部四页：首页（状态/应用开关）、测试台（按 App 切换的规则列表）、
+    // 导入导出（订阅源 + 规则导入导出）、设置。
+    // 订阅与导入导出统一收进第三页，别处不再放重复入口。
     self.viewControllers = @[
         [self navigationControllerWithRoot:home
                                      title:@"首页"
                                  imageName:@"house"],
-        [self navigationControllerWithRoot:patches
-                                     title:@"规则"
-                                 imageName:@"square.stack.3d.up"],
+        [self navigationControllerWithRoot:testBench
+                                     title:@"测试台"
+                                 imageName:@"wrench.and.screwdriver"],
+        [self navigationControllerWithRoot:transfer
+                                     title:@"导入导出"
+                                 imageName:@"arrow.up.arrow.down"],
         [self navigationControllerWithRoot:settings
                                      title:@"设置"
                                  imageName:@"gearshape"],

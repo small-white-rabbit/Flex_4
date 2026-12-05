@@ -76,7 +76,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     ];
 
     // 规则列表支持多选；非规则行通过 canEditRow 排除。
-    // allowsSelectionDuringEditing 与规则页保持一致，确保两指拖动多选手势可用。
+    // allowsSelectionDuringEditing 与测试台保持一致，确保两指拖动多选手势可用。
     self.tableView.allowsSelectionDuringEditing = YES;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     // 规则很少时列表内容可能不满一屏；保持可滚动，两指拖动多选更稳定。
@@ -391,7 +391,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [self.navigationController setToolbarHidden:NO animated:animated];
 }
 
-#pragma mark - 两指拖动多选（与规则页一致）
+#pragma mark - 两指拖动多选（与测试台一致）
 
 - (BOOL)tableView:(UITableView *)tableView
 shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
@@ -507,7 +507,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-/// 与规则页一致的批量动作列表。requiredLayer 表示该动作兼容的规则层级。
+/// 与测试台一致的批量动作列表。requiredLayer 表示该动作兼容的规则层级。
 - (void)setActionForSelectedRules {
     NSArray<FLEXingRule *> *targets = [self selectedRules];
     if (targets.count == 0) return;
@@ -633,7 +633,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
     }
 
-    // 规则行始终使用系统默认选中样式（与规则页一致）：普通点击有短暂高亮，
+    // 规则行始终使用系统默认选中样式（与测试台一致）：普通点击有短暂高亮，
     // 编辑模式下显示勾选和多选高亮；其余行保持不可选中。
     BOOL selectableRuleRow = indexPath.section == FLEXingAppSettingsSectionRules &&
         self.rules.count > 0;

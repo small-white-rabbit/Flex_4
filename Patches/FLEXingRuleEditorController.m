@@ -830,8 +830,15 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                     cell.detailTextLabel.text = [self _valueTypeName:_rule.valueType];
                     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 } else if (row == valueBase + 1) {
-                    cell.textLabel.text = setArgument ? @"参数值" : @"返回值";
-                    cell.detailTextLabel.text = _rule.value.length > 0 ? _rule.value : @"(未设置)";
+                    // InvokeAdFinish 的 value 不是返回值，而是「结束/跳过 selector」，
+                    // 沿用「返回值」标签会误导用户填入数字/字面量导致规则装不上。
+                    BOOL invokeFinish = (_rule.action == FLEXingRuleActionInvokeAdFinish);
+                    cell.textLabel.text = invokeFinish
+                        ? @"结束/跳过 selector"
+                        : (setArgument ? @"参数值" : @"返回值");
+                    cell.detailTextLabel.text = _rule.value.length > 0
+                        ? _rule.value
+                        : (invokeFinish ? @"(必填，如 enterApp)" : @"(未设置)");
                     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 } else if (supportsCondition && row == conditionBase) {
                     cell.textLabel.text = @"条件字段（KVC）";
@@ -972,13 +979,18 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             return;
         }
 
-        // 返回值 / 参数值编辑
+        // 返回值 / 参数值编辑（InvokeAdFinish 例外：value 是结束/跳过 selector）
         if (row == valueBase + 1) {
-            NSArray<NSString *> *presets = FLEXingRulePresetValuesForValueType(_rule.valueType);
+            BOOL invokeFinish = (_rule.action == FLEXingRuleActionInvokeAdFinish);
+            // selector 必须走自由文本输入，不能被 BOOL/nil 预设值列表挡住。
+            NSArray<NSString *> *presets = invokeFinish
+                ? @[] : FLEXingRulePresetValuesForValueType(_rule.valueType);
             if (presets.count > 0) {
                 [self _pickPresetValue:presets];
             } else {
-                NSString *title = setArgument ? @"参数值（字面量）" : @"返回值（字面量）";
+                NSString *title = invokeFinish
+                    ? @"结束/跳过 selector（0 参数、返回 void，如 enterApp）"
+                    : (setArgument ? @"参数值（字面量）" : @"返回值（字面量）");
                 [self _promptEditText:title current:_rule.value handler:^(NSString *text) {
                     self->_rule.value = text;
                     [self.tableView reloadData];
@@ -1019,72 +1031,271 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 - (void)_toggleABI:(UISwitch *)sw   { _rule.abiValidated = sw.on; }
 - (void)_toggleEnabled:(UISwitch *)sw { _rule.enabled = sw.on; }
 
-- (void)_pickAction {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择动作"
-                                    message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    // 按用途分组排列：元素 → 布局回收 → 启动 → 方法（高级）。
-    NSArray<NSArray *> *options = @[
-        @[@(FLEXingRuleActionHidden),              @"隐藏元素（自动回收空白）"],
-        @[@(FLEXingRuleActionAlphaZero),           @"透明并禁用交互"],
-        @[@(FLEXingRuleActionDisableInteraction),  @"禁用元素交互"],
-        @[@(FLEXingRuleActionRemoveFromSuperview), @"从父视图移除（高风险）"],
-        @[@(FLEXingRuleActionReclaimConstraints),  @"约束归零（布局回收）"],
-        @[@(FLEXingRuleActionReclaimFrame),        @"frame 归零（布局回收）"],
-        @[@(FLEXingRuleActionReclaimRowHeight),    @"行高归零（布局回收）"],
-        @[@(FLEXingRuleActionFinishCountdown),     @"结束倒计时（启动）"],
-        @[@(FLEXingRuleActionActivateControl),     @"触发跳过控件（启动）"],
-        @[@(FLEXingRuleActionSkip),                @"跳过方法（高级）"],
-        @[@(FLEXingRuleActionReturnValue),         @"覆盖返回值（高级）"],
-        @[@(FLEXingRuleActionSetArgument),         @"修改参数（高级）"],
-        @[@(FLEXingRuleActionCallOrigThenOverride),@"调用后覆盖（高级）"],
-        @[@(FLEXingRuleActionFilterAdItems),        @"过滤广告条目（信息流，高级）"],
-        @[@(FLEXingRuleActionAutoCleanAdSubviews),  @"自动清扫广告子视图（布局后，高级）"],
-        @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏（抗复用，仅独立广告类）"],
-        @[@(FLEXingRuleActionBlockAdHosts),         @"拦截广告域名（网络层，实验性）"],
+#pragma mark - 动作目录 / 上下文过滤
+
+/// 动作目录：@[枚举, 名称, 一句话说明, 分组]。
+/// 说明写给「不知道该选哪个」的人看：讲清这个动作做什么、什么时候用。
+- (NSArray<NSArray *> *)_actionCatalog {
+    return @[
+        // ── 方法层（L1）：作用在 Objective-C 方法上 ──
+        @[@(FLEXingRuleActionSkip),                 @"跳过原实现", @"整个方法不执行；最彻底，但跳过生命周期/析构方法容易出问题", @"方法"],
+        @[@(FLEXingRuleActionReturnValue),          @"覆盖返回值", @"不调用原实现，直接返回指定值（如 nil / NO / 0）", @"方法"],
+        @[@(FLEXingRuleActionSetArgument),          @"修改参数", @"调用原实现前改掉第 N 个参数；0 参数方法不适用", @"方法"],
+        @[@(FLEXingRuleActionCallOrigThenOverride), @"调用后覆盖", @"先执行原实现，再覆盖它的返回值", @"方法"],
+        // ── 启动广告 ──
+        @[@(FLEXingRuleActionFinishCountdown),      @"结束倒计时", @"把倒计时数字归零，让 App 自己走完跳过流程（视图层）", @"启动"],
+        @[@(FLEXingRuleActionActivateControl),      @"触发跳过控件", @"找到并点击界面上唯一的原生「跳过」按钮（视图层）", @"启动"],
+        @[@(FLEXingRuleActionInvokeAdFinish),       @"触发结束/跳过", @"先跑原实现，再调用同类的结束 selector（如 enterApp）；启动广告秒进用这个", @"启动"],
+        // ── 信息流广告 ──
+        @[@(FLEXingRuleActionFilterAdItems),        @"过滤广告条目", @"拦截返回的数组，按 isAd 等字段剔除广告 model", @"信息流"],
+        @[@(FLEXingRuleActionSkipAdInsertion),      @"拦截广告插入点", @"在 insert/atIndex 处条件跳过，广告 model 根本不进列表", @"信息流"],
+        @[@(FLEXingRuleActionAutoCleanAdSubviews),  @"自动清扫广告子视图", @"布局后按类名关键词清扫子视图，适合广告 SDK 模板视图", @"信息流"],
+        @[@(FLEXingRuleActionCollapseAdCell),       @"广告 Cell 受控坍陷", @"把已确认的广告 cell 高度收到 0；要求置信度≥80 且可恢复", @"信息流"],
+        // ── 网络层 ──
+        @[@(FLEXingRuleActionBlockAdHosts),         @"拦截广告域名", @"按域名拦广告请求 + H5 注入；实验性，影响全局", @"网络"],
+        // ── 视图层（L2）：作用在 UIView 实例 ──
+        @[@(FLEXingRuleActionHidden),               @"隐藏元素", @"hidden=YES 并回收占位，最常用；顺带去掉广告留下的空白", @"视图"],
+        @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏", @"类级 layoutSubviews 钩子，抗 cell 复用，适合独立广告视图", @"视图"],
+        @[@(FLEXingRuleActionAlphaZero),            @"设为透明", @"alpha=0 且禁用交互；元素仍在视图树，占位不会消失", @"视图"],
+        @[@(FLEXingRuleActionDisableInteraction),   @"禁用交互", @"只关掉点击/手势，广告仍然可见", @"视图"],
+        @[@(FLEXingRuleActionRemoveFromSuperview),  @"从父视图移除", @"直接摘掉视图，不可恢复，高风险", @"视图"],
+        // ── 布局回收（L3）──
+        @[@(FLEXingRuleActionReclaimConstraints),   @"约束归零", @"容器约束归零并 layoutIfNeeded，回收隐藏后的空白", @"布局"],
+        @[@(FLEXingRuleActionReclaimFrame),         @"frame 归零", @"容器 frame 归零并 layoutIfNeeded", @"布局"],
+        @[@(FLEXingRuleActionReclaimRowHeight),     @"行高归零", @"列表行高代理返回 0；必须配对一条数量规则", @"布局"],
     ];
-    for (NSArray *option in options) {
-        NSNumber *key = option[0];
-        NSString *title = option[1];
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *a) {
-                self->_rule.action = (FLEXingRuleAction)key.integerValue;
-                // 修改参数默认改第一个参数，避免用户忘记填写序号。
-                if (self->_rule.action == FLEXingRuleActionSetArgument &&
-                    self->_rule.argumentIndex <= 0) {
-                    self->_rule.argumentIndex = 1;
-                }
-                // 自动设置 layer：显式枚举，避免新增动作落到错误的层。
-                FLEXingRuleAction act = (FLEXingRuleAction)key.integerValue;
-                switch (act) {
-                    case FLEXingRuleActionReturnValue:
-                    case FLEXingRuleActionSkip:
-                    case FLEXingRuleActionSetArgument:
-                    case FLEXingRuleActionCallOrigThenOverride:
-                    case FLEXingRuleActionFilterAdItems:
-                    case FLEXingRuleActionAutoCleanAdSubviews:
-                    case FLEXingRuleActionBlockAdHosts:
-                        self->_rule.layer = FLEXingRuleLayerL1;
-                        break;
-                    case FLEXingRuleActionHidden:
-                    case FLEXingRuleActionAlphaZero:
-                    case FLEXingRuleActionDisableInteraction:
-                    case FLEXingRuleActionRemoveFromSuperview:
-                    case FLEXingRuleActionFinishCountdown:
-                    case FLEXingRuleActionActivateControl:
-                    case FLEXingRuleActionPersistentHidden:
-                        self->_rule.layer = FLEXingRuleLayerL2;
-                        break;
-                    case FLEXingRuleActionReclaimConstraints:
-                    case FLEXingRuleActionReclaimFrame:
-                    case FLEXingRuleActionReclaimRowHeight:
-                        self->_rule.layer = FLEXingRuleLayerL3;
-                        break;
-                    default:
-                        self->_rule.layer = FLEXingRuleLayerL1;
-                        break;
-                }
-                [self.tableView reloadData];
-            }]];
+}
+
+/// 该动作在当前规则上下文不可用的原因；返回 nil 表示可用。
+/// 只用规则自身字段判定（layer / typeEncoding / className / 门禁字段），
+/// 不查询运行时类，Manager App 与目标 App 里结论一致。
+- (nullable NSString *)_unavailableReasonForAction:(FLEXingRuleAction)act {
+    FLEXingRuleLayer layer = _rule.layer;
+    BOOL methodAction = (act == FLEXingRuleActionReturnValue ||
+                         act == FLEXingRuleActionSkip ||
+                         act == FLEXingRuleActionSetArgument ||
+                         act == FLEXingRuleActionCallOrigThenOverride ||
+                         act == FLEXingRuleActionFilterAdItems ||
+                         act == FLEXingRuleActionAutoCleanAdSubviews ||
+                         act == FLEXingRuleActionBlockAdHosts ||
+                         act == FLEXingRuleActionSkipAdInsertion ||
+                         act == FLEXingRuleActionInvokeAdFinish);
+    BOOL viewAction = !methodAction;
+
+    if (methodAction && layer != FLEXingRuleLayerL1) {
+        return @"仅方法层（L1）规则可用；当前是视图/布局层规则";
+    }
+    if (viewAction && layer == FLEXingRuleLayerL1) {
+        return @"仅视图层（L2/L3）规则可用；当前是方法层规则";
+    }
+    if (viewAction && _rule.className.length == 0) {
+        return @"需要先填写 className（视图类名）";
+    }
+    // 类在当前进程能解析到时，再校验它确实是 UIView 子类；
+    // Manager App 里解析不到目标 App 的类（NSClassFromString=nil），此时跳过该判定。
+    if (viewAction && _rule.className.length > 0) {
+        Class cls = NSClassFromString(_rule.className);
+        if (cls && ![cls isSubclassOfClass:[UIView class]]) {
+            return @"目标类不是 UIView 子类，视图/布局动作无法生效";
+        }
+    }
+    if (act == FLEXingRuleActionAutoCleanAdSubviews && _rule.className.length > 0) {
+        Class cls = NSClassFromString(_rule.className);
+        if (cls && ![cls isSubclassOfClass:[UIView class]]) {
+            return @"自动清扫只适用于 UIView 子类";
+        }
+    }
+
+    // 签名判定只在 typeEncoding 已填写时生效；否则新建规则会一个动作都选不了。
+    NSMethodSignature *sig = nil;
+    if (_rule.typeEncoding.length > 0) {
+        @try { sig = [NSMethodSignature signatureWithObjCTypes:_rule.typeEncoding.UTF8String]; }
+        @catch (NSException *e) { sig = nil; (void)e; }
+    }
+    if (sig) {
+        NSInteger userArgs = (NSInteger)sig.numberOfArguments - 2;  // 去掉 self、_cmd
+        char ret = sig.methodReturnType[0];
+
+        if ((act == FLEXingRuleActionReturnValue ||
+             act == FLEXingRuleActionCallOrigThenOverride) && ret == 'v') {
+            return @"该方法返回 void，没有返回值可覆盖";
+        }
+        if (act == FLEXingRuleActionSetArgument && userArgs < 1) {
+            return @"该方法 0 个参数，无法修改参数（常见坑：对 0 参数 void 方法无效）";
+        }
+        if (act == FLEXingRuleActionInvokeAdFinish && (userArgs != 0 || ret != 'v')) {
+            return @"要求宿主方法 0 个参数且返回 void（引擎硬门禁）";
+        }
+        if (act == FLEXingRuleActionSkipAdInsertion && userArgs < 1) {
+            return @"广告插入点方法应带参数，0 参数方法不适用";
+        }
+        if (act == FLEXingRuleActionFilterAdItems && ret != '@' && ret != '\0') {
+            return @"要求方法返回数组/对象，当前返回类型不匹配";
+        }
+    }
+
+    // 校验器/引擎的额外硬门禁：手工规则一般满足不了，默认不显示。
+    if (act == FLEXingRuleActionCollapseAdCell &&
+        (layer != FLEXingRuleLayerL2 || _rule.detectionConfidence < 80 || !_rule.recoverable)) {
+        return @"要求 L2 + 识别置信度≥80 + 可恢复（一般由 AI 生成）";
+    }
+    if (act == FLEXingRuleActionReclaimRowHeight && _rule.pairedRuleUUID.length == 0) {
+        return @"必须绑定一条配对的数量规则（pairedRuleUUID）";
+    }
+    return nil;
+}
+
+/// 根据目标类名/方法名给一个温和的建议；不做强制 choosing。
+- (FLEXingRuleAction)_recommendedAction {
+    NSString *sel = _rule.selector.lowercaseString ?: @"";
+    if (_rule.layer == FLEXingRuleLayerL2) return FLEXingRuleActionPersistentHidden;
+    if (_rule.layer == FLEXingRuleLayerL1) {
+        if ([sel containsString:@"timer"] || [sel containsString:@"countdown"] ||
+            [sel containsString:@"wait"] || [sel containsString:@"launch"]) {
+            return FLEXingRuleActionInvokeAdFinish;
+        }
+        if ([sel containsString:@"insert"] || [sel containsString:@"addobject"]) {
+            return FLEXingRuleActionSkipAdInsertion;
+        }
+        if ([sel containsString:@"items"] || [sel containsString:@"array"] ||
+            [sel containsString:@"models"] || [sel containsString:@"datasource"]) {
+            return FLEXingRuleActionFilterAdItems;
+        }
+    }
+    return (FLEXingRuleAction)-1;
+}
+
+- (void)_applyAction:(FLEXingRuleAction)act {
+    _rule.action = act;
+    // 修改参数默认改第一个参数，避免用户忘记填写序号。
+    if (act == FLEXingRuleActionSetArgument && _rule.argumentIndex <= 0) {
+        _rule.argumentIndex = 1;
+    }
+    // 自动设置 layer：显式枚举，避免新增动作落到错误的层。
+    switch (act) {
+        case FLEXingRuleActionReturnValue:
+        case FLEXingRuleActionSkip:
+        case FLEXingRuleActionSetArgument:
+        case FLEXingRuleActionCallOrigThenOverride:
+        case FLEXingRuleActionFilterAdItems:
+        case FLEXingRuleActionAutoCleanAdSubviews:
+        case FLEXingRuleActionBlockAdHosts:
+        case FLEXingRuleActionSkipAdInsertion:
+        case FLEXingRuleActionInvokeAdFinish:
+            _rule.layer = FLEXingRuleLayerL1;
+            break;
+        case FLEXingRuleActionHidden:
+        case FLEXingRuleActionAlphaZero:
+        case FLEXingRuleActionDisableInteraction:
+        case FLEXingRuleActionRemoveFromSuperview:
+        case FLEXingRuleActionFinishCountdown:
+        case FLEXingRuleActionActivateControl:
+        case FLEXingRuleActionPersistentHidden:
+        case FLEXingRuleActionCollapseAdCell:
+            _rule.layer = FLEXingRuleLayerL2;
+            break;
+        case FLEXingRuleActionReclaimConstraints:
+        case FLEXingRuleActionReclaimFrame:
+        case FLEXingRuleActionReclaimRowHeight:
+            _rule.layer = FLEXingRuleLayerL3;
+            break;
+        default:
+            _rule.layer = FLEXingRuleLayerL1;
+            break;
+    }
+    [self.tableView reloadData];
+}
+
+- (void)_pickAction {
+    [self _presentActionPickerShowingAll:NO];
+}
+
+/// showAll=NO：只列出当前规则能用的动作；YES：列出全部，不适用的灰显并写明原因。
+- (void)_presentActionPickerShowingAll:(BOOL)showAll {
+    NSArray<NSArray *> *catalog = [self _actionCatalog];
+    NSInteger hiddenCount = 0;
+    for (NSArray *item in catalog) {
+        if ([self _unavailableReasonForAction:(FLEXingRuleAction)[item[0] integerValue]]) hiddenCount++;
+    }
+
+    NSString *layerText = _rule.layer == FLEXingRuleLayerL1 ? @"L1 方法层"
+                        : (_rule.layer == FLEXingRuleLayerL2 ? @"L2 视图层" : @"L3 布局层");
+    NSString *target = _rule.selector.length > 0
+        ? [NSString stringWithFormat:@"%@ -%@", _rule.className ?: @"?", _rule.selector]
+        : (_rule.className ?: @"未设置目标");
+    NSString *sigText;
+    if (_rule.typeEncoding.length == 0) {
+        sigText = @"签名未填（签名相关判断暂不生效）";
+    } else {
+        NSMethodSignature *sig = nil;
+        @try { sig = [NSMethodSignature signatureWithObjCTypes:_rule.typeEncoding.UTF8String]; }
+        @catch (NSException *e) { sig = nil; (void)e; }
+        if (sig) {
+            sigText = [NSString stringWithFormat:@"%@（%ld 个参数 · 返回 %s）",
+                       _rule.typeEncoding, (long)((NSInteger)sig.numberOfArguments - 2),
+                       sig.methodReturnType];
+        } else {
+            sigText = [NSString stringWithFormat:@"%@（暂无法解析）", _rule.typeEncoding];
+        }
+    }
+    FLEXingRuleAction rec = [self _recommendedAction];
+    NSString *recText = @"根据目标智能推荐见下方 ★";
+    if (rec != (FLEXingRuleAction)-1 && [self _unavailableReasonForAction:rec]) recText = @"智能推荐：当前无适用动作";
+
+    NSString *message = [NSString stringWithFormat:
+        @"当前：%@ · %@\n%@\n%@\n已隐藏 %ld 个不适用动作；不适用的只看不能选。",
+        layerText, target, sigText, recText, (long)(showAll ? 0 : hiddenCount)];
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:showAll ? @"全部动作（⚠ = 当前不适用）" : @"选择动作"
+                         message:message preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSArray *item in catalog) {
+        FLEXingRuleAction act = (FLEXingRuleAction)[item[0] integerValue];
+        NSString *reason = [self _unavailableReasonForAction:act];
+        if (reason && !showAll) continue;
+
+        NSString *mark = (act == _rule.action) ? @"✓ " : @"";
+        NSString *star = (act == rec && !reason && !showAll) ? @"★ " : @"";
+        NSString *title;
+        if (reason) {
+            title = [NSString stringWithFormat:@"〔%@〕%@\n⚠ %@", item[3], item[1], reason];
+        } else {
+            title = [NSString stringWithFormat:@"%@%@〔%@〕%@\n%@", mark, star, item[3], item[1], item[2]];
+        }
+        UIAlertAction *alertAction = [UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf _applyAction:act];
+            }];
+        if (reason) alertAction.enabled = NO;
+        [sheet addAction:alertAction];
+    }
+
+    if (!showAll && hiddenCount > 0) {
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"显示全部动作（含 %ld 个不适用，仅看原因）", (long)hiddenCount]
+                      style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            // 等上一个 sheet 完全收起再弹，避免 present 冲突。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [strongSelf _presentActionPickerShowingAll:YES];
+            });
+        }]];
+    } else if (showAll) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"返回（只看适用动作）"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [strongSelf _presentActionPickerShowingAll:NO];
+            });
+        }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:sheet animated:YES completion:nil];

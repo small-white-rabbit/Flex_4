@@ -136,6 +136,60 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
         @"typeEncoding": @"v@:"
     };
 
+    // 动作目录：与规则编辑器「选择动作」同源，供 AI 生成规则时自校验。
+    // 这里只描述前置条件，不放松 FLEXingAIRuleValidator 的运行时硬门禁。
+    NSArray<NSDictionary *> *actionCatalog = @[
+        @{@"action": @0, @"name": @"ReturnValue", @"displayName": @"覆盖返回值", @"layer": @1,
+          @"requires": @"返回类型非 void；不调用原实现；value 按 valueType 填写", @"risk": @"medium"},
+        @{@"action": @1, @"name": @"Skip", @"displayName": @"跳过原实现", @"layer": @1,
+          @"requires": @"无签名限制；避开生命周期/析构/清理回调（会堵死结束路径）", @"risk": @"high"},
+        @{@"action": @2, @"name": @"SetArgument", @"displayName": @"修改参数", @"layer": @1,
+          @"requires": @"至少 1 个用户参数；argumentIndex 从 1 起；0 参数 void 方法无效", @"risk": @"medium"},
+        @{@"action": @3, @"name": @"CallOrigThenOverride", @"displayName": @"调用后覆盖", @"layer": @1,
+          @"requires": @"返回类型非 void；先跑原实现再覆盖返回值", @"risk": @"medium"},
+        @{@"action": @4, @"name": @"Hidden", @"displayName": @"隐藏元素", @"layer": @2,
+          @"requires": @"className 在 viewTree；hidden=YES 并回收占位", @"risk": @"low"},
+        @{@"action": @5, @"name": @"AlphaZero", @"displayName": @"设为透明", @"layer": @2,
+          @"requires": @"className 在 viewTree；alpha=0 且禁用交互，占位不会消失", @"risk": @"low"},
+        @{@"action": @6, @"name": @"DisableInteraction", @"displayName": @"禁用交互", @"layer": @2,
+          @"requires": @"className 在 viewTree；只关交互，广告仍可见", @"risk": @"low"},
+        @{@"action": @7, @"name": @"RemoveFromSuperview", @"displayName": @"从父视图移除", @"layer": @2,
+          @"requires": @"className 在 viewTree；不可恢复", @"risk": @"high"},
+        @{@"action": @8, @"name": @"FinishCountdown", @"displayName": @"结束倒计时", @"layer": @2,
+          @"requires": @"启动广告视图；把倒计时归零", @"risk": @"medium"},
+        @{@"action": @9, @"name": @"ActivateControl", @"displayName": @"触发跳过控件", @"layer": @2,
+          @"requires": @"启动广告视图且存在唯一原生跳过按钮", @"risk": @"medium"},
+        @{@"action": @10, @"name": @"ReclaimConstraints", @"displayName": @"约束归零", @"layer": @3,
+          @"requires": @"容器视图；约束归零 + layoutIfNeeded", @"risk": @"medium"},
+        @{@"action": @11, @"name": @"ReclaimFrame", @"displayName": @"frame 归零", @"layer": @3,
+          @"requires": @"容器视图；frame 归零 + layoutIfNeeded", @"risk": @"medium"},
+        @{@"action": @12, @"name": @"ReclaimRowHeight", @"displayName": @"行高归零", @"layer": @3,
+          @"requires": @"必须配对 pairedRuleUUID 指向数量规则，否则校验器拒绝", @"risk": @"high"},
+        @{@"action": @13, @"name": @"FilterAdItems", @"displayName": @"过滤广告条目", @"layer": @1,
+          @"requires": @"方法返回数组/对象；按 isAd/adType 等字段过滤（adFilterKeys）", @"risk": @"low"},
+        @{@"action": @14, @"name": @"AutoCleanAdSubviews", @"displayName": @"自动清扫广告子视图", @"layer": @1,
+          @"requires": @"hook layoutSubviews/didMoveToSuperview；视图类；adFilterKeys 为类名关键词", @"risk": @"medium"},
+        @{@"action": @15, @"name": @"PersistentHidden", @"displayName": @"持久隐藏", @"layer": @2,
+          @"requires": @"selector 必须为 layoutSubviews；仅独立广告类；className 在 viewTree", @"risk": @"low"},
+        @{@"action": @16, @"name": @"BlockAdHosts", @"displayName": @"拦截广告域名", @"layer": @1,
+          @"requires": @"网络层按域名拦截 + WKWebView 注入 CSS；adFilterKeys 为域名关键词；是 WKWebView/DOM 广告唯一可用动作；使用虚拟类 FLEXingAdHostBlocker，无法通过 AI 导入校验，需在插件内手动开启；影响全局", @"risk": @"high"},
+        @{@"action": @17, @"name": @"SkipAdInsertion", @"displayName": @"拦截广告插入点", @"layer": @1,
+          @"requires": @"插入点方法应带参数；条件跳过后广告 model 不进列表", @"risk": @"medium"},
+        @{@"action": @18, @"name": @"InvokeAdFinish", @"displayName": @"触发结束/跳过", @"layer": @1,
+          @"requires": @"宿主方法 0 个参数且返回 void；value 填同类的 0 参数 void 结束 selector（如 enterApp），先跑原实现再调用", @"risk": @"medium"},
+        @{@"action": @19, @"name": @"CollapseAdCell", @"displayName": @"广告 Cell 受控坍陷", @"layer": @2,
+          @"requires": @"detectionConfidence >= 80 且 recoverable=YES；一般由 AI 生成", @"risk": @"high"}
+    ];
+
+    NSDictionary *diagnostics = @{
+        @"coverage": @"顶层 coverage：每个 focus 类是否具备 detailedClasses / viewTree 证据、关联规则数与可操作重采建议；intentAlignment 提示「描述场景与关注类不符」，webContent 摘要与 recommendations 里的 WebView 盲区提示说明目标页面是否被采集；canProduceL1Rules/canProduceL2Rules 为 false 时不要硬凑规则。",
+        @"candidateSelectors": @"顶层 candidateSelectors：结束/跳过 selector 与广告标记 getter 候选；source 区分 runtime.detailedClasses 与 existingRules，usableForInvokeAdFinish=true 可直接作为 action=18 的 value；adFlagGetter / adFlagSetter / adFlagRuleFromExistingRule 与 suggestedAdFilterKey 是信息流广告的数据层证据。",
+        @"adCandidates": @"顶层 adCandidates：当前页面疑似广告位节点索引（nodeId/className/frame/ancestorSignature）。信息流广告常与正常内容共用同一 Cell 类，此处可能没有独立节点，需改用 candidateSelectors 里的广告身份证据。",
+        @"webViews": @"顶层 webViews：当前页面 WKWebView 索引（onScreen / offscreenPreload / compositingViewCount / businessViewControllers）、blockAdHostsEnabled、原生视图树盲区说明与手动处理步骤。visibleWebContentCount=0 表示目标广告所在页面没被采集；WKCompositingView 以下的 DOM 广告不能用 L2/L3 视图规则。",
+        @"ruleSummary": @"顶层 ruleSummary：existingRules 数量、启用分布、按 action/layer/adType 与类名的统计；warnings 会指出 Skip 占比过高这类策略失衡。",
+        @"capture.truncation": @"capture.truncation：结构化裁剪观测值与限额；truncated=true 时优先确认 focus 类是否被裁掉。"
+    };
+
     return @{
         @"formatVersion": @2,
         @"outputType": @"JSON array",
@@ -151,7 +205,12 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
             @"enabled 必须为 false。ruleUUID 即使填写也会被插件重新生成；abiValidated 会由插件重新校验。",
             @"把证据 ID、节点路径、判断理由写进 note，不要增加真实规则模型中不存在的字段。",
             @"优先数据源、插入点、广告标记 getter、展示入口和结束路径；视图隐藏只作兜底。",
-            @"无法用现有动作可靠表达时输出空数组 []。"
+            @"无法用现有动作可靠表达时输出空数组 []。",
+            @"先读顶层 coverage：若 focus 类不在 runtime.detailedClasses 或 viewTree，不要编造 className/selector，按 coverage.recommendations 重新采集或输出空数组 []。",
+            @"candidateSelectors 中 usableForInvokeAdFinish=true 的条目可直接作为 action=18 的 value，且规则 className 必须与该条目一致、selector 为 0 参数 void 方法；source=existingRules 的条目先看 existingAction/existingEnabled，判断结束路径是否已被 Skip 堵死。",
+            @"adCandidates 是当前页面疑似广告位节点索引，ruleSummary 是已有规则分布；先查重再新增，避免把已生效规则改成 Skip。",
+            @"信息流广告与正常内容常共用同一个 Cell 类，靠数据里的广告身份字段区分：先在 candidateSelectors 找 adFlagGetter / adFlagSetter / adFlagRuleFromExistingRule 及其 suggestedAdFilterKey，优先对「取数组」的数据源用 action=13 FilterAdItems 或广告插入点用 action=17 SkipAdInsertion；只对 adIdentityLabel 这类 getter/setter 用 Skip 只会隐藏「广告」标签，不会让广告条目消失。",
+            @"WKCompositingView / WKContentView 以下的广告是 DOM 元素，不是 UIView，FLEX 视图选择器与原生视图树都无法选择具体广告元素；禁止对这类广告生成 L2/L3 视图规则（action=4/5/6/7/10/11/12/15/19）。先读 webViews：若 blockAdHostsEnabled=false 或 visibleWebContentCount=0，不要硬凑规则，输出 [] 并在 note 里提示用户手动开启「广告域名拦截（网络层 / H5）」或在广告真实显示的页面重新采集；action=16 使用虚拟类，无法通过 AI 导入校验，不要输出该动作的 AI 规则。"
         ],
         @"requiredBaseFields": @[
             @"schemaVersion", @"ruleUUID", @"bundleIdentifier", @"enabled", @"layer", @"action", @"valueType", @"source",
@@ -168,6 +227,8 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
             @"L2": @[@4, @5, @6, @7, @8, @9, @15, @19],
             @"L3": @[@10, @11, @12]
         },
+        @"actionCatalog": actionCatalog,
+        @"diagnostics": diagnostics,
         @"enums": [self enumDictionary],
         @"validExamples": @[skipRule, returnRule, hiddenRule, persistentRule, filterRule],
         @"invalidExamples": @[

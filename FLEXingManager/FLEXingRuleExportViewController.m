@@ -1,0 +1,329 @@
+//
+//  FLEXingRuleExportViewController.m
+//  FLEXingManager
+//
+//  规则导出范围选择：默认「全部本地规则」，也可只导出某个 App 的规则。
+//
+//  设计要点：
+//  · 默认勾选「全部本地规则」，与原来的「导出全部本地规则（文件）」行为完全一致。
+//  · 切到「仅指定 App」后展开所有「已有规则」的 App，点选一个即可导出该 App 的规则。
+//  · 本页只回传范围，不碰序列化 / 写文件 / 分享，导出格式依然是顶层规则数组。
+//
+
+#import "FLEXingRuleExportViewController.h"
+#import "../Shared/FLEXingAppEnumerator.h"
+#import "../Shared/FLEXingPathSearch.h"
+#import "../Patches/FLEXingRuleModel.h"
+
+// ─── 一个 App 分组（仅用于展示与选择）───────────────────────────────────────
+@interface FLEXingRuleExportAppGroup : NSObject
+/// 空串代表 bundleIdentifier 未填写的「未知应用」分组
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic) NSUInteger ruleCount;
+@end
+
+@implementation FLEXingRuleExportAppGroup
+@end
+
+@interface FLEXingRuleExportViewController () <UISearchResultsUpdating>
+
+@property (nonatomic, copy) NSArray<FLEXingRule *> *allRules;
+@property (nonatomic, copy) NSArray<FLEXingRuleExportAppGroup *> *groups;
+@property (nonatomic, copy) NSArray<FLEXingRuleExportAppGroup *> *filteredGroups;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appNames;
+@property (nonatomic, copy) NSString *query;
+/// 默认 YES：导出全部本地规则
+@property (nonatomic) BOOL exportAll;
+/// nil = 尚未选择 App；空串是合法的「未知应用」分组，用 nil 区分「未选」
+@property (nonatomic, copy, nullable) NSString *selectedBundleID;
+@property (nonatomic, strong) UISearchController *searchController;
+
+@end
+
+@implementation FLEXingRuleExportViewController
+
+- (instancetype)initWithLocalRules:(NSArray<FLEXingRule *> *)rules {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _allRules = [rules copy] ?: @[];
+        _groups = @[];
+        _filteredGroups = @[];
+        _appNames = @{};
+        _query = @"";
+        _exportAll = YES;
+        _selectedBundleID = nil;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"导出本地规则";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 56;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                             target:self
+                             action:@selector(cancelTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"导出"
+                style:UIBarButtonItemStyleDone
+               target:self
+               action:@selector(exportTapped)];
+
+    [self setupSearch];
+    [self rebuildGroups];
+    [self setExportAllMode:YES];
+    // App 名称枚举可能较慢（会扫描 bundle / 调用 LSApplicationWorkspace），放后台执行。
+    [self loadAppNames];
+}
+
+#pragma mark - Search
+
+- (void)setupSearch {
+    self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+    self.searchController.searchResultsUpdater = self;
+    self.searchController.obscuresBackgroundDuringPresentation = NO;
+    self.searchController.hidesNavigationBarDuringPresentation = NO;
+    self.searchController.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.searchController.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.definesPresentationContext = YES;
+    self.navigationItem.searchController = self.searchController;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    // 「全部」模式下不参与过滤，避免出现一个看似生效实则无效的搜索框。
+    self.query = self.exportAll ? @"" : (searchController.searchBar.text ?: @"");
+    [self applyFilter];
+    [self.tableView reloadData];
+}
+
+#pragma mark - Data
+
+/// 按 bundleIdentifier 聚合，保持「已有规则的 App」这一语义；空 ID 也单独成组。
+- (void)rebuildGroups {
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in self.allRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        counts[bundleID] = @(counts[bundleID].unsignedIntegerValue + 1);
+    }
+
+    NSMutableArray<FLEXingRuleExportAppGroup *> *groups = [NSMutableArray arrayWithCapacity:counts.count];
+    for (NSString *bundleID in counts) {
+        FLEXingRuleExportAppGroup *group = [[FLEXingRuleExportAppGroup alloc] init];
+        group.bundleID = bundleID;
+        group.ruleCount = counts[bundleID].unsignedIntegerValue;
+        group.displayName = [self displayNameForBundle:bundleID];
+        [groups addObject:group];
+    }
+    // 按 App 名排序，「未知应用」永远沉底，方便按名字点选。
+    [groups sortUsingComparator:^NSComparisonResult(FLEXingRuleExportAppGroup *a, FLEXingRuleExportAppGroup *b) {
+        if (a.bundleID.length == 0 && b.bundleID.length > 0) return NSOrderedDescending;
+        if (b.bundleID.length == 0 && a.bundleID.length > 0) return NSOrderedAscending;
+        NSComparisonResult result = [a.displayName localizedStandardCompare:b.displayName];
+        if (result != NSOrderedSame) return result;
+        return [a.bundleID compare:b.bundleID];
+    }];
+
+    self.groups = groups;
+    [self applyFilter];
+}
+
+- (void)applyFilter {
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:self.query];
+    if (tokens.count == 0) {
+        self.filteredGroups = self.groups;
+        return;
+    }
+    NSMutableArray<FLEXingRuleExportAppGroup *> *rows = [NSMutableArray array];
+    for (FLEXingRuleExportAppGroup *group in self.groups) {
+        // 一级 App 名 → 二级 Bundle ID。
+        if ([FLEXingPathSearch matchesTokens:tokens
+                                     levels:@[group.displayName ?: @"", group.bundleID ?: @""]]) {
+            [rows addObject:group];
+        }
+    }
+    self.filteredGroups = rows;
+}
+
+- (NSString *)displayNameForBundle:(NSString *)bundleID {
+    if (bundleID.length == 0) return @"未知应用";
+    NSString *name = self.appNames[bundleID];
+    if (name.length > 0) return name;
+    if ([bundleID isEqualToString:@"com.apple.springboard"]) return @"SpringBoard";
+    return bundleID;
+}
+
+- (NSUInteger)ruleCountForBundle:(NSString *)bundleID {
+    for (FLEXingRuleExportAppGroup *group in self.groups) {
+        if ([group.bundleID isEqualToString:bundleID]) return group.ruleCount;
+    }
+    return 0;
+}
+
+- (void)loadAppNames {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSArray<FLEXingAppInfo *> *applications = [FLEXingAppEnumerator installedApplications] ?: @[];
+        NSMutableDictionary<NSString *, NSString *> *names = [NSMutableDictionary dictionary];
+        for (FLEXingAppInfo *application in applications) {
+            if (application.bundleIdentifier.length == 0) continue;
+            names[application.bundleIdentifier] = application.displayName ?: application.bundleIdentifier;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.appNames = names;
+            [strongSelf rebuildGroups];
+            [strongSelf.tableView reloadData];
+            [strongSelf refreshState];
+        });
+    });
+}
+
+#pragma mark - State
+
+- (void)setExportAllMode:(BOOL)exportAll {
+    self.exportAll = exportAll;
+    self.selectedBundleID = nil;
+    self.query = @"";
+    self.searchController.searchBar.text = @"";
+    self.searchController.active = NO;
+    self.searchController.searchBar.userInteractionEnabled = !exportAll;
+    self.searchController.searchBar.placeholder = exportAll
+        ? @"切到「仅指定 App」后可搜索"
+        : @"空格分层：App 名 Bundle ID";
+    [self applyFilter];
+    [self.tableView reloadData];
+    [self refreshState];
+}
+
+- (void)refreshState {
+    NSUInteger count = 0;
+    if (self.exportAll) {
+        count = self.allRules.count;
+    } else if (self.selectedBundleID) {
+        count = [self ruleCountForBundle:self.selectedBundleID];
+    }
+    self.navigationItem.rightBarButtonItem.enabled = (count > 0);
+
+    if (self.exportAll) {
+        self.navigationItem.prompt = [NSString stringWithFormat:@"将导出全部 %lu 条规则",
+                                      (unsigned long)self.allRules.count];
+    } else if (count > 0) {
+        self.navigationItem.prompt = [NSString stringWithFormat:@"将导出 %@ 的 %lu 条规则",
+                                      [self displayNameForBundle:self.selectedBundleID ?: @""],
+                                      (unsigned long)count];
+    } else {
+        self.navigationItem.prompt = @"点选一个 App 后即可导出";
+    }
+}
+
+#pragma mark - Actions
+
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)exportTapped {
+    if (!self.exportAll && !self.selectedBundleID) return;
+    NSString *bundleID = self.exportAll ? nil : self.selectedBundleID;
+    NSString *appName = self.exportAll ? nil : [self displayNameForBundle:self.selectedBundleID ?: @""];
+    NSUInteger count = self.exportAll ? self.allRules.count : [self ruleCountForBundle:self.selectedBundleID ?: @""];
+    if (count == 0) return;
+    if (self.onExport) self.onExport(bundleID, appName, (NSInteger)count);
+}
+
+#pragma mark - Table
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    // 「全部」时不需要 App 列表，选择框保持最简。
+    return self.exportAll ? 1 : 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 2;
+    return self.filteredGroups.count > 0 ? (NSInteger)self.filteredGroups.count : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"导出范围";
+    return @"选择 App（仅含已有本地规则的 App）";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return [NSString stringWithFormat:
+                @"共 %lu 条本地规则，分布在 %lu 个 App。导出内容仍是 JSON 顶层规则数组，与「从文件导入规则」完全兼容，可原样导回。",
+                (unsigned long)self.allRules.count, (unsigned long)self.groups.count];
+    }
+    return @"点选一个 App 后即可导出该 App 的规则；文件名会带上 App 名称，全部导出仍使用 FLEXingRules-日期.json。";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RuleExportCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RuleExportCell"];
+    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.textLabel.numberOfLines = 1;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.detailTextLabel.text = nil;
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"全部本地规则";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"共 %lu 条规则 · %lu 个 App（默认）",
+                                         (unsigned long)self.allRules.count, (unsigned long)self.groups.count];
+            cell.accessoryType = self.exportAll ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        } else {
+            cell.textLabel.text = @"仅指定 App";
+            cell.detailTextLabel.text = @"只导出所选 App 的规则，方便单独分享";
+            cell.accessoryType = self.exportAll ? UITableViewCellAccessoryNone : UITableViewCellAccessoryCheckmark;
+        }
+        return cell;
+    }
+
+    if (self.filteredGroups.count == 0) {
+        cell.textLabel.text = [FLEXingPathSearch isEmptyQuery:self.query] ? @"暂无带规则的 App" : @"没有匹配的 App";
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
+    FLEXingRuleExportAppGroup *group = self.filteredGroups[(NSUInteger)indexPath.row];
+    cell.textLabel.text = group.displayName;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu 条规则 · %@",
+                                 (unsigned long)group.ruleCount,
+                                 group.bundleID.length > 0 ? group.bundleID : @"未填写 Bundle ID"];
+    BOOL selected = !self.exportAll && self.selectedBundleID &&
+                    [self.selectedBundleID isEqualToString:group.bundleID];
+    cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if (indexPath.section == 0) {
+        BOOL exportAll = (indexPath.row == 0);
+        if (exportAll != self.exportAll) [self setExportAllMode:exportAll];
+        return;
+    }
+
+    if (self.filteredGroups.count == 0) return;
+    FLEXingRuleExportAppGroup *group = self.filteredGroups[(NSUInteger)indexPath.row];
+    self.selectedBundleID = group.bundleID;
+    [self.tableView reloadData];
+    [self refreshState];
+}
+
+@end

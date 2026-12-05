@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingMethodPickerController.h"
+#import "../Shared/FLEXingPathSearch.h"
 #import <UIKit/UIKit.h>
 #import "FLEXingRuleModel.h"
 #import "FLEXingRuleStore.h"
@@ -55,7 +56,7 @@
     _searchController.obscuresBackgroundDuringPresentation = NO;
     // 搜索激活时保持导航栏可见，否则搜索框上移会盖住左侧「取消」按钮。
     _searchController.hidesNavigationBarDuringPresentation = NO;
-    _searchController.searchBar.placeholder = @"输入类名（如 UIView）";
+    _searchController.searchBar.placeholder = @"类名搜索（空格分隔多级关键词）";
     _searchController.searchBar.delegate = self;
     self.navigationItem.searchController = _searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
@@ -100,14 +101,18 @@
 // ─── UISearchResultsUpdating ──────────────────────────────────────────────────
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc {
-    NSString *query = sc.searchBar.text ?: @"";
-    if (query.length == 0) {
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:sc.searchBar.text];
+    if (tokens.count == 0) {
         _filteredClasses = _allClasses;
     } else {
-        // 大小写不敏感子串匹配
-        NSPredicate *pred = [NSPredicate predicateWithFormat:
-            @"SELF CONTAINS[cd] %@", query];
-        _filteredClasses = [_allClasses filteredArrayUsingPredicate:pred];
+        // 类名没有天然层级：单行退化，多个词按在类名里出现的顺序命中。
+        NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+        for (NSString *className in _allClasses) {
+            if ([FLEXingPathSearch matchesTokens:tokens levels:@[className]]) {
+                [filtered addObject:className];
+            }
+        }
+        _filteredClasses = filtered;
     }
     [self.tableView reloadData];
 }
@@ -260,7 +265,7 @@
     _searchController.obscuresBackgroundDuringPresentation = NO;
     // 搜索激活时保持导航栏可见，否则分段控件和右侧「选择」按钮会一起被盖掉。
     _searchController.hidesNavigationBarDuringPresentation = NO;
-    _searchController.searchBar.placeholder = @"搜索方法名";
+    _searchController.searchBar.placeholder = @"空格分层：类名 方法名";
     self.navigationItem.searchController = _searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = YES;
     self.definesPresentationContext = YES;
@@ -595,13 +600,20 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 // ─── UISearchResultsUpdating ──────────────────────────────────────────────────
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc {
-    NSString *q = sc.searchBar.text ?: @"";
-    if (q.length == 0) {
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:sc.searchBar.text];
+    if (tokens.count == 0) {
         _filteredMethods = _allMethods;
     } else {
-        NSPredicate *pred = [NSPredicate predicateWithFormat:
-            @"selectorName CONTAINS[cd] %@", q];
-        _filteredMethods = [_allMethods filteredArrayUsingPredicate:pred];
+        // 一级类名 → 二级方法名：例如 "ad load" 命中 AdManager 里的 loadXxx。
+        NSString *owner = NSStringFromClass(_targetClass) ?: @"";
+        NSMutableArray<_FLEXingMethodEntry *> *filtered = [NSMutableArray array];
+        for (_FLEXingMethodEntry *entry in _allMethods) {
+            if ([FLEXingPathSearch matchesTokens:tokens
+                                         levels:@[owner, entry.selectorName ?: @""]]) {
+                [filtered addObject:entry];
+            }
+        }
+        _filteredMethods = filtered;
     }
     // 过滤后行号变化，旧 indexPath 不再指向原方法，必须清空。
     [self.selectedIndexPaths removeAllObjects];

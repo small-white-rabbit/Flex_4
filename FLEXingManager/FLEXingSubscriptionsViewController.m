@@ -5,9 +5,24 @@
 
 #import "FLEXingSubscriptionsViewController.h"
 #import "FLEXingImportPreviewViewController.h"
+#import "FLEXingRuleExportViewController.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingSubscriptionManager.h"
+
+/// 把 App 名转成可安全用于文件名的片段：去掉路径分隔符与非法字符，保留中文。
+/// 全部导出不使用它，文件名保持 FLEXingRules-日期.json 不变。
+static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
+    NSString *raw = appName.length > 0 ? appName : (bundleID.length > 0 ? bundleID : @"App");
+    NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|\r\n\t "];
+    NSString *slug = [[raw componentsSeparatedByCharactersInSet:invalid] componentsJoinedByString:@"-"];
+    while ([slug containsString:@"--"]) {
+        slug = [slug stringByReplacingOccurrencesOfString:@"--" withString:@"-"];
+    }
+    slug = [slug stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"-."]];
+    if (slug.length > 40) slug = [slug substringToIndex:40];
+    return slug.length > 0 ? slug : @"App";
+}
 
 @interface FLEXingSubscriptionSwitch : UISwitch
 @property (nonatomic, copy) NSString *subscriptionUUID;
@@ -27,7 +42,7 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = @"订阅与导入";
+    self.title = @"导入导出";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
 
@@ -255,11 +270,14 @@
     [self.navigationController pushViewController:preview animated:YES];
 }
 
-/// 把全部本地规则序列化为 JSON；没有规则时返回 nil 并给出提示。
-- (NSData *)exportJSONDataWithError:(NSError **)outError {
-    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+/// 把给定规则序列化为 JSON（顶层数组，结构与导入端完全一致）；空数组返回 nil。
+- (NSData *)exportJSONDataForRules:(NSArray<FLEXingRule *> *)rules error:(NSError **)outError {
     if (rules.count == 0) {
-        [self showAlert:@"没有规则" message:@"当前没有可导出的本地规则。"];
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"FLEXingRuleExport"
+                                           code:1
+                                       userInfo:@{NSLocalizedDescriptionKey: @"所选范围内没有可导出的本地规则。"}];
+        }
         return nil;
     }
 
@@ -276,19 +294,62 @@
     return data;
 }
 
-/// 导出为 JSON 文件并调起系统分享面板，可直接发到微信 / QQ / AirDrop 等。
+/// 点击「导出本地规则」：先弹出范围选择页。
+/// 默认「全部本地规则」；切到「仅指定 App」并点选一个 App 后，只导出该 App 的规则。
 - (void)exportRulesAsFile {
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    if (rules.count == 0) {
+        [self showAlert:@"没有规则" message:@"当前没有可导出的本地规则。"];
+        return;
+    }
+
+    FLEXingRuleExportViewController *picker =
+        [[FLEXingRuleExportViewController alloc] initWithLocalRules:rules];
+    __weak typeof(self) weakSelf = self;
+    picker.onExport = ^(NSString * _Nullable bundleID, NSString * _Nullable appName, NSInteger count) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        // 先收起选择页，再由本页调起分享面板，避免从正在 dismiss 的控制器上 present。
+        [strongSelf dismissViewControllerAnimated:YES completion:^{
+            [strongSelf exportRulesWithBundleID:bundleID appName:appName];
+        }];
+    };
+
+    UINavigationController *navigation =
+        [[UINavigationController alloc] initWithRootViewController:picker];
+    navigation.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:navigation animated:YES completion:nil];
+}
+
+/// bundleID == nil 表示导出全部（空串是「未知应用」分组，仍属于指定范围）。
+/// 重新读磁盘取最新规则，按范围过滤后生成 JSON 文件并调起系统分享。
+- (void)exportRulesWithBundleID:(nullable NSString *)bundleID appName:(nullable NSString *)appName {
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    NSArray<FLEXingRule *> *allRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    NSArray<FLEXingRule *> *rules = allRules;
+    if (bundleID) {
+        NSMutableArray<FLEXingRule *> *filtered = [NSMutableArray array];
+        for (FLEXingRule *rule in allRules) {
+            if ([(rule.bundleIdentifier ?: @"") isEqualToString:bundleID]) [filtered addObject:rule];
+        }
+        rules = filtered; // 保持原有顺序，导出的 JSON 可原样再导入
+    }
+
     NSError *error = nil;
-    NSData *data = [self exportJSONDataWithError:&error];
+    NSData *data = [self exportJSONDataForRules:rules error:&error];
     if (!data) {
-        if (error) [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
+        [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
         return;
     }
 
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     formatter.dateFormat = @"yyyyMMdd-HHmm";
-    NSString *fileName = [NSString stringWithFormat:@"FLEXingRules-%@.json",
-                          [formatter stringFromDate:[NSDate date]]];
+    NSString *stamp = [formatter stringFromDate:[NSDate date]];
+    NSString *fileName = (bundleID != nil)
+        ? [NSString stringWithFormat:@"FLEXingRules-%@-%@.json",
+           FLEXingExportFileSlug(appName, bundleID), stamp]
+        : [NSString stringWithFormat:@"FLEXingRules-%@.json", stamp];
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
 
     if (![data writeToFile:path atomically:YES]) {
@@ -312,17 +373,22 @@
 }
 
 - (void)copyRulesToPasteboard {
-    NSError *error = nil;
-    NSData *data = [self exportJSONDataWithError:&error];
-    if (!data) {
-        if (error) [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    if (rules.count == 0) {
+        [self showAlert:@"没有规则" message:@"当前没有可导出的本地规则。"];
         return;
     }
-    NSUInteger count = [[[FLEXingRuleStore sharedStore] allLocalRules] count];
+    NSError *error = nil;
+    NSData *data = [self exportJSONDataForRules:rules error:&error];
+    if (!data) {
+        [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
+        return;
+    }
     UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     [self showAlert:@"已复制到剪贴板"
              message:[NSString stringWithFormat:@"已导出 %lu 条本地规则，可粘贴保存或分享。",
-                      (unsigned long)count]];
+                      (unsigned long)rules.count]];
 }
 
 #pragma mark - Table
@@ -343,7 +409,7 @@
         return @"订阅源必须是 HTTPS。执行时本地规则优先，订阅规则按 className+selector 去重后合并。App 回到前台时会自动刷新超过 24 小时的订阅。";
     }
     if (section == 2) {
-        return @"导入会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标规则自动合并去重，并保留本地的启停与置顶状态。导出的 JSON 文件可直接分享到微信 / QQ 等。";
+        return @"导入会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标规则自动合并去重，并保留本地的启停与置顶状态。导出默认包含全部本地规则，也可只导出指定 App 的规则，生成的 JSON 文件可直接分享到微信 / QQ 等。";
     }
     return nil;
 }
@@ -422,11 +488,11 @@
         cell.textLabel.text = @"从文件导入规则";
         cell.detailTextLabel.text = @"选择 .json / .plist 规则文件";
     } else if (indexPath.row == 2) {
-        cell.textLabel.text = @"导出全部本地规则（文件）";
-        cell.detailTextLabel.text = @"生成 .json 文件，可分享到微信 / QQ 等";
+        cell.textLabel.text = @"导出本地规则（文件）";
+        cell.detailTextLabel.text = @"默认导出全部，也可只导出指定 App 的规则";
     } else {
         cell.textLabel.text = @"复制规则 JSON 到剪贴板";
-        cell.detailTextLabel.text = @"适合直接粘贴到聊天或文本编辑";
+        cell.detailTextLabel.text = @"复制全部本地规则，适合直接粘贴到聊天或文本编辑";
     }
     return cell;
 }

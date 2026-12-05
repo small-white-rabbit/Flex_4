@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingGlobalClassPickerController.h"
+#import "../Shared/FLEXingPathSearch.h"
 #import "FLEXingSmartReport.h"
 
 static NSString * const FLEXingGlobalGroupMain = @"主程序";
@@ -73,7 +74,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     // 默认值为 YES：搜索激活时会把整条导航栏收起，搜索框上移盖住左右两侧的
     // 「关闭 / 批量」按钮。保持导航栏可见，搜索框只占用导航栏下方的位置。
     self.searchController.hidesNavigationBarDuringPresentation = NO;
-    self.searchController.searchBar.placeholder = @"搜索类名 / 方法名 / SDK";
+    self.searchController.searchBar.placeholder = @"空格分层：类 方法 SDK";
     self.navigationItem.searchController = self.searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
@@ -533,48 +534,41 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 // ─── 搜索 ────────────────────────────────────────────────────────────────────
 
 - (BOOL)_candidate:(FLEXingMethodCandidate *)candidate matchesQuery:(NSString *)query {
-    // 列表里展示的是 ownerClassName / SDK / 推荐理由，只匹配 selector 和 className
-    // 会让用户按界面上看到的文字搜索时全部落空。
-    NSMutableArray<NSString *> *fields = [NSMutableArray arrayWithCapacity:12];
-    if (candidate.selector.length > 0) [fields addObject:candidate.selector];
-    if (candidate.className.length > 0) [fields addObject:candidate.className];
-    if (candidate.ownerClassName.length > 0) [fields addObject:candidate.ownerClassName];
-    if (candidate.sdkName.length > 0) [fields addObject:candidate.sdkName];
-    if (candidate.reasonText.length > 0) [fields addObject:candidate.reasonText];
-    if (candidate.purposeText.length > 0) [fields addObject:candidate.purposeText];
-    if (candidate.groupTitle.length > 0) [fields addObject:candidate.groupTitle];
-    if (candidate.matchedKeywords.count > 0) [fields addObjectsFromArray:candidate.matchedKeywords];
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:query];
+    if (tokens.count == 0) return YES;
 
-    // 完整路径兜底：除了单字段子串匹配，还支持把「类名 + 方法名」当成一个整体搜索，
-    // 例如 owner.selector、owner-selector，或按空格拆成多个片段分别命中不同字段。
+    // 由外到内排层级：所属类 → 类 → 方法 → SDK → 分组 → 说明文本 → 命中关键词。
+    NSMutableArray<NSString *> *levels = [NSMutableArray arrayWithCapacity:16];
+    void (^add)(NSString * _Nullable) = ^(NSString * _Nullable value) {
+        if (value.length > 0) [levels addObject:value];
+    };
+    add(candidate.ownerClassName);
+    add(candidate.className);
+    add(candidate.selector);
+    add(candidate.sdkName);
+    add(candidate.groupTitle);
+    add(candidate.reasonText);
+    add(candidate.purposeText);
+    if (candidate.matchedKeywords.count > 0) [levels addObjectsFromArray:candidate.matchedKeywords];
+
+    // 完整路径兜底：把「类名 + 方法名」整体也作为一层，便于 "Owner.selector" 式搜索。
     NSString *owner = candidate.ownerClassName.length > 0
         ? candidate.ownerClassName : (candidate.className ?: @"");
     NSString *selector = candidate.selector ?: @"";
     NSString *sign = candidate.isClassMethod ? @"+" : @"-";
     if (owner.length > 0 || selector.length > 0) {
-        [fields addObject:[NSString stringWithFormat:@"%@.%@%@", owner, sign, selector]];
-        [fields addObject:[NSString stringWithFormat:@"%@%@%@", owner, sign, selector]];
-        [fields addObject:[NSString stringWithFormat:@"%@.%@", owner, selector]];
+        [levels addObject:[NSString stringWithFormat:@"%@.%@%@", owner, sign, selector]];
+        [levels addObject:[NSString stringWithFormat:@"%@%@%@", owner, sign, selector]];
+        [levels addObject:[NSString stringWithFormat:@"%@.%@", owner, selector]];
     }
     if (candidate.sdkName.length > 0 && selector.length > 0) {
-        [fields addObject:[NSString stringWithFormat:@"%@.%@", candidate.sdkName, selector]];
+        [levels addObject:[NSString stringWithFormat:@"%@.%@", candidate.sdkName, selector]];
     }
 
-    // 多个关键词按 AND 匹配：每个片段都要能在任一字段里找到，允许片段分布在不同字段。
-    NSArray<NSString *> *tokens = [query componentsSeparatedByCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    for (NSString *token in tokens) {
-        if (token.length == 0) continue;
-        BOOL hit = NO;
-        for (NSString *field in fields) {
-            if ([field rangeOfString:token options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                hit = YES;
-                break;
-            }
-        }
-        if (!hit) return NO;
-    }
-    return YES;
+    // 先按层级顺序匹配（"a b" = 一级 a、二级 b）；这些字段本质上是并列展示信息，
+    // 再给一次「不限顺序的 AND」兜底，避免用户按界面文字顺序输入时被字段排列卡住。
+    if ([FLEXingPathSearch matchesTokens:tokens levels:levels]) return YES;
+    return [FLEXingPathSearch matchesTokensAnyOrder:tokens levels:levels];
 }
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {

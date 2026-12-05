@@ -5,8 +5,10 @@
 
 #import "FLEXingPatchListViewController.h"
 #import "FLEXingAppsViewController.h"
-#import "FLEXingSubscriptionsViewController.h"
+#import "FLEXingAppWheelView.h"
+#import "FLEXingAppIconLoader.h"
 #import "../Shared/FLEXingAppEnumerator.h"
+#import "../Shared/FLEXingPathSearch.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
@@ -118,19 +120,6 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
 }
 @end
 
-// 筛选顺序即界面分段顺序（「全部」由 selectedSegmentIndex == 0 表示）。
-static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
-    static NSArray<NSNumber *> *order;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        order = @[@(FLEXingRuleCategoryElement),
-                  @(FLEXingRuleCategoryLayout),
-                  @(FLEXingRuleCategoryMethod),
-                  @(FLEXingRuleCategoryLaunch)];
-    });
-    return order;
-}
-
 @interface FLEXingPatchListViewController () <UISearchResultsUpdating, UISearchBarDelegate,
     UITableViewDragDelegate, UITableViewDropDelegate, UIGestureRecognizerDelegate>
 
@@ -139,9 +128,15 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, copy) NSArray<FLEXingRule *> *allRules;
 @property (nonatomic, copy) NSArray<NSDictionary *> *sections;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appNames;
+/// bundleID → 已安装应用信息（图标路径、真实名称）。
+@property (nonatomic, copy) NSDictionary<NSString *, FLEXingAppInfo *> *appInfoByBundle;
+/// 图标缓存，避免每次重建滚轮都重新读取。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
+/// 顶部 App 滚轮、滚轮数据、当前选中的 App。
+@property (nonatomic, strong) FLEXingAppWheelView *appWheel;
+@property (nonatomic, copy) NSArray<FLEXingAppWheelItem *> *wheelItems;
+@property (nonatomic, copy) NSString *selectedBundleID;
 @property (nonatomic, strong) UILabel *summaryLabel;
-@property (nonatomic, strong) UISegmentedControl *categoryControl;
-@property (nonatomic, assign) NSInteger categoryFilterIndex;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
@@ -162,8 +157,9 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 
 - (void)setupHeaderView;
-- (void)categoryChanged:(UISegmentedControl *)sender;
-- (void)subscriptionsTapped;
+- (void)rebuildWheel;
+- (void)wheelDidSelectIndex:(NSInteger)index;
+- (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name;
 - (BOOL)hasActiveFilter;
 
 @end
@@ -173,8 +169,9 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = @"规则";
+    self.title = @"测试台";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.iconCache = [NSMutableDictionary dictionary];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64;
@@ -187,13 +184,9 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.tableView.dragDelegate = self;
     self.tableView.dropDelegate = self;
 
+    // 测试台一次只显示一个 App 的规则，默认全部展开；
+    // 不沿用旧版「多 App 抽屉」持久化的收纳状态。
     self.collapsedBundleIDs = [NSMutableSet set];
-    NSArray *collapsed = [[NSUserDefaults standardUserDefaults] arrayForKey:FLEXingCollapsedSectionsKey];
-    for (id item in collapsed) {
-        if ([item isKindOfClass:NSString.class] && [item length] > 0) {
-            [self.collapsedBundleIDs addObject:item];
-        }
-    }
 
     self.sectionReorderGesture = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleSectionReorder:)];
@@ -208,9 +201,10 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
     self.searchController.obscuresBackgroundDuringPresentation = NO;
     // 搜索激活时保持导航栏可见，避免搜索框上移盖住左右两侧的导航按钮。
     self.searchController.hidesNavigationBarDuringPresentation = NO;
-    self.searchController.searchBar.placeholder = @"搜索规则、类名或应用";
+    self.searchController.searchBar.placeholder = @"空格分层搜索：祖先 类 方法";
     self.searchController.searchBar.delegate = self;
     self.navigationItem.searchController = self.searchController;
+    // 搜索框常驻导航栏顶部，不随列表滚动隐藏；顶部滚轮只负责切换 App。
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
 
@@ -218,14 +212,6 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
         initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                              target:self
                              action:@selector(addTapped)];
-    // 订阅与导入属于规则工作流，放到左上角，避免底部再占用一个 Tab。
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"arrow.down.circle"]
-                style:UIBarButtonItemStylePlain
-               target:self
-               action:@selector(subscriptionsTapped)];
-    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"订阅与导入";
-
     // 多选编辑模式：右上角"选择"/"完成"互换，底部工具栏批量删除
     self.selectBarButton = [[UIBarButtonItem alloc]
         initWithTitle:@"选择" style:UIBarButtonItemStylePlain
@@ -301,11 +287,7 @@ static NSArray<NSNumber *> *FLEXingCategoryFilterOrder(void) {
                                                       target:self action:@selector(addTapped)],
         self.selectBarButton,
     ];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"arrow.down.circle"]
-                style:UIBarButtonItemStylePlain
-               target:self action:@selector(subscriptionsTapped)];
-    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"订阅与导入";
+    self.navigationItem.leftBarButtonItem = nil;
     [self.navigationController setToolbarHidden:YES animated:YES];
 }
 
@@ -507,14 +489,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 
-/// 顶部固定为“统计 + 用途筛选”。筛选只改数据源，不做分区局部动画，
-/// 避免 insetGrouped 在搜索/键盘弹出期间重排导致卡顿。
+/// 顶部固定为「概况 + App 图标滚轮」：滚轮只列出有规则的 App，
+/// 下方列表跟随当前选中的 App，不再用「全部 / 元素 / 布局 / 方法 / 启动」分段筛选。
 - (void)setupHeaderView {
-    // container 用 autoresizingMask 跟随宽度变化，不写死 width，
-    // 避免 viewDidLoad 时 bounds 未最终确定导致宽度偏差。
-    // 高度先给一个初始值，viewDidLayoutSubviews 会修正。
-    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 72)];
+    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 156)];
     container.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    container.backgroundColor = UIColor.clearColor;
 
     self.summaryLabel = [[UILabel alloc] init];
     self.summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -523,38 +503,109 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     self.summaryLabel.textColor = UIColor.secondaryLabelColor;
     [container addSubview:self.summaryLabel];
 
-    self.categoryControl = [[UISegmentedControl alloc] initWithItems:@[@"全部", @"元素", @"布局", @"方法", @"启动"]];
-    self.categoryControl.translatesAutoresizingMaskIntoConstraints = NO;
-    self.categoryControl.selectedSegmentIndex = 0;
-    [self.categoryControl addTarget:self action:@selector(categoryChanged:)
-                   forControlEvents:UIControlEventValueChanged];
-    [container addSubview:self.categoryControl];
+    self.appWheel = [[FLEXingAppWheelView alloc] init];
+    self.appWheel.translatesAutoresizingMaskIntoConstraints = NO;
+    __weak typeof(self) weakSelf = self;
+    self.appWheel.onSelect = ^(NSInteger index) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf wheelDidSelectIndex:index];
+    };
+    [container addSubview:self.appWheel];
 
-    // Auto Layout：label 顶部 6pt，segmented control 间距 6pt，底部 8pt
     [NSLayoutConstraint activateConstraints:@[
         [self.summaryLabel.topAnchor constraintEqualToAnchor:container.topAnchor constant:6],
         [self.summaryLabel.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
         [self.summaryLabel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
 
-        [self.categoryControl.topAnchor constraintEqualToAnchor:self.summaryLabel.bottomAnchor constant:6],
-        [self.categoryControl.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
-        [self.categoryControl.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
-        [self.categoryControl.heightAnchor constraintEqualToConstant:32],
-        [self.categoryControl.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
+        [self.appWheel.topAnchor constraintEqualToAnchor:self.summaryLabel.bottomAnchor constant:8],
+        [self.appWheel.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [self.appWheel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [self.appWheel.heightAnchor constraintEqualToConstant:100],
+        [self.appWheel.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
     ]];
 
     self.tableView.tableHeaderView = container;
 }
 
-- (void)categoryChanged:(UISegmentedControl *)sender {
-    self.categoryFilterIndex = sender.selectedSegmentIndex;
+/// 用户滑动 / 点选滚轮：只切换下方列表的数据源，其它 App 的规则一律不显示。
+- (void)wheelDidSelectIndex:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.wheelItems.count) return;
+    NSString *bundleID = self.wheelItems[(NSUInteger)index].bundleIdentifier;
+    if ([bundleID isEqualToString:self.selectedBundleID]) return;
+
+    self.selectedBundleID = bundleID;
+    // 换了 App 后旧关键词通常匹配不到，清空搜索避免误以为规则丢失；
+    // 同时退出搜索激活态，避免键盘残留（搜索框本身常驻导航栏，不会消失）。
+    self.query = @"";
+    self.searchController.searchBar.text = @"";
+    if (self.searchController.active) self.searchController.active = NO;
+    // 选中 App 的规则默认直接展示，不套用旧版抽屉收纳状态。
+    if ([self.collapsedBundleIDs containsObject:bundleID]) {
+        [self.collapsedBundleIDs removeObject:bundleID];
+        [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
+                                                  forKey:FLEXingCollapsedSectionsKey];
+    }
     [self rebuildSections];
 }
 
-- (void)subscriptionsTapped {
-    [self.navigationController pushViewController:
-        [[FLEXingSubscriptionsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]
-                                         animated:YES];
+/// 滚轮只包含「有规则的 App」，顺序按规则首次出现的顺序；
+/// 默认选中最后一条规则所属的 App（即最近添加规则的 App）。
+- (void)rebuildWheel {
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    for (FLEXingRule *rule in self.allRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (![ordered containsObject:bundleID]) [ordered addObject:bundleID];
+    }
+
+    NSMutableArray<FLEXingAppWheelItem *> *items = [NSMutableArray arrayWithCapacity:ordered.count];
+    for (NSString *bundleID in ordered) {
+        NSString *name = [self displayNameForBundle:bundleID];
+        FLEXingAppWheelItem *item = [[FLEXingAppWheelItem alloc] init];
+        item.bundleIdentifier = bundleID;
+        item.displayName = name;
+        item.icon = [self wheelIconForBundle:bundleID displayName:name];
+        [items addObject:item];
+    }
+    self.wheelItems = items;
+
+    // 用户已选的 App 仍在列表里就保持不动；否则回落到最近添加规则的 App。
+    BOOL hasSelection = self.selectedBundleID != nil
+        && [ordered containsObject:self.selectedBundleID];
+    if (!hasSelection) {
+        NSString *previous = self.selectedBundleID;
+        NSString *lastAdded = self.allRules.lastObject.bundleIdentifier ?: @"";
+        self.selectedBundleID = [ordered containsObject:lastAdded] ? lastAdded : ordered.firstObject;
+        // 选中 App 因规则增删而被替换时，清掉旧关键词，避免串到新 App 的搜索结果。
+        if (previous.length > 0 && ![previous isEqualToString:self.selectedBundleID]) {
+            self.query = @"";
+            self.searchController.searchBar.text = @"";
+        }
+    }
+    NSInteger index = [ordered indexOfObject:self.selectedBundleID ?: @""];
+    if (index == NSNotFound) index = 0;
+
+    // 当前选中 App 的规则始终默认展开，不沿用旧版抽屉的收纳状态。
+    if (self.selectedBundleID && [self.collapsedBundleIDs containsObject:self.selectedBundleID]) {
+        [self.collapsedBundleIDs removeObject:self.selectedBundleID];
+        [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
+                                                  forKey:FLEXingCollapsedSectionsKey];
+    }
+
+    [self.appWheel setItems:items];
+    [self.appWheel selectItemAtIndex:index animated:NO];
+}
+
+/// 滚轮用的圆角图标；真图标取不到时退回应用名首字占位图。
+- (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name {
+    UIImage *cached = self.iconCache[bundleID];
+    if (!cached) {
+        NSString *bundlePath = self.appInfoByBundle[bundleID].bundlePath;
+        cached = [FLEXingAppIconLoader iconForBundleIdentifier:bundleID
+                                                  bundlePath:bundlePath
+                                                        side:54.0];
+        if (cached) self.iconCache[bundleID] = cached;
+    }
+    return cached ?: [FLEXingAppIconLoader placeholderIconForDisplayName:name side:54.0];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -594,15 +645,22 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSArray<FLEXingAppInfo *> *applications = [FLEXingAppEnumerator installedApplications] ?: @[];
         NSMutableDictionary<NSString *, NSString *> *names = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, FLEXingAppInfo *> *infos = [NSMutableDictionary dictionary];
         for (FLEXingAppInfo *application in applications) {
             if (application.bundleIdentifier.length) {
                 names[application.bundleIdentifier] = application.displayName ?: application.bundleIdentifier;
+                infos[application.bundleIdentifier] = application;
             }
         }
+        NSDictionary<NSString *, NSString *> *nameMap = [names copy];
+        NSDictionary<NSString *, FLEXingAppInfo *> *infoMap = [infos copy];
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
-            strongSelf.appNames = names;
+            strongSelf.appNames = nameMap;
+            strongSelf.appInfoByBundle = infoMap;
+            // 应用信息到位后重取图标与名称，再刷新滚轮和列表。
+            [strongSelf rebuildWheel];
             [strongSelf rebuildSections];
         });
     });
@@ -622,6 +680,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     self.allRules = [store allLocalRules] ?: @[];
     self.hitStatsByBundle = [FLEXingHitStats loadAllStats];
+    [self rebuildWheel];
     [self rebuildSections];
 }
 
@@ -630,49 +689,36 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)rebuildSections {
-    NSString *needle = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    // 空格（或 ">"）分隔的词按顺序命中不同层级，例如 "feed table" = 上层含 feed、其后层含 table。
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:self.query];
+    NSString *selectedBundle = self.selectedBundleID;
 
-    NSArray<NSNumber *> *categoryOrder = FLEXingCategoryFilterOrder();
-    BOOL filterByCategory = self.categoryFilterIndex > 0 && self.categoryFilterIndex <= (NSInteger)categoryOrder.count;
-    FLEXingRuleCategory selectedCategory = FLEXingRuleCategoryElement;
-    if (filterByCategory) {
-        selectedCategory = (FLEXingRuleCategory)[categoryOrder[(NSUInteger)self.categoryFilterIndex - 1] integerValue];
-    }
-
-    NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *groups = [NSMutableDictionary dictionary];
-    // 分组顺序按规则首次出现的顺序，避免字典无序导致每次刷新 section 位置跳动
-    NSMutableArray<NSString *> *bundleOrder = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *matching = [NSMutableArray array];
     for (FLEXingRule *rule in self.allRules) {
         NSString *bundleID = rule.bundleIdentifier ?: @"";
-        if (filterByCategory && FLEXingRuleCategoryForAction(rule.action) != selectedCategory) continue;
-        if (needle.length > 0) {
-            NSString *haystack = [NSString stringWithFormat:@"%@ %@ %@ %@ %@",
-                                  rule.name ?: @"", rule.className ?: @"", rule.selector ?: @"",
-                                  bundleID, [self displayNameForBundle:bundleID]].lowercaseString;
-            if (![haystack containsString:needle]) continue;
+        // 只显示当前选中 App 的规则，其它 App 的数据一律不出现在下方模块。
+        if (!selectedBundle || ![bundleID isEqualToString:selectedBundle]) continue;
+        // 搜索范围严格限定为「当前选中 App 已添加的规则」：上面已按 bundleID 过滤，
+        // 这里用统一层级匹配：window → 祖先链各级 → 类 → 方法 → 名称 / 备注 / 动作。
+        // 多个词只前进不后退（可跳级、不可倒序），更不会跨到其它 App 的规则里。
+        if (tokens.count > 0 &&
+            ![FLEXingPathSearch matchesTokens:tokens
+                                      levels:[FLEXingPathSearch levelsForRule:rule appName:nil]]) {
+            continue;
         }
-
-        NSMutableArray *rules = groups[bundleID];
-        if (!rules) {
-            rules = [NSMutableArray array];
-            groups[bundleID] = rules;
-            [bundleOrder addObject:bundleID];
-        }
-        [rules addObject:rule];
+        [matching addObject:rule];
     }
 
-    NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
-    // 规则行保持添加顺序：不按启用状态 / 名称重排，开关只改变状态不改变位置；
-    // 仅把「置顶」的规则整体提到本组最前面。
-    for (NSString *bundleID in bundleOrder) {
-        NSArray<FLEXingRule *> *original = groups[bundleID];
-        NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:original.count];
-        for (FLEXingRule *rule in original) if (rule.pinned) [ordered addObject:rule];
-        for (FLEXingRule *rule in original) if (!rule.pinned) [ordered addObject:rule];
+    // 规则行保持添加顺序；仅把「置顶」的规则整体提到本组最前面。
+    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:matching.count];
+    for (FLEXingRule *rule in matching) if (rule.pinned) [ordered addObject:rule];
+    for (FLEXingRule *rule in matching) if (!rule.pinned) [ordered addObject:rule];
 
+    NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
+    if (selectedBundle && ordered.count > 0) {
         [sections addObject:@{
-            FLEXingBundleIDKey: bundleID,
-            FLEXingAppNameKey: [self displayNameForBundle:bundleID],
+            FLEXingBundleIDKey: selectedBundle,
+            FLEXingAppNameKey: [self displayNameForBundle:selectedBundle],
             FLEXingRulesKey: [ordered copy]
         }];
     }
@@ -699,21 +745,38 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     return bundleID;
 }
 
+/// 概况只统计当前选中 App，不再汇总其它 App 的数据。
 - (void)updateSummary {
-    NSUInteger enabled = 0;
-    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
-    for (FLEXingRule *rule in self.allRules) {
-        if (rule.enabled) enabled += 1;
-        if (rule.bundleIdentifier.length) [bundles addObject:rule.bundleIdentifier];
+    NSString *bundleID = self.selectedBundleID;
+    if (!bundleID) {
+        self.summaryLabel.text = @"  暂无带规则的应用\n  点右上角 + 选择应用，再到目标 App 里选取元素";
+        return;
     }
 
-    self.summaryLabel.text = [NSString stringWithFormat:@"  %lu 条规则 · 已启用 %lu 条\n  覆盖 %lu 个应用 · 在目标 App 下次启动时生效",
-                              (unsigned long)self.allRules.count, (unsigned long)enabled, (unsigned long)bundles.count];
+    NSUInteger total = 0, enabled = 0;
+    for (FLEXingRule *rule in self.allRules) {
+        NSString *ruleBundle = rule.bundleIdentifier ?: @"";
+        if (![ruleBundle isEqualToString:bundleID]) continue;
+        total += 1;
+        if (rule.enabled) enabled += 1;
+    }
+    NSArray *visibleRules = self.sections.firstObject[FLEXingRulesKey] ?: @[];
+    NSString *secondLine = @"  左右滑动切换 App · 在目标 App 下次启动时生效";
+    if ([self hasActiveFilter]) {
+        // 明确告诉用户：搜索只在本 App 已添加的规则里进行，并显示命中条数。
+        secondLine = [NSString stringWithFormat:
+                      @"  仅当前 App 的规则 · 空格按层级递进 · 命中 %lu 条",
+                      (unsigned long)visibleRules.count];
+    }
+    self.summaryLabel.text = [NSString stringWithFormat:
+                              @"  %@ · %lu 条规则 · 已启用 %lu 条\n%@",
+                              [self displayNameForBundle:bundleID],
+                              (unsigned long)total, (unsigned long)enabled, secondLine];
 }
 
-/// 搜索词或用途筛选任一开启时，空列表提示应指向“筛选”而不是“没有规则”。
+/// 搜索词开启时，空列表提示应指向「筛选」而不是「没有规则」。
 - (BOOL)hasActiveFilter {
-    return self.query.length > 0 || self.categoryFilterIndex > 0;
+    return ![FLEXingPathSearch isEmptyQuery:self.query];
 }
 
 - (void)updateQuery:(NSString *)query {
@@ -795,7 +858,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     UIPasteboard.generalPasteboard.string = text;
-    [self showAlert:@"已复制规则 JSON" message:@"可在「订阅 → 从剪贴板导入」粘贴导入，或粘贴到其它 App。"];
+    [self showAlert:@"已复制规则 JSON" message:@"可在「导入导出 → 从剪贴板导入」粘贴导入，或粘贴到其它 App。"];
 }
 
 - (void)deleteRule:(FLEXingRule *)rule {
@@ -870,7 +933,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     if (self.sections.count == 0) {
         header.bundleID = nil;
-        [header configureWithTitle:([self hasActiveFilter] ? @"没有匹配的规则" : @"当前规则")
+        [header configureWithTitle:([self hasActiveFilter] ? @"当前 App 内没有匹配的规则" : @"当前规则")
                             detail:nil
                          collapsed:NO
                       showsChevron:NO];
@@ -1017,7 +1080,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (self.sections.count == 0 || section == (NSInteger)self.sections.count - 1) {
         if (self.sections.count == 0) {
             return [self hasActiveFilter]
-                ? @"换个关键词，或把用途筛选切回「全部」查看所有规则。"
+                ? @"搜索仅在当前 App 的规则内进行；空格分隔多层词（祖先 类 方法），或切换顶部 App。"
                 : @"还没有规则。点右上角 + 选择应用，再在目标 App 内选取元素。";
         }
         return @"点击行编辑，左滑创建副本或删除，长按可复制规则 JSON。重启目标 App 后生效。";
@@ -1038,9 +1101,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EmptyCell"];
         }
         BOOL filtered = [self hasActiveFilter];
-        cell.textLabel.text = filtered ? @"没有匹配的规则" : @"新建第一条规则";
+        cell.textLabel.text = filtered ? @"当前 App 内没有匹配的规则" : @"新建第一条规则";
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.text = filtered ? @"尝试搜索类名、应用名，或切换「全部」" : @"点击右上角 + 选择应用";
+        cell.detailTextLabel.text = filtered ? @"空格分层：祖先 类 方法，顺序由外到内" : @"点击右上角 + 选择应用";
         cell.detailTextLabel.textColor = UIColor.tertiaryLabelColor;
         cell.accessoryType = filtered ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
         cell.accessoryView = nil;

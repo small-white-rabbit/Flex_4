@@ -1093,6 +1093,551 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 
 #pragma mark - 完成组装
 
+// ─── 导出包自诊断（批次 4）──────────────────────────────────────────────
+// 全部基于「已经采集到内存里的数据」做纯计算：不访问运行时对象、不解引用 ivar、
+// 不 dladdr、不递归展开任意集合，因此不增加采集阶段硬预算，也不会重新引入
+// 1.3.1 的野指针崩溃路径。视图树遍历有独立的深度与条数上限。
+// 目的：让分析包自己说清「关注类是否覆盖、证据是否够用、已有规则怎么分布」，
+// 避免 AI 在缺少证据时编造 selector/className 被校验器拒绝。
+
+static void FLEXingAICollectNodeRows(NSArray *nodes, NSUInteger depth, NSUInteger maxDepth,
+                                     NSMutableArray *out, NSUInteger limit) {
+    if (depth > maxDepth || out.count >= limit) return;
+    for (id item in nodes ?: @[]) {
+        if (out.count >= limit) return;
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *node = item;
+        [out addObject:node];
+        id children = node[@"children"];
+        if ([children isKindOfClass:NSArray.class]) {
+            FLEXingAICollectNodeRows(children, depth + 1, maxDepth, out, limit);
+        }
+    }
+}
+
+/// 广告类名的保守判定：优先强关键词，再认 Swift 模块/驼峰里的 AD 边界。
+static BOOL FLEXingAILooksLikeAdClass(NSString *name) {
+    if (name.length == 0) return NO;
+    NSString *lower = name.lowercaseString;
+    NSArray<NSString *> *strongWords = @[@"advert", @"banner", @"splash", @"poster", @"gdt", @"buad",
+                                         @"pangolin", @"csj", @"noahad", @"admanager", @"adview",
+                                         @"adcell", @"adbanner", @"adbase", @"adcontainer",
+                                         @"adsplash", @"adfeed", @"adidentity", @"adslot",
+                                         @"adlabel", @"adimage", @"adrecommend"];
+    for (NSString *word in strongWords) {
+        if ([lower containsString:word]) return YES;
+    }
+    NSString *leaf = [name componentsSeparatedByString:@"."].lastObject ?: name;
+    if ([leaf hasPrefix:@"AD"] || [leaf hasPrefix:@"HCAD"] || [leaf hasPrefix:@"GDT"] ||
+        [leaf hasPrefix:@"BUAD"] || [leaf hasPrefix:@"ABU"]) return YES;
+    NSRange range = [leaf rangeOfString:@"AD"];
+    if (range.location != NSNotFound) {
+        NSUInteger next = NSMaxRange(range);
+        if (next >= leaf.length) return YES;
+        if ([[NSCharacterSet uppercaseLetterCharacterSet]
+                characterIsMember:[leaf characterAtIndex:next]]) return YES;
+    }
+    return NO;
+}
+
+/// 当前页面疑似广告位节点索引（只读快照，不修改视图树本身）。
+static NSArray<NSDictionary *> *FLEXingAIAdCandidateRows(NSArray *windowNodes, NSUInteger limit) {
+    NSMutableArray *flat = [NSMutableArray array];
+    FLEXingAICollectNodeRows(windowNodes, 0, kFLEXingAIMaxViewDepth, flat, kFLEXingAIMaxViewNodes);
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *node in flat) {
+        if (rows.count >= limit) break;
+        NSString *className = node[@"className"] ?: @"";
+        if (!FLEXingAILooksLikeAdClass(className)) continue;
+        NSDictionary *targeting = [node[@"targeting"] isKindOfClass:NSDictionary.class] ? node[@"targeting"] : @{};
+        [rows addObject:@{
+            @"nodeId": node[@"nodeId"] ?: @"",
+            @"className": className,
+            @"depth": node[@"depth"] ?: @0,
+            @"frame": node[@"frame"] ?: [NSNull null],
+            @"hidden": node[@"hidden"] ?: @NO,
+            @"ancestorSignature": targeting[@"ancestorSignature"] ?: @"",
+            @"windowClass": targeting[@"windowClass"] ?: @""
+        }];
+    }
+    return rows;
+}
+
+/// WebView 内容索引：视图树只能看到 WKCompositingView 这一层合成视图，
+/// 其下的 DOM 元素由 WebCore 渲染、不是 UIView，FLEX 视图选择器与原生视图树都无法选择。
+/// 这里只对已采集节点做纯归纳：不访问 WKWebView 运行时对象、不执行 JS、不读 ivar。
+static NSDictionary *FLEXingAIWebContentRows(NSArray *windowNodes,
+                                             NSArray *rules,
+                                             NSArray *viewControllers,
+                                             NSUInteger limit) {
+    NSMutableArray *flat = [NSMutableArray array];
+    FLEXingAICollectNodeRows(windowNodes, 0, kFLEXingAIMaxViewDepth, flat, kFLEXingAIMaxViewNodes);
+
+    NSMutableDictionary<NSString *, NSDictionary *> *byId = [NSMutableDictionary dictionary];
+    for (NSDictionary *node in flat) {
+        NSString *nid = node[@"nodeId"];
+        if ([nid isKindOfClass:NSString.class] && nid.length > 0) byId[nid] = node;
+    }
+
+    // 用顶层 window 节点的 frame 近似屏幕矩形，避免新增 UIScreen 运行时访问。
+    CGRect screenRect = CGRectZero;
+    for (NSDictionary *node in flat) {
+        if ([node[@"depth"] integerValue] != 0) continue;
+        NSDictionary *f = node[@"frame"];
+        if (![f isKindOfClass:NSDictionary.class]) continue;
+        CGFloat w = (CGFloat)[f[@"width"] doubleValue], h = (CGFloat)[f[@"height"] doubleValue];
+        if (w > 0 && h > 0) { screenRect = CGRectMake(0, 0, w, h); break; }
+    }
+    if (CGRectIsEmpty(screenRect)) screenRect = CGRectMake(0, 0, 390, 844);
+
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *rowMap = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    for (NSDictionary *node in flat) {
+        if (order.count >= limit) break;
+        NSString *cn = node[@"className"] ?: @"";
+        if (![cn isEqualToString:@"WKWebView"]) continue;
+        NSString *nid = node[@"nodeId"] ?: @"";
+        if (nid.length == 0) continue;
+        NSDictionary *f = [node[@"frame"] isKindOfClass:NSDictionary.class] ? node[@"frame"] : nil;
+        CGFloat x = (CGFloat)[f[@"x"] doubleValue], y = (CGFloat)[f[@"y"] doubleValue];
+        CGFloat w = (CGFloat)[f[@"width"] doubleValue], h = (CGFloat)[f[@"height"] doubleValue];
+        CGRect r = CGRectMake(x, y, w, h);
+        BOOL tiny = (w < 44.0 || h < 44.0);
+        BOOL offscreen = (x < -1.0 || y < -1.0 || !CGRectIntersectsRect(r, screenRect));
+        NSDictionary *targeting = [node[@"targeting"] isKindOfClass:NSDictionary.class] ? node[@"targeting"] : @{};
+        NSMutableDictionary *row = [NSMutableDictionary dictionary];
+        row[@"nodeId"] = nid;
+        row[@"className"] = cn;
+        row[@"depth"] = node[@"depth"] ?: @0;
+        row[@"frame"] = node[@"frame"] ?: [NSNull null];
+        row[@"windowClass"] = targeting[@"windowClass"] ?: @"";
+        row[@"ancestorSignature"] = targeting[@"ancestorSignature"] ?: @"";
+        row[@"onScreen"] = @(!tiny && !offscreen);
+        row[@"offscreenPreload"] = @(tiny && offscreen);
+        row[@"compositingViewCount"] = @0;
+        row[@"contentType"] = @"webContent";
+        row[@"nativeSelectableBelowCompositingLayer"] = @NO;
+        row[@"recommendedAction"] = @16;
+        row[@"recommendedActionName"] = @"BlockAdHosts";
+        row[@"hint"] = (tiny && offscreen)
+            ? @"离屏/极小尺寸 WKWebView，通常是预加载或 JS 桥，不代表用户看到的广告位；本包没有采集到目标广告所在的 WebView，请在该广告真实显示的页面重新导出。"
+            : @"WKCompositingView 及以下是 WebCore 合成层，DOM 元素不是 UIView，FLEX 视图选择器与原生视图树都无法选择具体广告元素；不要生成 L2 视图规则，请用 action=16 域名拦截 + H5 CSS 注入。";
+        rowMap[nid] = row;
+        [order addObject:nid];
+    }
+
+    // 一次回溯统计每个 WKWebView 子树下的 WKCompositingView 层数（有界 12 跳）。
+    for (NSDictionary *node in flat) {
+        NSString *cn = node[@"className"] ?: @"";
+        if (![cn isEqualToString:@"WKCompositingView"]) continue;
+        NSString *pid = node[@"parentNodeId"] ?: @"";
+        NSUInteger hop = 0;
+        while (pid.length > 0 && hop < 12) {
+            NSMutableDictionary *row = rowMap[pid];
+            if (row) {
+                row[@"compositingViewCount"] = @([row[@"compositingViewCount"] integerValue] + 1);
+                break;
+            }
+            pid = [byId[pid][@"parentNodeId"] isKindOfClass:NSString.class]
+                ? byId[pid][@"parentNodeId"] : @"";
+            hop++;
+        }
+    }
+
+    NSMutableArray *items = [NSMutableArray array];
+    NSUInteger visible = 0, off = 0;
+    for (NSString *nid in order) {
+        NSDictionary *row = rowMap[nid];
+        if ([row[@"onScreen"] boolValue]) visible++; else off++;
+        [items addObject:row];
+    }
+
+    BOOL blockEnabled = NO;
+    for (NSDictionary *rule in rules) {
+        if ([rule[@"action"] integerValue] == 16 && [rule[@"enabled"] boolValue]) { blockEnabled = YES; break; }
+    }
+
+    NSMutableArray *warnings = [NSMutableArray array];
+    [warnings addObject:@"WKCompositingView 以下的广告是 DOM 元素，不是 UIView：FLEX 视图选择器最多只能选到这一层，原生视图树也无法再向下展开。此类广告不能生成 L2/L3 视图规则，只能走 action=16 BlockAdHosts（网络层域名拦截 + WKWebView 注入 CSS）或输出 []。"];
+    if (!blockEnabled) {
+        [warnings addObject:@"existingRules 中没有已启用的 action=16 BlockAdHosts 规则：网络层广告域名拦截与 WKWebView 的 H5 广告 CSS 注入当前完全没有生效，内容页/主贴内由网页渲染的广告因此无法被去除。"];
+    }
+    if (visible == 0 && items.count > 0) {
+        [warnings addObject:[NSString stringWithFormat:
+            @"本次采集到的 %lu 个 WKWebView 全部是离屏/极小尺寸（预加载或 JS 桥），没有一个是当前屏幕上真实展示内容的 WebView；目标广告所在的页面未被采集。请打开该广告真实显示的页面（如主贴内容页）后重新导出，并在采集前确认广告已渲染出来。",
+            (unsigned long)off]];
+    }
+
+    NSMutableArray *businessVCs = [NSMutableArray array];
+    for (id item in viewControllers ?: @[]) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = item[@"className"] ?: @"";
+        if (name.length == 0) continue;
+        if ([name hasPrefix:@"UI"] || [name hasPrefix:@"_UI"] || [name hasPrefix:@"FLEX"]) continue;
+        if (businessVCs.count < 12) [businessVCs addObject:name];
+    }
+
+    return @{
+        @"count": @(items.count),
+        @"visibleWebContentCount": @(visible),
+        @"offscreenCount": @(off),
+        @"blockAdHostsEnabled": @(blockEnabled),
+        @"nativeViewTreeLimitation": @"WKCompositingView / WKContentView 之下没有 UIView 子节点，DOM 由 WebCore 合成渲染；视图隐藏、frame 归零、约束回收等 L2/L3 动作在这里都无效。",
+        @"recommendedAction": @{
+            @"action": @16,
+            @"name": @"BlockAdHosts",
+            @"reason": @"唯一能触达 WKWebView 内广告的现有动作：按域名拦截请求 + 注入隐藏广告容器的 CSS",
+            @"configHint": @"规则的 adFilterKeys 可补充该广告实际请求域名关键词（逗号分隔），留空则用内置列表",
+            @"aiRuleChannel": @"unsupported",
+            @"aiRuleChannelReason": @"FLEXingAIRuleValidator 要求 L1 规则的 className/selector/typeEncoding 必须存在于 runtime.detailedClasses；该动作使用虚拟类 FLEXingAdHostBlocker，无法通过 AI 导入校验，因此不要输出 action=16 的 AI 规则。",
+            @"manualSteps": @"在插件里对任意视图长按 → 「广告域名拦截（网络层 / H5）…」开启；或手动新建 action=16 规则（className=FLEXingAdHostBlocker、selector=blockAdHosts、typeEncoding=v@:），并在 adFilterKeys 填入该广告实际请求域名关键词。"
+        },
+        @"businessViewControllers": businessVCs,
+        @"items": items,
+        @"warnings": warnings
+    };
+}
+
+/// 广告身份/标记 selector 判定：明确词直接命中；ad 前缀方法再要求跟随标记类词。
+/// 避免 aditem / adtype 这类子串把 preloadItems、threadType、addSubview 误判成广告 getter。
+static BOOL FLEXingAIIsAdFlagSelector(NSString *lower) {
+    static NSArray<NSString *> *exactWords;
+    static NSArray<NSString *> *suffixWords;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exactWords = @[@"adidentity", @"adlabel", @"adtag", @"adslot",
+                       @"adflag", @"isadvert", @"advertisement", @"adinfo", @"isad"];
+        suffixWords = @[@"type", @"model", @"item", @"content", @"source", @"banner", @"mark"];
+    });
+    for (NSString *word in exactWords) {
+        if ([lower containsString:word]) return YES;
+    }
+    if ([lower hasPrefix:@"ad"] || [lower hasPrefix:@"setad"] || [lower hasPrefix:@"isad"]) {
+        for (NSString *word in suffixWords) {
+            if ([lower containsString:word]) return YES;
+        }
+    }
+    return NO;
+}
+
+/// 从详细类元数据里挑出「结束/跳过 selector」与「广告标记 getter」候选。
+/// methodRowsForClass 已写出 argumentCount（method_getNumberOfArguments，含 self/_cmd），
+/// 因此 0 参数 void 可直接判定，正好对应 action=18 的硬门禁证据。
+static NSArray<NSDictionary *> *FLEXingAICandidateSelectorRows(NSArray *detailedClasses,
+                                                                NSArray *rules,
+                                                                NSUInteger limit) {
+    // 给 existingRules 里的结束 selector 留出固定名额，避免被海量的类方法候选挤掉。
+    NSUInteger methodLimit = limit > 60 ? limit - 60 : limit;
+    NSArray<NSString *> *finishWords = @[@"finish", @"enter", @"skip", @"jump", @"close", @"dismiss",
+                                         @"clear", @"end", @"complete", @"timeout", @"over",
+                                         @"cancel", @"stop"];
+    // 广告身份判定统一走 FLEXingAIIsAdFlagSelector，详细类与已有规则共用一套词表。
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *cls in detailedClasses) {
+        if (rows.count >= methodLimit) break;
+        NSString *className = cls[@"className"] ?: @"";
+        NSArray *methods = cls[@"instanceMethods"];
+        if (![methods isKindOfClass:NSArray.class]) continue;
+        for (NSDictionary *method in methods) {
+            if (rows.count >= methodLimit) break;
+            NSString *selector = method[@"selector"] ?: @"";
+            NSString *encoding = method[@"typeEncoding"] ?: @"";
+            NSInteger argc = [method[@"argumentCount"] integerValue];
+            NSString *lower = selector.lowercaseString;
+            BOOL finishLike = NO, adFlagLike = NO;
+            for (NSString *word in finishWords) {
+                if ([lower containsString:word]) { finishLike = YES; break; }
+            }
+            adFlagLike = FLEXingAIIsAdFlagSelector(lower);
+            if (!finishLike && !adFlagLike) continue;
+            BOOL zeroArgVoid = (argc <= 2 && [encoding hasPrefix:@"v"] && ![selector containsString:@":"]);
+            BOOL isSetter = [selector hasPrefix:@"set"] && [selector hasSuffix:@":"];
+            [rows addObject:@{
+                @"className": className,
+                @"selector": selector,
+                @"typeEncoding": encoding,
+                @"argumentCount": @(argc),
+                @"kind": adFlagLike ? (isSetter ? @"adFlagSetter" : @"adFlagGetter")
+                                    : (zeroArgVoid ? @"finishCandidate" : @"relatedMethod"),
+                @"usableForInvokeAdFinish": @(finishLike && zeroArgVoid),
+                @"source": @"runtime.detailedClasses",
+                @"suggestedAdFilterKey": adFlagLike ? selector : @"",
+                @"hint": adFlagLike
+                    ? (isSetter
+                        ? @"广告身份/标记 setter：只 Skip 写入不会让广告条目消失，需在数据源/插入点用 action=13/17"
+                        : @"广告身份/标记 getter：可作为 adFilterKeys 键名候选或 action=0 的证据；只隐藏标签不会移除广告条目")
+                    : (zeroArgVoid ? @"可作为 action=18 的 value（须与规则 className 一致）"
+                                   : @"仅作流程线索，签名不满足 InvokeAdFinish 硬门禁")
+            }];
+        }
+    }
+
+    // 目标类被裁剪出 detailedClasses 时，「结束/跳过 selector」往往还留在已有规则里
+    // （例如 HCADLaunchViewControllerV2 的 enterApp / jumpOverAction）。把它们一并列出，
+    // 并标出原有 action 与启用状态，AI 才能看出「结束路径被 Skip 堵死」这类根因。
+    for (NSDictionary *rule in rules) {
+        if (rows.count >= limit) break;
+        NSString *selector = rule[@"selector"] ?: @"";
+        NSString *encoding = rule[@"typeEncoding"] ?: @"";
+        NSString *lower = selector.lowercaseString;
+        BOOL finishLike = NO, adFlagLike = NO;
+        for (NSString *word in finishWords) {
+            if ([lower containsString:word]) { finishLike = YES; break; }
+        }
+        adFlagLike = FLEXingAIIsAdFlagSelector(lower);
+        if (!finishLike && !adFlagLike) continue;
+        BOOL zeroArgVoid = ([encoding hasPrefix:@"v"] && ![selector containsString:@":"]);
+        [rows addObject:@{
+            @"className": rule[@"className"] ?: @"",
+            @"selector": selector,
+            @"typeEncoding": encoding,
+            @"kind": adFlagLike ? @"adFlagRuleFromExistingRule"
+                                : (zeroArgVoid ? @"finishCandidateFromExistingRule" : @"relatedMethodFromExistingRule"),
+            @"usableForInvokeAdFinish": @(finishLike && zeroArgVoid),
+            @"source": @"existingRules",
+            @"ruleUUID": rule[@"ruleUUID"] ?: @"",
+            @"existingAction": rule[@"action"] ?: @0,
+            @"existingEnabled": rule[@"enabled"] ?: @NO,
+            @"suggestedAdFilterKey": adFlagLike ? selector : @"",
+            @"hint": adFlagLike
+                ? @"已有规则只作用于广告身份 getter/setter：Skip 它不会让广告条目消失，需在数据源/插入点改用 action=13/17，并把该字段名写进 adFilterKeys"
+                : (zeroArgVoid ? @"已有规则里的 0 参数 void 结束 selector；若它是 Skip 且启用会堵死结束路径，若是禁用则可作为 action=18 的 value"
+                               : @"已有规则中的流程线索，签名不满足 InvokeAdFinish 硬门禁")
+        }];
+    }
+    return rows;
+}
+
+static NSDictionary *FLEXingAIRuleSummary(NSArray *rules) {
+    NSUInteger enabled = 0, disabled = 0;
+    NSMutableDictionary<NSString *, NSNumber *> *byLayer = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *byAction = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *byAdType = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *countByClass = [NSMutableDictionary dictionary];
+    for (NSDictionary *rule in rules) {
+        if ([rule[@"enabled"] boolValue]) enabled++; else disabled++;
+        NSString *layerKey = [NSString stringWithFormat:@"%ld", (long)[rule[@"layer"] integerValue]];
+        NSString *actionKey = [NSString stringWithFormat:@"%ld", (long)[rule[@"action"] integerValue]];
+        NSString *adTypeKey = [NSString stringWithFormat:@"%ld", (long)[rule[@"adType"] integerValue]];
+        byLayer[layerKey] = @([byLayer[layerKey] integerValue] + 1);
+        byAction[actionKey] = @([byAction[actionKey] integerValue] + 1);
+        byAdType[adTypeKey] = @([byAdType[adTypeKey] integerValue] + 1);
+        NSString *className = rule[@"className"] ?: @"";
+        countByClass[className] = @([countByClass[className] integerValue] + 1);
+    }
+    // 高占比 Skip 是「广告隐藏但结束流程被堵死」的典型信号，直接写进包里，
+    // 避免 AI 只看到单条规则而忽略整体策略失衡。
+    NSUInteger skipCount = [byAction[@"1"] integerValue];
+    NSMutableArray *warnings = [NSMutableArray array];
+    if (rules.count > 0 && skipCount * 2 > rules.count) {
+        [warnings addObject:[NSString stringWithFormat:
+            @"现有规则中 action=1 Skip 共 %lu 条（占 %.0f%%）。跳过 viewDidLoad / dealloc / 清理与超时回调会堵死启动流程的结束出口，导致「广告已隐藏但倒计时仍在」；结束路径优先改用 action=18 InvokeAdFinish，并保留清理回调。",
+            (unsigned long)skipCount, rules.count ? (100.0 * (double)skipCount / (double)rules.count) : 0.0]];
+    }
+    if (rules.count > 0 && disabled == 0) {
+        [warnings addObject:@"当前没有禁用规则，无法做 A/B 对照；导入 AI 补丁时请保持默认禁用，逐条验证。"];
+    }
+    return @{
+        @"count": @(rules.count),
+        @"enabledCount": @(enabled),
+        @"disabledCount": @(disabled),
+        @"byLayer": byLayer,
+        @"byAction": byAction,
+        @"byAdType": byAdType,
+        @"countByClassName": countByClass,
+        @"warnings": warnings
+    };
+}
+
+/// 取第一个业务 ViewController 类名（跳过 UI*/_UI*/FLEX* 系统控制器），
+/// 用来给「采集页面对不对」提供线索。
+static NSString *FLEXingAIBusinessPageHint(NSArray *viewControllers) {
+    for (id item in viewControllers ?: @[]) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = item[@"className"] ?: @"";
+        if (name.length == 0) continue;
+        if ([name hasPrefix:@"UI"] || [name hasPrefix:@"_UI"] || [name hasPrefix:@"FLEX"]) continue;
+        return name;
+    }
+    return viewControllers.count > 0 ? @"(仅系统控制器)" : @"(无)";
+}
+
+/// intent 与关注类的一致性提示：只给关键词级 warning，不阻断导出。
+/// 这次的踩坑正是「描述写启动广告、关注类却选了首页 banner、采集页停在首页」——
+/// 证据覆盖检查发现不了这个，需要单独提示。
+static NSDictionary *FLEXingAIIntentAlignment(NSString *freeText, NSArray *focusNames,
+                                               NSArray *viewControllers) {
+    NSString *text = freeText.lowercaseString ?: @"";
+    NSString *scenario = @"unknown";
+    NSArray<NSString *> *expectedWords = @[];
+    if ([text containsString:@"启动"] || [text containsString:@"开屏"] || [text containsString:@"闪屏"] ||
+        [text containsString:@"倒计时"] || [text containsString:@"splash"] ||
+        [text containsString:@"countdown"] || [text containsString:@"launch"]) {
+        scenario = @"launch";
+        expectedWords = @[@"launch", @"splash", @"countdown", @"openscreen", @"adlaunch"];
+    } else if ([text containsString:@"信息流"] || [text containsString:@"首页"] ||
+               [text containsString:@"推荐"] || [text containsString:@"feed"] ||
+               [text containsString:@"banner"] || [text containsString:@"横幅"]) {
+        scenario = @"feed";
+        expectedWords = @[@"feed", @"home", @"banner", @"recommend", @"list"];
+    } else if ([text containsString:@"主贴"] || [text containsString:@"帖子"] ||
+               [text containsString:@"回复"] || [text containsString:@"详情"] ||
+               [text containsString:@"底部"] || [text containsString:@"楼层"] ||
+               [text containsString:@"reply"] || [text containsString:@"post"] ||
+               [text containsString:@"thread"]) {
+        scenario = @"post";
+        expectedWords = @[@"reply", @"post", @"detail", @"thread", @"bottom", @"floor"];
+    }
+
+    BOOL aligned = YES;
+    NSString *warning = @"";
+    if (![scenario isEqualToString:@"unknown"] && focusNames.count > 0) {
+        BOOL matched = NO;
+        for (NSString *name in focusNames) {
+            NSString *lower = name.lowercaseString;
+            for (NSString *word in expectedWords) {
+                if ([lower containsString:word]) { matched = YES; break; }
+            }
+            if (matched) break;
+        }
+        if (!matched) {
+            aligned = NO;
+            warning = [NSString stringWithFormat:
+                @"intent 描述指向「%@」场景，但 focus.classNames（%@）里没有该场景的类名；当前页面业务控制器为 %@。很可能关注类选错或采集页面不对，请在该广告位真实显示时重新导出并改选关注类。",
+                scenario, [focusNames componentsJoinedByString:@", "],
+                FLEXingAIBusinessPageHint(viewControllers)];
+        }
+    }
+    return @{
+        @"detectedScenario": scenario,
+        @"aligned": @(aligned),
+        @"warning": warning,
+        @"note": @"仅为关键词级提示，不阻断导出；证据是否够用仍以 coverage.summary 为准。"
+    };
+}
+
+/// 关注类覆盖率：直接回答「这份包够不够产出合规规则」。
+static NSDictionary *FLEXingAICoverage(NSArray *focusNames, NSArray *loadedClasses,
+                                       NSArray *detailedClasses, NSArray *focusNodes,
+                                       NSArray *rules, NSArray *windowNodes,
+                                       NSString *freeText, NSArray *viewControllers) {
+    NSMutableSet *loadedSet = [NSMutableSet set];
+    for (NSDictionary *entry in loadedClasses) {
+        if ([entry[@"className"] isKindOfClass:NSString.class]) [loadedSet addObject:entry[@"className"]];
+    }
+    NSMutableDictionary *detailedMap = [NSMutableDictionary dictionary];
+    for (NSDictionary *cls in detailedClasses) {
+        if ([cls[@"className"] isKindOfClass:NSString.class]) detailedMap[cls[@"className"]] = cls;
+    }
+    NSMutableArray *flat = [NSMutableArray array];
+    FLEXingAICollectNodeRows(windowNodes, 0, kFLEXingAIMaxViewDepth, flat, kFLEXingAIMaxViewNodes);
+    NSMutableDictionary<NSString *, NSNumber *> *viewCounts = [NSMutableDictionary dictionary];
+    for (NSDictionary *node in flat) {
+        NSString *className = node[@"className"] ?: @"";
+        viewCounts[className] = @([viewCounts[className] integerValue] + 1);
+    }
+    NSMutableDictionary<NSString *, NSNumber *> *focusNodeCounts = [NSMutableDictionary dictionary];
+    for (NSDictionary *node in focusNodes) {
+        NSString *className = node[@"className"] ?: @"";
+        focusNodeCounts[className] = @([focusNodeCounts[className] integerValue] + 1);
+    }
+    NSMutableDictionary<NSString *, NSNumber *> *ruleCounts = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray *> *ruleUUIDs = [NSMutableDictionary dictionary];
+    for (NSDictionary *rule in rules) {
+        NSString *className = rule[@"className"] ?: @"";
+        ruleCounts[className] = @([ruleCounts[className] integerValue] + 1);
+        NSMutableArray *list = ruleUUIDs[className];
+        if (!list) { list = [NSMutableArray array]; ruleUUIDs[className] = list; }
+        if (list.count < 30) [list addObject:rule[@"ruleUUID"] ?: @""];
+    }
+
+    NSMutableArray *rows = [NSMutableArray array];
+    NSUInteger inDetailed = 0, inViewTree = 0, missingDetailed = 0, missingViewTree = 0;
+    for (NSString *name in focusNames) {
+        if (name.length == 0) continue;
+        NSDictionary *details = detailedMap[name];
+        NSUInteger viewNodeCount = [viewCounts[name] integerValue];
+        BOOL hasDetails = details != nil, hasViewNode = viewNodeCount > 0;
+        if (hasDetails) inDetailed++; else missingDetailed++;
+        if (hasViewNode) inViewTree++; else missingViewTree++;
+        NSString *mode = @"absent";
+        if (hasDetails) {
+            mode = [details[@"metadataMode"] isKindOfClass:NSString.class] ? details[@"metadataMode"] : @"full";
+        }
+        [rows addObject:@{
+            @"className": name,
+            @"inLoadedClasses": @([loadedSet containsObject:name]),
+            @"inDetailedClasses": @(hasDetails),
+            @"metadataMode": mode,
+            @"inViewTree": @(hasViewNode),
+            @"viewNodeCount": @(viewNodeCount),
+            @"focusViewNodeCount": @([focusNodeCounts[name] integerValue]),
+            @"relatedRuleCount": @([ruleCounts[name] integerValue]),
+            @"relatedRuleUUIDs": ruleUUIDs[name] ?: @[]
+        }];
+    }
+
+    NSMutableArray *recommendations = [NSMutableArray array];
+    if (focusNames.count == 0) {
+        [recommendations addObject:@"未选择关注类：本次是「当前页面全量」快照。若要针对特定广告位产出合规规则，请在采集页用「关注目标（当前页面 UI / 搜索类）」指定目标类后重新导出。"];
+    }
+    if (missingViewTree > 0) {
+        [recommendations addObject:[NSString stringWithFormat:
+            @"%lu 个关注类未出现在当前视图树：L2/L3 规则的 className 必须通过 viewTree 校验，缺失时只能输出 []。请在该广告位真实显示的页面重新采集（启动广告需冷启动、开屏显示时；帖子内广告需打开主贴、广告出现时），并把关注类改选为对应类。",
+            (unsigned long)missingViewTree]];
+    }
+    if (missingDetailed > 0) {
+        [recommendations addObject:[NSString stringWithFormat:
+            @"%lu 个关注类没有详细方法元数据：L1 规则的 selector/typeEncoding 无法取证。请确认类名拼写（Swift 类需带模块前缀），或在「搜索类」里重新选中该类后再导出。",
+            (unsigned long)missingDetailed]];
+    }
+    if (focusNames.count > 0 && missingViewTree == 0 && missingDetailed == 0) {
+        [recommendations addObject:@"关注类已同时具备详细元数据与视图树节点，可生成 L1/L2 规则；仍需在 note 中写明证据 ID/节点路径。"];
+    }
+    [recommendations addObject:@"existingRules 是当前 App 已有规则快照；先看 ruleSummary 与 coverage.classes[].relatedRuleUUIDs，避免重复造规则或把已生效规则改成 Skip。"];
+
+    NSDictionary *alignment = FLEXingAIIntentAlignment(freeText, focusNames, viewControllers);
+    if (![alignment[@"aligned"] boolValue]) {
+        NSString *warning = alignment[@"warning"] ?: @"";
+        if (warning.length > 0) [recommendations insertObject:warning atIndex:0];
+    }
+
+    return @{
+        @"focusClassNames": focusNames ?: @[],
+        @"classes": rows,
+        @"summary": @{
+            @"focusClassCount": @(rows.count),
+            @"coveredInDetailedClasses": @(inDetailed),
+            @"missingInDetailedClasses": @(missingDetailed),
+            @"coveredInViewTree": @(inViewTree),
+            @"missingInViewTree": @(missingViewTree),
+            @"canProduceL1Rules": @(rows.count > 0 && missingDetailed == 0),
+            @"canProduceL2Rules": @(rows.count > 0 && missingViewTree == 0)
+        },
+        @"intentAlignment": alignment,
+        @"recommendations": recommendations
+    };
+}
+
+static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
+                                             NSUInteger loadedCount, NSUInteger detailedCount,
+                                             NSUInteger nodeCount, NSUInteger objectCount,
+                                             NSUInteger methodCount) {
+    NSArray *observations = @[
+        @{@"key": @"maxDetailedClasses", @"limit": @(kFLEXingAIMaxDetailedClasses),
+          @"observed": @(detailedCount), @"scope": @"runtime.detailedClasses"},
+        @{@"key": @"maxViewNodes", @"limit": @(kFLEXingAIMaxViewNodes),
+          @"observed": @(nodeCount), @"scope": @"viewTree.windows"},
+        @{@"key": @"maxObjects", @"limit": @(kFLEXingAIMaxObjects),
+          @"observed": @(objectCount), @"scope": @"objectGraph.objects"},
+        @{@"key": @"loadedClasses", @"limit": @0, @"observed": @(loadedCount),
+          @"scope": @"runtime.loadedClasses", @"note": @"已加载类索引不裁剪，只影响详细元数据取样"},
+        @{@"key": @"methodCount", @"limit": @(kFLEXingAIMaxMethodRows), @"observed": @(methodCount),
+          @"scope": @"runtime.detailedClasses[].instanceMethods / classMethods", @"note": @"该上限按类计算"}
+    ];
+    return @{@"truncated": @(truncated), @"notes": notes ?: @[], @"observations": observations};
+}
+
 - (void)finish {
     if (self.finished) return;
     self.finished = YES;
@@ -1117,11 +1662,67 @@ static NSMutableSet *gFLEXingAIActiveSessions;
     FLEXingAICaptureIntent *exportIntent = [self.intent copy];
     exportIntent.freeText = FLEXingAIRedactedText(self.intent.freeText, self.intent.privacyRedact);
 
+    // ── 批次 4：包自诊断。全部是对已采集数据的纯内存归纳，任何异常都降级为空，
+    //    绝不让诊断逻辑影响主包导出。──
+    NSDictionary *coverage = @{};
+    NSDictionary *ruleSummary = @{};
+    NSDictionary *webViews = @{};
+    NSArray *candidateSelectors = @[];
+    NSArray *adCandidates = @[];
+    NSDictionary *truncation = @{};
+    @try {
+        NSArray *focusNames = self.intent.focusClassNames ?: @[];
+        coverage = FLEXingAICoverage(focusNames,
+                                    self.loadedClassIndex ?: @[],
+                                    self.detailedClasses ?: @[],
+                                    self.focusNodes ?: @[],
+                                    existingRuleDictionaries,
+                                    self.windowNodes ?: @[],
+                                    exportIntent.freeText ?: @"",
+                                    self.controllers ?: @[]) ?: @{};
+        ruleSummary = FLEXingAIRuleSummary(existingRuleDictionaries) ?: @{};
+        webViews = FLEXingAIWebContentRows(self.windowNodes ?: @[],
+                                          existingRuleDictionaries,
+                                          self.controllers ?: @[], 40) ?: @{};
+        candidateSelectors = FLEXingAICandidateSelectorRows(self.detailedClasses ?: @[],
+                                                           existingRuleDictionaries, 200) ?: @[];
+        adCandidates = FLEXingAIAdCandidateRows(self.windowNodes ?: @[], 120) ?: @[];
+        truncation = FLEXingAITruncationInfo(self.bundle.truncated, self.limitNotes ?: @[],
+                                            self.loadedClassIndex.count, self.detailedClasses.count,
+                                            self.nodeCounter, self.objectRows.count, self.methodCount) ?: @{};
+        // WebView 盲区提示并入 coverage，让 AI 只读一处就能看到全部重采与动作建议。
+        NSArray *webWarnings = webViews[@"warnings"] ?: @[];
+        if (webWarnings.count > 0) {
+            NSMutableDictionary *mutableCoverage = [coverage mutableCopy];
+            NSArray *old = [mutableCoverage[@"recommendations"] isKindOfClass:NSArray.class]
+                ? mutableCoverage[@"recommendations"] : @[];
+            NSMutableArray *recs = [NSMutableArray arrayWithArray:old];
+            [recs addObjectsFromArray:webWarnings];
+            mutableCoverage[@"recommendations"] = recs;
+            mutableCoverage[@"webContent"] = @{
+                @"count": webViews[@"count"] ?: @0,
+                @"visibleWebContentCount": webViews[@"visibleWebContentCount"] ?: @0,
+                @"blockAdHostsEnabled": webViews[@"blockAdHostsEnabled"] ?: @NO
+            };
+            coverage = mutableCoverage;
+        }
+    } @catch (NSException *exception) { }
+
     struct utsname systemInfo;
     uname(&systemInfo);
     NSMutableDictionary *root = [NSMutableDictionary dictionary];
     root[@"format"] = @"FlexPatchAIAnalysisTree";
     root[@"schemaVersion"] = @2;
+    root[@"generator"] = @{
+        @"name": @"FlexPatch",
+        @"component": @"FLEXingAIContextBuilder",
+        @"treeSchemaVersion": @2,
+        @"ruleSchemaVersion": @1,
+        @"capabilities": @[@"focusCoverageDiagnostics", @"candidateSelectors",
+                           @"structuredTruncation", @"ruleSummary", @"adCandidateIndex",
+                           @"webContentIndex", @"adIdentityGetters"],
+        @"hint": @"本包是只读运行时快照；所有结论必须基于 viewTree / runtime / existingRules 中的真实证据。"
+    };
     root[@"capture"] = @{
         @"captureId": self.bundle.captureId ?: @"",
         @"capturedAt": [self.isoFormatter stringFromDate:[NSDate date]] ?: @"",
@@ -1141,13 +1742,14 @@ static NSMutableSet *gFLEXingAIActiveSessions;
             @"maxDetailedClasses": @(kFLEXingAIMaxDetailedClasses),
             @"ivarValueMode": @"declared-only-no-dereference"
         },
+        @"truncation": truncation,
         @"notes": self.limitNotes ?: @[]
     };
     root[@"intent"] = exportIntent.dictionaryRepresentation;
     root[@"focus"] = @{
         @"classNames": self.intent.focusClassNames ?: @[],
         @"viewNodes": self.focusNodes ?: @[],
-        @"hint": @"focus.classNames 中的类在 runtime.detailedClasses 中优先获得完整方法、属性、ivar 与协议元数据；focus.viewNodes 是这些类在当前页面命中的视图节点。"
+        @"hint": @"focus.classNames 中的类在 runtime.detailedClasses 中优先获得完整方法、属性、ivar 与协议元数据；focus.viewNodes 是这些类在当前页面命中的视图节点。覆盖率与证据是否够用请看顶层 coverage。"
     };
     root[@"viewTree"] = @{
         @"windowCount": @(self.windowNodes.count),
@@ -1168,6 +1770,11 @@ static NSMutableSet *gFLEXingAIActiveSessions;
         @"detailedClasses": self.detailedClasses ?: @[]
     };
     root[@"existingRules"] = existingRuleDictionaries;
+    root[@"coverage"] = coverage;
+    root[@"ruleSummary"] = ruleSummary;
+    root[@"candidateSelectors"] = candidateSelectors;
+    root[@"adCandidates"] = adCandidates;
+    root[@"webViews"] = webViews;
     root[@"ruleGuide"] = ruleGuide;
     if (self.intent.screenshot && !self.bundle.cancelled) {
         NSData *image = FLEXingAIScreenshot(self.windows);

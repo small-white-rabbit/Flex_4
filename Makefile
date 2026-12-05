@@ -101,6 +101,7 @@ TWEAK_NAME = FLEXing
 $(TWEAK_NAME)_GENERATOR = internal
 $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
+	Shared/FLEXingPathSearch.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
@@ -153,8 +154,11 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingAppDelegate.m \
 	FLEXingManager/FLEXingTabBarController.m \
 	FLEXingManager/FLEXingHomeViewController.m \
+	FLEXingManager/FLEXingAppIconLoader.m \
+	FLEXingManager/FLEXingAppWheelView.m \
 	FLEXingManager/FLEXingPatchListViewController.m \
 	FLEXingManager/FLEXingSubscriptionsViewController.m \
+	FLEXingManager/FLEXingRuleExportViewController.m \
 	FLEXingManager/FLEXingImportPreviewViewController.m \
 	FLEXingManager/FLEXingSettingsViewController.m \
 	FLEXingManager/FLEXingAppsViewController.m \
@@ -162,6 +166,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingUsageViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
+	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingAppEnumerator.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \

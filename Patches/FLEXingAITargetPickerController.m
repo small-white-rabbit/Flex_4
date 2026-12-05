@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAITargetPickerController.h"
+#import "../Shared/FLEXingPathSearch.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
 
@@ -82,7 +83,7 @@ static NSString *FLEXingAITargetAncestorSignature(UIView *view) {
     self.searchController.searchResultsUpdater = self;
     self.searchController.obscuresBackgroundDuringPresentation = NO;
     self.searchController.hidesNavigationBarDuringPresentation = NO;
-    self.searchController.searchBar.placeholder = @"搜索类名 / 层级路径";
+    self.searchController.searchBar.placeholder = @"空格分层：祖先 类（如 Window Feed Cell）";
     self.navigationItem.searchController = self.searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
@@ -185,24 +186,29 @@ static NSString *FLEXingAITargetAncestorSignature(UIView *view) {
 #pragma mark - 筛选
 
 - (void)applyFilter {
-    NSString *query = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:self.query];
     NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
     if (self.mode == 0) {
         for (NSDictionary *row in self.uiRows) {
             if (rows.count >= kFLEXingAITargetSearchLimit) break;
             NSString *className = row[@"className"] ?: @"";
             NSString *ancestor = row[@"ancestor"] ?: @"";
-            if (query.length == 0 ||
-                [className rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                [ancestor rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            // 视图树天然层级：祖先链 "A>B>C" 逐级展开，当前类作为最深一级。
+            // 于是 "window feed cell" 就是「一级 window、二级 feed、三级 cell」。
+            NSMutableArray<NSString *> *levels = [NSMutableArray array];
+            [levels addObjectsFromArray:[FLEXingPathSearch levelsFromPath:ancestor]];
+            [levels addObject:className];
+            NSString *imageName = row[@"imageName"] ?: @"";
+            if (imageName.length > 0) [levels addObject:imageName];
+            if (tokens.count == 0 || [FLEXingPathSearch matchesTokens:tokens levels:levels]) {
                 [rows addObject:row];
             }
         }
     } else {
-        NSUInteger limit = query.length > 0 ? kFLEXingAITargetSearchLimit : kFLEXingAITargetDefaultClassLimit;
+        NSUInteger limit = tokens.count > 0 ? kFLEXingAITargetSearchLimit : kFLEXingAITargetDefaultClassLimit;
         for (NSString *name in self.allClassNames) {
             if (rows.count >= limit) break;
-            if (query.length > 0 && [name rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+            if (tokens.count > 0 && ![FLEXingPathSearch matchesTokens:tokens levels:@[name]]) continue;
             [rows addObject:@{@"className": name,
                               @"count": @0,
                               @"ancestor": @"",
@@ -242,7 +248,7 @@ static NSString *FLEXingAITargetAncestorSignature(UIView *view) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"选中的类会在导出 JSON 中优先获得完整方法、属性、ivar 与协议；未选任何类时导出完整当前页面。";
+    return @"搜索支持空格分层：多个词按视图树祖先链由外到内依次命中（可跳级、不可倒序），例如「Window Feed Cell」；也可直接粘贴 A>B>C 祖先路径。选中的类会在导出 JSON 中优先获得完整方法、属性、ivar 与协议；未选任何类时导出完整当前页面。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
