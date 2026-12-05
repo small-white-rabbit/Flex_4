@@ -19,6 +19,7 @@
 #import "FLEXingSmartCenterController.h"
 #import "FLEXingGlobalClassPickerController.h"
 #import "FLEXingGlobalAdScoutController.h"
+#import "FLEXingAICaptureViewController.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -877,6 +878,32 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
     } else {
         NSLog(@"[FlexPatch] FLEXManager 不支持 global entry 注册，跳过");
+    }
+
+    // 独立全局菜单入口：必须与「FlexPatch 规则」并列，不能放进规则编辑器内部。
+    // 菜单显示名：FlexPatch — 导出AI分析包。
+    if ([flexManager respondsToSelector:newSel]) {
+        typedef UIViewController * (^FLEXViewControllerBlock)(void);
+        FLEXViewControllerBlock aiBlock = ^UIViewController * {
+            return [[FLEXingAICaptureViewController alloc] initForCurrentBundle];
+        };
+        ((void(*)(id,SEL,NSString*,FLEXViewControllerBlock))
+         [flexManager methodForSelector:newSel])(flexManager, newSel, @"FlexPatch — 导出AI分析包", aiBlock);
+        NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 导出AI分析包」");
+    } else if ([flexManager respondsToSelector:oldSel]) {
+        typedef void (^FLEXActionBlock)(__kindof UITableViewController *host);
+        FLEXActionBlock aiAction = ^(__kindof UITableViewController *host) {
+            FLEXingAICaptureViewController *vc = [[FLEXingAICaptureViewController alloc] initForCurrentBundle];
+            if (host.navigationController) {
+                [host.navigationController pushViewController:vc animated:YES];
+            } else {
+                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
+            }
+        };
+        ((void(*)(id,SEL,NSString*,FLEXActionBlock))
+         [flexManager methodForSelector:oldSel])(flexManager, oldSel, @"FlexPatch — 导出AI分析包", aiAction);
+        NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 导出AI分析包」（旧 API）");
     }
 
     // setSkippedViewPredicate: 让 FLEX 视图选择器跳过 FlexPatch 自身覆盖层

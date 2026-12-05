@@ -132,7 +132,13 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingAdCaseStore.m \
 	Patches/FLEXingNetworkAdBlocker.m \
 	Patches/FLEXingHitStats.m \
-	Patches/FLEXingHitReporter.m
+	Patches/FLEXingHitReporter.m \
+	Patches/FLEXingAICaptureIntent.m \
+	Patches/FLEXingAIRuleSpec.m \
+	Patches/FLEXingAIExporter.m \
+	Patches/FLEXingAIContextBuilder.m \
+	Patches/FLEXingAIRuleValidator.m \
+	Patches/FLEXingAICaptureViewController.m
 $(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation CoreFoundation WebKit
 $(TWEAK_NAME)_CFLAGS += -fobjc-arc -w -IShared -IPatches
 # Link against libsubstrate (provided by ellekit on roothide) for MSHookMessageEx
