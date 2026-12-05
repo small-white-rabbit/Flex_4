@@ -194,7 +194,7 @@
     self.freeTextView.layer.borderWidth = 0.5;
     self.freeTextView.layer.borderColor = UIColor.separatorColor.CGColor;
     self.freeTextView.text = @"";
-    self.freeTextView.heightAnchor.constraintEqualToConstant(84).active = YES;
+    [self.freeTextView.heightAnchor constraintEqualToConstant:84].active = YES;
     [stack addArrangedSubview:self.freeTextView];
 
     [stack addArrangedSubview:[self textFieldWithLabel:@"页面名称" key:@"pageName"]];
@@ -226,7 +226,7 @@
     exportButton.backgroundColor = UIColor.systemBlueColor;
     [exportButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     exportButton.layer.cornerRadius = 10;
-    exportButton.heightAnchor.constraintEqualToConstant(50).active = YES;
+    [exportButton.heightAnchor constraintEqualToConstant:50].active = YES;
     [exportButton addTarget:self action:@selector(exportTapped) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:exportButton];
 
@@ -266,7 +266,7 @@
     field.tag = key.hash;
     field.accessibilityLabel = title;
     if ([key isEqualToString:@"listIndexText"]) field.keyboardType = UIKeyboardTypeNumberPad;
-    field.heightAnchor.constraintEqualToConstant(38).active = YES;
+    [field.heightAnchor constraintEqualToConstant:38].active = YES;
     [field addTarget:self action:@selector(textFieldChanged:) forControlEvents:UIControlEventEditingChanged];
     [row addArrangedSubview:field];
     return row;
