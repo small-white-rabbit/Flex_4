@@ -10,6 +10,11 @@ static NSString * const FLEXingGlobalGroupMain = @"主程序";
 static NSString * const FLEXingGlobalGroupFramework = @"内嵌 Framework";
 static NSString * const FLEXingGlobalGroupSDK = @"广告 SDK";
 
+/// 高分候选（≥80）不设数量上限，全部展示；低分候选默认只展示前 100 条，
+/// 用户可点「显示全部」展开，避免一次渲染几千行拖慢主线程。
+static const NSInteger FLEXingGlobalHighScoreThreshold = 80;
+static const NSUInteger FLEXingGlobalLowScoreDefaultLimit = 100;
+
 static NSInteger FLEXingGroupRank(NSString *title) {
     if ([title isEqualToString:FLEXingGlobalGroupMain]) return 0;
     if ([title isEqualToString:FLEXingGlobalGroupFramework]) return 1;
@@ -22,7 +27,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 @property (nonatomic, copy) NSString *bundleID;
 @property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *allCandidates;
 @property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *filteredCandidates;
-@property (nonatomic) NSUInteger displayedCount;
+@property (nonatomic) BOOL showAllLowScores;
 @property (nonatomic, assign) BOOL scanning;
 @property (atomic) BOOL cancelled;
 @property (nonatomic) NSUInteger scannedCount;
@@ -47,7 +52,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
         _bundleID = [bundleID copy] ?: @"";
         _allCandidates = @[];
         _filteredCandidates = @[];
-        _displayedCount = 100;
+        _showAllLowScores = NO;
         _progressText = @"";
     }
     return self;
@@ -115,6 +120,8 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 // ─── 扫描 ────────────────────────────────────────────────────────────────────
 
 - (void)_startScan {
+    // 每次打开/重扫都丢弃旧缓存，让新写入的案例库立即参与多维评分。
+    [FLEXingMethodAnalyzer invalidateGlobalClassCache];
     self.scanning = YES;
     self.cancelled = NO;
     self.scannedCount = 0;
@@ -163,8 +170,10 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     [self updateSearchResultsForSearchController:self.searchController];
     self.batchToggleItem.enabled = (self.allCandidates.count > 0);
     self.scanItem.title = @"关闭";
-    self.progressText = [NSString stringWithFormat:@"已找到 %lu 条候选（搜索 / 分批加载可查看全部）",
-                         (unsigned long)self.allCandidates.count];
+    self.progressText = [NSString stringWithFormat:
+        @"已找到 %lu 条候选（评分 ≥ %ld 全部显示，低分可展开）",
+        (unsigned long)self.allCandidates.count,
+        (long)FLEXingGlobalHighScoreThreshold];
     if (self.cancelled) {
         self.progressText = [NSString stringWithFormat:@"已停止：保留 %lu 条候选",
                              (unsigned long)self.allCandidates.count];
@@ -210,12 +219,38 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
 // ─── 分组 / 分页 ─────────────────────────────────────────────────────────────
 
+- (NSArray<FLEXingMethodCandidate *> *)_visibleCandidates {
+    if (self.filteredCandidates.count == 0) return @[];
+    NSMutableArray<FLEXingMethodCandidate *> *visible =
+        [NSMutableArray arrayWithCapacity:self.filteredCandidates.count];
+    NSUInteger lowScoreShown = 0;
+    for (FLEXingMethodCandidate *candidate in self.filteredCandidates) {
+        if (candidate.score >= FLEXingGlobalHighScoreThreshold) {
+            [visible addObject:candidate];
+            continue;
+        }
+        if (self.showAllLowScores || lowScoreShown < FLEXingGlobalLowScoreDefaultLimit) {
+            [visible addObject:candidate];
+            lowScoreShown++;
+        }
+    }
+    return visible;
+}
+
+- (NSUInteger)_hiddenLowScoreCount {
+    if (self.showAllLowScores) return 0;
+    NSUInteger lowScoreTotal = 0;
+    for (FLEXingMethodCandidate *candidate in self.filteredCandidates) {
+        if (candidate.score < FLEXingGlobalHighScoreThreshold) lowScoreTotal++;
+    }
+    return lowScoreTotal > FLEXingGlobalLowScoreDefaultLimit
+        ? lowScoreTotal - FLEXingGlobalLowScoreDefaultLimit : 0;
+}
+
 - (NSArray<NSDictionary<NSString *, id> *> *)_visibleSections {
     if (self.filteredCandidates.count == 0) return @[];
 
-    NSUInteger count = MIN(self.displayedCount, self.filteredCandidates.count);
-    NSArray<FLEXingMethodCandidate *> *visible =
-        [self.filteredCandidates subarrayWithRange:NSMakeRange(0, count)];
+    NSArray<FLEXingMethodCandidate *> *visible = [self _visibleCandidates];
 
     NSMutableDictionary<NSString *, NSMutableArray<FLEXingMethodCandidate *> *> *grouped =
         [NSMutableDictionary dictionary];
@@ -275,7 +310,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     if (section >= (NSInteger)sections.count) return 0;
     NSArray *candidates = sections[(NSUInteger)section][@"candidates"];
     BOOL isLast = (section == (NSInteger)sections.count - 1);
-    BOOL hasMore = self.filteredCandidates.count > self.displayedCount;
+    BOOL hasMore = ([self _hiddenLowScoreCount] > 0);
     return (NSInteger)candidates.count + (isLast && hasMore ? 1 : 0);
 }
 
@@ -305,7 +340,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
     NSArray<FLEXingMethodCandidate *> *candidates = sections[(NSUInteger)indexPath.section][@"candidates"];
     BOOL isLast = (indexPath.section == (NSInteger)sections.count - 1);
-    BOOL hasMore = self.filteredCandidates.count > self.displayedCount;
+    BOOL hasMore = ([self _hiddenLowScoreCount] > 0);
 
     if (isLast && hasMore && indexPath.row >= (NSInteger)candidates.count) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"MoreCell"];
@@ -313,9 +348,9 @@ static NSInteger FLEXingGroupRank(NSString *title) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                           reuseIdentifier:@"MoreCell"];
         }
-        cell.textLabel.text = [NSString stringWithFormat:@"加载更多（已显示 %lu / %lu）",
-                               (unsigned long)MIN(self.displayedCount, self.filteredCandidates.count),
-                               (unsigned long)self.filteredCandidates.count];
+        cell.textLabel.text = [NSString stringWithFormat:@"显示全部低分候选（还有 %lu 条，评分 < %ld）",
+                               (unsigned long)[self _hiddenLowScoreCount],
+                               (long)FLEXingGlobalHighScoreThreshold];
         cell.textLabel.textColor = UIColor.linkColor;
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -332,7 +367,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     }
     cell.accessoryType = tableView.editing ? UITableViewCellAccessoryNone
                                            : UITableViewCellAccessoryDisclosureIndicator;
-    cell.detailTextLabel.numberOfLines = 3;
+    cell.detailTextLabel.numberOfLines = 4;
     cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
 
     NSString *badge = @"⚪";
@@ -352,7 +387,13 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (candidate.ownerClassName.length > 0) [parts addObject:candidate.ownerClassName];
     if (candidate.sdkName.length > 0) [parts addObject:candidate.sdkName];
+    if (candidate.purposeText.length > 0) {
+        [parts addObject:[@"用途：" stringByAppendingString:candidate.purposeText]];
+    }
     if (candidate.reasonText.length > 0) [parts addObject:candidate.reasonText];
+    if (candidate.riskText.length > 0) {
+        [parts addObject:[@"风险：" stringByAppendingString:candidate.riskText]];
+    }
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     return cell;
 }
@@ -362,7 +403,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     if (indexPath.section >= (NSInteger)sections.count) return nil;
     NSArray *candidates = sections[(NSUInteger)indexPath.section][@"candidates"];
     BOOL isLast = (indexPath.section == (NSInteger)sections.count - 1);
-    BOOL hasMore = self.filteredCandidates.count > self.displayedCount;
+    BOOL hasMore = ([self _hiddenLowScoreCount] > 0);
     if (isLast && hasMore && indexPath.row >= (NSInteger)candidates.count) return indexPath;
     if (indexPath.row >= (NSInteger)candidates.count) return nil;
     return indexPath;
@@ -374,11 +415,11 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
     NSArray<FLEXingMethodCandidate *> *candidates = sections[(NSUInteger)indexPath.section][@"candidates"];
     BOOL isLast = (indexPath.section == (NSInteger)sections.count - 1);
-    BOOL hasMore = self.filteredCandidates.count > self.displayedCount;
+    BOOL hasMore = ([self _hiddenLowScoreCount] > 0);
 
     if (isLast && hasMore && indexPath.row >= (NSInteger)candidates.count) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
-        self.displayedCount = MIN(self.displayedCount + 100, self.filteredCandidates.count);
+        self.showAllLowScores = YES;
         [self _reloadAll];
         return;
     }
@@ -500,6 +541,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     if (candidate.ownerClassName.length > 0) [fields addObject:candidate.ownerClassName];
     if (candidate.sdkName.length > 0) [fields addObject:candidate.sdkName];
     if (candidate.reasonText.length > 0) [fields addObject:candidate.reasonText];
+    if (candidate.purposeText.length > 0) [fields addObject:candidate.purposeText];
     if (candidate.groupTitle.length > 0) [fields addObject:candidate.groupTitle];
     if (candidate.matchedKeywords.count > 0) [fields addObjectsFromArray:candidate.matchedKeywords];
 
@@ -547,7 +589,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
         }
         self.filteredCandidates = filtered;
     }
-    self.displayedCount = MIN((NSUInteger)100, self.filteredCandidates.count);
+    self.showAllLowScores = NO;
     // 过滤会改变行索引，保留旧选择会让批量提交取到错的候选。
     if (self.tableView.isEditing && self.tableView.indexPathsForSelectedRows.count > 0) {
         for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {

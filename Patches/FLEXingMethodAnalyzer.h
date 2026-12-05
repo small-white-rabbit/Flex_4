@@ -44,6 +44,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *sdkName;
 /// 命中的关键词（类名 / 方法名），用于 UI 说明。
 @property (nonatomic, copy, nullable) NSArray<NSString *> *matchedKeywords;
+/// 功能用途（多维评分后的语义描述，例如「启动广告结束/跳过控制」）。
+@property (nonatomic, copy, nullable) NSString *purposeText;
+/// 风险提示（为什么该动作需要人工确认）。
+@property (nonatomic, copy, nullable) NSString *riskText;
+/// 评分维度明细（展示用）。
+@property (nonatomic, copy, nullable) NSString *scoreBreakdown;
 
 /// 规则联动（由识别报告 / 选择器回填）。
 @property (nonatomic) BOOL hasRule;

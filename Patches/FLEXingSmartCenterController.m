@@ -9,17 +9,12 @@
 #import "FLEXingElementScorer.h"
 #import "FLEXingAdSDKPresets.h"
 #import "FLEXingRuleStore.h"
-#import "FLEXingAdCandidate.h"
-#import "FLEXingAdClassifier.h"
-#import "FLEXingStrategyPlanner.h"
-#import "FLEXingAdControlHeuristics.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingAdVerification.h"
 #import "FLEXingAdCaseStore.h"
 
 typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     FLEXingSmartCenterSectionOverview = 0,
-    FLEXingSmartCenterSectionStrategy,   // 骨架新增：处置优先级（仅展示，不自动执行）
     FLEXingSmartCenterSectionMap,
     FLEXingSmartCenterSectionMethods,
     FLEXingSmartCenterSectionGlobalClasses,
@@ -35,9 +30,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 @property (nonatomic) BOOL loading;
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *mapRows;
 @property (nonatomic, strong) NSMutableSet<NSValue *> *expandedViews;
-// 骨架新增：处置优先级分区的数据源与分类结果缓存。
-@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *strategyRows;
-@property (nonatomic, strong, nullable) FLEXingAdCandidate *strategyCandidate;
 /// 当前 bundle / 版本 / 目标视图命中的「已验证通过」历史案例，用于复用提示。
 @property (nonatomic, strong, nullable) FLEXingAdCase *reusableCase;
 - (void)_reloadReusableCase;
@@ -56,7 +48,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         _bundleID = [bundleID copy] ?: @"";
         _loading = YES;
         _mapRows = @[];
-        _strategyRows = @[];
         _expandedViews = [NSMutableSet set];
     }
     return self;
@@ -101,7 +92,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             innerSelf.report = report;
             innerSelf.loading = NO;
             [innerSelf _rebuildMapRows];
-            [innerSelf _rebuildStrategyRows];
+            [innerSelf _reloadReusableCase];
             [innerSelf.tableView reloadData];
         });
     });
@@ -243,48 +234,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     UIView *view = node.view;
     if (!view) return NO;
     return [self.expandedViews containsObject:[NSValue valueWithNonretainedObject:view]];
-}
-
-// ─── 处置优先级（骨架，仅展示）─────────────────────────────────────────
-// 批次 0：复用现有识别信号计算一次置信度，并把设计文档 §5.2/§6.3 的两条固定
-// 优先级链原样罗列出来供参考；不生成规则、不提交任何动作。场景判定（到底该
-// 看启动链还是信息流链）留给批次 1/2 的结构分析器接通后再自动收窄。
-
-- (void)_rebuildStrategyRows {
-    FLEXingSmartReport *report = self.report;
-    NSMutableArray<NSDictionary<NSString *, id> *> *rows = [NSMutableArray array];
-    if (!report) {
-        self.strategyRows = rows;
-        self.strategyCandidate = nil;
-        return;
-    }
-
-    FLEXingAdCandidate *candidate = [FLEXingAdClassifier candidateFromView:report.targetView
-                                                                    bundleID:self.bundleID
-                                                                   selfScore:report.selfScore
-                                                                sdkPresences:report.sdkPresences];
-    self.strategyCandidate = candidate;
-    [self _reloadReusableCase];
-    [rows addObject:@{@"kind": @"summary"}];
-
-    // 案例库复用提示（§7.4）：同 bundle / 场景 / 版本且验证通过的案例。
-    if (self.reusableCase) {
-        [rows addObject:@{@"kind": @"reusableCase", @"case": self.reusableCase}];
-    }
-
-    // 批次 1：信息流列表架构判定 + 插入点候选（§6.1 / §6.3 F0），纯展示。
-    [rows addObject:@{@"kind": @"feedStructure"}];
-
-    // 批次 2：启动广告控制对象 + 结束/跳过 selector 候选（§5.1 L-R2/L-R3），纯展示。
-    [rows addObject:@{@"kind": @"launchLifecycle"}];
-
-    for (FLEXingAdStrategyPlan *plan in [FLEXingStrategyPlanner launchStrategyChain]) {
-        [rows addObject:@{@"kind": @"plan", @"chain": @"launch", @"plan": plan}];
-    }
-    for (FLEXingAdStrategyPlan *plan in [FLEXingStrategyPlanner feedStrategyChain]) {
-        [rows addObject:@{@"kind": @"plan", @"chain": @"feed", @"plan": plan}];
-    }
-    self.strategyRows = rows;
 }
 
 // ─── 案例库（§7.4）：验证后落盘 + 同版本复用 ──────────────────────────────
@@ -564,7 +513,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case FLEXingSmartCenterSectionOverview: return @"概览";
-        case FLEXingSmartCenterSectionStrategy: return @"处置优先级（骨架·仅供参考）";
         case FLEXingSmartCenterSectionMap:      return @"元素地图（父链 → 当前 → 子树）";
         case FLEXingSmartCenterSectionMethods:  return @"方法候选";
         case FLEXingSmartCenterSectionGlobalClasses: return @"全局类";
@@ -574,10 +522,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == FLEXingSmartCenterSectionStrategy && self.report) {
-        return @"场景判定尚未接通（批次 1/2），同时列出启动与信息流两条固定链供参考；"
-               @"点击任意一条查看完整准入条件 / 预期效果 / 可能遗留 / 降级目标，均不会自动生成规则。";
-    }
     if (section == FLEXingSmartCenterSectionMap && self.report) {
         return @"点击行可为该元素添加规则；右侧 ⓘ 展开 / 折叠子节点。";
     }
@@ -594,9 +538,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 
     switch (section) {
         case FLEXingSmartCenterSectionOverview:
-            return 5;
-        case FLEXingSmartCenterSectionStrategy:
-            return self.strategyRows.count > 0 ? (NSInteger)self.strategyRows.count : 1;
+            return 5 + (self.reusableCase ? 1 : 0);
         case FLEXingSmartCenterSectionMap:
             return self.mapRows.count > 0 ? (NSInteger)self.mapRows.count : 1;
         case FLEXingSmartCenterSectionMethods:
@@ -644,9 +586,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         case FLEXingSmartCenterSectionOverview:
             [self _configureOverviewCell:cell row:indexPath.row];
             break;
-        case FLEXingSmartCenterSectionStrategy:
-            [self _configureStrategyCell:cell row:indexPath.row];
-            break;
         case FLEXingSmartCenterSectionMap:
             [self _configureMapCell:cell row:indexPath.row];
             break;
@@ -674,6 +613,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         return;
     }
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryType = UITableViewCellAccessoryNone;
 
     if (row == 0) {
         cell.textLabel.text = NSStringFromClass(view.class);
@@ -704,43 +644,8 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             cell.textLabel.text = @"规则：尚未添加";
             cell.detailTextLabel.text = @"可从下方地图 / 方法候选 / SDK 预设一键添加";
         }
-    } else {
-        cell.textLabel.text = [NSString stringWithFormat:@"关键点：%lu 个",
-                               (unsigned long)[report keyPointCount]];
-        NSInteger integrated = (NSInteger)[self _integratedPresences].count;
-        cell.detailTextLabel.text = integrated > 0
-            ? [NSString stringWithFormat:@"检测到 %ld 个已集成广告 SDK，可在下方直接添加", (long)integrated]
-            : @"未检测到已集成广告 SDK；可在「查看全部预设」中确认";
-    }
-}
-
-- (void)_configureStrategyCell:(UITableViewCell *)cell row:(NSInteger)row {
-    if (row >= (NSInteger)self.strategyRows.count) return;
-    NSDictionary *entry = self.strategyRows[(NSUInteger)row];
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-
-    if ([entry[@"kind"] isEqualToString:@"summary"]) {
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        FLEXingAdCandidate *candidate = self.strategyCandidate;
-        if (!candidate || candidate.evidences.count == 0) {
-            cell.textLabel.text = @"识别置信度：暂无可用证据";
-            cell.detailTextLabel.text = @"骨架阶段仅接入 SDK 集成度 / 控制点角色 / 元素评分三类现有信号";
-        } else {
-            cell.textLabel.text = [NSString stringWithFormat:@"识别置信度：%ld / 100",
-                                   (long)candidate.detectionConfidence];
-            NSMutableArray<NSString *> *reasons = [NSMutableArray array];
-            for (FLEXingAdEvidence *e in candidate.evidences) {
-                [reasons addObject:[NSString stringWithFormat:@"%@:%@", e.sourceTag, e.text]];
-            }
-            if (candidate.conflictNote.length > 0) [reasons addObject:candidate.conflictNote];
-            cell.detailTextLabel.text = [reasons componentsJoinedByString:@" · "];
-        }
-        return;
-    }
-
-    if ([entry[@"kind"] isEqualToString:@"reusableCase"]) {
-        FLEXingAdCase *adCase = entry[@"case"];
+    } else if (row == 5 && self.reusableCase) {
+        FLEXingAdCase *adCase = self.reusableCase;
         cell.textLabel.text = [NSString stringWithFormat:
             @"历史案例（已验证通过）：%@ %@",
             FLEXingAdStrategyRankShortName(adCase.strategyRank),
@@ -751,54 +656,16 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             (long)adCase.detectionConfidence,
             adCase.iosVersion.length > 0 ? adCase.iosVersion : @"未知",
             adCase.appVersion.length > 0 ? adCase.appVersion : @"未知"];
-        cell.textLabel.textColor = UIColor.labelColor;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return;
+    } else {
+        cell.textLabel.text = [NSString stringWithFormat:@"关键点：%lu 个",
+                               (unsigned long)[report keyPointCount]];
+        NSInteger integrated = (NSInteger)[self _integratedPresences].count;
+        cell.detailTextLabel.text = integrated > 0
+            ? [NSString stringWithFormat:@"检测到 %ld 个已集成广告 SDK，可在下方直接添加", (long)integrated]
+            : @"未检测到已集成广告 SDK；可在「查看全部预设」中确认";
     }
-
-    if ([entry[@"kind"] isEqualToString:@"feedStructure"]) {
-        NSInteger count = (NSInteger)self.report.insertionCandidates.count;
-        cell.selectionStyle = count > 0
-            ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = [NSString stringWithFormat:@"列表架构：%@",
-                               self.report.containerTypeText ?: @"未识别"];
-        NSString *detail = count > 0
-            ? [NSString stringWithFormat:@"发现 %ld 条插入点候选（F0 · 骨架仅展示）· %@",
-               (long)count, self.report.cellToModelLinkText ?: @""]
-            : [NSString stringWithFormat:@"暂未发现插入点候选 · %@", self.report.cellToModelLinkText ?: @""];
-        cell.detailTextLabel.text = detail;
-        cell.accessoryType = count > 0 ? UITableViewCellAccessoryDisclosureIndicator
-                                        : UITableViewCellAccessoryNone;
-        return;
-    }
-
-    if ([entry[@"kind"] isEqualToString:@"launchLifecycle"]) {
-        NSString *controlClass = self.report.launchControlObjectClassName;
-        NSInteger count = (NSInteger)self.report.launchFinishCandidates.count;
-        cell.selectionStyle = count > 0
-            ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = [NSString stringWithFormat:@"启动控制对象：%@",
-                               controlClass ?: @"未找到"];
-        cell.detailTextLabel.text = count > 0
-            ? [NSString stringWithFormat:@"发现 %ld 条结束/跳过 selector 候选（S2 · 均未验证，骨架仅展示）",
-               (long)count]
-            : @"暂未发现结束/跳过 selector 候选";
-        cell.accessoryType = count > 0 ? UITableViewCellAccessoryDisclosureIndicator
-                                        : UITableViewCellAccessoryNone;
-        return;
-    }
-
-    FLEXingAdStrategyPlan *plan = entry[@"plan"];
-    NSString *chain = entry[@"chain"];
-    NSString *chainTag = [chain isEqualToString:@"launch"] ? @"启动" : @"信息流";
-    NSString *safetyBadge = @"⚪️";
-    if (plan.safety == FLEXingAdExecutionSafetyPass) safetyBadge = @"🟢";
-    else if (plan.safety == FLEXingAdExecutionSafetyConditional) safetyBadge = @"🟡";
-
-    cell.textLabel.text = [NSString stringWithFormat:@"%@ [%@] %@", safetyBadge, chainTag, plan.title];
-    cell.textLabel.numberOfLines = 2;
-    cell.detailTextLabel.text = plan.expectedEffectText;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 }
 
 - (FLEXingRule *)_targetRule {
@@ -996,12 +863,11 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         case FLEXingSmartCenterSectionOverview: {
             if (indexPath.row == 3 && [self _targetRule]) {
                 if (self.onRequestRuleList) self.onRequestRuleList();
+            } else if (indexPath.row == 5 && self.reusableCase) {
+                [self _presentReusableCase:self.reusableCase];
             }
             break;
         }
-        case FLEXingSmartCenterSectionStrategy:
-            [self _handleStrategySelectionAtIndexPath:indexPath];
-            break;
         case FLEXingSmartCenterSectionMap:
             [self _handleMapSelectionAtIndexPath:indexPath];
             break;
@@ -1017,128 +883,6 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         default:
             break;
     }
-}
-
-- (void)_handleStrategySelectionAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.row >= (NSInteger)self.strategyRows.count) return;
-    NSDictionary *entry = self.strategyRows[(NSUInteger)indexPath.row];
-
-    if ([entry[@"kind"] isEqualToString:@"reusableCase"]) {
-        [self _presentReusableCase:entry[@"case"]];
-        return;
-    }
-
-    if ([entry[@"kind"] isEqualToString:@"feedStructure"]) {
-        NSArray<FLEXingAdControlSuggestion *> *candidates = self.report.insertionCandidates;
-        if (candidates.count == 0) return;
-        // 批次 3：从"仅展示"升级为"可选择生成规则草稿"——草稿默认禁用，
-        // 真正执行前仍需用户在规则列表里手动启用，不绕过执行前确认。
-        [self _presentInsertionCandidateChooser:candidates];
-        return;
-    }
-
-    if ([entry[@"kind"] isEqualToString:@"launchLifecycle"]) {
-        NSArray<FLEXingMethodCandidate *> *candidates = self.report.launchFinishCandidates;
-        if (candidates.count == 0) return;
-        NSMutableString *message = [NSMutableString stringWithFormat:
-            @"控制对象：%@\n\n", self.report.launchControlObjectClassName ?: @"未知"];
-        NSInteger shown = MIN((NSInteger)candidates.count, 10);
-        for (NSInteger i = 0; i < shown; i++) {
-            FLEXingMethodCandidate *c = candidates[i];
-            [message appendFormat:@"%ld. -%@（%.0f 分）\n   %@\n\n",
-             (long)(i + 1), c.selector, c.score, c.reasonText];
-        }
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"结束/跳过 selector 候选（S2 · 仅展示）"
-                             message:message
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
-                                                   style:UIAlertActionStyleCancel
-                                                 handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-
-    if (![entry[@"kind"] isEqualToString:@"plan"]) return;
-    FLEXingAdStrategyPlan *plan = entry[@"plan"];
-
-    NSString *message = [NSString stringWithFormat:
-        @"安全度：%@\n\n准入条件：\n%@\n\n预期效果：\n%@\n\n可能遗留：\n%@\n\n风险/说明：\n%@\n\n失败后降级至：%@",
-        FLEXingAdExecutionSafetyDisplayName(plan.safety),
-        plan.prerequisiteText, plan.expectedEffectText, plan.residualEffectText, plan.riskText,
-        FLEXingAdStrategyRankShortName(plan.fallbackRank)];
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:plan.title
-                                                                     message:message
-                                                              preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"知道了（骨架阶段不会生成规则）"
-                                               style:UIAlertActionStyleCancel
-                                             handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-// ─── 批次 3 新增：F0 插入点候选 → 规则草稿（默认禁用，需用户手动启用） ────────
-
-- (void)_presentInsertionCandidateChooser:(NSArray<FLEXingAdControlSuggestion *> *)candidates {
-    NSUInteger shown = MIN(candidates.count, (NSUInteger)8);
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"插入点候选（F0）"
-                         message:[NSString stringWithFormat:
-                                  @"选择一条生成规则草稿；草稿默认禁用，需在规则列表中手动启用才会"
-                                  @"真正生效（%@候选较多时仅展示前 %lu 条）",
-                                  candidates.count > shown ? @"" : @"不绕过执行前确认；",
-                                  (unsigned long)shown]
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-
-    __weak typeof(self) weakSelf = self;
-    for (NSUInteger i = 0; i < shown; i++) {
-        FLEXingAdControlSuggestion *suggestion = candidates[i];
-        NSString *title = [NSString stringWithFormat:@"%@ %@%@", suggestion.className,
-                           suggestion.isClassMethod ? @"+" : @"-", suggestion.selector];
-        [sheet addAction:[UIAlertAction actionWithTitle:title
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            [strongSelf _draftAndSaveInsertionRule:suggestion];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-
-    if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.sourceView = self.view;
-        sheet.popoverPresentationController.sourceRect =
-            CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
-    }
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)_draftAndSaveInsertionRule:(FLEXingAdControlSuggestion *)suggestion {
-    FLEXingRule *rule = [FLEXingAdControlHeuristics draftRuleFromSuggestion:suggestion bundleID:self.bundleID];
-    NSString *message;
-    if (!rule) {
-        message = @"生成规则草稿失败（签名不支持），请改用「方法候选」手动选择其它方法。";
-    } else {
-        // 默认禁用：识别置信度只决定进入评估，执行安全度/用户确认才决定能不能
-        // 执行（§4.1 决策铁律）。这里不替用户做"是否启用"的决定。
-        rule.enabled = NO;
-        rule.strategyRank = FLEXingAdStrategyRankF0;
-        rule.executionSafety = FLEXingAdExecutionSafetyConditional;
-        NSError *error = nil;
-        BOOL ok = [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
-        message = ok
-            ? @"已保存为「禁用」状态的规则草稿；请到规则列表核对准入条件后手动启用。"
-            : [NSString stringWithFormat:@"保存失败：%@", error.localizedDescription ?: @"未知错误"];
-    }
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"插入点规则草稿"
-                                                                     message:message
-                                                              preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
-    // 该弹窗来自 action sheet 的点击回调，立即 present 会撞上收起的转场中间态
-    // （布局异常/按钮点不动），延迟到 action sheet 完全收起后再弹。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [self presentViewController:alert animated:YES completion:nil];
-    });
 }
 
 - (void)_handleMapSelectionAtIndexPath:(NSIndexPath *)indexPath {
@@ -1222,7 +966,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     // §7.4：验证结果写入案例库（独立文件，不发规则变更通知）；Pass 的案例
     // 之后可在同版本环境里直接复用。
     FLEXingAdCase *savedCase = [self _recordCaseForRule:rule view:view verification:report];
-    [self _rebuildStrategyRows];
+    [self _reloadReusableCase];
     [self.tableView reloadData];
 
     NSMutableString *message = [NSMutableString string];

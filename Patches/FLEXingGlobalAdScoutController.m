@@ -7,6 +7,8 @@
 #import "FLEXingElementPriors.h"
 #import "FLEXingAdSDKPresets.h"
 #import "FLEXingAdControlHeuristics.h"
+#import "FLEXingFeedStructureAnalyzer.h"
+#import "FLEXingLaunchLifecycleAnalyzer.h"
 #import "FLEXingRuleModel.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
@@ -132,6 +134,14 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
     return 2;
 }
 
+/// 启动广告容器：只对类名明确指向启动/开屏/欢迎页的视图做生命周期分析。
+static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
+    NSString *lower = className.lowercaseString;
+    return [lower containsString:@"splash"] || [lower containsString:@"launch"] ||
+           [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
+           [lower containsString:@"welcome"] || [lower containsString:@"startup"];
+}
+
 - (void)_addListHostClass:(id)object to:(NSMutableOrderedSet<NSString *> *)set {
     if (!object) return;
     NSString *name = NSStringFromClass([object class]);
@@ -153,6 +163,10 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
     NSMutableArray<UIView *> *stack = [NSMutableArray array];
     // 信息流根节点：列表的 dataSource / delegate（类名通常不含广告词）。
     NSMutableOrderedSet<NSString *> *listHostClasses = [NSMutableOrderedSet orderedSet];
+    // 信息流插入点分析用的列表容器；启动广告生命周期分析的容器。
+    NSMutableArray<UIView *> *listContainers = [NSMutableArray array];
+    NSMutableArray<UIView *> *launchRoots = [NSMutableArray array];
+    NSMutableSet<NSString *> *launchClassNames = [NSMutableSet set];
 
     for (UIWindow *window in UIApplication.sharedApplication.windows) {
         if ([NSStringFromClass(window.class) hasPrefix:@"FLEX"]) continue;
@@ -182,6 +196,14 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
                     byClass[className] = group;
                 }
                 [group.views addObject:view];
+
+                // 启动广告：记录容器视图，稍后定位控制对象并生成结束/跳过建议。
+                if (launchRoots.count < 12 &&
+                    FLEXingScoutClassLooksLaunchRelated(className) &&
+                    ![launchClassNames containsObject:className]) {
+                    [launchClassNames addObject:className];
+                    [launchRoots addObject:view];
+                }
             }
         }
 
@@ -190,10 +212,12 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
             UITableView *tableView = (UITableView *)view;
             [self _addListHostClass:tableView.dataSource to:listHostClasses];
             [self _addListHostClass:tableView.delegate to:listHostClasses];
+            if (listContainers.count < 8) [listContainers addObject:view];
         } else if ([view isKindOfClass:UICollectionView.class]) {
             UICollectionView *collectionView = (UICollectionView *)view;
             [self _addListHostClass:collectionView.dataSource to:listHostClasses];
             [self _addListHostClass:collectionView.delegate to:listHostClasses];
+            if (listContainers.count < 8) [listContainers addObject:view];
         }
 
         for (UIView *subview in view.subviews) {
@@ -230,6 +254,56 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
                              s.isClassMethod ? 1 : 0, s.className, s.selector];
             if ([suggestionKeys containsObject:key]) continue;
             [suggestionKeys addObject:key];
+            [suggestions addObject:s];
+        }
+    }
+
+    // 信息流插入点：从当前可见列表容器出发，收集 dataSource/delegate/VC 的
+    // insert/addObject 类方法，产出 F0「跳过广告插入」建议。
+    for (UIView *container in listContainers) {
+        NSArray<FLEXingAdControlSuggestion *> *insertions =
+            [FLEXingFeedStructureAnalyzer insertionCandidatesForView:container maxCount:4];
+        for (FLEXingAdControlSuggestion *s in insertions) {
+            NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                             s.isClassMethod ? 1 : 0, s.className, s.selector];
+            if ([suggestionKeys containsObject:key]) continue;
+            [suggestionKeys addObject:key];
+            [suggestions addObject:s];
+        }
+    }
+
+    // 启动广告结束/跳过：从启动广告容器定位控制对象，把结束/生命周期方法
+    // 直接变成可落规则的建议——不再单独维护「处置优先级」分区。
+    for (UIView *launchView in launchRoots) {
+        id control = [FLEXingLaunchLifecycleAnalyzer controlObjectCandidateForView:launchView];
+        if (!control) continue;
+        NSArray<FLEXingMethodCandidate *> *finishes =
+            [FLEXingLaunchLifecycleAnalyzer finishCandidatesForControlObject:control maxCount:4];
+        for (FLEXingMethodCandidate *candidate in finishes) {
+            if (candidate.className.length == 0 || candidate.selector.length == 0) continue;
+            NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                             candidate.isClassMethod ? 1 : 0,
+                             candidate.className, candidate.selector];
+            if ([suggestionKeys containsObject:key]) continue;
+            [suggestionKeys addObject:key];
+
+            FLEXingAdControlSuggestion *s = [FLEXingAdControlSuggestion new];
+            s.className = candidate.className;
+            s.selector = candidate.selector;
+            s.typeEncoding = candidate.typeEncoding;
+            s.isClassMethod = candidate.isClassMethod;
+            s.action = candidate.suggestedAction;
+            s.valueType = candidate.suggestedValueType;
+            s.value = candidate.suggestedValue;
+            s.argumentIndex = candidate.suggestedArgumentIndex;
+            FLEXingAdControlRole role =
+                [FLEXingAdControlHeuristics roleForClassName:candidate.className];
+            s.role = (role == FLEXingAdControlRoleUnknown) ? FLEXingAdControlRolePage : role;
+            s.authority = MAX(85, [FLEXingAdControlHeuristics authorityForRole:s.role]);
+            s.explanation = [NSString stringWithFormat:
+                @"启动广告结束/跳过点：%@ 的 %@%@ 命中结束/生命周期词；跳过调用可让启动广告立即结束。",
+                candidate.className, candidate.isClassMethod ? @"+" : @"-", candidate.selector];
+            s.riskText = @"结束/跳过入口是静态推断，未做运行时验证；若调用后主页未出现或流程异常请停用，建议一次只启用 1 条。";
             [suggestions addObject:s];
         }
     }
@@ -364,7 +438,9 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"全局广告探索";
-    self.tableView.rowHeight = 56;
+    // 方法组需要展示「能干什么 + 风险」，高度随文本自适应。
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 72;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:NO];
 
@@ -469,7 +545,7 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if ([self _isMethodSection:section]) {
         return [NSString stringWithFormat:
-            @"全局方法 / 数据控制点（权限更高，默认不勾选）· %lu 类 · 扫描 %ld 个广告类",
+            @"全局方法 / 数据控制点（含启动·信息流关键点，权限更高）· %lu 类 · 扫描 %ld 个广告类",
             (unsigned long)self.methodGroups.count, (long)self.scannedClassCount];
     }
     if ([self _isStaticSection:section]) {
@@ -504,23 +580,46 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
             && group.suggestions.count > 0
             ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
         NSMutableArray<NSString *> *selectors = [NSMutableArray array];
+        NSMutableArray<NSString *> *explanations = [NSMutableArray array];
         for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
             [selectors addObject:[NSString stringWithFormat:@"%@%@",
                                   suggestion.isClassMethod ? @"+" : @"-", suggestion.selector]];
+        }
+        // 最多展示前两条「能干什么」，避免单元格无限增高。
+        for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
+            if (explanations.count >= 2) break;
+            NSString *why = suggestion.explanation.length > 0 ? suggestion.explanation : @"";
+            NSString *method = [NSString stringWithFormat:@"%@%@",
+                                suggestion.isClassMethod ? @"+" : @"-", suggestion.selector];
+            [explanations addObject:why.length > 0
+                ? [NSString stringWithFormat:@"• %@：%@", method, why]
+                : [NSString stringWithFormat:@"• %@", method]];
+        }
+        if (group.suggestions.count > explanations.count) {
+            [explanations addObject:[NSString stringWithFormat:@"…另有 %lu 个方法",
+                                     (unsigned long)(group.suggestions.count - explanations.count)]];
+        }
+        NSString *risk = group.suggestions.firstObject.riskText;
+        if (risk.length > 0) {
+            [explanations addObject:[@"⚠️ " stringByAppendingString:risk]];
         }
         NSString *scope = [FLEXingAdControlHeuristics scopeTextForRole:group.role];
         NSString *added = group.addedCount > 0
             ? [NSString stringWithFormat:@"已添加 %ld/%lu · ",
                (long)group.addedCount, (unsigned long)group.suggestions.count]
             : @"";
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · 权威 %ld · %@\n%@",
-                                     added,
-                                     [FLEXingAdControlHeuristics roleDisplayName:group.role],
-                                     (long)group.authority, scope,
-                                     [selectors componentsJoinedByString:@" / "]];
+        NSString *header = [NSString stringWithFormat:@"%@%@ · 权威 %ld · %@ · %@",
+                            added,
+                            [FLEXingAdControlHeuristics roleDisplayName:group.role],
+                            (long)group.authority, scope,
+                            [selectors componentsJoinedByString:@" / "]];
+        cell.detailTextLabel.text = [[@[header] arrayByAddingObjectsFromArray:explanations]
+                                     componentsJoinedByString:@"\n"];
+        cell.detailTextLabel.numberOfLines = 6;
         cell.detailTextLabel.textColor = group.role == FLEXingAdControlRoleManager
             ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
     } else {
+        cell.detailTextLabel.numberOfLines = 2;
         BOOL isStatic = [self _isStaticSection:indexPath.section];
         FLEXingGlobalAdGroup *group = isStatic
             ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];

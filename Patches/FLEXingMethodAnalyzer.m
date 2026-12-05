@@ -5,8 +5,12 @@
 
 #import "FLEXingMethodAnalyzer.h"
 #import "FLEXingAdSDKPresets.h"
+#import "FLEXingAdControlHeuristics.h"
+#import "FLEXingAdCaseStore.h"
 #import <objc/runtime.h>
 #include <string.h>
+
+static void FLEXingInvalidateCaseKnowledgeCache(void);
 
 // 全局类扫描结果缓存（按进程 + bundleID）。
 static NSArray<FLEXingMethodCandidate *> *gFLEXingGlobalCache;
@@ -254,6 +258,132 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
         case FLEXingMethodReturnKindObject:   return @"id";
         default:                              return @"结构体";
     }
+}
+
+// ─── 多维语义评分辅助（全局类扫描）──────────────────────────────────────────
+
+static BOOL FLEXingTokensContainAny(NSSet<NSString *> *tokens, NSArray<NSString *> *words) {
+    for (NSString *word in words) {
+        if ([tokens containsObject:word]) return YES;
+    }
+    return NO;
+}
+
+/// 从类名 / 方法名 / 返回值 / 角色推断「这个方法大致是干什么的」。
+static NSString *FLEXingPurposeForCandidate(NSString *className,
+                                            NSSet<NSString *> *classTokens,
+                                            NSSet<NSString *> *methodTokens,
+                                            FLEXingAdControlRole role,
+                                            BOOL adMarkerGetter,
+                                            BOOL feedDataGetter,
+                                            BOOL hasSpaceKeyword,
+                                            BOOL hasRemoveKeyword,
+                                            NSString *sdkName) {
+    BOOL launch = FLEXingTokensContainAny(classTokens, @[@"splash", @"launch", @"boot",
+                                                        @"welcome", @"openscreen", @"startup"]) ||
+                  FLEXingTokensContainAny(methodTokens, @[@"splash", @"launch", @"startup", @"welcome"]);
+    BOOL feed = FLEXingTokensContainAny(classTokens, @[@"feed", @"stream", @"native",
+                                                       @"banner", @"cell", @"list"]) ||
+                FLEXingTokensContainAny(methodTokens, @[@"items", @"list", @"data", @"models",
+                                                        @"feeds", @"cards", @"datasource"]);
+
+    if (adMarkerGetter) return @"广告标记判定；返回 NO 后该条目不再被识别为广告";
+    if (feedDataGetter) return @"信息流数据源；过滤广告条目，行数同步减少，不留空行";
+    if (hasSpaceKeyword) return @"广告占位尺寸；返回 0 可去掉预留空间";
+    if (FLEXingTokensContainAny(methodTokens, @[@"finish", @"skip", @"close", @"dismiss",
+                                                @"complete", @"completed", @"countdown"])) {
+        return launch ? @"启动广告结束/跳过控制；跳过调用可让广告立即结束"
+                      : @"广告关闭/跳过控制";
+    }
+    if (FLEXingTokensContainAny(methodTokens, @[@"load", @"request", @"fetch", @"preload", @"prepare"])) {
+        return @"广告加载/请求入口；跳过调用可阻止广告对象创建";
+    }
+    if (FLEXingTokensContainAny(methodTokens, @[@"show", @"present", @"display", @"play", @"open"])) {
+        return @"广告展示控制；跳过调用或改参可阻止展示";
+    }
+    if (FLEXingTokensContainAny(methodTokens, @[@"hide", @"remove", @"unmount", @"block", @"shield", @"mount"])) {
+        return @"广告隐藏/移除控制";
+    }
+    if (FLEXingTokensContainAny(methodTokens, @[@"enable", @"disable", @"switch", @"toggle",
+                                                @"config", @"setting"])) {
+        return @"广告开关/配置";
+    }
+    if (hasRemoveKeyword) {
+        return launch ? @"启动广告相关方法" : (feed ? @"信息流广告相关方法" : @"广告相关控制方法");
+    }
+    switch (role) {
+        case FLEXingAdControlRoleManager:    return @"广告 SDK 管理器控制";
+        case FLEXingAdControlRoleDataModel:  return @"广告数据模型/数据源控制";
+        case FLEXingAdControlRolePage:       return @"广告页面控制";
+        case FLEXingAdControlRoleAdView:
+        case FLEXingAdControlRoleAdContainer:return @"广告视图/容器控制";
+        default: break;
+    }
+    if (sdkName.length > 0) return [NSString stringWithFormat:@"%@ 相关方法", sdkName];
+    return @"广告相关方法（用途需人工确认）";
+}
+
+static NSString *FLEXingRiskForPurpose(NSString *purpose,
+                                       FLEXingAdControlRole role,
+                                       BOOL classMeta) {
+    if (role == FLEXingAdControlRoleManager) {
+        return @"管理器级动作影响范围最大，可能影响广告以外的逻辑；建议一次只启用 1 条并验证。";
+    }
+    if (role == FLEXingAdControlRolePage) {
+        return @"页面级动作可能影响页面流程；建议单条启用验证。";
+    }
+    if ([purpose containsString:@"结束"] || [purpose containsString:@"跳过"]) {
+        return @"结束/跳过入口是静态推断，未做运行时验证；若调用后流程异常请停用。";
+    }
+    if ([purpose containsString:@"数据源"]) {
+        return @"只过滤模型层广告标记；字段识别不全时可能漏过滤，但不会误删普通内容。";
+    }
+    if ([purpose containsString:@"占位"]) return @"只改布局尺寸，风险较低；若页面高度异常可停用。";
+    if ([purpose containsString:@"标记"]) return @"只影响广告判定；若 App 依赖该字段做业务判断，可能影响功能。";
+    return classMeta ? @"类方法可能被全局调用，影响范围比实例方法大。"
+                     : @"视图/实例级动作，影响范围相对较小。";
+}
+
+/// 案例库作为知识库：同 bundle 下验证通过的案例，按「类名|selector」和「类名|*」建索引。
+static NSMutableDictionary<NSString *, NSDictionary *> *gFLEXingCaseKnowledgeCache;
+static NSLock *gFLEXingCaseKnowledgeLock;
+
+static void FLEXingInvalidateCaseKnowledgeCache(void) {
+    [gFLEXingCaseKnowledgeLock lock];
+    [gFLEXingCaseKnowledgeCache removeAllObjects];
+    [gFLEXingCaseKnowledgeLock unlock];
+}
+
+static NSDictionary<NSString *, NSDictionary *> *FLEXingCaseKnowledgeForBundle(NSString *bundleID) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gFLEXingCaseKnowledgeCache = [NSMutableDictionary dictionary];
+        gFLEXingCaseKnowledgeLock = [NSLock new];
+    });
+
+    [gFLEXingCaseKnowledgeLock lock];
+    NSDictionary *cached = gFLEXingCaseKnowledgeCache[bundleID];
+    [gFLEXingCaseKnowledgeLock unlock];
+    if (cached) return cached;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *index = [NSMutableDictionary dictionary];
+    for (FLEXingAdCase *adCase in [[FLEXingAdCaseStore sharedStore] casesForBundle:bundleID]) {
+        if (adCase.verificationResult != FLEXingAdVerificationResultPass) continue;
+        if (adCase.modelClassName.length == 0) continue;
+        NSString *classNameKey = adCase.modelClassName.lowercaseString;
+        NSString *selector = adCase.strategySelector ?: adCase.insertionSelector ?: @"";
+        NSString *exactKey = [NSString stringWithFormat:@"%@|%@", classNameKey, selector.lowercaseString];
+        if (!index[exactKey]) {
+            index[exactKey] = @{@"case": adCase, @"exact": @YES};
+        }
+        NSString *classKey = [NSString stringWithFormat:@"%@|*", classNameKey];
+        if (!index[classKey]) index[classKey] = @{@"case": adCase, @"exact": @NO};
+    }
+
+    [gFLEXingCaseKnowledgeLock lock];
+    gFLEXingCaseKnowledgeCache[bundleID] = index;
+    [gFLEXingCaseKnowledgeLock unlock];
+    return index;
 }
 
 // ─── 分析器 ──────────────────────────────────────────────────────────────────
@@ -553,6 +683,8 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
         gFLEXingGlobalCache = nil;
         gFLEXingGlobalCacheBundleID = nil;
     }
+    // 案例库更新后，知识库索引也要一起失效，避免继续用旧分数。
+    FLEXingInvalidateCaseKnowledgeCache();
 }
 
 // 批次 2 新增：生命周期回调词表查询，纯分词匹配，不做任何打分。
@@ -808,17 +940,122 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
         BOOL weakRemove = removeKeyword != nil &&
             ([FLEXingWeakRemoveTokens() containsObject:removeKeyword] || containerHeuristic);
 
-        CGFloat score = 10;
-        if (removeKeyword) score += weakRemove ? 20 : 38;
-        if (spaceKeyword) score += 28;
-        if (removeKeyword && spaceKeyword) score = MAX(score, 60);
-        if (classStrong) score += 18;
-        else if (classWeak || businessClass) score += 8;
-        if (returnsNumber) score += 10;
-        if (parameterCount == 0) score += 3;
-        if ([selector hasPrefix:@"_"]) score -= 10;
-        if ([lower containsString:@"layout"]) score -= 20;
-        if (classMeta) score += 4;
+        BOOL adMarkerGetter = FLEXingSelectorIsAdMarkerGetter(selector);
+        NSSet<NSString *> *ownerClassTokens = FLEXingTokensInSelector(className);
+        FLEXingAdControlRole role = [FLEXingAdControlHeuristics roleForClassName:className];
+        BOOL classAdRelated = [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:className] ||
+                              classStrong != nil || classWeak != nil || sdkName.length > 0;
+
+        // 多维评分：方法语义 + 类语义/角色 + 行为签名 + 一致性约束 + 负向 + 案例库知识。
+        CGFloat score = 6;
+        NSMutableArray<NSString *> *dimensions = [NSMutableArray array];
+
+        if (removeKeyword) {
+            if (weakRemove) {
+                score += 9;
+                [dimensions addObject:[NSString stringWithFormat:@"方法弱命中「%@」+9", removeKeyword]];
+            } else {
+                score += 22;
+                [dimensions addObject:[NSString stringWithFormat:@"方法命中「%@」+22", removeKeyword]];
+            }
+        }
+        if (spaceKeyword) {
+            score += 14;
+            [dimensions addObject:[NSString stringWithFormat:@"尺寸词「%@」+14", spaceKeyword]];
+        }
+        if (removeKeyword && spaceKeyword) {
+            score += 6;
+            [dimensions addObject:@"移除+尺寸组合 +6"];
+        }
+
+        if (classStrong) {
+            score += 10;
+            [dimensions addObject:@"类名强命中 +10"];
+        } else if (classWeak) {
+            score += 3;
+            [dimensions addObject:@"类名弱命中 +3"];
+        }
+        if (businessClass) {
+            score += 3;
+            [dimensions addObject:@"业务类 +3"];
+        }
+        switch (role) {
+            case FLEXingAdControlRoleManager:
+                score += 8; [dimensions addObject:@"角色 Manager +8"]; break;
+            case FLEXingAdControlRoleDataModel:
+                score += 8; [dimensions addObject:@"角色 DataModel +8"]; break;
+            case FLEXingAdControlRolePage:
+                score += 6; [dimensions addObject:@"角色 Page +6"]; break;
+            case FLEXingAdControlRoleAdView:
+            case FLEXingAdControlRoleAdContainer:
+                score += 5; [dimensions addObject:@"角色 AdView +5"]; break;
+            default:
+                break;
+        }
+        if (sdkName.length > 0) {
+            score += 4;
+            [dimensions addObject:[NSString stringWithFormat:@"SDK(%@) +4", sdkName]];
+        }
+
+        // 行为/签名比单纯命中词更能说明真实用途。
+        if (adMarkerGetter) {
+            score += 12;
+            [dimensions addObject:@"广告标记 getter +12"];
+        }
+        if (feedDataGetter) {
+            score += 12;
+            [dimensions addObject:@"信息流数据 getter +12"];
+        }
+        if (returnsNumber && (removeKeyword || adMarkerGetter)) {
+            score += 6;
+            [dimensions addObject:@"数值返回 +6"];
+        }
+        if (parameterCount == 0) score += 2;
+        if (classMeta) score += 2;
+
+        // 一致性约束：避免「只命中一个词就给高分」。
+        if (!classAdRelated && !businessClass) {
+            score = MIN(score, 45);
+            [dimensions addObject:@"类无广告/业务信号，上限 45"];
+        }
+        if (weakRemove && !classAdRelated) {
+            score = MIN(score, 35);
+            [dimensions addObject:@"仅弱移除词，上限 35"];
+        }
+        if (!removeKeyword && !spaceKeyword) score = MIN(score, 30);
+
+        if ([selector hasPrefix:@"_"]) {
+            score -= 6;
+            [dimensions addObject:@"下划线 -6"];
+        }
+        if ([lower containsString:@"layout"]) {
+            score -= 15;
+            [dimensions addObject:@"layout -15"];
+        }
+
+        // 案例库作为知识库：同 bundle 下验证通过的案例优先。
+        NSString *caseBundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        NSDictionary<NSString *, NSDictionary *> *caseIndex =
+            FLEXingCaseKnowledgeForBundle(caseBundleID);
+        NSString *exactCaseKey = [NSString stringWithFormat:@"%@|%@",
+                                  className.lowercaseString, selector.lowercaseString];
+        NSString *classCaseKey = [NSString stringWithFormat:@"%@|*", className.lowercaseString];
+        NSDictionary *caseHit = caseIndex[exactCaseKey] ?: caseIndex[classCaseKey];
+        NSString *historyPurpose = nil;
+        if (caseHit) {
+            BOOL exact = [caseHit[@"exact"] boolValue];
+            score += exact ? 18 : 5;
+            [dimensions addObject:exact ? @"历史案例精确命中 +18" : @"同类历史案例 +5"];
+
+            FLEXingAdCase *knownCase = caseHit[@"case"];
+            if (exact && knownCase) {
+                historyPurpose = [NSString stringWithFormat:@"历史案例已验证：%@（置信度 %ld）",
+                                  FLEXingRuleActionDisplayName(knownCase.strategyAction),
+                                  (long)knownCase.detectionConfidence];
+            }
+        }
+
+        score = MAX(0, MIN(100, score));
         if (score < 20) continue;
 
         NSString *key = [NSString stringWithFormat:@"%@#%@%@",
@@ -848,9 +1085,16 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
         candidate.imagePath = imagePath;
         candidate.sdkName = sdkName;
         candidate.groupTitle = [self _groupTitleForImagePath:imagePath sdkName:sdkName];
-        candidate.score = MAX(0, MIN(95, score));
+        NSString *purpose = historyPurpose ?: FLEXingPurposeForCandidate(className, ownerClassTokens, tokens, role,
+                                                        adMarkerGetter, feedDataGetter,
+                                                        spaceKeyword != nil, removeKeyword != nil,
+                                                        sdkName);
+        candidate.score = MAX(0, MIN(100, score));
         candidate.reasonText = reason;
         candidate.returnTypeName = FLEXingReturnKindName(returnKind);
+        candidate.purposeText = purpose;
+        candidate.riskText = FLEXingRiskForPurpose(purpose, role, classMeta);
+        candidate.scoreBreakdown = [dimensions componentsJoinedByString:@" · "];
 
         NSMutableArray<NSString *> *matched = [NSMutableArray array];
         for (NSString *keyword in @[classStrong ?: @"", classWeak ?: @"",
