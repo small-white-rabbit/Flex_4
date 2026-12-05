@@ -149,6 +149,14 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 @property (nonatomic, strong) NSLock *lock;
 @end
 
+// 广告标记字段描述：adFilterKeys 支持 "key=value" 精确匹配语法。
+@interface FLEXingAdFilterKeySpec : NSObject
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, copy, nullable) NSString *requiredValue;
+@end
+@implementation FLEXingAdFilterKeySpec
+@end
+
 @implementation FLEXingUnitEngine
 
 + (instancetype)sharedEngine {
@@ -865,13 +873,6 @@ static NSArray<NSString *> *FLEXingAdFilterKeysForRule(FLEXingRule *rule) {
 // 批次 1：按字段类型区分——adType 这类枚举字段不再"只要非零就判定为广告"，
 // 支持 adFilterKeys 用 "key=value" 语法（如 "adType=1"）要求精确匹配指定值，
 // 不写 "=" 的键完全保持旧行为（非空/非零即命中），不影响任何现有已装规则。
-@interface FLEXingAdFilterKeySpec : NSObject
-@property (nonatomic, copy) NSString *key;
-@property (nonatomic, copy, nullable) NSString *requiredValue;
-@end
-@implementation FLEXingAdFilterKeySpec
-@end
-
 static NSArray<FLEXingAdFilterKeySpec *> *FLEXingAdFilterKeySpecsForRule(FLEXingRule *rule) {
     NSArray<NSString *> *rawKeys = FLEXingAdFilterKeysForRule(rule);
     NSMutableArray<FLEXingAdFilterKeySpec *> *specs = [NSMutableArray arrayWithCapacity:rawKeys.count];
