@@ -1,13 +1,26 @@
 //
 //  FLEXingAICaptureViewController.m
-//  FlexPatch — 描述采集、AI 证据包导出与规则回导
+//  FlexPatch — 简化版 AI 分析采集页
+//
+//  · 只保留「关注目标（当前页面 UI / 搜索类）」+「可选描述」+ 两个开关。
+//    时机、参照文案、页面名称、列表序号、正反面线索、场景 / 效果 / 区域等全部移除。
+//  · 采集分阶段进行，页面显示进度、阶段、耗时；耗时久给出提示，可随时取消，20 秒自动停止。
 //
 
 #import "FLEXingAICaptureViewController.h"
 #import "FLEXingAICaptureIntent.h"
 #import "FLEXingAIContextBuilder.h"
+#import "FLEXingAITargetPickerController.h"
 #import "FLEXingAIRuleValidator.h"
 #import "FLEXingRuleStore.h"
+
+@interface FLEXingAICancelToken : NSObject
+@property (nonatomic) BOOL cancelled;
+@end
+@implementation FLEXingAICancelToken
+@end
+
+#pragma mark - 规则导入预览（保持不变）
 
 @interface FLEXingAIImportPreviewController : UITableViewController
 - (instancetype)initWithResult:(FLEXingAIRuleValidationResult *)result;
@@ -144,14 +157,23 @@
 
 @end
 
+#pragma mark - 采集页
+
 @interface FLEXingAICaptureViewController ()
 @property (nonatomic, strong) FLEXingAICaptureIntent *intent;
 @property (nonatomic, strong) FLEXingAIContextBundle *lastBundle;
-@property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UITextView *freeTextView;
-@property (nonatomic, strong) UILabel *effectValueLabel;
+@property (nonatomic, strong) UILabel *selectedClassesLabel;
 @property (nonatomic, strong) UILabel *summaryLabel;
-@property (nonatomic, strong) UIActivityIndicatorView *activityIndicator;
+@property (nonatomic, strong) UIButton *exportButton;
+@property (nonatomic, strong) UIStackView *progressContainer;
+@property (nonatomic, strong) UIProgressView *progressView;
+@property (nonatomic, strong) UILabel *phaseLabel;
+@property (nonatomic, strong) UILabel *elapsedLabel;
+@property (nonatomic, strong) NSTimer *progressTimer;
+@property (nonatomic, strong) NSDate *startDate;
+@property (nonatomic, strong) FLEXingAICancelToken *cancelToken;
+@property (nonatomic) BOOL capturing;
 @end
 
 @implementation FLEXingAICaptureViewController
@@ -166,115 +188,132 @@
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.intent = [FLEXingAICaptureIntent new];
-    self.intent.pageName = @"";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"导入规则" style:UIBarButtonItemStylePlain target:self action:@selector(importTapped)];
 
-    self.scrollView = [[UIScrollView alloc] init];
-    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.scrollView];
+    UIScrollView *scrollView = [[UIScrollView alloc] init];
+    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scrollView];
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.scrollView addSubview:stack];
+    [scrollView addSubview:stack];
 
     UILabel *intro = [[UILabel alloc] init];
     intro.numberOfLines = 0;
     intro.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     intro.textColor = UIColor.secondaryLabelColor;
-    intro.text = @"在广告仍可见时填写描述。插件会导出单个树形 JSON：包含完整视图树、全部已加载类、App/Framework 类的方法与成员、ViewController 内部对象、规则规范和真实规则示例；不联网、不上传。";
+    intro.text = @"导出单个树形 JSON：完整视图树、全部已加载类、关注类的完整方法与成员、ViewController 内部对象、规则规范与真实规则示例。不联网、不上传。";
     [stack addArrangedSubview:intro];
 
-    [stack addArrangedSubview:[self fieldLabel:@"一句话描述（必填）"]];
+    // ── 关注目标 ──────────────────────────────────────────────
+    [stack addArrangedSubview:[self sectionLabel:@"关注目标（可选）"]];
+    UIStackView *buttonRow = [[UIStackView alloc] init];
+    buttonRow.axis = UILayoutConstraintAxisHorizontal;
+    buttonRow.distribution = UIStackViewDistributionFillEqually;
+    buttonRow.spacing = 10;
+    [buttonRow addArrangedSubview:[self actionButton:@"选取当前页面 UI" action:@selector(pickPageUI)]];
+    [buttonRow addArrangedSubview:[self actionButton:@"搜索添加类" action:@selector(searchClasses)]];
+    NSLayoutConstraint *buttonRowHeight = [buttonRow.heightAnchor constraintEqualToConstant:44];
+    buttonRowHeight.active = YES;
+    [stack addArrangedSubview:buttonRow];
+
+    self.selectedClassesLabel = [[UILabel alloc] init];
+    self.selectedClassesLabel.numberOfLines = 0;
+    self.selectedClassesLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.selectedClassesLabel.textColor = UIColor.secondaryLabelColor;
+    [stack addArrangedSubview:self.selectedClassesLabel];
+    [self refreshSelectedClassesLabel];
+
+    // ── 可选描述 ──────────────────────────────────────────────
+    [stack addArrangedSubview:[self sectionLabel:@"一句话描述（可选）"]];
     self.freeTextView = [[UITextView alloc] init];
     self.freeTextView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.freeTextView.layer.cornerRadius = 8;
     self.freeTextView.layer.borderWidth = 0.5;
     self.freeTextView.layer.borderColor = UIColor.separatorColor.CGColor;
     self.freeTextView.text = @"";
-    [self.freeTextView.heightAnchor constraintEqualToConstant:84].active = YES;
+    NSLayoutConstraint *freeTextHeight = [self.freeTextView.heightAnchor constraintEqualToConstant:64];
+    freeTextHeight.active = YES;
     [stack addArrangedSubview:self.freeTextView];
 
-    [stack addArrangedSubview:[self textFieldWithLabel:@"页面名称" key:@"pageName"]];
-    [stack addArrangedSubview:[self textFieldWithLabel:@"时机" key:@"timing"]];
-    [stack addArrangedSubview:[self textFieldWithLabel:@"参照文案" key:@"anchorText"]];
-    [stack addArrangedSubview:[self textFieldWithLabel:@"列表序号（从 1 开始，可选）" key:@"listIndexText"]];
-    [stack addArrangedSubview:[self textFieldWithLabel:@"广告文案/外观（逗号分隔）" key:@"visualText"]];
-    [stack addArrangedSubview:[self textFieldWithLabel:@"正常内容/反例（逗号分隔）" key:@"negativeText"]];
-    [stack addArrangedSubview:[self textFieldWithLabel:@"类名/SDK 线索（可选）" key:@"classText"]];
+    // ── 开关 ──────────────────────────────────────────────────
+    [stack addArrangedSubview:[self switchRowWithTitle:@"在 JSON 中嵌入当前窗口截图（额外耗时）" value:self.intent.screenshot action:@selector(screenshotChanged:)]];
+    [stack addArrangedSubview:[self switchRowWithTitle:@"文本脱敏（手机号/邮箱/证件号）" value:self.intent.privacyRedact action:@selector(privacyChanged:)]];
 
-    [stack addArrangedSubview:[self choiceRowWithTitle:@"广告场景" value:self.intent.scene action:@selector(chooseScene)]];
-    [stack addArrangedSubview:[self choiceRowWithTitle:@"期望效果" value:self.intent.expectedEffect action:@selector(chooseEffect)]];
-    [stack addArrangedSubview:[self choiceRowWithTitle:@"所在区域" value:self.intent.region action:@selector(chooseRegion)]];
+    // ── 进度区 ────────────────────────────────────────────────
+    self.progressContainer = [[UIStackView alloc] init];
+    self.progressContainer.axis = UILayoutConstraintAxisVertical;
+    self.progressContainer.spacing = 6;
+    self.progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    [self.progressContainer addArrangedSubview:self.progressView];
+    self.phaseLabel = [[UILabel alloc] init];
+    self.phaseLabel.numberOfLines = 0;
+    self.phaseLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    [self.progressContainer addArrangedSubview:self.phaseLabel];
+    self.elapsedLabel = [[UILabel alloc] init];
+    self.elapsedLabel.numberOfLines = 0;
+    self.elapsedLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.elapsedLabel.textColor = UIColor.secondaryLabelColor;
+    [self.progressContainer addArrangedSubview:self.elapsedLabel];
+    self.progressContainer.hidden = YES;
+    [stack addArrangedSubview:self.progressContainer];
 
-    UIView *screenshotSwitch = [self switchRowWithTitle:@"在 JSON 中嵌入当前窗口截图" value:self.intent.screenshot action:@selector(screenshotChanged:)];
-    UIView *privacySwitch = [self switchRowWithTitle:@"文本脱敏（手机号/邮箱/证件号）" value:self.intent.privacyRedact action:@selector(privacyChanged:)];
-    [stack addArrangedSubview:screenshotSwitch];
-    [stack addArrangedSubview:privacySwitch];
-
+    // ── 结果 / 导出 ────────────────────────────────────────────
     self.summaryLabel = [[UILabel alloc] init];
     self.summaryLabel.numberOfLines = 0;
     self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-    self.summaryLabel.text = @"填写描述后可导出单个树形 JSON 分析文件。";
+    self.summaryLabel.text = @"可直接导出当前页面；选中关注类后会优先给出这些类的完整方法元数据。";
     [stack addArrangedSubview:self.summaryLabel];
 
-    UIButton *exportButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [exportButton setTitle:@"采集并导出 AI 分析树（JSON）" forState:UIControlStateNormal];
-    exportButton.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-    exportButton.backgroundColor = UIColor.systemBlueColor;
-    [exportButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    exportButton.layer.cornerRadius = 10;
-    [exportButton.heightAnchor constraintEqualToConstant:50].active = YES;
-    [exportButton addTarget:self action:@selector(exportTapped) forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:exportButton];
-
-    self.activityIndicator = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    [stack addArrangedSubview:self.activityIndicator];
+    self.exportButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.exportButton setTitle:@"采集并导出 AI 分析树（JSON）" forState:UIControlStateNormal];
+    self.exportButton.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    self.exportButton.backgroundColor = UIColor.systemBlueColor;
+    [self.exportButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.exportButton.layer.cornerRadius = 10;
+    NSLayoutConstraint *exportHeight = [self.exportButton.heightAnchor constraintEqualToConstant:50];
+    exportHeight.active = YES;
+    [self.exportButton addTarget:self action:@selector(exportTapped) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:self.exportButton];
 
     [NSLayoutConstraint activateConstraints:@[
-        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.scrollView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
-        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [stack.leadingAnchor constraintEqualToAnchor:self.scrollView.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:self.scrollView.trailingAnchor constant:-16],
-        [stack.topAnchor constraintEqualToAnchor:self.scrollView.topAnchor constant:16],
-        [stack.bottomAnchor constraintEqualToAnchor:self.scrollView.bottomAnchor constant:-24],
-        [stack.widthAnchor constraintEqualToAnchor:self.scrollView.widthAnchor constant:-32]
+        [scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scrollView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:scrollView.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:scrollView.trailingAnchor constant:-16],
+        [stack.topAnchor constraintEqualToAnchor:scrollView.topAnchor constant:16],
+        [stack.bottomAnchor constraintEqualToAnchor:scrollView.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:scrollView.widthAnchor constant:-32]
     ]];
-    [stack bringSubviewToFront:intro];
-    (void)screenshotSwitch; (void)privacySwitch;
 }
 
-- (UILabel *)fieldLabel:(NSString *)text {
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (self.capturing && (self.isMovingFromParentViewController || self.isBeingDismissed)) {
+        self.cancelToken.cancelled = YES;
+    }
+}
+
+- (void)dealloc {
+    [self.progressTimer invalidate];
+}
+
+#pragma mark - 视图构建
+
+- (UILabel *)sectionLabel:(NSString *)text {
     UILabel *label = [[UILabel alloc] init];
     label.text = text;
-    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     return label;
 }
 
-- (UIView *)textFieldWithLabel:(NSString *)title key:(NSString *)key {
-    UIStackView *row = [[UIStackView alloc] init];
-    row.axis = UILayoutConstraintAxisVertical;
-    row.spacing = 5;
-    [row addArrangedSubview:[self fieldLabel:title]];
-    UITextField *field = [[UITextField alloc] init];
-    field.borderStyle = UITextBorderStyleRoundedRect;
-    field.placeholder = title;
-    field.tag = key.hash;
-    field.accessibilityLabel = title;
-    if ([key isEqualToString:@"listIndexText"]) field.keyboardType = UIKeyboardTypeNumberPad;
-    [field.heightAnchor constraintEqualToConstant:38].active = YES;
-    [field addTarget:self action:@selector(textFieldChanged:) forControlEvents:UIControlEventEditingChanged];
-    [row addArrangedSubview:field];
-    return row;
-}
-
-- (UIView *)choiceRowWithTitle:(NSString *)title value:(NSString *)value action:(SEL)action {
+- (UIButton *)actionButton:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
-    [button setTitle:[NSString stringWithFormat:@"%@：%@", title, value] forState:UIControlStateNormal];
-    button.contentEdgeInsets = UIEdgeInsetsMake(10, 12, 10, 12);
+    [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:15];
     button.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     button.layer.cornerRadius = 8;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
@@ -299,138 +338,190 @@
     return row;
 }
 
-- (void)chooseScene {
-    [self presentChoiceWithTitle:@"广告场景" values:@[@"launch", @"feed", @"detail", @"popup", @"floating", @"interstitial"] current:self.intent.scene handler:^(NSString *value) {
-        self.intent.scene = value;
-        self.intent.adType = [value isEqualToString:@"launch"] ? @"Launch" : ([value isEqualToString:@"popup"] ? @"Interstitial" : ([value isEqualToString:@"floating"] ? @"Floating" : ([value isEqualToString:@"detail"] ? @"Embedded" : @"Feed")));
-    }];
-}
-
-- (void)chooseEffect {
-    [self presentChoiceWithTitle:@"期望效果" values:@[@"removeClean", @"hideOnly", @"skipWait", @"keepContent"] current:self.intent.expectedEffect handler:^(NSString *value) { self.intent.expectedEffect = value; }];
-}
-
-- (void)chooseRegion {
-    [self presentChoiceWithTitle:@"所在区域" values:@[@"top", @"middle", @"bottom", @"fullscreen", @"list"] current:self.intent.region handler:^(NSString *value) { self.intent.region = value; }];
-}
-
-- (void)presentChoiceWithTitle:(NSString *)title values:(NSArray<NSString *> *)values current:(NSString *)current handler:(void (^)(NSString *value))handler {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSString *value in values) {
-        [sheet addAction:[UIAlertAction actionWithTitle:[value isEqualToString:current] ? [@"✓ " stringByAppendingString:value] : value style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            handler(value);
-            [self refreshChoiceLabels];
-        }]];
+- (void)refreshSelectedClassesLabel {
+    NSUInteger count = self.intent.focusClassNames.count;
+    if (count == 0) {
+        self.selectedClassesLabel.text = @"未选择：导出完整当前页面。可点上方按钮挑选广告显示层类。";
+        return;
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
+    NSArray<NSString *> *names = self.intent.focusClassNames;
+    NSUInteger limit = MIN(names.count, 6);
+    NSMutableArray<NSString *> *shown = [NSMutableArray array];
+    for (NSUInteger i = 0; i < limit; i++) [shown addObject:names[i]];
+    NSString *text = [shown componentsJoinedByString:@"、"];
+    if (names.count > limit) text = [text stringByAppendingFormat:@" 等 %lu 个类", (unsigned long)names.count];
+    self.selectedClassesLabel.text = [NSString stringWithFormat:@"已选：%@", text];
 }
 
-- (void)refreshChoiceLabels {
-    // 重建按钮标题，避免保留过期字段引用。
-    for (UIView *view in self.scrollView.subviews) {
-        if ([view isKindOfClass:UIStackView.class]) {
-            for (UIView *child in ((UIStackView *)view).arrangedSubviews) {
-                if ([child isKindOfClass:UIButton.class] && ((UIButton *)child).titleLabel.text.length) {
-                    UIButton *button = (UIButton *)child;
-                    if ([button.titleLabel.text containsString:@"广告场景："]) [button setTitle:[NSString stringWithFormat:@"广告场景：%@", self.intent.scene] forState:UIControlStateNormal];
-                    if ([button.titleLabel.text containsString:@"期望效果："]) [button setTitle:[NSString stringWithFormat:@"期望效果：%@", self.intent.expectedEffect] forState:UIControlStateNormal];
-                    if ([button.titleLabel.text containsString:@"所在区域："]) [button setTitle:[NSString stringWithFormat:@"所在区域：%@", self.intent.region] forState:UIControlStateNormal];
-                }
-            }
-        }
-    }
+#pragma mark - 目标选择
+
+- (void)openPickerWithMode:(NSUInteger)mode {
+    FLEXingAITargetPickerController *picker = [[FLEXingAITargetPickerController alloc] initWithSelectedClassNames:self.intent.focusClassNames];
+    picker.preferredMode = mode;
+    __weak typeof(self) weakSelf = self;
+    picker.onConfirm = ^(NSArray<NSString *> *classNames) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.intent.focusClassNames = classNames ?: @[];
+        [strongSelf refreshSelectedClassesLabel];
+    };
+    [self.navigationController pushViewController:picker animated:YES];
 }
 
-- (void)textFieldChanged:(UITextField *)field {
-    NSString *label = field.accessibilityLabel;
-    if ([label isEqualToString:@"页面名称"]) {
-        self.intent.pageName = field.text;
-    } else if ([label isEqualToString:@"时机"]) {
-        self.intent.timing = field.text;
-    } else if ([label isEqualToString:@"参照文案"]) {
-        self.intent.anchorText = field.text;
-    } else if ([label isEqualToString:@"列表序号（从 1 开始，可选）"]) {
-        self.intent.listIndex = field.text.integerValue;
-    } else if ([label isEqualToString:@"广告文案/外观（逗号分隔）"]) {
-        self.intent.visualCues = [self cuesFromString:field.text];
-    } else if ([label isEqualToString:@"正常内容/反例（逗号分隔）"]) {
-        self.intent.negativeCues = [self cuesFromString:field.text];
-    } else if ([label isEqualToString:@"类名/SDK 线索（可选）"]) {
-        self.intent.classCues = [self cuesFromString:field.text];
-    }
-}
+- (void)pickPageUI { [self openPickerWithMode:0]; }
+- (void)searchClasses { [self openPickerWithMode:1]; }
 
-- (NSArray<NSString *> *)cuesFromString:(NSString *)text {
-    NSMutableArray *result = [NSMutableArray array];
-    for (NSString *part in [text componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",，、;；\n"]]) {
-        NSString *value = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (value.length && ![result containsObject:value]) [result addObject:value];
-    }
-    return result;
-}
+#pragma mark - 开关
 
 - (void)screenshotChanged:(UISwitch *)sender { self.intent.screenshot = sender.isOn; }
 - (void)privacyChanged:(UISwitch *)sender { self.intent.privacyRedact = sender.isOn; }
 
+#pragma mark - 导出
+
 - (void)exportTapped {
-    self.intent.freeText = self.freeTextView.text;
-    if (!self.intent.isValid) {
-        [self showAlert:@"请先描述广告" message:@"例如：首页推荐流第三条，带“广告”角标和“了解更多”按钮，不能误伤正常推荐内容。"];
+    if (self.capturing) {
+        [self cancelCapture];
         return;
     }
+    [self startCapture];
+}
+
+- (void)startCapture {
+    self.intent.freeText = self.freeTextView.text ?: @"";
+    self.capturing = YES;
+    self.cancelToken = [FLEXingAICancelToken new];
+    self.startDate = [NSDate date];
+    self.progressContainer.hidden = NO;
+    self.progressView.progress = 0.02;
+    self.phaseLabel.text = @"正在准备采集…";
+    self.elapsedLabel.text = @"已用时 0.0 秒";
+    self.summaryLabel.text = @"正在采集，界面保持可响应，可随时取消。";
+    [self.exportButton setTitle:@"取消采集" forState:UIControlStateNormal];
+    self.exportButton.backgroundColor = UIColor.systemRedColor;
     self.navigationItem.rightBarButtonItem.enabled = NO;
-    [self.activityIndicator startAnimating];
-    self.summaryLabel.text = @"正在主线程采集完整视图树和运行时类目录…";
-    FLEXingAICaptureIntent *intent = [self.intent copy];
+
     __weak typeof(self) weakSelf = self;
-
-    // UIKit 视图、响应链和对象 ivar 只能在主线程安全读取；先让进度 UI 完成一次绘制。
-    dispatch_async(dispatch_get_main_queue(), ^{
-        FLEXingAIContextBundle *bundle = [FLEXingAIContextBuilder buildBundleWithIntent:intent];
-        if (bundle.nodeCount == 0) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            [strongSelf.activityIndicator stopAnimating];
-            strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
-            strongSelf.summaryLabel.text = @"没有采集到可用的 App 窗口。";
-            [strongSelf showAlert:@"无法采集当前屏幕" message:@"请回到广告页面，确认目标 App 仍在前台后再导出。"];
-            return;
+    FLEXingAICancelToken *token = self.cancelToken;
+    self.progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:strongSelf.startDate];
+        NSString *hint;
+        if (elapsed < 3.0) hint = @"采集按批次进行，界面不会卡住。";
+        else if (elapsed < 8.0) hint = @"数据量较大，仍在采集；可点「取消采集」随时停止并导出已采集部分。";
+        else if (elapsed < 20.0) hint = @"已自动限制采集范围，正在收尾…";
+        else {
+            token.cancelled = YES;
+            hint = @"已超过 20 秒，自动停止并导出已采集部分。";
         }
+        strongSelf.elapsedLabel.text = [NSString stringWithFormat:@"已用时 %.1f 秒 · %@", elapsed, hint];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.progressTimer forMode:NSRunLoopCommonModes];
 
-        // JSON 序列化和文件写入放到后台，避免完整类目录导致界面卡死。
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSData *data = [FLEXingAIContextBuilder dataForBundle:bundle];
-            NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-            formatter.dateFormat = @"yyyyMMdd-HHmm";
-            NSString *filename = [NSString stringWithFormat:@"FLEXingAIAnalysis-%@-%@.json", NSBundle.mainBundle.bundleIdentifier.lastPathComponent ?: @"App", [formatter stringFromDate:NSDate.date]];
-            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:filename];
-            NSError *error = nil;
-            BOOL ok = data.length > 0 && [data writeToFile:path options:NSDataWritingAtomic error:&error];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                [strongSelf.activityIndicator stopAnimating];
-                strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
-                if (!ok) {
-                    strongSelf.summaryLabel.text = @"导出失败，请返回广告页面重试。";
-                    [strongSelf showAlert:@"导出失败" message:error.localizedDescription ?: @"JSON 写入失败。"];
-                    return;
-                }
-                strongSelf.lastBundle = bundle;
-                strongSelf.summaryLabel.text = [NSString stringWithFormat:@"已生成单个 JSON：%lu 个视图节点 · %lu 个可达对象 · %lu 个已加载类 · %lu 个详细类 · %lu 个方法 · 约 %lu tokens · %@", (unsigned long)bundle.nodeCount, (unsigned long)bundle.objectCount, (unsigned long)bundle.loadedClassCount, (unsigned long)bundle.classCount, (unsigned long)bundle.methodCount, (unsigned long)bundle.estimatedTokens, [NSByteCountFormatter stringFromByteCount:data.length countStyle:NSByteCountFormatterCountStyleFile]];
-                UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-                activity.popoverPresentationController.sourceView = strongSelf.view;
-                activity.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1, 1);
-                activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *activityError) {
-                    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-                };
-                [strongSelf presentViewController:activity animated:YES completion:nil];
-            });
+    FLEXingAICaptureIntent *intent = [self.intent copy];
+    [FLEXingAIContextBuilder buildBundleWithIntent:intent
+                                         progress:^(FLEXingAICapturePhase phase, NSUInteger done, NSUInteger total, NSString *message) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf updateProgressForPhase:phase done:done total:total message:message];
+    }
+                                        cancelled:^BOOL{
+        return token.cancelled;
+    }
+                                       completion:^(FLEXingAIContextBundle *bundle) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf handleCaptureResult:bundle];
+    }];
+}
+
+- (NSString *)phaseName:(FLEXingAICapturePhase)phase {
+    switch (phase) {
+        case FLEXingAICapturePhasePreparing: return @"准备中";
+        case FLEXingAICapturePhaseViewTree: return @"采集视图树";
+        case FLEXingAICapturePhaseObjectGraph: return @"整理对象图";
+        case FLEXingAICapturePhaseClassIndex: return @"建立运行时类索引";
+        case FLEXingAICapturePhaseClassDetails: return @"导出类方法元数据";
+        case FLEXingAICapturePhaseFinalizing: return @"组装分析树";
+    }
+    return @"采集";
+}
+
+- (void)updateProgressForPhase:(FLEXingAICapturePhase)phase done:(NSUInteger)done total:(NSUInteger)total message:(NSString *)message {
+    double ratio = total > 0 ? (double)done / (double)total : 1.0;
+    if (ratio < 0) ratio = 0;
+    if (ratio > 1) ratio = 1;
+    double fraction = ((double)phase + ratio) / 6.0;
+    if (fraction > 0.97) fraction = 0.97;
+    self.progressView.progress = (float)fraction;
+    NSString *detail = message.length > 0 ? message : [self phaseName:phase];
+    self.phaseLabel.text = [NSString stringWithFormat:@"%@ · %@（%lu / %lu）", [self phaseName:phase], detail, (unsigned long)done, (unsigned long)total];
+}
+
+- (void)cancelCapture {
+    self.cancelToken.cancelled = YES;
+    self.phaseLabel.text = @"正在停止…将保留已采集部分";
+    self.summaryLabel.text = @"正在停止采集…";
+}
+
+- (void)handleCaptureResult:(FLEXingAIContextBundle *)bundle {
+    [self.progressTimer invalidate];
+    self.progressTimer = nil;
+    self.capturing = NO;
+    [self.exportButton setTitle:@"采集并导出 AI 分析树（JSON）" forState:UIControlStateNormal];
+    self.exportButton.backgroundColor = UIColor.systemBlueColor;
+    self.navigationItem.rightBarButtonItem.enabled = YES;
+    self.progressView.progress = 1.0;
+
+    self.lastBundle = bundle;
+    if (bundle.nodeCount == 0) {
+        self.phaseLabel.text = bundle.cancelled ? @"已取消采集" : @"采集失败";
+        self.summaryLabel.text = bundle.cancelled ? @"采集已取消，没有可导出的数据。" : @"没有采集到可用的 App 窗口。";
+        [self showAlert:bundle.cancelled ? @"已取消采集" : @"无法采集当前屏幕"
+                message:bundle.cancelled ? @"已停止采集，未生成分析文件。" : @"请回到广告页面，确认目标 App 仍在前台后再导出。"];
+        return;
+    }
+    self.phaseLabel.text = [NSString stringWithFormat:@"采集完成 · %lu 毫秒", (unsigned long)bundle.elapsedMilliseconds];
+    self.summaryLabel.text = @"正在生成 JSON 文件…";
+
+    FLEXingAIContextBundle *capturedBundle = bundle;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = [FLEXingAIContextBuilder dataForBundle:capturedBundle];
+        NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+        formatter.dateFormat = @"yyyyMMdd-HHmm";
+        NSString *filename = [NSString stringWithFormat:@"FLEXingAIAnalysis-%@-%@.json", NSBundle.mainBundle.bundleIdentifier.lastPathComponent ?: @"App", [formatter stringFromDate:NSDate.date]];
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:filename];
+        NSError *error = nil;
+        BOOL ok = data.length > 0 && [data writeToFile:path options:NSDataWritingAtomic error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!ok) {
+                strongSelf.summaryLabel.text = @"导出失败，请返回广告页面重试。";
+                [strongSelf showAlert:@"导出失败" message:error.localizedDescription ?: @"JSON 写入失败。"];
+                return;
+            }
+            NSString *prefix = capturedBundle.cancelled ? @"已停止采集，仅导出已采集部分。" : @"已生成单个 JSON：";
+            strongSelf.summaryLabel.text = [NSString stringWithFormat:@"%@ %lu 个视图节点 · %lu 个对象 · %lu 个已加载类 · %lu 个详细类 · %lu 个方法 · 约 %lu tokens · %@%@",
+                                            prefix,
+                                            (unsigned long)capturedBundle.nodeCount, (unsigned long)capturedBundle.objectCount,
+                                            (unsigned long)capturedBundle.loadedClassCount, (unsigned long)capturedBundle.classCount,
+                                            (unsigned long)capturedBundle.methodCount, (unsigned long)capturedBundle.estimatedTokens,
+                                            [NSByteCountFormatter stringFromByteCount:data.length countStyle:NSByteCountFormatterCountStyleFile],
+                                            capturedBundle.truncated ? @" · 已按上限收窄" : @""];
+            UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+            activity.popoverPresentationController.sourceView = strongSelf.view;
+            activity.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1, 1);
+            activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *activityError) {
+                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+            };
+            [strongSelf presentViewController:activity animated:YES completion:nil];
         });
     });
 }
+
+#pragma mark - 规则导入
 
 - (void)importTapped {
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.json", @"public.text", @"public.data"] inMode:UIDocumentPickerModeImport];

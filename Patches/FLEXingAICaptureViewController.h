@@ -1,6 +1,6 @@
 //
 //  FLEXingAICaptureViewController.h
-//  FlexPatch — 描述采集、AI 证据包导出与规则回导
+//  FlexPatch — 简化版采集页：关注目标选择、分阶段导出、规则回导
 //
 
 #import <UIKit/UIKit.h>

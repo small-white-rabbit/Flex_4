@@ -1,9 +1,18 @@
 //
 //  FLEXingAIContextBuilder.m
-//  FlexPatch — 完整当前界面树 + 运行时类目录
+//  FlexPatch — 完整当前界面树 + 运行时类目录（分阶段安全采集）
 //
-//  导出目标：单个树形 JSON。视图树不评分、不截断；对象图沿 ivar/集合展开；
-//  运行时类目录包含全部已加载类，并为 App/内嵌 Framework 类及对象图引用类导出完整方法、属性、ivar 和协议。
+//  设计要点（针对 1.3.x 的卡死 / SIGBUS 闪退）：
+//  1. 绝不对任意 ivar 的对象值解引用。旧实现用 object_getIvar 把裸内存当作 id，
+//     再 NSStringFromClass(object_getClass(...)) 触发野指针崩溃（崩溃地址落在
+//     未映射的 GPU Carveout 区）。现在只按 typeEncoding 做「声明式」读取：
+//     对象值仅输出声明类名 + 指针地址，基本类型才读取数值。
+//  2. 删除对 NSArray/NSSet/NSDictionary 的无界递归展开（旧栈中同一函数连续出现
+//     两次即递归帧），从根上消除组合爆炸与 pmap_enter 资源耗尽。
+//  3. 视图树改为显式栈迭代 + 分批让出主线程，节点 / 深度 / 子节点均有硬上限。
+//  4. 详细类只对「关注类 + 视图树引用类 + 主程序类」导出，系统类仅给方法证据；
+//     类方法不再逐 IMP 调用 dladdr（旧实现几万次符号查找）。
+//  5. JSON 使用紧凑序列化，不再 PrettyPrinted + SortedKeys。
 //
 
 #import "FLEXingAIContextBuilder.h"
@@ -14,38 +23,49 @@
 #import <math.h>
 #import <sys/utsname.h>
 
-// buildBundleWithIntent: 只在主线程同步执行，因此用进程内采集上下文保存对象图队列。
-static NSMutableArray *gFLEXingAIObjectQueue;
-static NSMutableSet<NSString *> *gFLEXingAIQueuedObjectPointers;
-static NSMutableArray<NSDictionary *> *gFLEXingAIObjectRows;
+#pragma mark - 采集预算（集中定义，便于按机型调整）
 
-static NSString *FLEXingAIRedactedText(NSString *text, BOOL redact);
-static NSDictionary *FLEXingAIObjectSummary(id object, BOOL redact, NSMutableSet<NSString *> *referencedClasses);
-static NSArray<NSDictionary *> *FLEXingAIIvarValueRows(id object, BOOL redact, NSMutableSet<NSString *> *referencedClasses);
-static NSDictionary *FLEXingAIViewNode(UIView *view,
-                                       NSString *parentNodeId,
-                                       NSString *windowClass,
-                                       NSUInteger depth,
-                                       NSUInteger indexInParent,
-                                       BOOL redact,
-                                       NSMutableSet<NSString *> *referencedClasses,
-                                       NSMutableArray<NSDictionary *> *controllers,
-                                       NSMutableSet<NSString *> *controllerPointers,
-                                       NSUInteger *nodeCounter);
+static const NSUInteger kFLEXingAIMaxViewNodes          = 2500;
+static const NSUInteger kFLEXingAIMaxViewDepth          = 30;
+static const NSUInteger kFLEXingAIMaxChildrenPerNode    = 200;
+static const NSUInteger kFLEXingAIMaxConstraintRows     = 20;
+static const NSUInteger kFLEXingAIMaxGestureRows        = 12;
+static const NSUInteger kFLEXingAIMaxResponderRows      = 16;
+static const NSUInteger kFLEXingAIMaxIvarRows           = 40;
+static const NSUInteger kFLEXingAIMaxStringLength       = 500;
+static const NSUInteger kFLEXingAIMaxObjects            = 300;
+static const NSUInteger kFLEXingAIMaxDetailedClasses    = 400;
+static const NSUInteger kFLEXingAIMaxSystemEvidence     = 120;
+static const NSUInteger kFLEXingAIMaxMethodRows         = 2000;
+static const NSUInteger kFLEXingAIMaxPropertyRows       = 120;
+static const NSUInteger kFLEXingAIMaxIvarMetaRows       = 120;
+static const NSUInteger kFLEXingAIMaxProtocolRows       = 60;
+static const NSUInteger kFLEXingAIViewBatchSize         = 40;
+static const NSUInteger kFLEXingAIClassBatchSize        = 20;
+
+#pragma mark - 基础工具
 
 static NSData *FLEXingAIJSONData(id object) {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:object
-                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
-                                                     error:nil];
-    return data ?: [NSData data];
+    @try {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:NULL];
+        return data ?: [NSData data];
+    } @catch (NSException *exception) {
+        return [NSData data];
+    }
 }
 
 static NSNumber *FLEXingAINumber(double value) {
     return isfinite(value) ? @(value) : @0;
 }
 
+/// 仅用于已知有效的对象（UIView / UIViewController / UIGestureRecognizer 等）。
 static NSString *FLEXingAIPointer(id object) {
     return object ? [NSString stringWithFormat:@"%p", object] : @"0x0";
+}
+
+/// 仅输出裸指针地址，绝不解引用。用于 ivar 中的对象值。
+static NSString *FLEXingAIRawPointer(void *raw) {
+    return [NSString stringWithFormat:@"%p", raw];
 }
 
 static NSString *FLEXingAIImagePathForAddress(const void *address) {
@@ -67,71 +87,82 @@ static BOOL FLEXingAIIsSystemImage(NSString *path) {
            [path hasPrefix:@"/Developer/"] || [path hasPrefix:@"/usr/local/"];
 }
 
-static void FLEXingAIEnqueueObject(id object) {
-    if (!object || !gFLEXingAIObjectQueue || !gFLEXingAIQueuedObjectPointers) return;
-    Class cls = object_getClass(object);
-    BOOL isViewObject = [object isKindOfClass:UIView.class] || [object isKindOfClass:UIViewController.class];
-    if (!isViewObject && FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) return;
-    NSString *pointer = FLEXingAIPointer(object);
-    if ([gFLEXingAIQueuedObjectPointers containsObject:pointer]) return;
-    [gFLEXingAIQueuedObjectPointers addObject:pointer];
-    [gFLEXingAIObjectQueue addObject:object];
-}
-
 static BOOL FLEXingAIIsOwnView(UIView *view) {
-    NSString *name = NSStringFromClass(view.class);
+    NSString *name = NSStringFromClass(view.class) ?: @"";
     return [name hasPrefix:@"FLEX"] || [name hasPrefix:@"FlexPatch"];
 }
 
 static NSArray<UIWindow *> *FLEXingAIAppWindows(void) {
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes.allObjects) {
-        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (![window isKindOfClass:UIWindow.class] || window.hidden || window.alpha <= 0.01 || FLEXingAIIsOwnView(window)) continue;
-            [windows addObject:window];
+    @try {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes.allObjects) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (![window isKindOfClass:UIWindow.class]) continue;
+                if (window.hidden || window.alpha <= 0.01 || FLEXingAIIsOwnView(window)) continue;
+                [windows addObject:window];
+            }
         }
+    } @catch (NSException *exception) {
     }
     if (windows.count == 0) {
-        for (UIWindow *window in UIApplication.sharedApplication.windows) {
-            if (!window.hidden && window.alpha > 0.01 && !FLEXingAIIsOwnView(window)) [windows addObject:window];
+        @try {
+            for (UIWindow *window in UIApplication.sharedApplication.windows) {
+                if (!window.hidden && window.alpha > 0.01 && !FLEXingAIIsOwnView(window)) [windows addObject:window];
+            }
+        } @catch (NSException *exception) {
         }
     }
     return windows;
 }
 
 static NSString *FLEXingAIRedactedText(NSString *text, BOOL redact) {
-    if (!redact || text.length == 0) return text ?: @"";
-    static NSRegularExpression *email, *phone, *digits, *identifier;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        email = [NSRegularExpression regularExpressionWithPattern:@"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}" options:0 error:nil];
-        phone = [NSRegularExpression regularExpressionWithPattern:@"(?<!\\d)(?:\\+?86[ -]?)?1[3-9]\\d{9}(?!\\d)" options:0 error:nil];
-        digits = [NSRegularExpression regularExpressionWithPattern:@"(?<!\\d)\\d{12,}(?!\\d)" options:0 error:nil];
-        identifier = [NSRegularExpression regularExpressionWithPattern:@"(?<!\\d)\\d{17}[0-9Xx](?!\\d)" options:0 error:nil];
-    });
-    NSString *result = [identifier stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@"***"];
-    result = [email stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@"***"];
-    result = [phone stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@"***"];
-    result = [digits stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@"***"];
-    return result;
+    if (text.length == 0) return @"";
+    NSString *value = text;
+    if (value.length > 20000) value = [value substringToIndex:20000];
+    if (!redact) {
+        return value.length > kFLEXingAIMaxStringLength ? [value substringToIndex:kFLEXingAIMaxStringLength] : value;
+    }
+    @try {
+        static NSRegularExpression *email, *phone, *digits, *identifier;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            email = [NSRegularExpression regularExpressionWithPattern:@"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}" options:0 error:NULL];
+            phone = [NSRegularExpression regularExpressionWithPattern:@"(?<!\\d)(?:\\+?86[ -]?)?1[3-9]\\d{9}(?!\\d)" options:0 error:NULL];
+            digits = [NSRegularExpression regularExpressionWithPattern:@"(?<!\\d)\\d{12,}(?!\\d)" options:0 error:NULL];
+            identifier = [NSRegularExpression regularExpressionWithPattern:@"(?<!\\d)\\d{17}[0-9Xx](?!\\d)" options:0 error:NULL];
+        });
+        NSString *result = [identifier stringByReplacingMatchesInString:value options:0 range:NSMakeRange(0, value.length) withTemplate:@"***"];
+        result = [email stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@"***"];
+        result = [phone stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@"***"];
+        result = [digits stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@"***"];
+        value = result;
+    } @catch (NSException *exception) {
+    }
+    return value.length > kFLEXingAIMaxStringLength ? [value substringToIndex:kFLEXingAIMaxStringLength] : value;
 }
 
 static NSString *FLEXingAIColorString(UIColor *color) {
     if (!color) return @"";
-    CGFloat red = 0, green = 0, blue = 0, alpha = 0;
-    if ([color getRed:&red green:&green blue:&blue alpha:&alpha]) {
-        return [NSString stringWithFormat:@"rgba(%.3f,%.3f,%.3f,%.3f)", red, green, blue, alpha];
+    @try {
+        CGFloat red = 0, green = 0, blue = 0, alpha = 0;
+        if ([color getRed:&red green:&green blue:&blue alpha:&alpha]) {
+            return [NSString stringWithFormat:@"rgba(%.3f,%.3f,%.3f,%.3f)", red, green, blue, alpha];
+        }
+        CGFloat white = 0;
+        if ([color getWhite:&white alpha:&alpha]) {
+            return [NSString stringWithFormat:@"rgba(%.3f,%.3f,%.3f,%.3f)", white, white, white, alpha];
+        }
+        return NSStringFromClass(color.class) ?: @"";
+    } @catch (NSException *exception) {
+        return @"";
     }
-    CGFloat white = 0;
-    if ([color getWhite:&white alpha:&alpha]) {
-        return [NSString stringWithFormat:@"rgba(%.3f,%.3f,%.3f,%.3f)", white, white, white, alpha];
-    }
-    return NSStringFromClass(color.class);
 }
 
 static NSDictionary *FLEXingAIRectDictionary(CGRect rect) {
-    return @{@"x": FLEXingAINumber(rect.origin.x), @"y": FLEXingAINumber(rect.origin.y), @"width": FLEXingAINumber(rect.size.width), @"height": FLEXingAINumber(rect.size.height)};
+    return @{@"x": FLEXingAINumber(rect.origin.x), @"y": FLEXingAINumber(rect.origin.y),
+             @"width": FLEXingAINumber(rect.size.width), @"height": FLEXingAINumber(rect.size.height)};
 }
 
 static NSArray<NSString *> *FLEXingAISuperclassChain(Class cls) {
@@ -155,7 +186,7 @@ static NSString *FLEXingAIAncestorSignature(UIView *view) {
     UIView *current = view.superview;
     NSInteger depth = 0;
     while (current && depth < 64) {
-        [parts addObject:NSStringFromClass(current.class)];
+        [parts addObject:NSStringFromClass(current.class) ?: @""];
         current = current.superview;
         depth++;
     }
@@ -171,165 +202,640 @@ static NSInteger FLEXingAISameClassIndex(UIView *view) {
     return 0;
 }
 
+/// 按已知 UIKit 类型安全读取文本，不再对任意 UIView 盲目 valueForKey:
+/// （旧实现每个节点抛多次 NSUnknownKeyException，是主线程 CPU 热点之一）。
 static NSArray<NSString *> *FLEXingAITextsForView(UIView *view, BOOL redact) {
     NSMutableOrderedSet<NSString *> *texts = [NSMutableOrderedSet orderedSet];
-    NSArray<NSString *> *keys = @[@"text", @"attributedText", @"title", @"placeholder", @"accessibilityLabel", @"accessibilityValue"];
-    for (NSString *key in keys) {
-        @try {
-            id value = [view valueForKey:key];
-            if ([value isKindOfClass:NSAttributedString.class]) value = [(NSAttributedString *)value string];
-            if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) {
-                NSString *text = FLEXingAIRedactedText(value, redact);
-                if (text.length > 2000) text = [text substringToIndex:2000];
-                [texts addObject:text];
-            }
-        } @catch (NSException *exception) {
-            (void)exception;
+    void (^add)(id) = ^(id value) {
+        if ([value isKindOfClass:NSAttributedString.class]) value = [(NSAttributedString *)value string];
+        if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) {
+            NSString *text = FLEXingAIRedactedText(value, redact);
+            [texts addObject:text];
         }
+    };
+    @try {
+        if ([view isKindOfClass:UILabel.class]) {
+            add([(UILabel *)view text]);
+            add([(UILabel *)view attributedText]);
+        } else if ([view isKindOfClass:UITextField.class]) {
+            add([(UITextField *)view text]);
+            add([(UITextField *)view attributedText]);
+            add([(UITextField *)view placeholder]);
+        } else if ([view isKindOfClass:UITextView.class]) {
+            add([(UITextView *)view text]);
+            add([(UITextView *)view attributedText]);
+        } else if ([view isKindOfClass:UIButton.class]) {
+            add([(UIButton *)view currentTitle]);
+            add([[(UIButton *)view titleLabel] text]);
+        }
+        add(view.accessibilityLabel);
+        add(view.accessibilityValue);
+    } @catch (NSException *exception) {
     }
     return texts.array;
 }
 
-static NSDictionary *FLEXingAIObjectSummary(id object, BOOL redact, NSMutableSet<NSString *> *referencedClasses) {
-    if (!object) return @{@"kind": @"nil"};
-    Class cls = object_getClass(object);
-    NSString *className = NSStringFromClass(cls) ?: @"";
-    FLEXingAIAddClassChain(cls, referencedClasses);
-    NSMutableDictionary *result = [@{
-        @"kind": @"object",
-        @"className": className,
-        @"pointer": FLEXingAIPointer(object)
-    } mutableCopy];
-
-    if ([object isKindOfClass:NSString.class]) {
-        NSString *value = FLEXingAIRedactedText(object, redact);
-        if (value.length > 4000) value = [value substringToIndex:4000];
-        result[@"kind"] = @"string";
-        result[@"value"] = value;
-    } else if ([object isKindOfClass:NSNumber.class]) {
-        result[@"kind"] = @"number";
-        result[@"value"] = [object description];
-    } else if ([object isKindOfClass:NSDate.class]) {
-        result[@"kind"] = @"date";
-        result[@"value"] = FLEXingAINumber([(NSDate *)object timeIntervalSince1970]);
-    } else if ([object isKindOfClass:NSURL.class]) {
-        result[@"kind"] = @"url";
-        result[@"value"] = FLEXingAIRedactedText([(NSURL *)object absoluteString], redact);
-    } else if ([object isKindOfClass:NSData.class]) {
-        result[@"kind"] = @"data";
-        result[@"length"] = @([(NSData *)object length]);
-    } else if ([object isKindOfClass:UIImage.class]) {
-        result[@"kind"] = @"image";
-        result[@"size"] = FLEXingAIRectDictionary(CGRectMake(0, 0, [(UIImage *)object size].width, [(UIImage *)object size].height));
-    } else if ([object isKindOfClass:UIColor.class]) {
-        result[@"kind"] = @"color";
-        result[@"value"] = FLEXingAIColorString(object);
-    } else if ([object isKindOfClass:NSValue.class]) {
-        result[@"kind"] = @"value";
-        result[@"objCType"] = [NSString stringWithUTF8String:[(NSValue *)object objCType]] ?: @"";
-    } else if ([object isKindOfClass:NSArray.class] || [object isKindOfClass:NSSet.class] || [object isKindOfClass:NSOrderedSet.class]) {
-        NSArray *items = nil;
-        if ([object isKindOfClass:NSArray.class]) items = object;
-        else if ([object isKindOfClass:NSOrderedSet.class]) items = [(NSOrderedSet *)object array];
-        else items = [(NSSet *)object allObjects];
-        NSMutableArray *summaries = [NSMutableArray arrayWithCapacity:items.count];
-        for (id item in items) {
-            @autoreleasepool {
-                [summaries addObject:FLEXingAIObjectSummary(item, redact, referencedClasses)];
-            }
+/// 从 ivar 的类型编码里取声明类名：@"UILabel" / @"<NSCopying>" / @? / @
+/// 只做字符串解析，不接触对象内存。
+/// 截图是可选耗时项，默认关闭；失败时安全返回 nil。
+static NSData *FLEXingAIScreenshot(NSArray<UIWindow *> *windows) {
+    if (windows.count == 0) return nil;
+    @try {
+        CGRect screenBounds = windows.firstObject.bounds;
+        CGFloat scale = MIN(1.0, 1600.0 / MAX(screenBounds.size.width, screenBounds.size.height));
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(screenBounds.size.width * scale, screenBounds.size.height * scale), NO, 1.0);
+        for (UIWindow *window in windows) {
+            CGRect drawRect = CGRectMake(window.frame.origin.x * scale, window.frame.origin.y * scale,
+                                         window.bounds.size.width * scale, window.bounds.size.height * scale);
+            [window drawViewHierarchyInRect:drawRect afterScreenUpdates:NO];
         }
-        result[@"kind"] = @"collection";
-        result[@"count"] = @(items.count);
-        result[@"items"] = summaries;
-    } else if ([object isKindOfClass:NSDictionary.class]) {
-        NSDictionary *dictionary = object;
-        NSArray *keys = dictionary.allKeys;
-        NSMutableArray *entries = [NSMutableArray arrayWithCapacity:keys.count];
-        for (id key in keys) {
-            @autoreleasepool {
-                [entries addObject:@{
-                    @"key": FLEXingAIObjectSummary(key, redact, referencedClasses),
-                    @"value": FLEXingAIObjectSummary(dictionary[key], redact, referencedClasses)
-                }];
-            }
-        }
-        result[@"kind"] = @"map";
-        result[@"count"] = @(keys.count);
-        result[@"entries"] = entries;
-    } else if ([object isKindOfClass:UIView.class]) {
-        result[@"kind"] = @"view";
-        result[@"frame"] = FLEXingAIRectDictionary([(UIView *)object frame]);
-    } else if ([object isKindOfClass:UIViewController.class]) {
-        result[@"kind"] = @"viewController";
+        UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        if (!image) return nil;
+        NSData *result = UIImageJPEGRepresentation(image, 0.6);
+        return result.length <= 800 * 1024 ? result : nil;
+    } @catch (NSException *exception) {
+        return nil;
     }
-    NSString *kind = result[@"kind"];
-    if ([kind isEqualToString:@"object"] || [kind isEqualToString:@"view"] || [kind isEqualToString:@"viewController"]) {
-        FLEXingAIEnqueueObject(object);
+}
+
+static NSString *FLEXingAIDeclaredClassFromEncoding(NSString *encoding) {
+    if (encoding.length < 2 || ![encoding hasPrefix:@"@"]) return @"";
+    NSString *inner = [encoding substringFromIndex:1];
+    inner = [inner stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\"<>"]];
+    if (inner.length == 0 || [inner isEqualToString:@"?"]) return @"";
+    return inner;
+}
+
+/// 安全的 ivar 值读取：对象类型只输出声明类名与裸指针地址，绝不解引用；
+/// 基本类型从对象自身内存读取数值（对象本身有效，故安全）。
+static NSDictionary *FLEXingAIIvarValueDictionary(id object, Ivar ivar) {
+    NSString *encoding = [NSString stringWithUTF8String:ivar_getTypeEncoding(ivar)] ?: @"@";
+    NSMutableDictionary *result = [@{@"declaredClassName": FLEXingAIDeclaredClassFromEncoding(encoding)} mutableCopy];
+    const char *c = encoding.UTF8String;
+    if (!c || c[0] == '\0') {
+        result[@"kind"] = @"unknown";
+        return result;
+    }
+    @try {
+        void *base = (__bridge void *)object;
+        void *slot = (void *)((uint8_t *)base + ivar_getOffset(ivar));
+        switch (c[0]) {
+            case '@': {
+                void *raw = *(void **)slot;
+                result[@"kind"] = @"object";
+                result[@"pointer"] = FLEXingAIRawPointer(raw);
+                result[@"isNil"] = @(raw == NULL);
+                break;
+            }
+            case '#': {
+                void *raw = *(void **)slot;
+                result[@"kind"] = @"class";
+                result[@"pointer"] = FLEXingAIRawPointer(raw);
+                break;
+            }
+            case ':': {
+                void *raw = *(void **)slot;
+                result[@"kind"] = @"selector";
+                result[@"pointer"] = FLEXingAIRawPointer(raw);
+                break;
+            }
+            case '*': {
+                void *raw = *(void **)slot;
+                result[@"kind"] = @"cString";
+                result[@"pointer"] = FLEXingAIRawPointer(raw);
+                break;
+            }
+            case '^': {
+                void *raw = *(void **)slot;
+                result[@"kind"] = @"pointer";
+                result[@"pointer"] = FLEXingAIRawPointer(raw);
+                break;
+            }
+            case 'c': result[@"kind"] = @"number"; result[@"value"] = @(*(char *)slot); break;
+            case 'C': result[@"kind"] = @"number"; result[@"value"] = @(*(unsigned char *)slot); break;
+            case 'B': result[@"kind"] = @"number"; result[@"value"] = @(*(bool *)slot); break;
+            case 's': result[@"kind"] = @"number"; result[@"value"] = @(*(short *)slot); break;
+            case 'S': result[@"kind"] = @"number"; result[@"value"] = @(*(unsigned short *)slot); break;
+            case 'i': result[@"kind"] = @"number"; result[@"value"] = @(*(int *)slot); break;
+            case 'I': result[@"kind"] = @"number"; result[@"value"] = @(*(unsigned int *)slot); break;
+            case 'l': result[@"kind"] = @"number"; result[@"value"] = @(*(long *)slot); break;
+            case 'L': result[@"kind"] = @"number"; result[@"value"] = @(*(unsigned long *)slot); break;
+            case 'q': result[@"kind"] = @"number"; result[@"value"] = @(*(long long *)slot); break;
+            case 'Q': result[@"kind"] = @"number"; result[@"value"] = @(*(unsigned long long *)slot); break;
+            case 'f': result[@"kind"] = @"number"; result[@"value"] = FLEXingAINumber(*(float *)slot); break;
+            case 'd': result[@"kind"] = @"number"; result[@"value"] = FLEXingAINumber(*(double *)slot); break;
+            default:
+                result[@"kind"] = @"notExpanded";
+                result[@"typeEncoding"] = encoding;
+                break;
+        }
+    } @catch (NSException *exception) {
+        result[@"kind"] = @"unreadable";
     }
     return result;
 }
 
-static id FLEXingAIIvarRawValue(id object, Ivar ivar, NSString *typeEncoding) {
-    const char *encoding = typeEncoding.UTF8String;
-    if (!encoding || encoding[0] == '\0') return @{@"kind": @"unknown"};
-    const char *base = (const char *)(__bridge void *)object;
-    void *pointer = (void *)(base + ivar_getOffset(ivar));
-    switch (encoding[0]) {
-        case '@': return object_getIvar(object, ivar);
-        case '#': {
-            Class cls = *(Class *)pointer;
-            return cls ? NSStringFromClass(cls) : @"nil";
+#pragma mark - 活跃会话持有（避免 block 循环引用导致提前释放）
+
+static NSMutableSet *gFLEXingAIActiveSessions;
+
+#pragma mark - 采集会话
+
+@interface FLEXingAICaptureSession : NSObject
+
+@property (nonatomic, strong) FLEXingAICaptureIntent *intent;
+@property (nonatomic, copy) FLEXingAICaptureProgressBlock progress;
+@property (nonatomic, copy) FLEXingAICaptureCancelBlock cancelCheck;
+@property (nonatomic, copy) FLEXingAICaptureCompletionBlock completion;
+
+@property (nonatomic, strong) FLEXingAIContextBundle *bundle;
+@property (nonatomic, strong) NSDate *startDate;
+@property (nonatomic) FLEXingAICapturePhase phase;
+@property (nonatomic) BOOL cancelRequested;
+@property (nonatomic) BOOL finished;
+@property (nonatomic) NSMutableArray<NSString *> *limitNotes;
+
+@property (nonatomic, copy) NSArray<UIWindow *> *windows;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *windowNodes;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *viewStack;
+@property (nonatomic) NSUInteger nodeCounter;
+@property (nonatomic) NSUInteger viewTotalEstimate;
+@property (nonatomic, strong) NSMutableSet<NSString *> *referencedClasses;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *controllers;
+@property (nonatomic, strong) NSMutableSet<NSString *> *controllerPointers;
+
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *objectRows;
+@property (nonatomic, strong) NSMutableSet<NSString *> *objectPointers;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *focusNodes;
+
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *loadedClassIndex;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *classObjects;
+@property (nonatomic, copy) NSArray<NSString *> *detailedNames;
+@property (nonatomic, copy) NSArray<NSString *> *systemEvidenceNames;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *detailedClasses;
+@property (nonatomic) NSUInteger detailedHead;
+@property (nonatomic) NSUInteger methodCount;
+
+@property (nonatomic, strong) NSDateFormatter *dateFormatter;
+@property (nonatomic, strong) NSDateFormatter *isoFormatter;
+
+- (instancetype)initWithIntent:(FLEXingAICaptureIntent *)intent
+                      progress:(FLEXingAICaptureProgressBlock)progress
+                   cancelCheck:(FLEXingAICaptureCancelBlock)cancelCheck
+                    completion:(FLEXingAICaptureCompletionBlock)completion;
+- (void)start;
+
+@end
+
+@implementation FLEXingAICaptureSession
+
+- (instancetype)initWithIntent:(FLEXingAICaptureIntent *)intent
+                      progress:(FLEXingAICaptureProgressBlock)progress
+                   cancelCheck:(FLEXingAICaptureCancelBlock)cancelCheck
+                    completion:(FLEXingAICaptureCompletionBlock)completion {
+    self = [super init];
+    if (self) {
+        _intent = intent ?: [FLEXingAICaptureIntent new];
+        _progress = [progress copy];
+        _cancelCheck = [cancelCheck copy];
+        _completion = [completion copy];
+        _startDate = [NSDate date];
+        _phase = FLEXingAICapturePhasePreparing;
+        _limitNotes = [NSMutableArray array];
+
+        _windowNodes = [NSMutableArray array];
+        _viewStack = [NSMutableArray array];
+        _referencedClasses = [NSMutableSet set];
+        _controllers = [NSMutableArray array];
+        _controllerPointers = [NSMutableSet set];
+        _objectRows = [NSMutableArray array];
+        _objectPointers = [NSMutableSet set];
+        _focusNodes = [NSMutableArray array];
+        _loadedClassIndex = [NSMutableArray array];
+        _classObjects = [NSMutableDictionary dictionary];
+        _detailedClasses = [NSMutableArray array];
+        _detailedNames = @[];
+        _systemEvidenceNames = @[];
+
+        _dateFormatter = [[NSDateFormatter alloc] init];
+        _dateFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        _dateFormatter.dateFormat = @"yyyyMMdd-HHmmss";
+        _isoFormatter = [[NSDateFormatter alloc] init];
+        _isoFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        _isoFormatter.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZ";
+    }
+    return self;
+}
+
+- (void)start {
+    self.bundle = [FLEXingAIContextBundle new];
+    self.bundle.captureId = [NSString stringWithFormat:@"cap-%@-%@",
+                             [self.dateFormatter stringFromDate:[NSDate date]],
+                             [[[[NSUUID UUID] UUIDString] substringToIndex:4] uppercaseString]];
+    self.windows = FLEXingAIAppWindows();
+    self.phase = FLEXingAICapturePhasePreparing;
+    [self step];
+}
+
+- (void)markTruncated:(NSString *)note {
+    self.bundle.truncated = YES;
+    if (note.length > 0 && ![self.limitNotes containsObject:note]) [self.limitNotes addObject:note];
+}
+
+- (void)reportDone:(NSUInteger)done total:(NSUInteger)total message:(NSString *)message {
+    if (self.progress) self.progress(self.phase, done, total, message ?: @"");
+}
+
+- (void)scheduleNext {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf step];
+    });
+}
+
+- (void)step {
+    if (self.finished) return;
+    if (self.cancelCheck && self.cancelCheck()) {
+        self.cancelRequested = YES;
+        self.bundle.cancelled = YES;
+        [self markTruncated:@"用户取消，仅保留已采集部分"];
+        [self finish];
+        return;
+    }
+
+    switch (self.phase) {
+        case FLEXingAICapturePhasePreparing:
+            [self prepareViewTree];
+            break;
+        case FLEXingAICapturePhaseViewTree:
+            [self collectViewTreeBatch];
+            break;
+        case FLEXingAICapturePhaseObjectGraph:
+            [self finishObjectGraph];
+            break;
+        case FLEXingAICapturePhaseClassIndex:
+            [self buildClassIndex];
+            break;
+        case FLEXingAICapturePhaseClassDetails:
+            [self collectClassDetailsBatch];
+            break;
+        case FLEXingAICapturePhaseFinalizing:
+            [self finish];
+            return;
+    }
+    [self scheduleNext];
+}
+
+#pragma mark - 阶段 1：视图树（显式栈 + 分批）
+
+- (void)prepareViewTree {
+    self.phase = FLEXingAICapturePhasePreparing;
+    NSUInteger windowCount = self.windows.count;
+    self.viewTotalEstimate = MAX(windowCount * 60, 60);
+    NSUInteger windowIndex = 0;
+    for (UIWindow *window in self.windows) {
+        @autoreleasepool {
+            FLEXingAIAddClassChain(window.class, self.referencedClasses);
+            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+            entry[@"view"] = window;
+            entry[@"parentNodeId"] = @"";
+            entry[@"parentChildren"] = self.windowNodes;
+            entry[@"depth"] = @0;
+            entry[@"indexInParent"] = @(windowIndex);
+            entry[@"windowClass"] = NSStringFromClass(window.class) ?: @"";
+            [self.viewStack addObject:entry];
+            windowIndex++;
         }
-        case ':': {
-            SEL selector = *(SEL *)pointer;
-            return selector ? NSStringFromSelector(selector) : @"nil";
+    }
+    self.phase = FLEXingAICapturePhaseViewTree;
+    [self reportDone:0 total:self.viewTotalEstimate message:@"正在采集当前页面视图树…"];
+}
+
+- (void)collectViewTreeBatch {
+    NSUInteger processed = 0;
+    while (processed < kFLEXingAIViewBatchSize && self.viewStack.count > 0) {
+        @autoreleasepool {
+            if (self.nodeCounter >= kFLEXingAIMaxViewNodes) {
+                [self markTruncated:[NSString stringWithFormat:@"视图节点超过 %lu 个，已停止继续展开", (unsigned long)kFLEXingAIMaxViewNodes]];
+                [self.viewStack removeAllObjects];
+                break;
+            }
+            NSMutableDictionary *entry = [self.viewStack lastObject];
+            [self.viewStack removeLastObject];
+            processed++;
+
+            UIView *view = entry[@"view"];
+            if (![view isKindOfClass:UIView.class]) continue;
+            NSString *parentNodeId = entry[@"parentNodeId"] ?: @"";
+            NSMutableArray *parentChildren = entry[@"parentChildren"];
+            NSUInteger depth = [entry[@"depth"] unsignedIntegerValue];
+            NSUInteger indexInParent = [entry[@"indexInParent"] unsignedIntegerValue];
+            NSString *windowClass = entry[@"windowClass"] ?: @"";
+
+            NSMutableDictionary *node = [self nodeForView:view
+                                             parentNodeId:parentNodeId
+                                              windowClass:windowClass
+                                                    depth:depth
+                                           indexInParent:indexInParent];
+            NSMutableArray *children = node[@"children"];
+            if (parentChildren) [parentChildren addObject:node];
+
+            if (depth >= kFLEXingAIMaxViewDepth) {
+                node[@"childrenTruncated"] = @YES;
+                [self markTruncated:[NSString stringWithFormat:@"视图深度超过 %lu 层", (unsigned long)kFLEXingAIMaxViewDepth]];
+                continue;
+            }
+
+            NSArray<UIView *> *subviews = nil;
+            @try { subviews = view.subviews; } @catch (NSException *exception) { subviews = @[]; }
+            NSUInteger childCount = subviews.count;
+            NSUInteger limit = MIN(childCount, kFLEXingAIMaxChildrenPerNode);
+            if (childCount > limit) {
+                node[@"childrenTruncated"] = @YES;
+                [self markTruncated:@"单个视图子视图过多，已限制展开数量"];
+            }
+            // 倒序压栈，保证 children 顺序与 subviews 一致。
+            for (NSInteger i = (NSInteger)limit - 1; i >= 0; i--) {
+                UIView *subview = subviews[(NSUInteger)i];
+                if (FLEXingAIIsOwnView(subview)) continue;
+                NSMutableDictionary *childEntry = [NSMutableDictionary dictionary];
+                childEntry[@"view"] = subview;
+                childEntry[@"parentNodeId"] = node[@"nodeId"] ?: @"";
+                childEntry[@"parentChildren"] = children;
+                childEntry[@"depth"] = @(depth + 1);
+                childEntry[@"indexInParent"] = @(i);
+                childEntry[@"windowClass"] = windowClass;
+                [self.viewStack addObject:childEntry];
+            }
         }
-        case 'c': return @(*(char *)pointer);
-        case 'C': return @(*(unsigned char *)pointer);
-        case 'B': return @(*(bool *)pointer);
-        case 's': return @(*(short *)pointer);
-        case 'S': return @(*(unsigned short *)pointer);
-        case 'i': return @(*(int *)pointer);
-        case 'I': return @(*(unsigned int *)pointer);
-        case 'l': return @(*(long *)pointer);
-        case 'L': return @(*(unsigned long *)pointer);
-        case 'q': return @(*(long long *)pointer);
-        case 'Q': return @(*(unsigned long long *)pointer);
-        case 'f': return FLEXingAINumber(*(float *)pointer);
-        case 'd': return FLEXingAINumber(*(double *)pointer);
-        case '*': {
-            const char *string = *(const char **)pointer;
-            return string ? ([NSString stringWithUTF8String:string] ?: @"<invalid c string>") : @"nil";
-        }
-        case '^': return [NSString stringWithFormat:@"%p", *(void **)pointer];
-        default: return @{@"kind": @"notExpanded", @"typeEncoding": typeEncoding};
+    }
+
+    NSUInteger total = MAX(self.viewTotalEstimate, self.nodeCounter + self.viewStack.count);
+    [self reportDone:self.nodeCounter total:total
+             message:[NSString stringWithFormat:@"视图树：%lu 个节点", (unsigned long)self.nodeCounter]];
+
+    if (self.viewStack.count == 0) {
+        self.phase = FLEXingAICapturePhaseObjectGraph;
     }
 }
 
-static NSArray<NSDictionary *> *FLEXingAIIvarValueRows(id object, BOOL redact, NSMutableSet<NSString *> *referencedClasses) {
+- (NSMutableDictionary *)nodeForView:(UIView *)view
+                        parentNodeId:(NSString *)parentNodeId
+                         windowClass:(NSString *)windowClass
+                               depth:(NSUInteger)depth
+                      indexInParent:(NSUInteger)indexInParent {
+    NSUInteger nextNodeNumber = self.nodeCounter + 1;
+    self.nodeCounter = nextNodeNumber;
+    NSString *nodeId = [NSString stringWithFormat:@"v%lu", (unsigned long)nextNodeNumber];
+    Class cls = view.class;
+    FLEXingAIAddClassChain(cls, self.referencedClasses);
+
+    // 响应链上的 ViewController 去重后单独导出（含声明式 ivar 列表）。
+    @try {
+        UIResponder *responder = view.nextResponder;
+        NSInteger responderDepth = 0;
+        while (responder && responderDepth < 64) {
+            if ([responder isKindOfClass:UIViewController.class]) {
+                NSString *pointer = FLEXingAIPointer(responder);
+                if (![self.controllerPointers containsObject:pointer]) {
+                    [self.controllerPointers addObject:pointer];
+                    [self.controllers addObject:[self controllerDetails:(UIViewController *)responder]];
+                }
+                break;
+            }
+            responder = responder.nextResponder;
+            responderDepth++;
+        }
+    } @catch (NSException *exception) {
+    }
+
+    CALayer *layer = nil;
+    @try { layer = view.layer; } @catch (NSException *exception) { }
+
+    NSMutableDictionary *node = [NSMutableDictionary dictionary];
+    node[@"nodeId"] = nodeId;
+    node[@"parentNodeId"] = parentNodeId ?: @"";
+    node[@"depth"] = @(depth);
+    node[@"indexInParent"] = @(indexInParent);
+    node[@"pointer"] = FLEXingAIPointer(view);
+    node[@"className"] = NSStringFromClass(cls) ?: @"";
+    node[@"superclassChain"] = FLEXingAISuperclassChain(cls);
+
+    @try {
+        node[@"frame"] = FLEXingAIRectDictionary(view.frame);
+        node[@"bounds"] = FLEXingAIRectDictionary(view.bounds);
+        node[@"center"] = @{@"x": FLEXingAINumber(view.center.x), @"y": FLEXingAINumber(view.center.y)};
+        node[@"hidden"] = @(view.hidden);
+        node[@"alpha"] = FLEXingAINumber(view.alpha);
+        node[@"opaque"] = @(view.opaque);
+        node[@"clipsToBounds"] = @(view.clipsToBounds);
+        node[@"userInteractionEnabled"] = @(view.userInteractionEnabled);
+        node[@"tag"] = @(view.tag);
+        node[@"backgroundColor"] = FLEXingAIColorString(view.backgroundColor);
+        node[@"accessibilityIdentifier"] = view.accessibilityIdentifier ?: @"";
+        node[@"accessibilityLabel"] = FLEXingAIRedactedText(view.accessibilityLabel, self.intent.privacyRedact);
+    } @catch (NSException *exception) {
+    }
+    node[@"texts"] = FLEXingAITextsForView(view, self.intent.privacyRedact);
+
+    if (layer) {
+        @try {
+            node[@"layer"] = @{
+                @"className": NSStringFromClass(layer.class) ?: @"",
+                @"frame": FLEXingAIRectDictionary(layer.frame),
+                @"bounds": FLEXingAIRectDictionary(layer.bounds),
+                @"zPosition": FLEXingAINumber(layer.zPosition),
+                @"cornerRadius": FLEXingAINumber(layer.cornerRadius),
+                @"masksToBounds": @(layer.masksToBounds),
+                @"opacity": FLEXingAINumber(layer.opacity),
+                @"backgroundColor": layer.backgroundColor ? FLEXingAIColorString([UIColor colorWithCGColor:layer.backgroundColor]) : @""
+            };
+        } @catch (NSException *exception) {
+        }
+    } else {
+        node[@"layer"] = @{};
+    }
+
+    node[@"constraints"] = [self constraintRowsForView:view nodeId:nodeId];
+    node[@"gestureRecognizers"] = [self gestureRowsForView:view nodeId:nodeId];
+    node[@"responderChain"] = [self responderRowsForView:view];
+    // 视图节点不再展开 ivar 内容：仅为「关注类」命中节点输出声明式 ivar 列表。
+    NSString *viewClassName = NSStringFromClass(cls) ?: @"";
+    BOOL isFocus = [self.intent.focusClassNames containsObject:viewClassName];
+    node[@"ivarValues"] = isFocus ? [self ivarRowsForObject:view] : @[];
+    if (isFocus && self.focusNodes.count < 100) {
+        [self.focusNodes addObject:@{
+            @"nodeId": nodeId,
+            @"pointer": FLEXingAIPointer(view),
+            @"className": viewClassName,
+            @"frame": node[@"frame"] ?: [NSNull null],
+            @"ancestorSignature": FLEXingAIAncestorSignature(view)
+        }];
+    }
+    node[@"targeting"] = @{
+        @"ancestorSignature": FLEXingAIAncestorSignature(view),
+        @"windowClass": windowClass ?: @"",
+        @"sameClassIndex": @(FLEXingAISameClassIndex(view)),
+        @"siblingIndexTargeting": @YES,
+        @"preciseTargeting": @YES
+    };
+    node[@"children"] = [NSMutableArray array];
+    return node;
+}
+
+- (NSArray<NSDictionary *> *)constraintRowsForView:(UIView *)view nodeId:(NSString *)nodeId {
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    @try {
+        NSArray<NSLayoutConstraint *> *constraints = view.constraints;
+        NSUInteger limit = MIN(constraints.count, kFLEXingAIMaxConstraintRows);
+        for (NSUInteger i = 0; i < limit; i++) {
+            NSLayoutConstraint *constraint = constraints[i];
+            id firstItem = constraint.firstItem;
+            id secondItem = constraint.secondItem;
+            if (firstItem) {
+                FLEXingAIAddClassChain(object_getClass(firstItem), self.referencedClasses);
+                [self recordObject:firstItem kind:@"layoutItem" extra:@{@"viewNodeId": nodeId ?: @""}];
+            }
+            if (secondItem) {
+                FLEXingAIAddClassChain(object_getClass(secondItem), self.referencedClasses);
+                [self recordObject:secondItem kind:@"layoutItem" extra:@{@"viewNodeId": nodeId ?: @""}];
+            }
+            [rows addObject:@{
+                @"identifier": constraint.identifier ?: @"",
+                @"active": @(constraint.active),
+                @"relation": @(constraint.relation),
+                @"firstAttribute": @(constraint.firstAttribute),
+                @"secondAttribute": @(constraint.secondAttribute),
+                @"multiplier": FLEXingAINumber(constraint.multiplier),
+                @"constant": FLEXingAINumber(constraint.constant),
+                @"priority": FLEXingAINumber(constraint.priority),
+                @"firstItem": firstItem ? @{@"className": NSStringFromClass(object_getClass(firstItem)) ?: @"", @"pointer": FLEXingAIPointer(firstItem)} : [NSNull null],
+                @"secondItem": secondItem ? @{@"className": NSStringFromClass(object_getClass(secondItem)) ?: @"", @"pointer": FLEXingAIPointer(secondItem)} : [NSNull null]
+            }];
+        }
+        if (constraints.count > limit) {
+            [self markTruncated:@"约束数量较多，单个视图仅导出前若干条"];
+        }
+    } @catch (NSException *exception) {
+    }
+    return rows;
+}
+
+- (NSArray<NSDictionary *> *)gestureRowsForView:(UIView *)view nodeId:(NSString *)nodeId {
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    @try {
+        NSArray<UIGestureRecognizer *> *recognizers = view.gestureRecognizers;
+        NSUInteger limit = MIN(recognizers.count, kFLEXingAIMaxGestureRows);
+        for (NSUInteger i = 0; i < limit; i++) {
+            UIGestureRecognizer *recognizer = recognizers[i];
+            FLEXingAIAddClassChain(recognizer.class, self.referencedClasses);
+            NSDictionary *row = @{
+                @"className": NSStringFromClass(recognizer.class) ?: @"",
+                @"pointer": FLEXingAIPointer(recognizer),
+                @"name": recognizer.name ?: @"",
+                @"state": @(recognizer.state),
+                @"enabled": @(recognizer.enabled),
+                @"cancelsTouchesInView": @(recognizer.cancelsTouchesInView)
+            };
+            [rows addObject:row];
+            [self recordObject:recognizer kind:@"gesture" extra:@{@"viewNodeId": nodeId ?: @"", @"name": recognizer.name ?: @""}];
+        }
+    } @catch (NSException *exception) {
+    }
+    return rows;
+}
+
+- (NSArray<NSDictionary *> *)responderRowsForView:(UIView *)view {
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    @try {
+        UIResponder *responder = view.nextResponder;
+        NSInteger depth = 0;
+        while (responder && depth < 64 && rows.count < kFLEXingAIMaxResponderRows) {
+            FLEXingAIAddClassChain(object_getClass(responder), self.referencedClasses);
+            [rows addObject:@{
+                @"className": NSStringFromClass(object_getClass(responder)) ?: @"",
+                @"pointer": FLEXingAIPointer(responder),
+                @"isView": @([responder isKindOfClass:UIView.class]),
+                @"isViewController": @([responder isKindOfClass:UIViewController.class])
+            }];
+            if (![responder isKindOfClass:UIView.class] && ![responder isKindOfClass:UIViewController.class]) {
+                [self recordObject:responder kind:@"responder" extra:@{}];
+            }
+            responder = responder.nextResponder;
+            depth++;
+        }
+    } @catch (NSException *exception) {
+    }
+    return rows;
+}
+
+- (NSDictionary *)controllerDetails:(UIViewController *)controller {
+    FLEXingAIAddClassChain(controller.class, self.referencedClasses);
+    NSMutableArray *children = [NSMutableArray array];
+    @try {
+        for (UIViewController *child in controller.childViewControllers) {
+            FLEXingAIAddClassChain(child.class, self.referencedClasses);
+            [children addObject:@{@"className": NSStringFromClass(child.class) ?: @"", @"pointer": FLEXingAIPointer(child), @"title": child.title ?: @""}];
+            [self recordObject:child kind:@"viewController" extra:@{}];
+        }
+    } @catch (NSException *exception) {
+    }
+
+    NSMutableDictionary *result = [@{
+        @"className": NSStringFromClass(controller.class) ?: @"",
+        @"pointer": FLEXingAIPointer(controller),
+        @"title": controller.title ?: @"",
+        @"isViewLoaded": @(controller.isViewLoaded),
+        @"children": children,
+        @"ivarValues": [self ivarRowsForObject:controller]
+    } mutableCopy];
+
+    @try {
+        UIView *controllerView = controller.isViewLoaded ? controller.view : nil;
+        result[@"view"] = controllerView ? @{@"className": NSStringFromClass(controllerView.class) ?: @"", @"pointer": FLEXingAIPointer(controllerView)} : [NSNull null];
+    } @catch (NSException *exception) {
+        result[@"view"] = [NSNull null];
+    }
+    @try {
+        UIViewController *parent = controller.parentViewController;
+        result[@"parentViewController"] = parent ? @{@"className": NSStringFromClass(parent.class) ?: @"", @"pointer": FLEXingAIPointer(parent)} : [NSNull null];
+        UIViewController *presented = controller.presentedViewController;
+        result[@"presentedViewController"] = presented ? @{@"className": NSStringFromClass(presented.class) ?: @"", @"pointer": FLEXingAIPointer(presented)} : [NSNull null];
+        UIViewController *presenting = controller.presentingViewController;
+        result[@"presentingViewController"] = presenting ? @{@"className": NSStringFromClass(presenting.class) ?: @"", @"pointer": FLEXingAIPointer(presenting)} : [NSNull null];
+        UIViewController *nav = controller.navigationController;
+        result[@"navigationController"] = nav ? @{@"className": NSStringFromClass(nav.class) ?: @"", @"pointer": FLEXingAIPointer(nav)} : [NSNull null];
+        UIViewController *tab = controller.tabBarController;
+        result[@"tabBarController"] = tab ? @{@"className": NSStringFromClass(tab.class) ?: @"", @"pointer": FLEXingAIPointer(tab)} : [NSNull null];
+    } @catch (NSException *exception) {
+    }
+    return result;
+}
+
+/// 声明式 ivar 列表：只列字段名 / 类型 / 指针，不解引用对象内容。
+- (NSArray<NSDictionary *> *)ivarRowsForObject:(id)object {
     NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
     Class cls = object_getClass(object);
-    NSInteger depth = 0;
-    while (cls && depth < 64) {
+    NSUInteger depth = 0;
+    while (cls && depth < 24 && rows.count < kFLEXingAIMaxIvarRows) {
         unsigned int count = 0;
         Ivar *ivars = class_copyIvarList(cls, &count);
-        for (unsigned int index = 0; index < count; index++) {
+        for (unsigned int index = 0; index < count && rows.count < kFLEXingAIMaxIvarRows; index++) {
             @autoreleasepool {
-                Ivar ivar = ivars[index];
-                NSString *name = [NSString stringWithUTF8String:ivar_getName(ivar)] ?: @"";
-                NSString *typeEncoding = [NSString stringWithUTF8String:ivar_getTypeEncoding(ivar)] ?: @"";
-                id rawValue = FLEXingAIIvarRawValue(object, ivar, typeEncoding);
-                NSDictionary *value = nil;
-                if (!rawValue) value = @{@"kind": @"nil"};
-                else if ([rawValue isKindOfClass:NSDictionary.class] && rawValue[@"kind"]) value = rawValue;
-                else value = FLEXingAIObjectSummary(rawValue, redact, referencedClasses);
-                [rows addObject:@{
-                    @"ownerClassName": NSStringFromClass(cls) ?: @"",
-                    @"name": name,
-                    @"typeEncoding": typeEncoding,
-                    @"offset": @(ivar_getOffset(ivar)),
-                    @"value": value
-                }];
+                @try {
+                    Ivar ivar = ivars[index];
+                    NSString *name = [NSString stringWithUTF8String:ivar_getName(ivar)] ?: @"";
+                    NSString *typeEncoding = [NSString stringWithUTF8String:ivar_getTypeEncoding(ivar)] ?: @"";
+                    [rows addObject:@{
+                        @"ownerClassName": NSStringFromClass(cls) ?: @"",
+                        @"name": name,
+                        @"typeEncoding": typeEncoding,
+                        @"offset": @(ivar_getOffset(ivar)),
+                        @"value": FLEXingAIIvarValueDictionary(object, ivar)
+                    }];
+                } @catch (NSException *exception) {
+                }
             }
         }
         free(ivars);
@@ -339,24 +845,131 @@ static NSArray<NSDictionary *> *FLEXingAIIvarValueRows(id object, BOOL redact, N
     return rows;
 }
 
-static NSArray<NSDictionary *> *FLEXingAIMethodRows(Class cls, BOOL classMethods) {
+/// 安全对象图：只收录来自 UIKit 安全 API 的有效对象（gesture / responder / layoutItem / VC），
+/// 不递归展开其 ivar，不再有任何集合递归。
+- (void)recordObject:(id)object kind:(NSString *)kind extra:(NSDictionary *)extra {
+    if (!object || self.objectRows.count >= kFLEXingAIMaxObjects) return;
+    @try {
+        Class cls = object_getClass(object);
+        if (FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) return;
+        NSString *pointer = FLEXingAIPointer(object);
+        if ([self.objectPointers containsObject:pointer]) return;
+        [self.objectPointers addObject:pointer];
+        FLEXingAIAddClassChain(cls, self.referencedClasses);
+        NSMutableDictionary *row = [@{
+            @"objectId": pointer,
+            @"className": NSStringFromClass(cls) ?: @"",
+            @"pointer": pointer,
+            @"imagePath": FLEXingAIClassImagePath(cls),
+            @"kind": kind ?: @"object"
+        } mutableCopy];
+        for (NSString *key in extra) row[key] = extra[key];
+        [self.objectRows addObject:row];
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)finishObjectGraph {
+    if (self.objectRows.count >= kFLEXingAIMaxObjects) {
+        [self markTruncated:[NSString stringWithFormat:@"可达对象超过 %lu 个", (unsigned long)kFLEXingAIMaxObjects]];
+    }
+    [self reportDone:self.objectRows.count total:MAX(self.objectRows.count, 1)
+             message:[NSString stringWithFormat:@"对象图：%lu 个对象", (unsigned long)self.objectRows.count]];
+    self.phase = FLEXingAICapturePhaseClassIndex;
+}
+
+#pragma mark - 阶段 2：运行时类索引
+
+- (void)buildClassIndex {
+    unsigned int loadedClassCount = 0;
+    Class *loadedClasses = objc_copyClassList(&loadedClassCount);
+    NSString *mainExecutable = NSBundle.mainBundle.executablePath ?: @"";
+    for (unsigned int index = 0; index < loadedClassCount; index++) {
+        @autoreleasepool {
+            Class cls = loadedClasses[index];
+            NSString *className = NSStringFromClass(cls);
+            if (className.length == 0) continue;
+            NSString *imagePath = FLEXingAIClassImagePath(cls);
+            Class superclass = class_getSuperclass(cls);
+            [self.classObjects setObject:[NSValue valueWithPointer:(__bridge const void *)cls] forKey:className];
+            NSMutableDictionary *entry = [@{
+                @"className": className,
+                @"superclassName": superclass ? (NSStringFromClass(superclass) ?: @"") : @"",
+                @"imagePath": imagePath,
+                @"isSystemImage": @(FLEXingAIIsSystemImage(imagePath))
+            } mutableCopy];
+            [self.loadedClassIndex addObject:entry];
+        }
+    }
+    free(loadedClasses);
+    [self.loadedClassIndex sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+        return [left[@"className"] compare:right[@"className"]];
+    }];
+
+    // 详细类集合：关注类优先，其次视图树引用的非系统类，再补主程序类；有硬上限。
+    NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    for (NSString *name in self.intent.focusClassNames) {
+        if (name.length > 0) [names addObject:name];
+    }
+    NSArray<NSString *> *sortedReferenced = [self.referencedClasses.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in sortedReferenced) {
+        if (names.count >= kFLEXingAIMaxDetailedClasses) break;
+        Class cls = NSClassFromString(name);
+        if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
+        [names addObject:name];
+    }
+    for (NSDictionary *entry in self.loadedClassIndex) {
+        if (names.count >= kFLEXingAIMaxDetailedClasses) break;
+        if ([entry[@"isSystemImage"] boolValue]) continue;
+        NSString *path = entry[@"imagePath"] ?: @"";
+        if (mainExecutable.length > 0 && [path isEqualToString:mainExecutable]) [names addObject:entry[@"className"]];
+    }
+    if (names.count >= kFLEXingAIMaxDetailedClasses) {
+        [self markTruncated:[NSString stringWithFormat:@"详细类元数据超过 %lu 个，已按优先级收窄", (unsigned long)kFLEXingAIMaxDetailedClasses]];
+    }
+    self.detailedNames = names.array;
+
+    // 系统类仅提供精简方法证据，保证规则校验器仍能验证继承链上的 selector / typeEncoding。
+    NSMutableArray<NSString *> *systemNames = [NSMutableArray array];
+    for (NSString *name in sortedReferenced) {
+        if (systemNames.count >= kFLEXingAIMaxSystemEvidence) break;
+        Class cls = NSClassFromString(name);
+        if (cls && FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) [systemNames addObject:name];
+    }
+    self.systemEvidenceNames = systemNames;
+
+    for (NSMutableDictionary *entry in self.loadedClassIndex) {
+        entry[@"hasDetailedMetadata"] = @([names containsObject:entry[@"className"]]);
+    }
+    [self reportDone:self.loadedClassIndex.count total:MAX(self.loadedClassIndex.count, 1)
+             message:[NSString stringWithFormat:@"类索引：%lu 个已加载类", (unsigned long)self.loadedClassIndex.count]];
+    self.phase = FLEXingAICapturePhaseClassDetails;
+}
+
+#pragma mark - 阶段 3：详细类元数据（分批，无 dladdr）
+
+- (NSArray<NSDictionary *> *)methodRowsForClass:(Class)cls classMethods:(BOOL)classMethods imagePath:(NSString *)imagePath {
     Class target = classMethods ? object_getClass(cls) : cls;
     unsigned int count = 0;
     Method *methods = target ? class_copyMethodList(target, &count) : NULL;
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:count];
-    for (unsigned int index = 0; index < count; index++) {
+    NSUInteger limit = MIN((NSUInteger)count, kFLEXingAIMaxMethodRows);
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:limit];
+    for (unsigned int index = 0; index < limit; index++) {
         @autoreleasepool {
-            Method method = methods[index];
-            SEL selector = method_getName(method);
-            const char *encoding = method_getTypeEncoding(method);
-            IMP implementation = method_getImplementation(method);
-            [rows addObject:@{
-                @"selector": NSStringFromSelector(selector) ?: @"",
-                @"typeEncoding": encoding ? ([NSString stringWithUTF8String:encoding] ?: @"") : @"",
-                @"argumentCount": @(method_getNumberOfArguments(method)),
-                @"isClassMethod": @(classMethods),
-                @"implementationImagePath": FLEXingAIImagePathForAddress((const void *)implementation)
-            }];
+            @try {
+                Method method = methods[index];
+                SEL selector = method_getName(method);
+                const char *encoding = method_getTypeEncoding(method);
+                [rows addObject:@{
+                    @"selector": NSStringFromSelector(selector) ?: @"",
+                    @"typeEncoding": encoding ? ([NSString stringWithUTF8String:encoding] ?: @"") : @"",
+                    @"argumentCount": @(method_getNumberOfArguments(method)),
+                    @"isClassMethod": @(classMethods),
+                    // 类级镜像路径，不再对每个 IMP 调用 dladdr。
+                    @"implementationImagePath": imagePath ?: @""
+                }];
+            } @catch (NSException *exception) {
+            }
         }
     }
     free(methods);
@@ -366,11 +979,12 @@ static NSArray<NSDictionary *> *FLEXingAIMethodRows(Class cls, BOOL classMethods
     return rows;
 }
 
-static NSArray<NSDictionary *> *FLEXingAIPropertyRows(Class cls) {
+- (NSArray<NSDictionary *> *)propertyRowsForClass:(Class)cls {
     unsigned int count = 0;
     objc_property_t *properties = class_copyPropertyList(cls, &count);
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:count];
-    for (unsigned int index = 0; index < count; index++) {
+    NSUInteger limit = MIN((NSUInteger)count, kFLEXingAIMaxPropertyRows);
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:limit];
+    for (unsigned int index = 0; index < limit; index++) {
         objc_property_t property = properties[index];
         const char *name = property_getName(property);
         const char *attributes = property_getAttributes(property);
@@ -386,11 +1000,12 @@ static NSArray<NSDictionary *> *FLEXingAIPropertyRows(Class cls) {
     return rows;
 }
 
-static NSArray<NSDictionary *> *FLEXingAIIvarMetadataRows(Class cls) {
+- (NSArray<NSDictionary *> *)ivarMetadataRowsForClass:(Class)cls {
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(cls, &count);
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:count];
-    for (unsigned int index = 0; index < count; index++) {
+    NSUInteger limit = MIN((NSUInteger)count, kFLEXingAIMaxIvarMetaRows);
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:limit];
+    for (unsigned int index = 0; index < limit; index++) {
         Ivar ivar = ivars[index];
         const char *name = ivar_getName(ivar);
         const char *encoding = ivar_getTypeEncoding(ivar);
@@ -407,11 +1022,12 @@ static NSArray<NSDictionary *> *FLEXingAIIvarMetadataRows(Class cls) {
     return rows;
 }
 
-static NSArray<NSString *> *FLEXingAIProtocolNames(Class cls) {
+- (NSArray<NSString *> *)protocolNamesForClass:(Class)cls {
     unsigned int count = 0;
     Protocol *__unsafe_unretained *protocols = class_copyProtocolList(cls, &count);
-    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
-    for (unsigned int index = 0; index < count; index++) {
+    NSUInteger limit = MIN((NSUInteger)count, kFLEXingAIMaxProtocolRows);
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:limit];
+    for (unsigned int index = 0; index < limit; index++) {
         const char *name = protocol_getName(protocols[index]);
         if (name) [names addObject:[NSString stringWithUTF8String:name] ?: @""];
     }
@@ -420,357 +1036,86 @@ static NSArray<NSString *> *FLEXingAIProtocolNames(Class cls) {
     return names;
 }
 
-static NSDictionary *FLEXingAIClassDetails(Class cls, NSUInteger *methodCount) {
-    NSArray *instanceMethods = FLEXingAIMethodRows(cls, NO);
-    NSArray *classMethods = FLEXingAIMethodRows(cls, YES);
-    if (methodCount) *methodCount += instanceMethods.count + classMethods.count;
+- (NSDictionary *)classDetailsForClass:(Class)cls full:(BOOL)full {
     NSString *imagePath = FLEXingAIClassImagePath(cls);
+    NSArray<NSDictionary *> *instanceMethods = [self methodRowsForClass:cls classMethods:NO imagePath:imagePath];
+    NSArray<NSDictionary *> *classMethods = [self methodRowsForClass:cls classMethods:YES imagePath:imagePath];
+    self.methodCount = self.methodCount + instanceMethods.count + classMethods.count;
     Class superclass = class_getSuperclass(cls);
-    return @{
+    NSMutableDictionary *details = [@{
         @"className": NSStringFromClass(cls) ?: @"",
         @"superclassName": superclass ? (NSStringFromClass(superclass) ?: @"") : @"",
         @"superclassChain": FLEXingAISuperclassChain(cls),
-        @"imagePath": imagePath,
-        @"isSystemImage": @(FLEXingAIIsSystemImage(imagePath)),
-        @"instanceSize": @(class_getInstanceSize(cls)),
-        @"isView": @([cls isSubclassOfClass:UIView.class]),
-        @"isViewController": @([cls isSubclassOfClass:UIViewController.class]),
         @"instanceMethods": instanceMethods,
-        @"classMethods": classMethods,
-        @"properties": FLEXingAIPropertyRows(cls),
-        @"classProperties": FLEXingAIPropertyRows(object_getClass(cls)),
-        @"ivars": FLEXingAIIvarMetadataRows(cls),
-        @"protocols": FLEXingAIProtocolNames(cls)
-    };
-}
-
-static NSArray<NSDictionary *> *FLEXingAIConstraintRows(UIView *view, NSMutableSet<NSString *> *referencedClasses) {
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:view.constraints.count];
-    for (NSLayoutConstraint *constraint in view.constraints) {
-        id firstItem = constraint.firstItem;
-        id secondItem = constraint.secondItem;
-        if (firstItem) FLEXingAIAddClassChain(object_getClass(firstItem), referencedClasses);
-        if (secondItem) FLEXingAIAddClassChain(object_getClass(secondItem), referencedClasses);
-        [rows addObject:@{
-            @"identifier": constraint.identifier ?: @"",
-            @"active": @(constraint.active),
-            @"relation": @(constraint.relation),
-            @"firstAttribute": @(constraint.firstAttribute),
-            @"secondAttribute": @(constraint.secondAttribute),
-            @"multiplier": FLEXingAINumber(constraint.multiplier),
-            @"constant": FLEXingAINumber(constraint.constant),
-            @"priority": FLEXingAINumber(constraint.priority),
-            @"firstItem": firstItem ? @{@"className": NSStringFromClass(object_getClass(firstItem)) ?: @"", @"pointer": FLEXingAIPointer(firstItem)} : [NSNull null],
-            @"secondItem": secondItem ? @{@"className": NSStringFromClass(object_getClass(secondItem)) ?: @"", @"pointer": FLEXingAIPointer(secondItem)} : [NSNull null]
-        }];
-    }
-    return rows;
-}
-
-static NSArray<NSDictionary *> *FLEXingAIGestureRows(UIView *view, NSMutableSet<NSString *> *referencedClasses) {
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:view.gestureRecognizers.count];
-    for (UIGestureRecognizer *recognizer in view.gestureRecognizers) {
-        FLEXingAIAddClassChain(recognizer.class, referencedClasses);
-        [rows addObject:@{
-            @"className": NSStringFromClass(recognizer.class) ?: @"",
-            @"pointer": FLEXingAIPointer(recognizer),
-            @"name": recognizer.name ?: @"",
-            @"state": @(recognizer.state),
-            @"enabled": @(recognizer.enabled),
-            @"cancelsTouchesInView": @(recognizer.cancelsTouchesInView)
-        }];
-    }
-    return rows;
-}
-
-static NSDictionary *FLEXingAIControllerDetails(UIViewController *controller,
-                                                BOOL redact,
-                                                NSMutableSet<NSString *> *referencedClasses) {
-    FLEXingAIAddClassChain(controller.class, referencedClasses);
-    NSMutableArray *children = [NSMutableArray array];
-    for (UIViewController *child in controller.childViewControllers) {
-        FLEXingAIAddClassChain(child.class, referencedClasses);
-        [children addObject:@{@"className": NSStringFromClass(child.class) ?: @"", @"pointer": FLEXingAIPointer(child), @"title": child.title ?: @""}];
-    }
-    return @{
-        @"className": NSStringFromClass(controller.class) ?: @"",
-        @"pointer": FLEXingAIPointer(controller),
-        @"title": controller.title ?: @"",
-        @"isViewLoaded": @(controller.isViewLoaded),
-        @"view": controller.view ? @{@"className": NSStringFromClass(controller.view.class) ?: @"", @"pointer": FLEXingAIPointer(controller.view)} : [NSNull null],
-        @"parentViewController": controller.parentViewController ? @{@"className": NSStringFromClass(controller.parentViewController.class) ?: @"", @"pointer": FLEXingAIPointer(controller.parentViewController)} : [NSNull null],
-        @"presentedViewController": controller.presentedViewController ? @{@"className": NSStringFromClass(controller.presentedViewController.class) ?: @"", @"pointer": FLEXingAIPointer(controller.presentedViewController)} : [NSNull null],
-        @"presentingViewController": controller.presentingViewController ? @{@"className": NSStringFromClass(controller.presentingViewController.class) ?: @"", @"pointer": FLEXingAIPointer(controller.presentingViewController)} : [NSNull null],
-        @"navigationController": controller.navigationController ? @{@"className": NSStringFromClass(controller.navigationController.class) ?: @"", @"pointer": FLEXingAIPointer(controller.navigationController)} : [NSNull null],
-        @"tabBarController": controller.tabBarController ? @{@"className": NSStringFromClass(controller.tabBarController.class) ?: @"", @"pointer": FLEXingAIPointer(controller.tabBarController)} : [NSNull null],
-        @"children": children,
-        @"ivarValues": FLEXingAIIvarValueRows(controller, redact, referencedClasses)
-    };
-}
-
-static NSArray<NSDictionary *> *FLEXingAIResponderChain(UIView *view, NSMutableSet<NSString *> *referencedClasses) {
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
-    UIResponder *responder = view.nextResponder;
-    NSInteger depth = 0;
-    while (responder && depth < 64) {
-        FLEXingAIAddClassChain(object_getClass(responder), referencedClasses);
-        [rows addObject:@{
-            @"className": NSStringFromClass(object_getClass(responder)) ?: @"",
-            @"pointer": FLEXingAIPointer(responder),
-            @"isView": @([responder isKindOfClass:UIView.class]),
-            @"isViewController": @([responder isKindOfClass:UIViewController.class])
-        }];
-        responder = responder.nextResponder;
-        depth++;
-    }
-    return rows;
-}
-
-static NSDictionary *FLEXingAIViewNode(UIView *view,
-                                       NSString *parentNodeId,
-                                       NSString *windowClass,
-                                       NSUInteger depth,
-                                       NSUInteger indexInParent,
-                                       BOOL redact,
-                                       NSMutableSet<NSString *> *referencedClasses,
-                                       NSMutableArray<NSDictionary *> *controllers,
-                                       NSMutableSet<NSString *> *controllerPointers,
-                                       NSUInteger *nodeCounter) {
-    NSString *nodeId = [NSString stringWithFormat:@"v%lu", (unsigned long)(++(*nodeCounter))];
-    Class cls = view.class;
-    FLEXingAIAddClassChain(cls, referencedClasses);
-
-    UIResponder *responder = view.nextResponder;
-    NSInteger responderDepth = 0;
-    while (responder && responderDepth < 64) {
-        if ([responder isKindOfClass:UIViewController.class]) {
-            NSString *pointer = FLEXingAIPointer(responder);
-            if (![controllerPointers containsObject:pointer]) {
-                [controllerPointers addObject:pointer];
-                [controllers addObject:FLEXingAIControllerDetails((UIViewController *)responder, redact, referencedClasses)];
-            }
-            break;
-        }
-        responder = responder.nextResponder;
-        responderDepth++;
-    }
-
-    NSMutableArray<NSDictionary *> *children = [NSMutableArray arrayWithCapacity:view.subviews.count];
-    NSUInteger childIndex = 0;
-    for (UIView *subview in view.subviews) {
-        @autoreleasepool {
-            if (!FLEXingAIIsOwnView(subview)) {
-                [children addObject:FLEXingAIViewNode(subview,
-                                                       nodeId,
-                                                       windowClass,
-                                                       depth + 1,
-                                                       childIndex,
-                                                       redact,
-                                                       referencedClasses,
-                                                       controllers,
-                                                       controllerPointers,
-                                                       nodeCounter)];
-            }
-            childIndex++;
-        }
-    }
-
-    CALayer *layer = view.layer;
-    NSMutableDictionary *node = [@{
-        @"nodeId": nodeId,
-        @"parentNodeId": parentNodeId ?: @"",
-        @"depth": @(depth),
-        @"indexInParent": @(indexInParent),
-        @"pointer": FLEXingAIPointer(view),
-        @"className": NSStringFromClass(cls) ?: @"",
-        @"superclassChain": FLEXingAISuperclassChain(cls),
-        @"frame": FLEXingAIRectDictionary(view.frame),
-        @"bounds": FLEXingAIRectDictionary(view.bounds),
-        @"center": @{@"x": FLEXingAINumber(view.center.x), @"y": FLEXingAINumber(view.center.y)},
-        @"hidden": @(view.hidden),
-        @"alpha": FLEXingAINumber(view.alpha),
-        @"opaque": @(view.opaque),
-        @"clipsToBounds": @(view.clipsToBounds),
-        @"userInteractionEnabled": @(view.userInteractionEnabled),
-        @"tag": @(view.tag),
-        @"backgroundColor": FLEXingAIColorString(view.backgroundColor),
-        @"accessibilityIdentifier": view.accessibilityIdentifier ?: @"",
-        @"accessibilityLabel": FLEXingAIRedactedText(view.accessibilityLabel, redact),
-        @"texts": FLEXingAITextsForView(view, redact),
-        @"layer": @{
-            @"className": NSStringFromClass(layer.class) ?: @"",
-            @"frame": FLEXingAIRectDictionary(layer.frame),
-            @"bounds": FLEXingAIRectDictionary(layer.bounds),
-            @"zPosition": FLEXingAINumber(layer.zPosition),
-            @"cornerRadius": FLEXingAINumber(layer.cornerRadius),
-            @"masksToBounds": @(layer.masksToBounds),
-            @"opacity": FLEXingAINumber(layer.opacity),
-            @"backgroundColor": layer.backgroundColor ? FLEXingAIColorString([UIColor colorWithCGColor:layer.backgroundColor]) : @""
-        },
-        @"constraints": FLEXingAIConstraintRows(view, referencedClasses),
-        @"gestureRecognizers": FLEXingAIGestureRows(view, referencedClasses),
-        @"responderChain": FLEXingAIResponderChain(view, referencedClasses),
-        @"ivarValues": FLEXingAIIvarValueRows(view, redact, referencedClasses),
-        @"targeting": @{
-            @"ancestorSignature": FLEXingAIAncestorSignature(view),
-            @"windowClass": windowClass ?: @"",
-            @"sameClassIndex": @(FLEXingAISameClassIndex(view)),
-            @"siblingIndexTargeting": @YES,
-            @"preciseTargeting": @YES
-        },
-        @"children": children
+        @"classMethods": classMethods
     } mutableCopy];
-    return node;
+    if (full) {
+        details[@"imagePath"] = imagePath;
+        details[@"isSystemImage"] = @(FLEXingAIIsSystemImage(imagePath));
+        details[@"instanceSize"] = @(class_getInstanceSize(cls));
+        details[@"isView"] = @([cls isSubclassOfClass:UIView.class]);
+        details[@"isViewController"] = @([cls isSubclassOfClass:UIViewController.class]);
+        details[@"properties"] = [self propertyRowsForClass:cls];
+        details[@"classProperties"] = [self propertyRowsForClass:object_getClass(cls)];
+        details[@"ivars"] = [self ivarMetadataRowsForClass:cls];
+        details[@"protocols"] = [self protocolNamesForClass:cls];
+    } else {
+        details[@"metadataMode"] = @"methodEvidenceOnly";
+    }
+    return details;
 }
 
-static NSData *FLEXingAIScreenshot(NSArray<UIWindow *> *windows) {
-    if (windows.count == 0) return nil;
-    CGRect screenBounds = windows.firstObject.bounds;
-    CGFloat scale = MIN(1.0, 1600.0 / MAX(screenBounds.size.width, screenBounds.size.height));
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(screenBounds.size.width * scale, screenBounds.size.height * scale), NO, 1.0);
-    for (UIWindow *window in windows) {
-        CGRect drawRect = CGRectMake(window.frame.origin.x * scale, window.frame.origin.y * scale,
-                                     window.bounds.size.width * scale, window.bounds.size.height * scale);
-        [window drawViewHierarchyInRect:drawRect afterScreenUpdates:NO];
-    }
-    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    if (!image) return nil;
-    NSData *result = UIImageJPEGRepresentation(image, 0.72);
-    for (NSNumber *quality in @[@0.6, @0.5, @0.4]) {
-        if (result.length <= 800 * 1024) break;
-        result = UIImageJPEGRepresentation(image, quality.doubleValue);
-    }
-    return result;
-}
-
-@implementation FLEXingAIContextBundle
-@end
-
-@implementation FLEXingAIContextBuilder
-
-+ (FLEXingAIContextBundle *)buildBundleWithIntent:(FLEXingAICaptureIntent *)intent {
-    NSAssert([NSThread isMainThread], @"FLEXingAIContextBuilder 必须在主线程采集 UIKit 视图树");
-    intent = intent ?: [FLEXingAICaptureIntent new];
-    FLEXingAIContextBundle *bundle = [FLEXingAIContextBundle new];
-
-    NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
-    dateFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    dateFormatter.dateFormat = @"yyyyMMdd-HHmmss";
-    NSDateFormatter *isoFormatter = [[NSDateFormatter alloc] init];
-    isoFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    isoFormatter.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZ";
-    bundle.captureId = [NSString stringWithFormat:@"cap-%@-%@", [dateFormatter stringFromDate:[NSDate date]],
-                        [[[[NSUUID UUID] UUIDString] substringToIndex:4] uppercaseString]];
-
-    NSArray<UIWindow *> *windows = FLEXingAIAppWindows();
-    gFLEXingAIObjectQueue = [NSMutableArray array];
-    gFLEXingAIQueuedObjectPointers = [NSMutableSet set];
-    gFLEXingAIObjectRows = [NSMutableArray array];
-    NSMutableSet<NSString *> *referencedClasses = [NSMutableSet set];
-    NSMutableArray<NSDictionary *> *controllers = [NSMutableArray array];
-    NSMutableSet<NSString *> *controllerPointers = [NSMutableSet set];
-    NSMutableArray<NSDictionary *> *windowNodes = [NSMutableArray arrayWithCapacity:windows.count];
-    NSUInteger nodeCounter = 0;
-    for (UIWindow *window in windows) {
+- (void)collectClassDetailsBatch {
+    NSUInteger totalNames = self.detailedNames.count + self.systemEvidenceNames.count;
+    NSUInteger processed = 0;
+    while (processed < kFLEXingAIClassBatchSize && self.detailedHead < totalNames) {
         @autoreleasepool {
-            FLEXingAIAddClassChain(window.class, referencedClasses);
-            [windowNodes addObject:FLEXingAIViewNode(window,
-                                                     @"",
-                                                     NSStringFromClass(window.class) ?: @"",
-                                                     0,
-                                                     0,
-                                                     intent.privacyRedact,
-                                                     referencedClasses,
-                                                     controllers,
-                                                     controllerPointers,
-                                                     &nodeCounter)];
-        }
-    }
-
-    // 展开从视图/VC ivar 与集合元素可达的 App/Framework 对象；每个指针只展开一次，避免环。
-    NSUInteger objectHead = 0;
-    while (objectHead < gFLEXingAIObjectQueue.count) {
-        @autoreleasepool {
-            id object = gFLEXingAIObjectQueue[objectHead++];
-            Class cls = object_getClass(object);
-            FLEXingAIAddClassChain(cls, referencedClasses);
-            [gFLEXingAIObjectRows addObject:@{
-                @"objectId": FLEXingAIPointer(object),
-                @"className": NSStringFromClass(cls) ?: @"",
-                @"pointer": FLEXingAIPointer(object),
-                @"imagePath": FLEXingAIClassImagePath(cls),
-                @"ivarValues": FLEXingAIIvarValueRows(object, intent.privacyRedact, referencedClasses)
-            }];
-        }
-    }
-
-    unsigned int loadedClassCount = 0;
-    Class *loadedClasses = objc_copyClassList(&loadedClassCount);
-    NSMutableArray<NSMutableDictionary *> *loadedClassIndex = [NSMutableArray arrayWithCapacity:loadedClassCount];
-    NSMutableDictionary<NSString *, NSValue *> *classObjects = [NSMutableDictionary dictionary];
-    for (unsigned int index = 0; index < loadedClassCount; index++) {
-        @autoreleasepool {
-            Class cls = loadedClasses[index];
-            NSString *className = NSStringFromClass(cls);
-            if (className.length == 0) continue;
-            NSString *imagePath = FLEXingAIClassImagePath(cls);
-            Class superclass = class_getSuperclass(cls);
-            classObjects[className] = [NSValue valueWithPointer:(__bridge const void *)cls];
-            NSMutableDictionary *entry = [@{
-                @"className": className,
-                @"superclassName": superclass ? (NSStringFromClass(superclass) ?: @"") : @"",
-                @"imagePath": imagePath,
-                @"isSystemImage": @(FLEXingAIIsSystemImage(imagePath))
-            } mutableCopy];
-            [loadedClassIndex addObject:entry];
-        }
-    }
-    free(loadedClasses);
-    [loadedClassIndex sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
-        return [left[@"className"] compare:right[@"className"]];
-    }];
-
-    NSMutableSet<NSString *> *detailedClassNames = [referencedClasses mutableCopy];
-    for (NSDictionary *entry in loadedClassIndex) {
-        if (![entry[@"isSystemImage"] boolValue]) [detailedClassNames addObject:entry[@"className"]];
-    }
-    NSArray<NSString *> *sortedDetailedNames = [detailedClassNames.allObjects sortedArrayUsingSelector:@selector(compare:)];
-    for (NSMutableDictionary *entry in loadedClassIndex) {
-        entry[@"hasDetailedMetadata"] = @([detailedClassNames containsObject:entry[@"className"]]);
-    }
-    NSMutableArray<NSDictionary *> *detailedClasses = [NSMutableArray arrayWithCapacity:sortedDetailedNames.count];
-    NSUInteger methodCount = 0;
-    for (NSString *className in sortedDetailedNames) {
-        @autoreleasepool {
-            NSValue *value = classObjects[className];
+            NSUInteger index = self.detailedHead;
+            self.detailedHead = index + 1;
+            processed++;
+            BOOL full = index < self.detailedNames.count;
+            NSString *className = full ? self.detailedNames[index] : self.systemEvidenceNames[index - self.detailedNames.count];
+            NSValue *value = self.classObjects[className];
             Class cls = value ? (__bridge Class)[value pointerValue] : NSClassFromString(className);
             if (!cls) continue;
-            [detailedClasses addObject:FLEXingAIClassDetails(cls, &methodCount)];
+            @try {
+                [self.detailedClasses addObject:[self classDetailsForClass:cls full:full]];
+            } @catch (NSException *exception) {
+            }
+        }
+    }
+    [self reportDone:self.detailedHead total:MAX(totalNames, 1)
+             message:[NSString stringWithFormat:@"类元数据：%lu / %lu", (unsigned long)self.detailedHead, (unsigned long)totalNames]];
+    if (self.detailedHead >= totalNames) {
+        self.phase = FLEXingAICapturePhaseFinalizing;
+    }
+}
+
+#pragma mark - 完成组装
+
+- (void)finish {
+    if (self.finished) return;
+    self.finished = YES;
+    self.bundle.elapsedMilliseconds = (NSUInteger)([[NSDate date] timeIntervalSinceDate:self.startDate] * 1000.0);
+
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<FLEXingRule *> *existingRules = @[];
+    @try {
+        existingRules = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID] ?: @[];
+    } @catch (NSException *exception) {
+    }
+    NSMutableArray *existingRuleDictionaries = [NSMutableArray arrayWithCapacity:existingRules.count];
+    for (FLEXingRule *rule in existingRules) {
+        @autoreleasepool {
+            @try { [existingRuleDictionaries addObject:[rule toDictionary]]; } @catch (NSException *exception) { }
         }
     }
 
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSArray<FLEXingRule *> *existingRules = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID] ?: @[];
-    NSMutableArray *existingRuleDictionaries = [NSMutableArray arrayWithCapacity:existingRules.count];
-    for (FLEXingRule *rule in existingRules) [existingRuleDictionaries addObject:[rule toDictionary]];
+    NSDictionary *ruleGuide = @{};
+    @try { ruleGuide = [FLEXingAIRuleSpec guideDictionary] ?: @{}; } @catch (NSException *exception) { }
 
-    FLEXingAICaptureIntent *exportIntent = [intent copy];
-    if (intent.privacyRedact) {
-        exportIntent.freeText = FLEXingAIRedactedText(intent.freeText, YES);
-        exportIntent.pageName = FLEXingAIRedactedText(intent.pageName, YES);
-        exportIntent.timing = FLEXingAIRedactedText(intent.timing, YES);
-        exportIntent.anchorText = FLEXingAIRedactedText(intent.anchorText, YES);
-        NSMutableArray *visualCues = [NSMutableArray arrayWithCapacity:intent.visualCues.count];
-        NSMutableArray *negativeCues = [NSMutableArray arrayWithCapacity:intent.negativeCues.count];
-        NSMutableArray *classCues = [NSMutableArray arrayWithCapacity:intent.classCues.count];
-        for (NSString *cue in intent.visualCues) [visualCues addObject:FLEXingAIRedactedText(cue, YES)];
-        for (NSString *cue in intent.negativeCues) [negativeCues addObject:FLEXingAIRedactedText(cue, YES)];
-        for (NSString *cue in intent.classCues) [classCues addObject:FLEXingAIRedactedText(cue, YES)];
-        exportIntent.visualCues = visualCues;
-        exportIntent.negativeCues = negativeCues;
-        exportIntent.classCues = classCues;
-    }
+    FLEXingAICaptureIntent *exportIntent = [self.intent copy];
+    exportIntent.freeText = FLEXingAIRedactedText(self.intent.freeText, self.intent.privacyRedact);
 
     struct utsname systemInfo;
     uname(&systemInfo);
@@ -778,50 +1123,95 @@ static NSData *FLEXingAIScreenshot(NSArray<UIWindow *> *windows) {
     root[@"format"] = @"FlexPatchAIAnalysisTree";
     root[@"schemaVersion"] = @2;
     root[@"capture"] = @{
-        @"captureId": bundle.captureId,
-        @"capturedAt": [isoFormatter stringFromDate:[NSDate date]],
+        @"captureId": self.bundle.captureId ?: @"",
+        @"capturedAt": [self.isoFormatter stringFromDate:[NSDate date]] ?: @"",
         @"bundleId": bundleID,
         @"appVersion": NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"",
         @"iosVersion": UIDevice.currentDevice.systemVersion ?: @"",
         @"deviceModel": [NSString stringWithUTF8String:systemInfo.machine] ?: @"",
         @"captureScope": @"all-foreground-app-windows",
-        @"redaction": @{@"text": @(intent.privacyRedact), @"ivarStrings": @(intent.privacyRedact)}
+        @"redaction": @{@"text": @(self.intent.privacyRedact)},
+        @"truncated": @(self.bundle.truncated),
+        @"cancelled": @(self.bundle.cancelled),
+        @"elapsedMilliseconds": @(self.bundle.elapsedMilliseconds),
+        @"limits": @{
+            @"maxViewNodes": @(kFLEXingAIMaxViewNodes),
+            @"maxViewDepth": @(kFLEXingAIMaxViewDepth),
+            @"maxIvarRows": @(kFLEXingAIMaxIvarRows),
+            @"maxDetailedClasses": @(kFLEXingAIMaxDetailedClasses),
+            @"ivarValueMode": @"declared-only-no-dereference"
+        },
+        @"notes": self.limitNotes ?: @[]
     };
     root[@"intent"] = exportIntent.dictionaryRepresentation;
+    root[@"focus"] = @{
+        @"classNames": self.intent.focusClassNames ?: @[],
+        @"viewNodes": self.focusNodes ?: @[],
+        @"hint": @"focus.classNames 中的类在 runtime.detailedClasses 中优先获得完整方法、属性、ivar 与协议元数据；focus.viewNodes 是这些类在当前页面命中的视图节点。"
+    };
     root[@"viewTree"] = @{
-        @"windowCount": @(windowNodes.count),
-        @"nodeCount": @(nodeCounter),
-        @"windows": windowNodes,
-        @"viewControllers": controllers
+        @"windowCount": @(self.windowNodes.count),
+        @"nodeCount": @(self.nodeCounter),
+        @"truncated": @(self.bundle.truncated),
+        @"windows": self.windowNodes ?: @[],
+        @"viewControllers": self.controllers ?: @[]
     };
     root[@"objectGraph"] = @{
-        @"objectCount": @(gFLEXingAIObjectRows.count),
-        @"objects": gFLEXingAIObjectRows
+        @"objectCount": @(self.objectRows.count),
+        @"objects": self.objectRows ?: @[]
     };
     root[@"runtime"] = @{
-        @"loadedClassCount": @(loadedClassIndex.count),
-        @"detailedClassCount": @(detailedClasses.count),
-        @"methodCount": @(methodCount),
-        @"loadedClasses": loadedClassIndex,
-        @"detailedClasses": detailedClasses
+        @"loadedClassCount": @(self.loadedClassIndex.count),
+        @"detailedClassCount": @(self.detailedClasses.count),
+        @"methodCount": @(self.methodCount),
+        @"loadedClasses": self.loadedClassIndex ?: @[],
+        @"detailedClasses": self.detailedClasses ?: @[]
     };
     root[@"existingRules"] = existingRuleDictionaries;
-    root[@"ruleGuide"] = [FLEXingAIRuleSpec guideDictionary];
-    if (intent.screenshot) {
-        NSData *image = FLEXingAIScreenshot(windows);
-        if (image) root[@"screenshot"] = @{@"mimeType": @"image/jpeg", @"base64": [image base64EncodedStringWithOptions:0]};
+    root[@"ruleGuide"] = ruleGuide;
+    if (self.intent.screenshot && !self.bundle.cancelled) {
+        NSData *image = FLEXingAIScreenshot(self.windows);
+        if (image) root[@"screenshot"] = @{@"mimeType": @"image/jpeg", @"base64": [image base64EncodedStringWithOptions:0] ?: @""};
     }
 
-    bundle.rootObject = root;
-    bundle.nodeCount = nodeCounter;
-    bundle.methodCount = methodCount;
-    bundle.classCount = detailedClasses.count;
-    bundle.loadedClassCount = loadedClassIndex.count;
-    bundle.objectCount = gFLEXingAIObjectRows.count;
-    gFLEXingAIObjectQueue = nil;
-    gFLEXingAIQueuedObjectPointers = nil;
-    gFLEXingAIObjectRows = nil;
-    return bundle;
+    self.bundle.rootObject = root;
+    self.bundle.nodeCount = self.nodeCounter;
+    self.bundle.methodCount = self.methodCount;
+    self.bundle.classCount = self.detailedClasses.count;
+    self.bundle.loadedClassCount = self.loadedClassIndex.count;
+    self.bundle.objectCount = self.objectRows.count;
+    self.bundle.limitNotes = [self.limitNotes copy];
+
+    FLEXingAICaptureCompletionBlock completion = self.completion;
+    FLEXingAIContextBundle *bundle = self.bundle;
+    if (completion) completion(bundle);
+    [gFLEXingAIActiveSessions removeObject:self];
+}
+
+@end
+
+#pragma mark - FLEXingAIContextBundle / Builder
+
+@implementation FLEXingAIContextBundle
+@end
+
+@implementation FLEXingAIContextBuilder
+
++ (void)buildBundleWithIntent:(FLEXingAICaptureIntent *)intent
+                     progress:(FLEXingAICaptureProgressBlock)progress
+                    cancelled:(FLEXingAICaptureCancelBlock)cancelled
+                   completion:(FLEXingAICaptureCompletionBlock)completion {
+    NSAssert([NSThread isMainThread], @"FLEXingAIContextBuilder 必须在主线程采集 UIKit 视图树");
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gFLEXingAIActiveSessions = [NSMutableSet set];
+    });
+    FLEXingAICaptureSession *session = [[FLEXingAICaptureSession alloc] initWithIntent:intent
+                                                                             progress:progress
+                                                                          cancelCheck:cancelled
+                                                                           completion:completion];
+    [gFLEXingAIActiveSessions addObject:session];
+    [session start];
 }
 
 + (NSData *)dataForBundle:(FLEXingAIContextBundle *)bundle {

@@ -137,6 +137,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingAIRuleSpec.m \
 	Patches/FLEXingAIContextBuilder.m \
 	Patches/FLEXingAIRuleValidator.m \
+	Patches/FLEXingAITargetPickerController.m \
 	Patches/FLEXingAICaptureViewController.m
 $(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation CoreFoundation WebKit
 $(TWEAK_NAME)_CFLAGS += -fobjc-arc -w -IShared -IPatches
