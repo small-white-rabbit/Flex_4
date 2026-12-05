@@ -582,6 +582,13 @@ static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
     self.cleanItem.title = count > 0
         ? [NSString stringWithFormat:@"清扫选中（%lu）", (unsigned long)count]
         : @"清扫选中";
+
+    // 默认勾选是部分勾选，用户也可能手动增删；「全选 / 取消全选」的标题
+    // 必须按实际勾选数量同步，否则会和屏幕上看到的状态不一致。
+    NSUInteger selectable = [self _allIndexPaths].count;
+    BOOL allSelected = (selectable > 0 && count >= selectable);
+    self.allSelected = allSelected;
+    self.selectAllItem.title = allSelected ? @"取消全选" : @"全选";
 }
 
 - (void)_cleanSelected {

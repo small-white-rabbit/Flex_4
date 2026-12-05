@@ -44,6 +44,10 @@ typedef NS_ENUM(NSInteger, FLEXingRuleAction) {
     FLEXingRuleActionAutoCleanAdSubviews,   // 布局后清扫广告子视图（hook layoutSubviews/didMoveToSuperview）
     FLEXingRuleActionPersistentHidden,      // 持久隐藏（类级 layoutSubviews 钩子，抗复用）
     FLEXingRuleActionBlockAdHosts,          // 网络层按域名拦截广告请求 + H5 注入（实验性）
+    // 广告优先级决策层新增（批次 1~3 分别接通，批次 0 仅新增枚举值，不改变分发行为）
+    FLEXingRuleActionSkipAdInsertion,       // L1·拦截广告插入点条件跳过（F0）
+    FLEXingRuleActionInvokeAdFinish,        // L1·调用原实现后触发已验证的结束/跳过 selector（S2）
+    FLEXingRuleActionCollapseAdCell,        // L2·已确认广告 cell 的受控高度坍陷（F5）
 };
 
 // L1 值类型（returnValue / setArgument 时使用）
@@ -63,7 +67,66 @@ typedef NS_ENUM(NSInteger, FLEXingRuleSource) {
     FLEXingRuleSourceSubscribed,    // 来自订阅源
 };
 
-// ─── 用途分类（仅用于 UI 展示与筛选，不参与持久化）────────────────────────────
+// ─── 广告优先级决策层枚举（FLEXing_AdPriority_Design.md §7.2，骨架新增） ──────
+// 批次 0 仅新增类型与字段承载，不改变任何现有执行行为；真正的场景/类型判定、
+// 策略执行分发在批次 1~3 陆续接通。
+
+typedef NS_ENUM(NSInteger, FLEXingAdType) {
+    FLEXingAdTypeNone = 0,
+    FLEXingAdTypeLaunch,
+    FLEXingAdTypeFeed,
+    FLEXingAdTypeBanner,
+    FLEXingAdTypeInterstitial,
+    FLEXingAdTypeFloating,
+    FLEXingAdTypeEmbedded,
+};
+
+typedef NS_ENUM(NSInteger, FLEXingAdScenario) {
+    FLEXingAdScenarioUnknown = 0,
+    FLEXingAdScenarioLaunchWindow,
+    FLEXingAdScenarioFeedScroll,
+    FLEXingAdScenarioAfterAction,
+};
+
+typedef NS_ENUM(NSInteger, FLEXingAdEvidenceLevel) {
+    FLEXingAdEvidenceLevelWeak = 0,
+    FLEXingAdEvidenceLevelMedium,
+    FLEXingAdEvidenceLevelStrong,
+    FLEXingAdEvidenceLevelNegative,
+};
+
+typedef NS_ENUM(NSInteger, FLEXingAdExecutionSafety) {
+    FLEXingAdExecutionSafetyBlocked = 0,  // 保守默认值：未显式计算前一律视为不可执行
+    FLEXingAdExecutionSafetyConditional,
+    FLEXingAdExecutionSafetyPass,
+};
+
+typedef NS_ENUM(NSInteger, FLEXingAdVerificationResult) {
+    FLEXingAdVerificationResultNotRun = 0,
+    FLEXingAdVerificationResultPass,
+    FLEXingAdVerificationResultPartial,
+    FLEXingAdVerificationResultFail,
+    FLEXingAdVerificationResultCrashed,
+};
+
+/// S0~S4（启动广告）、F0~F6（信息流广告）策略等级，见 §5.2 / §6.3。
+typedef NS_ENUM(NSInteger, FLEXingAdStrategyRank) {
+    FLEXingAdStrategyRankNone = 0,
+    FLEXingAdStrategyRankS0, FLEXingAdStrategyRankS1, FLEXingAdStrategyRankS2,
+    FLEXingAdStrategyRankS3, FLEXingAdStrategyRankS4,
+    FLEXingAdStrategyRankF0, FLEXingAdStrategyRankF1, FLEXingAdStrategyRankF2,
+    FLEXingAdStrategyRankF3, FLEXingAdStrategyRankF4, FLEXingAdStrategyRankF5,
+    FLEXingAdStrategyRankF6,
+};
+
+NSString *FLEXingAdTypeDisplayName(FLEXingAdType type);
+NSString *FLEXingAdScenarioDisplayName(FLEXingAdScenario scenario);
+NSString *FLEXingAdExecutionSafetyDisplayName(FLEXingAdExecutionSafety safety);
+NSString *FLEXingAdVerificationResultDisplayName(FLEXingAdVerificationResult result);
+/// 短名，例如 "S0" "F3"；FLEXingAdStrategyRankNone 返回 "—"。
+NSString *FLEXingAdStrategyRankShortName(FLEXingAdStrategyRank rank);
+
+// ─── 用途分类（仅用于 UI 展示与筛选，不参与持久化）─────────────────────────
 // 用户先看到“这条规则想做什么”，L1/L2/L3 技术层级退到辅助信息。
 
 @class FLEXingRule;
@@ -175,6 +238,21 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 // 来源
 @property (nonatomic) FLEXingRuleSource source;
 @property (nonatomic, copy, nullable) NSString *subscriptionUUID; // 若来自订阅源
+
+// ─── 广告优先级决策层扩展字段（§7.2，骨架新增，schemaVersion 保持 1）────
+// 全部为可选字段，旧规则反序列化时均有安全缺省值；批次 0 只负责承载与展示，
+// 不在 FLEXingUnitEngine / FLEXingViewEngine 中新增任何读取或分发逻辑。
+@property (nonatomic) FLEXingAdType adType;                         // 默认 None
+@property (nonatomic) FLEXingAdStrategyRank strategyRank;           // 默认 None（0）
+@property (nonatomic) NSInteger detectionConfidence;                // 0~100，默认 0
+@property (nonatomic) FLEXingAdExecutionSafety executionSafety;     // 默认 Blocked（保守）
+/// 成对规则（数量规则 ↔ 行高规则，F1/F3 ↔ F4）；任一卸载需同步卸载另一条。
+@property (nonatomic, copy, nullable) NSString *pairedRuleUUID;
+/// 验证失败后应当降级到的目标规则 UUID（降级链落地后使用）。
+@property (nonatomic, copy, nullable) NSString *fallbackRuleUUID;
+@property (nonatomic) FLEXingAdVerificationResult verificationResult; // 默认 NotRun
+/// 关联的案例库记录 ID（FLEXingAdCaseStore）。
+@property (nonatomic, copy, nullable) NSString *caseID;
 
 // 运行时诊断（不持久化，内存态）
 @property (nonatomic, copy, nullable) NSString *installStatus; // "installed" / "classNotFound" / "signatureMismatch" / "unsupportedSignature" / "needsReboot" / "unvalidated"

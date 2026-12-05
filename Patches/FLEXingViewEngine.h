@@ -37,6 +37,8 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 - (void)unregisterAllDeferredRules;
 
 /// 移除全部「持久隐藏」的类级 layoutSubviews 钩子（热重载 / 关闭补丁时调用）
+/// 批次 3 新增：同时清理 CollapseAdCell（F5）的类级钩子，不新增公开方法，
+/// 保持调用方（FLEXingRuleInstaller）无需改动。
 - (void)uninstallAllPersistentRules;
 
 /// 视图规则命中快照：ruleUUID → @{@"count": NSNumber, @"last": NSNumber}

@@ -258,6 +258,23 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
 
 // ─── 分析器 ──────────────────────────────────────────────────────────────────
 
+// 批次 2 新增：生命周期回调词表（§3.1 A5 指出的缺口——原词表只有
+// splash/startup/launch/close/dismiss/skip，没有计时/完成类回调词）。
+// 独立词表，不参与 rankCandidatesForView: 的现有打分分支，不改变任何已有候选的
+// 分数或排序；只服务于新的 selectorLooksLikeLifecycleCallback: 查询。
+static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+            @"timer", @"countdown", @"tick", @"timeout", @"duration",
+            @"completion", @"finish", @"finished", @"didfinish", @"fire",
+            @"fired", @"elapse", @"elapsed", @"expire", @"expired",
+        ]];
+    });
+    return set;
+}
+
 @implementation FLEXingMethodAnalyzer
 
 + (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForView:(UIView *)view
@@ -536,6 +553,16 @@ static NSString *FLEXingReturnKindName(FLEXingMethodReturnKind kind) {
         gFLEXingGlobalCache = nil;
         gFLEXingGlobalCacheBundleID = nil;
     }
+}
+
+// 批次 2 新增：生命周期回调词表查询，纯分词匹配，不做任何打分。
++ (BOOL)selectorLooksLikeLifecycleCallback:(NSString *)selector {
+    if (selector.length == 0) return NO;
+    NSSet<NSString *> *tokens = FLEXingTokensInSelector(selector);
+    for (NSString *token in tokens) {
+        if ([FLEXingLifecycleTokens() containsObject:token]) return YES;
+    }
+    return NO;
 }
 
 + (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount {

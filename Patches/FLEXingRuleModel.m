@@ -52,7 +52,17 @@ static NSString * const kRecoverable          = @"recoverable";
 static NSString * const kSource               = @"source";
 static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
 
-// ─── FLEXingReclaimTarget ────────────────────────────────────────────────────
+// 广告优先级决策层扩展字段 key（§7.2）
+static NSString * const kAdType                = @"adType";
+static NSString * const kStrategyRank          = @"strategyRank";
+static NSString * const kDetectionConfidence   = @"detectionConfidence";
+static NSString * const kExecutionSafety       = @"executionSafety";
+static NSString * const kPairedRuleUUID        = @"pairedRuleUUID";
+static NSString * const kFallbackRuleUUID      = @"fallbackRuleUUID";
+static NSString * const kVerificationResult    = @"verificationResult";
+static NSString * const kCaseID                = @"caseID";
+
+// ─── FLEXingReclaimTarget ───────────────────────────────────────────────
 
 @implementation FLEXingReclaimTarget
 
@@ -208,6 +218,17 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     r.source            = (FLEXingRuleSource)[dict[kSource] integerValue];
     r.subscriptionUUID  = dict[kSubscriptionUUID];
 
+    // 广告优先级决策层扩展字段：旧规则（无这些 key）一律落到安全缺省值。
+    r.adType              = (FLEXingAdType)[dict[kAdType] integerValue];
+    r.strategyRank        = (FLEXingAdStrategyRank)[dict[kStrategyRank] integerValue];
+    r.detectionConfidence = [dict[kDetectionConfidence] integerValue];
+    r.executionSafety     = dict[kExecutionSafety] ? (FLEXingAdExecutionSafety)[dict[kExecutionSafety] integerValue]
+                                                    : FLEXingAdExecutionSafetyBlocked;
+    r.pairedRuleUUID       = dict[kPairedRuleUUID];
+    r.fallbackRuleUUID     = dict[kFallbackRuleUUID];
+    r.verificationResult  = (FLEXingAdVerificationResult)[dict[kVerificationResult] integerValue];
+    r.caseID               = dict[kCaseID];
+
     r.hitCount     = 0;
     r.installStatus = nil;
 
@@ -236,6 +257,17 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     d[kSameClassIndex]   = @(self.sameClassIndex);
     if (self.siblingIndexTargeting) d[kSiblingIndexTargeting] = @YES;
     d[kNeedsVersionReview] = @(self.needsVersionReview);
+
+    // 广告优先级决策层扩展字段：数值型一律写入（默认值本身就有意义，便于排序/展示）；
+    // 字符串型沿用既有"仅在有值时写入"风格。
+    d[kAdType]              = @(self.adType);
+    d[kStrategyRank]        = @(self.strategyRank);
+    d[kDetectionConfidence] = @(self.detectionConfidence);
+    d[kExecutionSafety]     = @(self.executionSafety);
+    d[kVerificationResult]  = @(self.verificationResult);
+    if (self.pairedRuleUUID)   d[kPairedRuleUUID]   = self.pairedRuleUUID;
+    if (self.fallbackRuleUUID) d[kFallbackRuleUUID] = self.fallbackRuleUUID;
+    if (self.caseID)            d[kCaseID]            = self.caseID;
 
     if (self.name)              d[kName]              = self.name;
     if (self.note)              d[kNote]              = self.note;
@@ -316,6 +348,43 @@ static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
     if (self.layer == FLEXingRuleLayerL2 && self.className.length == 0) {
         return @"L2 规则缺少 className";
     }
+
+    // 广告优先级决策层新增动作的层级/准入硬门禁：防止手工拼装或订阅导入时
+    // 把动作放在错误层级，或遗漏 S2/F5 的必要上下文而导致装上了但行为异常。
+    if (self.action == FLEXingRuleActionSkipAdInsertion ||
+        self.action == FLEXingRuleActionInvokeAdFinish) {
+        if (self.layer != FLEXingRuleLayerL1) {
+            return @"拦截广告插入点 / 触发结束跳过属于方法层（L1）动作，请检查规则层级";
+        }
+    }
+    if (self.action == FLEXingRuleActionInvokeAdFinish) {
+        if (self.value.length == 0 || [self.value containsString:@":"]) {
+            return @"InvokeAdFinish 需要在 value 中填写 0 参数、返回 void 的结束/跳过 selector";
+        }
+        if ([self.value isEqualToString:self.selector]) {
+            return @"结束/跳过 selector 不能与规则自身 hook 的 selector 相同（会无限递归）";
+        }
+    }
+    if (self.action == FLEXingRuleActionCollapseAdCell) {
+        if (self.layer != FLEXingRuleLayerL2) {
+            return @"广告 Cell 受控坍陷属于视图层（L2）动作，请检查规则层级";
+        }
+        // §6.3 F5 准入条件②：类级坍陷影响该 cell 类的全部实例，置信度不足不放行。
+        if (self.detectionConfidence < 80) {
+            return @"广告 Cell 受控坍陷要求识别置信度 ≥ 80，当前置信度不足，拒绝安装";
+        }
+        if (!self.recoverable) {
+            return @"广告 Cell 受控坍陷必须标记为可恢复（recoverable=YES）";
+        }
+    }
+
+    // 批次 3 新增：F4 硬门禁（§6.3 F4 准入条件①）——数量/行高成对规则必须
+    // 互相绑定 pairedRuleUUID，禁止单独安装；配对的另一侧是否真实存在/启用，
+    // 由安装时机（FLEXingRuleInstaller / FLEXingViewEngine）再做一次运行时核验，
+    // 这里只负责拒绝"完全没有配对意图"的规则。
+    if (self.action == FLEXingRuleActionReclaimRowHeight && self.pairedRuleUUID.length == 0) {
+        return @"ReclaimRowHeight 必须配对一条数量规则（pairedRuleUUID），不可单独安装";
+    }
     return nil;
 }
 
@@ -338,6 +407,8 @@ FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action) {
         case FLEXingRuleActionFilterAdItems:
         case FLEXingRuleActionAutoCleanAdSubviews:
         case FLEXingRuleActionBlockAdHosts:
+        case FLEXingRuleActionSkipAdInsertion:
+        case FLEXingRuleActionInvokeAdFinish:
             return FLEXingRuleCategoryMethod;
 
         case FLEXingRuleActionHidden:
@@ -345,6 +416,7 @@ FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action) {
         case FLEXingRuleActionDisableInteraction:
         case FLEXingRuleActionRemoveFromSuperview:
         case FLEXingRuleActionPersistentHidden:
+        case FLEXingRuleActionCollapseAdCell:
             return FLEXingRuleCategoryElement;
 
         case FLEXingRuleActionReclaimConstraints:
@@ -394,6 +466,9 @@ NSString *FLEXingRuleActionDisplayName(FLEXingRuleAction action) {
         case FLEXingRuleActionAutoCleanAdSubviews: return @"自动清扫广告子视图";
         case FLEXingRuleActionPersistentHidden:    return @"持久隐藏";
         case FLEXingRuleActionBlockAdHosts:        return @"拦截广告域名";
+        case FLEXingRuleActionSkipAdInsertion:      return @"拦截广告插入点";
+        case FLEXingRuleActionInvokeAdFinish:       return @"触发已验证的结束/跳过";
+        case FLEXingRuleActionCollapseAdCell:       return @"广告 Cell 受控坍陷";
         default:                                   return @"未知动作";
     }
 }
@@ -487,4 +562,68 @@ NSString *FLEXingRuleInstallStatusDisplayText(NSString *status, BOOL enabled) {
     if ([status isEqualToString:@"needsReboot"])          return @"需重启生效";
     if ([status isEqualToString:@"unvalidated"])          return @"未校验";
     return status;
+}
+
+// ─── 广告优先级决策层展示名（§7.2，骨架新增）──────────────────────────
+
+NSString *FLEXingAdTypeDisplayName(FLEXingAdType type) {
+    switch (type) {
+        case FLEXingAdTypeNone:         return @"未判定";
+        case FLEXingAdTypeLaunch:       return @"启动广告";
+        case FLEXingAdTypeFeed:         return @"信息流广告";
+        case FLEXingAdTypeBanner:       return @"横幅广告";
+        case FLEXingAdTypeInterstitial: return @"插屏广告";
+        case FLEXingAdTypeFloating:     return @"浮窗广告";
+        case FLEXingAdTypeEmbedded:     return @"正文内嵌广告";
+        default:                        return @"未判定";
+    }
+}
+
+NSString *FLEXingAdScenarioDisplayName(FLEXingAdScenario scenario) {
+    switch (scenario) {
+        case FLEXingAdScenarioUnknown:      return @"场景未知";
+        case FLEXingAdScenarioLaunchWindow: return @"启动时间窗";
+        case FLEXingAdScenarioFeedScroll:   return @"列表滚动中";
+        case FLEXingAdScenarioAfterAction:  return @"操作触发后";
+        default:                            return @"场景未知";
+    }
+}
+
+NSString *FLEXingAdExecutionSafetyDisplayName(FLEXingAdExecutionSafety safety) {
+    switch (safety) {
+        case FLEXingAdExecutionSafetyPass:        return @"可执行";
+        case FLEXingAdExecutionSafetyConditional: return @"需确认";
+        case FLEXingAdExecutionSafetyBlocked:     return @"已拦截";
+        default:                                  return @"已拦截";
+    }
+}
+
+NSString *FLEXingAdVerificationResultDisplayName(FLEXingAdVerificationResult result) {
+    switch (result) {
+        case FLEXingAdVerificationResultNotRun:  return @"未验证";
+        case FLEXingAdVerificationResultPass:    return @"验证通过";
+        case FLEXingAdVerificationResultPartial: return @"部分生效";
+        case FLEXingAdVerificationResultFail:    return @"验证失败";
+        case FLEXingAdVerificationResultCrashed: return @"触发崩溃";
+        default:                                 return @"未验证";
+    }
+}
+
+NSString *FLEXingAdStrategyRankShortName(FLEXingAdStrategyRank rank) {
+    switch (rank) {
+        case FLEXingAdStrategyRankNone: return @"—";
+        case FLEXingAdStrategyRankS0:   return @"S0";
+        case FLEXingAdStrategyRankS1:   return @"S1";
+        case FLEXingAdStrategyRankS2:   return @"S2";
+        case FLEXingAdStrategyRankS3:   return @"S3";
+        case FLEXingAdStrategyRankS4:   return @"S4";
+        case FLEXingAdStrategyRankF0:   return @"F0";
+        case FLEXingAdStrategyRankF1:   return @"F1";
+        case FLEXingAdStrategyRankF2:   return @"F2";
+        case FLEXingAdStrategyRankF3:   return @"F3";
+        case FLEXingAdStrategyRankF4:   return @"F4";
+        case FLEXingAdStrategyRankF5:   return @"F5";
+        case FLEXingAdStrategyRankF6:   return @"F6";
+        default:                        return @"—";
+    }
 }

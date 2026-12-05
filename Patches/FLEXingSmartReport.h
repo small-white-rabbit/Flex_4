@@ -19,6 +19,7 @@
 @class FLEXingElementScore;
 @class FLEXingSiblingRelation;
 @class FLEXingMethodCandidate;
+@class FLEXingAdControlSuggestion;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -107,6 +108,17 @@ typedef NS_ENUM(NSInteger, FLEXingElementMapRelation) {
 @property (nonatomic, copy) NSDictionary<NSString *, FLEXingRule *> *rulesByKey;
 @property (nonatomic, copy) NSArray<NSString *> *warnings;
 @property (nonatomic, strong) NSDate *createdAt;
+
+// ─── 批次 1 新增：信息流列表架构判定（§6.1 / §6.3 F0）───────────────────
+// 纯展示字段，不参与持久化，不触发任何规则生成。
+@property (nonatomic, copy) NSString *containerTypeText;
+@property (nonatomic, copy) NSArray<FLEXingAdControlSuggestion *> *insertionCandidates;
+@property (nonatomic, copy) NSString *cellToModelLinkText;
+
+// ─── 批次 2 新增：启动广告控制对象 + 结束/跳过 selector 候选（§5.1 L-R2/L-R3）───
+// 同样纯展示字段，不参与持久化，不触发任何规则生成。
+@property (nonatomic, copy, nullable) NSString *launchControlObjectClassName;
+@property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *launchFinishCandidates;
 
 /// 关键点数量（父链 + 当前 + 子树中 isKeyPoint 的节点）。
 - (NSUInteger)keyPointCount;

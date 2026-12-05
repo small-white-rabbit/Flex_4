@@ -406,6 +406,23 @@
     [self _updateAddButton];
 }
 
+// 单点手势挂在导航控制器视图上，能覆盖列表底部的浮层/空白带；但它同时也会
+// 收到导航栏「全选 / 全不选」「添加所选」「完成」等按钮的触摸，并把这些触摸
+// 按表格坐标换算成某一行，导致刚点完全选又少勾一个、或点了全不选仍残留勾选。
+// 这里直接拒绝落在控件/导航栏/工具栏上的触摸，按钮的点击交还给 UIBarButtonItem。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer != self.selectionTapRecognizer) return YES;
+    UIView *view = touch.view;
+    while (view) {
+        if ([view isKindOfClass:UIControl.class]) return NO;
+        if ([view isKindOfClass:UINavigationBar.class]) return NO;
+        if ([view isKindOfClass:UIToolbar.class]) return NO;
+        view = view.superview;
+    }
+    return YES;
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     return YES;
@@ -416,7 +433,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self _showBatchAlert:@"当前没有可添加的方法。"];
         return;
     }
-    BOOL selectAll = !self.allSelected;
+    // 直接按“已选数量是否覆盖全部行”决定，而不是依赖上一次的 allSelected 标记：
+    // 手势/搜索可能让标记与实际选择短暂不同步，按实际数量判断才能保证
+    // 点「全选」一定是全选、点「全不选」一定清空。
+    BOOL selectAll = self.selectedIndexPaths.count < (NSUInteger)_filteredMethods.count;
     self.allSelected = selectAll;
     self.selectAllNavButton.title = selectAll ? @"全不选" : @"全选";
 

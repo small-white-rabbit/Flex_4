@@ -79,6 +79,11 @@ typedef BOOL (^FLEXingGlobalScanShouldCancel)(void);
 /// 清空进程内全局类扫描缓存。
 + (void)invalidateGlobalClassCache;
 
+/// 批次 2 新增：该 selector 是否命中生命周期回调词表
+/// （timer/countdown/tick/timeout/duration/completion/finish/didfinish/fire 等）。
+/// 仅供启动场景的控制对象候选判定使用，不影响 rankCandidatesForView: 的现有打分与排序。
++ (BOOL)selectorLooksLikeLifecycleCallback:(NSString *)selector;
+
 @end
 
 NS_ASSUME_NONNULL_END

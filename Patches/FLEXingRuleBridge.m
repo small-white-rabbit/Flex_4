@@ -26,6 +26,7 @@
 
 @interface FLEXingRuleBridge ()
 @property (nonatomic) BOOL entryRegistered;
+- (void)_presentSafely:(UIViewController *)viewController onHost:(UIViewController *)host;
 - (void)_presentQuickAddSheetForView:(UIView *)view host:(UIViewController *)host;
 - (void)_presentChildPickerFromView:(UIView *)view host:(UIViewController *)host;
 - (void)_collectChildViewsOfView:(UIView *)view
@@ -919,7 +920,6 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 // 统一入口：一次分析出概览 / 地图 / 方法 / 全局类 / SDK，避免逐个入口试。
 - (void)presentSmartCenterForView:(UIView *)view host:(UIViewController *)host {
     if (!view || !host) return;
-    if (host.presentedViewController) return;
 
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     FLEXingSmartCenterController *center =
@@ -992,7 +992,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:center];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    [host presentViewController:nav animated:YES completion:nil];
+    [self _presentSafely:nav onHost:host];
 }
 
 - (void)_presentQuickAddSheetForView:(UIView *)view host:(UIViewController *)host {
@@ -1201,7 +1201,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         };
         UINavigationController *navigationController =
             [[UINavigationController alloc] initWithRootViewController:detail];
-        [host presentViewController:navigationController animated:YES completion:nil];
+        [self _presentSafely:navigationController onHost:host];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -1212,7 +1212,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         sheet.popoverPresentationController.sourceRect =
             CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
     }
-    [host presentViewController:sheet animated:YES completion:nil];
+    [self _presentSafely:sheet onHost:host];
 }
 
 // 展示位置（窗口 → … → 选中视图），让用户确认规则会作用在哪一层。
@@ -1271,7 +1271,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     UINavigationController *navigationController =
         [[UINavigationController alloc] initWithRootViewController:picker];
     navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
-    [host presentViewController:navigationController animated:YES completion:nil];
+    [self _presentSafely:navigationController onHost:host];
 }
 
 // 深度优先收集子视图（含 hidden / 透明 / 不可交互的），最多 6 层、300 个，
@@ -1519,7 +1519,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         sheet.popoverPresentationController.sourceRect =
             CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
     }
-    [host presentViewController:sheet animated:YES completion:nil];
+    [self _presentSafely:sheet onHost:host];
 }
 
 - (void)_commitBatchRulesForViews:(NSArray<UIView *> *)views
@@ -1656,7 +1656,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     };
 
     navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
-    [host presentViewController:navigationController animated:YES completion:nil];
+    [self _presentSafely:navigationController onHost:host];
 }
 
 - (void)_commitMethodCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
@@ -1895,7 +1895,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [strongSelf _presentAllSDKPresetsDetailWithPresences:presences host:strongHost];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [host presentViewController:alert animated:YES completion:nil];
+    [self _presentSafely:alert onHost:host];
 }
 
 // 「查看全部预设」：每个 SDK 单独列出全部预设，已添加的标状态；点 SDK 可重新启用停用项。
@@ -1930,7 +1930,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [strongSelf _reactivateDisabledSDKRulesWithPresences:presences host:host];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
-    [host presentViewController:alert animated:YES completion:nil];
+    [self _presentSafely:alert onHost:host];
 }
 
 - (NSString *)_presetRuleState:(NSDictionary<NSString *, id> *)preset bundleID:(NSString *)bundleID {
@@ -2133,12 +2133,32 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     return view;
 }
 
+// 从 action sheet / alert 的回调里直接 present 会撞上转场中间态：控制器还在
+// 收起动画里，新页面要么弹不出来，要么布局异常、按钮点不动。统一走这里：
+// 宿主已有模态时延迟到收起完成，再在“最上层且未被 dismiss 的控制器”上呈现。
+- (void)_presentSafely:(UIViewController *)viewController onHost:(UIViewController *)host {
+    if (!viewController || !host) return;
+    if (!host.presentedViewController) {
+        [host presentViewController:viewController animated:YES completion:nil];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIViewController *presenter = host;
+        while (presenter.presentedViewController &&
+               !presenter.presentedViewController.isBeingDismissed) {
+            presenter = presenter.presentedViewController;
+        }
+        [presenter presentViewController:viewController animated:YES completion:nil];
+    });
+}
+
 - (void)_showAlert:(NSString *)msg host:(UIViewController *)host {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"FlexPatch" message:msg
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [host presentViewController:alert animated:YES completion:nil];
+    [self _presentSafely:alert onHost:host];
 }
 
 // ─── 入口1：视图选择器 → L2 规则草稿 ─────────────────────────────────────────

@@ -234,7 +234,11 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
                         message:error.localizedDescription
                         preferredStyle:UIAlertControllerStyleAlert];
                     [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                    [self presentViewController:err animated:YES completion:nil];
+                    // 来自添加弹窗的动作回调，等其完全收起再弹错误提示。
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [self presentViewController:err animated:YES completion:nil];
+                    });
                 }
             }];
     }]];

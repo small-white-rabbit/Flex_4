@@ -33,10 +33,21 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 @interface FLEXingRuleInstaller ()
 @property (nonatomic) BOOL installed;
 @property (nonatomic, copy, nullable) NSString *currentBundleID;
+// 批次 2 新增：installPhase=onViewAppear 的规则在"顶层窗口尚未出现"前排队，
+// 等 UIWindowDidBecomeVisibleNotification 触发后再统一补装。
+@property (nonatomic, strong) NSMutableArray<FLEXingRule *> *onViewAppearQueue;
+@property (nonatomic) BOOL hasSeenFirstWindowVisible;
+/// 防止重复注册 UIWindowDidBecomeVisibleNotification（原实现引用了未声明属性）。
+@property (nonatomic) BOOL windowVisibleObserverRegistered;
 /// 热重载去抖：每次请求自增，串行队列执行前比对，只有最新一次真正执行。
 @property (nonatomic) NSUInteger reloadGeneration;
 - (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules;
 - (void)_performReloadRules;
+- (void)_registerWindowVisibleListenerIfNeeded;
+- (void)_flushOnViewAppearQueue;
+- (void)_flushOnViewAppearQueueIfWindowAlreadyVisible;
+- (void)_windowDidBecomeVisible:(NSNotification *)note;
+- (void)_disableLaunchOnlyRulesForBundle:(NSString *)bundleID fromRules:(NSArray<FLEXingRule *> *)rules;
 @end
 
 // 规则热重载专用串行队列：卸载/重装全部 hook 是重活，绝不能放在主线程。
@@ -55,7 +66,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 + (instancetype)sharedInstaller {
     static FLEXingRuleInstaller *inst;
     static dispatch_once_t t;
-    dispatch_once(&t, ^{ inst = [FLEXingRuleInstaller new]; });
+    dispatch_once(&t, ^{
+        inst = [FLEXingRuleInstaller new];
+        inst.onViewAppearQueue = [NSMutableArray array];
+    });
     return inst;
 }
 
@@ -116,11 +130,19 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     NSMutableArray<FLEXingRule *> *l1Rules   = [NSMutableArray array];
     NSMutableArray<FLEXingRule *> *l2l3Rules = [NSMutableArray array];
     NSMutableArray<FLEXingRule *> *adHostRules = [NSMutableArray array];
+    // 批次 2 新增：installPhase=onViewAppear 且顶层窗口尚未出现过的规则排队，
+    // 不在 constructor 期装；进程刚启动时 hasSeenFirstWindowVisible 必为 NO。
+    NSMutableArray<FLEXingRule *> *onViewAppearRules = [NSMutableArray array];
 
     for (FLEXingRule *r in snapshot.rules) {
         // 网络层域名拦截不针对具体类/方法，单独交给 NetworkAdBlocker。
         if (r.action == FLEXingRuleActionBlockAdHosts) {
             [adHostRules addObject:r];
+            continue;
+        }
+        if ([r.installPhase isEqualToString:FLEXingRuleInstallPhaseOnViewAppear] &&
+            !self.hasSeenFirstWindowVisible) {
+            [onViewAppearRules addObject:r];
             continue;
         }
         switch (engine) {
@@ -152,7 +174,16 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
     NSLog(@"[FlexPatch] L1 安装完成：%ld 成功，%ld 失败/待重扫", (long)l1Success, (long)l1Failed);
 
-    // ── 序 5+6：L2/L3 注册（视图出现时触发，不阻塞构造期） ─────────────────────
+    if (onViewAppearRules.count > 0) {
+        @synchronized (self) {
+            [self.onViewAppearQueue addObjectsFromArray:onViewAppearRules];
+        }
+        [self _registerWindowVisibleListenerIfNeeded];
+        NSLog(@"[FlexPatch] %lu 条 onViewAppear 规则已排队，等待顶层窗口出现",
+              (unsigned long)onViewAppearRules.count);
+    }
+
+    // ── 序 5+6：L2/L3 注册（视图出现时触发，不阻塞构造期） ──────────────────
     FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
     for (FLEXingRule *r in l2l3Rules) {
         [viewEngine registerDeferredRule:r];
@@ -172,6 +203,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [guard markStableForBundle:bundleID];
+        [self _disableLaunchOnlyRulesForBundle:bundleID fromRules:snapshot.rules];
         NSLog(@"[FlexPatch] 稳定点已标记：%@", bundleID);
     });
 }
@@ -208,6 +240,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
         [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
         [FLEXingHitReporter stop];
+        // 补丁开关关闭后，排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
+        @synchronized (self) {
+            [self.onViewAppearQueue removeAllObjects];
+        }
         NSLog(@"[FlexPatch] %@ 补丁开关已关闭，已卸载全部规则", bundleID);
         return;
     }
@@ -224,11 +260,27 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     NSMutableArray<FLEXingRule *> *l1Rules   = [NSMutableArray array];
     NSMutableArray<FLEXingRule *> *l2l3Rules = [NSMutableArray array];
     NSMutableArray<FLEXingRule *> *adHostRules = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *onViewAppearRules = [NSMutableArray array];
 
     for (FLEXingRule *r in snapshot.rules) {
         // 网络层域名拦截不针对具体类/方法，单独交给 NetworkAdBlocker。
         if (r.action == FLEXingRuleActionBlockAdHosts) {
             [adHostRules addObject:r];
+            continue;
+        }
+        // 热重载时同样要遵守 installPhase=onViewAppear：顶层窗口尚未出现就排队，
+        // 否则运行中新增的这类规则会被立即安装，违背“等窗口出现后再装”的语义。
+        if ([r.installPhase isEqualToString:FLEXingRuleInstallPhaseOnViewAppear] &&
+            !self.hasSeenFirstWindowVisible) {
+            [onViewAppearRules addObject:r];
+            continue;
+        }
+        // 批次 2 新增：scope=launchOnly 的规则一旦过了稳定点就不该再生效——
+        // 冷启动路径靠 installForCurrentBundle 2 秒后的清理定时器；这里补上
+        // 热重载路径：用户在稳定点之后新增/恢复的 launchOnly 规则，直接不安装，
+        // 不需要先装再等下一次清理。
+        if ([r.scope isEqualToString:FLEXingRuleScopeLaunchOnly] &&
+            [[FLEXingLaunchGuard sharedGuard] isStableForBundle:bundleID]) {
             continue;
         }
         switch (engine) {
@@ -256,6 +308,19 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [viewEngine uninstallAllPersistentRules];
     for (FLEXingRule *r in l2l3Rules) {
         [viewEngine registerDeferredRule:r];
+    }
+
+    // 队列以最新快照为准：被删除/禁用的 onViewAppear 规则不能继续留在队列里。
+    @synchronized (self) {
+        [self.onViewAppearQueue removeAllObjects];
+        [self.onViewAppearQueue addObjectsFromArray:onViewAppearRules];
+    }
+    if (onViewAppearRules.count > 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _registerWindowVisibleListenerIfNeeded];
+        });
+        NSLog(@"[FlexPatch] 热重载：%lu 条 onViewAppear 规则已排队",
+              (unsigned long)onViewAppearRules.count);
     }
 
     NSLog(@"[FlexPatch] 热重载完成：%lu L1 + %lu L2/L3（HookEngine=%@）",
@@ -363,6 +428,123 @@ static void _flexpatch_rules_changed(CFNotificationCenterRef center, void *obser
 
 - (void)_registerDyldListener {
     _dyld_register_func_for_add_image(_flexpatch_image_added);
+}
+
+// ─── 批次 2：installPhase=onViewAppear 补装队列 ───────────────────────────
+// UIWindowDidBecomeVisibleNotification 是 UIKit 的公开通知（UIWindow.h），
+// 不需要新增任何 Hook，刻意不碰 Tweak.xm，与批次 1 的约束保持一致。
+
+- (void)_registerWindowVisibleListenerIfNeeded {
+    if (self.windowVisibleObserverRegistered) return;
+    self.windowVisibleObserverRegistered = YES;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_windowDidBecomeVisible:)
+                                                 name:UIWindowDidBecomeVisibleNotification
+                                               object:nil];
+    // 热重载/晚安装场景：进程启动时可能没有任何 onViewAppear 规则，监听器没注册过，
+    // 而窗口早已显示、不会再发 UIWindowDidBecomeVisibleNotification。此时必须
+    // 直接补装，否则新加的 onViewAppear 规则永远不生效。
+    if ([NSThread isMainThread]) {
+        [self _flushOnViewAppearQueueIfWindowAlreadyVisible];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _flushOnViewAppearQueueIfWindowAlreadyVisible];
+        });
+    }
+}
+
+- (void)_flushOnViewAppearQueueIfWindowAlreadyVisible {
+    BOOL hasVisibleWindow = NO;
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (!window.hidden && window.alpha > 0.01) {
+            hasVisibleWindow = YES;
+            break;
+        }
+    }
+    if (!hasVisibleWindow) return;
+    self.hasSeenFirstWindowVisible = YES;
+    [self _flushOnViewAppearQueue];
+}
+
+- (void)_windowDidBecomeVisible:(NSNotification *)note {
+    self.hasSeenFirstWindowVisible = YES;
+    [self _flushOnViewAppearQueue];
+}
+
+- (void)_flushOnViewAppearQueue {
+    if (self.currentBundleID && !FLEXingIsPatchesEnabled(self.currentBundleID)) {
+        @synchronized (self) {
+            [self.onViewAppearQueue removeAllObjects];
+        }
+        return;
+    }
+    NSArray<FLEXingRule *> *pending;
+    @synchronized (self) {
+        pending = [self.onViewAppearQueue copy];
+        [self.onViewAppearQueue removeAllObjects];
+        // scope=launchOnly 且已经过稳定点的规则不应在窗口出现后补装。
+        NSMutableArray<FLEXingRule *> *filtered = [NSMutableArray arrayWithCapacity:pending.count];
+        BOOL stable = [[FLEXingLaunchGuard sharedGuard]
+                       isStableForBundle:self.currentBundleID ?: @""];
+        for (FLEXingRule *r in pending) {
+            if (stable && [r.scope isEqualToString:FLEXingRuleScopeLaunchOnly]) continue;
+            [filtered addObject:r];
+        }
+        pending = filtered;
+    }
+    if (pending.count == 0) return;
+
+    NSMutableArray<FLEXingRule *> *l1 = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *l2l3 = [NSMutableArray array];
+    for (FLEXingRule *r in pending) {
+        if (r.layer == FLEXingRuleLayerL1) [l1 addObject:r];
+        else [l2l3 addObject:r];
+    }
+
+    [[FLEXingUnitEngine sharedEngine] installRules:l1];
+    FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
+    for (FLEXingRule *r in l2l3) {
+        [viewEngine registerDeferredRule:r];
+    }
+    [self applyRulesToVisibleViewTree];
+    NSLog(@"[FlexPatch] 顶层窗口已出现，补装 %lu 条 onViewAppear 规则", (unsigned long)pending.count);
+}
+
+// ─── 批次 2：scope=launchOnly 稳定点清理（冷启动路径） ────────────────────
+// 只处理构造期已知的 snapshot.rules；L2/L3 已经应用到具体视图上的改动本身
+// 不会被撤销（撤销需要持有该视图引用并调用 revertRule:forView:，这里没有
+// 这个上下文）——已知限制，记录在批次进度文档里，留给后续接通 revertRule: UI
+// 入口时一并处理。
+
+- (void)_disableLaunchOnlyRulesForBundle:(NSString *)bundleID fromRules:(NSArray<FLEXingRule *> *)rules {
+    NSUInteger disabledCount = 0;
+    for (FLEXingRule *r in rules) {
+        if (![r.scope isEqualToString:FLEXingRuleScopeLaunchOnly]) continue;
+        if (r.layer == FLEXingRuleLayerL1) {
+            BOOL needsReboot = NO;
+            if ([[FLEXingUnitEngine sharedEngine] uninstallRule:r needsReboot:&needsReboot]) {
+                disabledCount++;
+            }
+        } else {
+            [[FLEXingViewEngine sharedEngine] unregisterDeferredRule:r];
+            disabledCount++;
+        }
+    }
+    if (disabledCount > 0) {
+        NSLog(@"[FlexPatch] 稳定点已到达，已停用 %lu 条 launchOnly 规则（%@；"
+              @"已应用到具体视图的 L2/L3 改动本身不会被撤销，见已知限制）",
+              (unsigned long)disabledCount, bundleID);
+    }
+
+    // 排队中的 launchOnly 规则（onViewAppear 且窗口尚未出现）也要一并移除，
+    // 否则窗口稍后出现时会被补装，绕过稳定点清理。
+    @synchronized (self) {
+        [self.onViewAppearQueue filterUsingPredicate:[NSPredicate predicateWithBlock:
+            ^BOOL(id evaluatedObject, NSDictionary<NSString *, id> *bindings) {
+                FLEXingRule *rule = (FLEXingRule *)evaluatedObject;
+                return ![rule.scope isEqualToString:FLEXingRuleScopeLaunchOnly];
+            }]];
+    }
 }
 
 @end

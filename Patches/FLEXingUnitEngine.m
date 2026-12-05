@@ -134,6 +134,12 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 - (IMP)_makeFilterAdItemsIMPForRule:(FLEXingRule *)rule
                              method:(Method)method
                              holder:(FLEXingUnitIMPHolder *)holder;
+- (IMP)_makeSkipAdInsertionIMPForRule:(FLEXingRule *)rule
+                                method:(Method)method
+                                holder:(FLEXingUnitIMPHolder *)holder;
+- (IMP)_makeInvokeAdFinishIMPForRule:(FLEXingRule *)rule
+                               method:(Method)method
+                               holder:(FLEXingUnitIMPHolder *)holder;
 /// idempotentKey → FLEXingUnitRecord
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FLEXingUnitRecord *> *installed;
 /// ruleUUID → FLEXingUnitRecord（快速按 UUID 查）
@@ -320,6 +326,16 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     // 信息流随机插广告：过滤数据源数组里的广告条目（同一 cell 类也能处理）。
     if (action == FLEXingRuleActionFilterAdItems) {
         return [self _makeFilterAdItemsIMPForRule:rule method:method holder:holder];
+    }
+
+    // 批次 1 新增：拦截广告插入点（F0）——条件跳过插入方法，广告 model 不进数组。
+    if (action == FLEXingRuleActionSkipAdInsertion) {
+        return [self _makeSkipAdInsertionIMPForRule:rule method:method holder:holder];
+    }
+
+    // 批次 2 新增：调用原实现后触发已验证的结束/跳过 selector（S2）。
+    if (action == FLEXingRuleActionInvokeAdFinish) {
+        return [self _makeInvokeAdFinishIMPForRule:rule method:method holder:holder];
     }
 
     // 布局后清扫广告子视图：hook layoutSubviews / didMoveToSuperview。
@@ -846,13 +862,63 @@ static NSArray<NSString *> *FLEXingAdFilterKeysForRule(FLEXingRule *rule) {
     return keys;
 }
 
-static BOOL FLEXingItemLooksLikeAd(id item, NSArray<NSString *> *keys) {
+// 批次 1：按字段类型区分——adType 这类枚举字段不再"只要非零就判定为广告"，
+// 支持 adFilterKeys 用 "key=value" 语法（如 "adType=1"）要求精确匹配指定值，
+// 不写 "=" 的键完全保持旧行为（非空/非零即命中），不影响任何现有已装规则。
+@interface FLEXingAdFilterKeySpec : NSObject
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, copy, nullable) NSString *requiredValue;
+@end
+@implementation FLEXingAdFilterKeySpec
+@end
+
+static NSArray<FLEXingAdFilterKeySpec *> *FLEXingAdFilterKeySpecsForRule(FLEXingRule *rule) {
+    NSArray<NSString *> *rawKeys = FLEXingAdFilterKeysForRule(rule);
+    NSMutableArray<FLEXingAdFilterKeySpec *> *specs = [NSMutableArray arrayWithCapacity:rawKeys.count];
+    for (NSString *part in rawKeys) {
+        NSRange eq = [part rangeOfString:@"="];
+        FLEXingAdFilterKeySpec *spec = [FLEXingAdFilterKeySpec new];
+        if (eq.location != NSNotFound) {
+            spec.key = [part substringToIndex:eq.location];
+            spec.requiredValue = [part substringFromIndex:eq.location + 1];
+        } else {
+            spec.key = part;
+            spec.requiredValue = nil;
+        }
+        if (spec.key.length > 0) [specs addObject:spec];
+    }
+    return specs;
+}
+
+static NSMutableSet<NSString *> *FLEXingKVCFailureLoggedClasses(void) {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+
+static NSLock *FLEXingKVCFailureLogLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *specs) {
     if (!item || [item isKindOfClass:[NSNull class]]) return NO;
 
-    for (NSString *key in keys) {
+    NSInteger failedKeys = 0;
+    for (FLEXingAdFilterKeySpec *spec in specs) {
         @try {
-            id value = [item valueForKeyPath:key];
+            id value = [item valueForKeyPath:spec.key];
             if (!value || [value isKindOfClass:[NSNull class]]) continue;
+
+            if (spec.requiredValue.length > 0) {
+                // 显式要求精确匹配某个值：避免枚举字段"非零即判广告"的误杀。
+                NSString *actual = [value isKindOfClass:[NSString class]] ? value : [value description];
+                if ([actual caseInsensitiveCompare:spec.requiredValue] == NSOrderedSame) return YES;
+                continue;
+            }
 
             if ([value isKindOfClass:[NSNumber class]]) {
                 if ([value boolValue]) return YES;
@@ -870,17 +936,32 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<NSString *> *keys) {
             return YES;
         } @catch (NSException *exception) {
             // 该键不存在，或 Swift 模型不支持 KVC，继续尝试下一个键。
+            failedKeys++;
+        }
+    }
+
+    // 全部字段 KVC 均失败：很可能是 Swift 模型不支持 KVC。按类名限流打印一次
+    // 诊断日志，不静默也不刷屏——取不到证据≠不是广告，但也不能假装判断过了。
+    if (specs.count > 0 && failedKeys == (NSInteger)specs.count) {
+        NSString *className = NSStringFromClass([item class]);
+        [FLEXingKVCFailureLogLock() lock];
+        BOOL alreadyLogged = [FLEXingKVCFailureLoggedClasses() containsObject:className];
+        if (!alreadyLogged) [FLEXingKVCFailureLoggedClasses() addObject:className];
+        [FLEXingKVCFailureLogLock() unlock];
+        if (!alreadyLogged) {
+            NSLog(@"[FlexPatch] ⚠️ 广告标记字段 KVC 全部失败（类：%@，可能是 Swift 模型）："
+                  @"该类条目目前无法被识别为广告，不会被误删，也不会被过滤", className);
         }
     }
     return NO;
 }
 
-static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
+static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *> *specs) {
     if (![items isKindOfClass:[NSArray class]] || items.count == 0) return items;
 
     NSMutableArray *kept = [NSMutableArray arrayWithCapacity:items.count];
     for (id item in items) {
-        if (!FLEXingItemLooksLikeAd(item, keys)) [kept addObject:item];
+        if (!FLEXingItemLooksLikeAd(item, specs)) [kept addObject:item];
     }
     // 没有广告时返回原数组，保持对象身份，避免影响依赖指针比较的逻辑。
     return kept.count == items.count ? items : kept;
@@ -897,7 +978,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
     NSUInteger userArgCount = method_getNumberOfArguments(method) - 2;
     if (userArgCount > 1) return nil;
 
-    NSArray<NSString *> *keys = FLEXingAdFilterKeysForRule(rule);
+    NSArray<FLEXingAdFilterKeySpec *> *specs = FLEXingAdFilterKeySpecsForRule(rule);
     SEL sel = NSSelectorFromString(rule.selector);
 
     if (userArgCount == 0) {
@@ -905,7 +986,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
             if (!orig) return nil;
-            return FLEXingFilterAdItems(((id (*)(id, SEL))orig)(self, sel), keys);
+            return FLEXingFilterAdItems(((id (*)(id, SEL))orig)(self, sel), specs);
         });
     }
 
@@ -918,7 +999,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
             if (!orig) return nil;
-            return FLEXingFilterAdItems(((id (*)(id, SEL, id))orig)(self, sel, p1), keys);
+            return FLEXingFilterAdItems(((id (*)(id, SEL, id))orig)(self, sel, p1), specs);
         });
     }
     if (at == 'B' || at == 'c' || at == 'i' || at == 'l' || at == 'q' ||
@@ -927,13 +1008,217 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<NSString *> *keys) {
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
             if (!orig) return nil;
-            return FLEXingFilterAdItems(((id (*)(id, SEL, NSInteger))orig)(self, sel, p1), keys);
+            return FLEXingFilterAdItems(((id (*)(id, SEL, NSInteger))orig)(self, sel, p1), specs);
         });
     }
     return nil;
 }
 
-// ─── 卸载 ─────────────────────────────────────────────────────────────────────
+// ─── 批次 1：SkipAdInsertion（F0）拦截广告插入点 ──────────────────────────────
+// 与 FilterAdItems（F1，作用于"取数组"的 getter）互补：这里作用于"写入数组"的
+// 插入方法本身，命中广告标记的条目直接不调用原实现，广告 model 连数组都进不去。
+// 条件判断内建在本动作自己的 IMP 里（不复用 conditionKeyPath——它只支持
+// 0~1 个用户参数且必须是对象类型，无法覆盖 insert:atIndex: 这类两参数方法）。
+
+- (IMP)_makeSkipAdInsertionIMPForRule:(FLEXingRule *)rule
+                                method:(Method)method
+                                holder:(FLEXingUnitIMPHolder *)holder {
+    // 防御性检查：即便规则是手工构造/订阅导入的，也不允许直接作用于系统基类，
+    // 与 AutoCleanAdSubviews 的保护逻辑一致（§6.3 F0 准入条件 ④）。
+    NSString *className = rule.className ?: @"";
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||
+        [className hasPrefix:@"WK"] || [className hasPrefix:@"NS"]) {
+        return nil;
+    }
+    Class targetClass = objc_getClass(className.UTF8String);
+    const char *imageName = targetClass ? class_getImageName(targetClass) : NULL;
+    if (imageName && strstr(imageName, "/System/Library/")) {
+        return nil;
+    }
+
+    char *returnTypeRaw = method_copyReturnType(method);
+    char rt = returnTypeRaw ? returnTypeRaw[0] : '\0';
+    free(returnTypeRaw);
+    // 插入方法的返回值通常是 void；少数返回 BOOL 表示插入是否成功。
+    // 其它返回类型语义不明确（例如返回插入后的新对象/集合），直接拒绝安装。
+    if (rt != 'v' && rt != 'B' && rt != 'c') return nil;
+
+    NSUInteger userArgCount = method_getNumberOfArguments(method) - 2;
+    if (userArgCount == 0 || userArgCount > 2) return nil;
+
+    char argTypes[2] = {0, 0};
+    NSInteger itemArgPosition = -1; // 第一个对象类型参数的位置（0-based）
+    for (NSUInteger i = 0; i < userArgCount; i++) {
+        char *argTypeRaw = method_copyArgumentType(method, 2 + i);
+        char at = argTypeRaw ? argTypeRaw[0] : '\0';
+        free(argTypeRaw);
+        BOOL whitelisted = (at == '@' || at == 'B' || at == 'c' || at == 'i' || at == 'l' ||
+                           at == 'q' || at == 'I' || at == 'L' || at == 'Q' || at == 's');
+        if (!whitelisted) return nil;
+        argTypes[i] = at;
+        if (at == '@' && itemArgPosition < 0) itemArgPosition = (NSInteger)i;
+    }
+    if (itemArgPosition < 0) return nil; // 没有对象参数，无法判定待插入条目是否为广告
+
+    NSArray<FLEXingAdFilterKeySpec *> *specs = FLEXingAdFilterKeySpecsForRule(rule);
+    SEL sel = NSSelectorFromString(rule.selector);
+
+    // ── 1 个参数：insert:(id)item / addObject:(id)item ──────────────────────
+    if (userArgCount == 1) {
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1) {
+                if (FLEXingItemLooksLikeAd(p1, specs)) {
+                    FLEXingTickHit(holder);
+                    return; // 条件跳过：不调用原实现，广告条目不会被插入
+                }
+                IMP orig = holder.imp;
+                if (orig) ((void (*)(id, SEL, id))orig)(self, sel, p1);
+            });
+        }
+        return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1) {
+            if (FLEXingItemLooksLikeAd(p1, specs)) {
+                FLEXingTickHit(holder);
+                return NO; // 插入被拦截，视为"未插入成功"
+            }
+            IMP orig = holder.imp;
+            if (!orig) return NO;
+            return ((BOOL (*)(id, SEL, id))orig)(self, sel, p1);
+        });
+    }
+
+    // ── 2 个参数 ──────────────────────────────────────────────────────────
+    char otherType = (itemArgPosition == 0) ? argTypes[1] : argTypes[0];
+    BOOL itemFirst = (itemArgPosition == 0);
+
+    // (id, id)：两个参数都可能是条目，任一命中即判定为广告（取并集，不漏判）。
+    if (otherType == '@') {
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, id p2) {
+                BOOL looksAd = FLEXingItemLooksLikeAd(p1, specs) || FLEXingItemLooksLikeAd(p2, specs);
+                if (looksAd) { FLEXingTickHit(holder); return; }
+                IMP orig = holder.imp;
+                if (orig) ((void (*)(id, SEL, id, id))orig)(self, sel, p1, p2);
+            });
+        }
+        return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, id p2) {
+            BOOL looksAd = FLEXingItemLooksLikeAd(p1, specs) || FLEXingItemLooksLikeAd(p2, specs);
+            if (looksAd) { FLEXingTickHit(holder); return NO; }
+            IMP orig = holder.imp;
+            if (!orig) return NO;
+            return ((BOOL (*)(id, SEL, id, id))orig)(self, sel, p1, p2);
+        });
+    }
+
+    BOOL otherIsBool = (otherType == 'B' || otherType == 'c');
+    BOOL otherIsInt  = (otherType == 'i' || otherType == 'l' || otherType == 'q' ||
+                        otherType == 'I' || otherType == 'L' || otherType == 'Q' || otherType == 's');
+    if (!otherIsBool && !otherIsInt) return nil;
+
+    // (id, index)：典型 insertObject:atIndex:
+    if (itemFirst && otherIsInt) {
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, NSInteger p2) {
+                if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return; }
+                IMP orig = holder.imp;
+                if (orig) ((void (*)(id, SEL, id, NSInteger))orig)(self, sel, p1, p2);
+            });
+        }
+        return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, NSInteger p2) {
+            if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return NO; }
+            IMP orig = holder.imp;
+            if (!orig) return NO;
+            return ((BOOL (*)(id, SEL, id, NSInteger))orig)(self, sel, p1, p2);
+        });
+    }
+    // (index, id)：典型 addItem:forSection:（index 在前）
+    if (!itemFirst && otherIsInt) {
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self, NSInteger p1, id p2) {
+                if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return; }
+                IMP orig = holder.imp;
+                if (orig) ((void (*)(id, SEL, NSInteger, id))orig)(self, sel, p1, p2);
+            });
+        }
+        return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, NSInteger p1, id p2) {
+            if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return NO; }
+            IMP orig = holder.imp;
+            if (!orig) return NO;
+            return ((BOOL (*)(id, SEL, NSInteger, id))orig)(self, sel, p1, p2);
+        });
+    }
+    // (id, BOOL)
+    if (itemFirst && otherIsBool) {
+        if (rt == 'v') {
+            return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, BOOL p2) {
+                if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return; }
+                IMP orig = holder.imp;
+                if (orig) ((void (*)(id, SEL, id, BOOL))orig)(self, sel, p1, p2);
+            });
+        }
+        return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, BOOL p2) {
+            if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return NO; }
+            IMP orig = holder.imp;
+            if (!orig) return NO;
+            return ((BOOL (*)(id, SEL, id, BOOL))orig)(self, sel, p1, p2);
+        });
+    }
+    // (BOOL, id)
+    if (rt == 'v') {
+        return imp_implementationWithBlock(^(__unsafe_unretained id self, BOOL p1, id p2) {
+            if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return; }
+            IMP orig = holder.imp;
+            if (orig) ((void (*)(id, SEL, BOOL, id))orig)(self, sel, p1, p2);
+        });
+    }
+    return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, BOOL p1, id p2) {
+        if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return NO; }
+        IMP orig = holder.imp;
+        if (!orig) return NO;
+        return ((BOOL (*)(id, SEL, BOOL, id))orig)(self, sel, p1, p2);
+    });
+}
+
+// ─── 批次 2：InvokeAdFinish（S2）调用原实现后触发已验证的结束/跳过 selector ──
+// 严格按设计文档 §5.2 S2 准入条件 ②：仅支持 0 个用户参数、返回 void 的宿主方法
+// ——参数/返回值越复杂，"调用原实现后再触发另一个 selector"的时序就越难保证
+// 安全，宁可拒绝安装也不猜测分支。rule.value 承载"已验证的结束/跳过 selector"
+// 名字（同样要求 0 参数、返回 void），与 §2.5 的提醒一致：不盲改仅表示展示
+// 状态的属性（如 isAdFinished），必须是能触发真实结束流程的动作方法。
+
+- (IMP)_makeInvokeAdFinishIMPForRule:(FLEXingRule *)rule
+                               method:(Method)method
+                               holder:(FLEXingUnitIMPHolder *)holder {
+    char *returnTypeRaw = method_copyReturnType(method);
+    char rt = returnTypeRaw ? returnTypeRaw[0] : '\0';
+    free(returnTypeRaw);
+    if (rt != 'v') return nil;
+    if (method_getNumberOfArguments(method) - 2 != 0) return nil;
+
+    NSString *finishSelectorName = rule.value;
+    if (finishSelectorName.length == 0 || [finishSelectorName containsString:@":"]) return nil;
+    // 防守：结束 selector 与被打断的宿主方法同名时，调用原实现后会再次进入本 IMP，
+    // 形成无限递归。宁可拒绝安装，也不能让目标 App 卡死/栈溢出。
+    if ([finishSelectorName isEqualToString:rule.selector]) return nil;
+
+    SEL hookedSel = NSSelectorFromString(rule.selector);
+    SEL finishSel = NSSelectorFromString(finishSelectorName);
+
+    return imp_implementationWithBlock(^(__unsafe_unretained id self) {
+        FLEXingTickHit(holder);
+        IMP orig = holder.imp;
+        if (orig) ((void (*)(id, SEL))orig)(self, hookedSel);
+
+        // 安全调用：respondsToSelector 校验 + methodForSelector 取 IMP 直接调用，
+        // 不用 performSelector（避免静态分析对不明确选择器的告警），与现有
+        // FinishCountdown（L2）的调用方式保持一致。
+        if ([self respondsToSelector:finishSel]) {
+            IMP finishImp = [self methodForSelector:finishSel];
+            if (finishImp) ((void (*)(id, SEL))finishImp)(self, finishSel);
+        }
+    });
+}
+
+// ─── 卸载 ─────────────────────────────────────────────────────────────────
 
 - (BOOL)uninstallRule:(FLEXingRule *)rule needsReboot:(BOOL *)needsReboot {
     NSString *iKey = idempotentKey(rule.className, rule.selector, rule.isClassMethod);

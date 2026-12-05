@@ -4,6 +4,8 @@
 //
 
 #import "FLEXingViewEngine.h"
+#import "FLEXingRuleStore.h"
+#import "FLEXingAdControlHeuristics.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -24,6 +26,7 @@ static const void *kFLEXingOriginalPriorityKey = &kFLEXingOriginalPriorityKey;
 static const void *kFLEXingOriginalFrameKey = &kFLEXingOriginalFrameKey;
 
 static void FLEXingCollapseSpaceForViewDepth(UIView *view, NSInteger depth);
+static void FLEXingRestoreCollapsedSpace(UIView *view);
 
 // ─── 持久隐藏（抗复用）────────────────────────────────────────────────────────
 // 普通 Hidden 规则只在视图首次出现时设置一次；cell 复用或 App 重新赋值 hidden
@@ -44,6 +47,77 @@ static NSMutableDictionary<NSString *, FLEXingPersistentHideRecord *> *FLEXingPe
     static dispatch_once_t once;
     dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
     return map;
+}
+
+// ─── 批次 3：CollapseAdCell（F5）持久坍陷（独立于 PersistentHidden，零耦合） ──
+// 刻意使用独立的类级钩子映射表，不复用/不修改上面的 FLEXingPersistentHideMap
+// 与 FLEXingPersistentHideLayoutSubviews：即便将来同一个类上同时存在
+// PersistentHidden 与 CollapseAdCell 两类规则，二者的钩子互不影响，现有
+// PersistentHidden 功能的行为与风险面保持零改动。
+//
+// 关键差异：目标不是 cell 本身（UITableViewCell / UICollectionReusableView
+// 被 FLEXingIsProtectedSpaceView 保护，直接坍陷会被挡住，这是刻意保留的全局
+// 保护语义，不在这里绕过），而是 cell 的 contentView——它是一个普通 UIView，
+// 不受保护；坍陷 contentView 的内部约束，在自适应行高（UITableViewAutomaticDimension /
+// self-sizing cell）场景下会让该行的计算高度趋近于 0。
+
+static NSMutableDictionary<NSString *, FLEXingPersistentHideRecord *> *FLEXingCollapseCellMap(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+/// 在给定视图子树里查找广告相关类名（最多 2 层）。F5 是类级钩子，只有
+/// 当前这个 cell 确实含有广告 SDK 视图时才坍陷，避免同一 cell 类被普通行复用时误伤。
+static BOOL FLEXingViewSubtreeLooksAdRelated(UIView *view, NSInteger depth) {
+    if (!view || depth > 2) return NO;
+    if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass(view.class)]) {
+        return YES;
+    }
+    for (UIView *subview in view.subviews) {
+        if (FLEXingViewSubtreeLooksAdRelated(subview, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static void FLEXingPersistentCollapseCellLayoutSubviews(id self, SEL _cmd) {
+    FLEXingPersistentHideRecord *matched = nil;
+    Class cursor = [self class];
+    while (cursor && !matched) {
+        matched = FLEXingCollapseCellMap()[NSStringFromClass(cursor)];
+        cursor = class_getSuperclass(cursor);
+    }
+    // 映射表已被清空（卸载/热重载）但钩子尚未恢复时，绝不能再继续坍陷——
+    // 否则所有 cell 的 contentView 会被永久压扁，列表直接不可用。
+    if (!matched) return;
+    if (matched.originalIMP) {
+        ((void (*)(id, SEL))matched.originalIMP)(self, _cmd);
+    }
+
+    // 只坍陷 contentView，绝不直接对 cell/reusable view 本身调用坍陷逻辑——
+    // 那条路径已经被 FLEXingIsProtectedSpaceView 挡住，这里也不去绕过它。
+    UIView *contentView = nil;
+    if ([self respondsToSelector:@selector(contentView)]) {
+        contentView = [(id)self contentView];
+    }
+    if (contentView) {
+        BOOL adRelated = FLEXingViewSubtreeLooksAdRelated(contentView, 0);
+        BOOL collapsed = objc_getAssociatedObject(contentView, kFLEXingCollapseAppliedKey) != nil;
+        if (adRelated) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FLEXingCollapseSpaceForViewDepth(contentView, 0);
+            });
+        } else if (collapsed) {
+            // cell 被复用为普通行时，把上一次广告行留下的坍陷约束还原，
+            // 否则普通行会继承零高度、整行消失。
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FLEXingRestoreCollapsedSpace(contentView);
+                [contentView.superview setNeedsLayout];
+                [contentView.superview layoutIfNeeded];
+            });
+        }
+    }
 }
 
 static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
@@ -346,6 +420,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 @property (nonatomic, strong) NSLock *lock;
 - (BOOL)rule:(FLEXingRule *)rule matchesView:(UIView *)view;
 - (BOOL)_installPersistentHiddenForView:(UIView *)view rule:(FLEXingRule *)rule;
+- (BOOL)_installCollapseAdCellForView:(UIView *)view rule:(FLEXingRule *)rule;
 - (FLEXingViewApplyResult)_applyRuleCore:(FLEXingRule *)rule toView:(UIView *)view;
 - (void)_tickRuleHit:(FLEXingRule *)rule;
 @end
@@ -587,9 +662,36 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         // ── L3：列表行高 ───────────────────────────────────────────────────────
         // reclaimRowHeight 在阶段1通过 L1 hook tableView:heightForRowAtIndexPath: 实现
-        // 此处仅记录意图，实际由 FLEXingUnitEngine 的 L1 规则驱动
+        // 本动作（层级为 L3）本身不直接改任何视图属性，只负责读取配对状态并
+        // 返回明确结果：真正的高度归零由配对的 L1 规则（ReturnValue 动作，
+        // hook heightForRowAtIndexPath: 返回 0）完成，两者必须同装同卸。
+        // pairedRuleUUID 非空已由 FLEXingRuleModel.validationError 在安装前
+        // 强制校验；这里再做一次运行时核验，防止配对规则中途被单独卸载。
         case FLEXingRuleActionReclaimRowHeight: {
-            rule.installStatus = @"reclaimRowHeight 需配合 L1 规则，请在规则编辑器中选择目标 heightForRow 方法";
+            if (rule.pairedRuleUUID.length == 0) {
+                rule.installStatus = @"缺少配对的数量规则（pairedRuleUUID），拒绝安装";
+                return FLEXingViewApplyResultUnsupportedAction;
+            }
+            FLEXingRule *pairedRule = nil;
+            for (FLEXingRule *r in [[FLEXingRuleStore sharedStore] localRulesForBundle:rule.bundleIdentifier]) {
+                if ([r.ruleUUID isEqualToString:rule.pairedRuleUUID]) { pairedRule = r; break; }
+            }
+            if (!pairedRule || !pairedRule.enabled) {
+                rule.installStatus = @"配对的数量规则不存在或已停用，行高归零不会生效";
+                return FLEXingViewApplyResultUnsupportedAction;
+            }
+            rule.installStatus = [NSString stringWithFormat:
+                @"行高归零由配对规则「%@」负责（L1 hook heightForRow 返回 0），本标记确认配对关系正常",
+                pairedRule.name ?: pairedRule.ruleUUID];
+            return FLEXingViewApplyResultSuccess;
+        }
+
+        // ── 批次 3 新增：CollapseAdCell（F5）已确认广告 cell 的受控高度坍陷 ──
+        case FLEXingRuleActionCollapseAdCell: {
+            if ([self _installCollapseAdCellForView:view rule:rule]) {
+                rule.installStatus = @"installed";
+                return FLEXingViewApplyResultSuccess;
+            }
             return FLEXingViewApplyResultUnsupportedAction;
         }
 
@@ -659,6 +761,22 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                 });
             }
             break;
+        // 批次 3 新增：最佳努力恢复——尝试还原 contentView 已被坍陷的约束/高度；
+        // 与现有 PersistentHidden 一致的已知限制：类级 layoutSubviews 钩子本身
+        // 不在这里卸载（需要 uninstallAllPersistentRules 整体卸载），单条规则
+        // revert 只能恢复“已经发生过坍陷的那个具体 contentView 实例”。
+        case FLEXingRuleActionCollapseAdCell:
+            if (view && [view respondsToSelector:@selector(contentView)]) {
+                UIView *contentView = [(id)view contentView];
+                if (contentView) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        FLEXingRestoreCollapsedSpace(contentView);
+                        [contentView.superview setNeedsLayout];
+                        [contentView.superview layoutIfNeeded];
+                    });
+                }
+            }
+            break;
         default:
             break;
     }
@@ -725,26 +843,164 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     return YES;
 }
 
-- (void)uninstallAllPersistentRules {
-    NSDictionary<NSString *, FLEXingPersistentHideRecord *> *snapshot;
-    [_lock lock];
-    snapshot = [FLEXingPersistentHideMap() copy];
-    [FLEXingPersistentHideMap() removeAllObjects];
-    [_lock unlock];
+// 批次 3 新增：CollapseAdCell（F5）的类级钩子安装，结构与
+// _installPersistentHiddenForView:rule: 完全平行，但写入独立的
+// FLEXingCollapseCellMap，钩子函数是 FLEXingPersistentCollapseCellLayoutSubviews，
+// 且安装时不设置 view.hidden（坍陷发生在 contentView 上，由钩子函数内部触发）。
+- (BOOL)_installCollapseAdCellForView:(UIView *)view rule:(FLEXingRule *)rule {
+    Class cls = view.class;
+    if (!cls) return NO;
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return NO;
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"]) return NO;
+    // 安装期硬门禁与 FLEXingRuleModel.validationError 保持一致：编辑器保存路径
+    // 有校验，但手工拼装/订阅导入的 JSON 可能绕过，这里必须再核一次。
+    if (rule.layer != FLEXingRuleLayerL2) {
+        rule.installStatus = @"广告 Cell 受控坍陷属于 L2 动作，当前规则层级不符";
+        return NO;
+    }
+    if (rule.detectionConfidence < 80) {
+        rule.installStatus = @"广告 Cell 受控坍陷要求识别置信度 ≥ 80，已拒绝安装";
+        return NO;
+    }
+    if (!rule.recoverable) {
+        rule.installStatus = @"广告 Cell 受控坍陷必须标记为可恢复（recoverable=YES）";
+        return NO;
+    }
+    // F5 是类级钩子：一旦安装，该类所有 cell 实例都会被坍陷。为避免误伤正常行，
+    // 只允许作用于类名本身带有广告语义的 cell（AdCell / FeedAdCell / SplashAdCell…）。
+    if (![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:className]) {
+        rule.installStatus = @"F5 仅允许作用于广告相关类名的 cell；"
+                              @"当前类名不含广告特征，拒绝坍陷以免误伤正常行";
+        return NO;
+    }
+    // 必须真的有 contentView 可坍陷，否则这条规则什么都做不了。
+    if (![view respondsToSelector:@selector(contentView)]) return NO;
 
-    for (FLEXingPersistentHideRecord *record in snapshot.allValues) {
-        if (record.addedMethod) {
-            Class superclass = class_getSuperclass(record.cls);
+    [_lock lock];
+    FLEXingPersistentHideRecord *record = FLEXingCollapseCellMap()[className];
+    if (!record) {
+        record = [FLEXingPersistentHideRecord new];
+        record.cls = cls;
+        record.ruleUUIDs = [NSMutableSet set];
+
+        Method ownMethod = NULL;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            if (method_getName(methods[i]) == @selector(layoutSubviews)) {
+                ownMethod = methods[i];
+                break;
+            }
+        }
+        free(methods);
+
+        if (ownMethod) {
+            record.originalIMP = method_setImplementation(ownMethod,
+                                                          (IMP)FLEXingPersistentCollapseCellLayoutSubviews);
+            record.addedMethod = NO;
+        } else {
+            Class superclass = class_getSuperclass(cls);
             IMP superIMP = superclass
                 ? class_getMethodImplementation(superclass, @selector(layoutSubviews)) : NULL;
-            if (superIMP) {
-                class_replaceMethod(record.cls, @selector(layoutSubviews), superIMP, "v@:");
+            if (!superIMP) {
+                [_lock unlock];
+                return NO;
             }
-        } else {
-            Method method = class_getInstanceMethod(record.cls, @selector(layoutSubviews));
-            if (method && record.originalIMP) {
-                method_setImplementation(method, record.originalIMP);
+            record.originalIMP = superIMP;
+            record.addedMethod = YES;
+            class_addMethod(cls, @selector(layoutSubviews),
+                            (IMP)FLEXingPersistentCollapseCellLayoutSubviews, "v@:");
+        }
+        FLEXingCollapseCellMap()[className] = record;
+    }
+    [record.ruleUUIDs addObject:rule.ruleUUID ?: @""];
+    [_lock unlock];
+
+    UIView *contentView = [(id)view contentView];
+    // 当前瞬间可能还没加载出广告子视图；钩子已经装好，后续排版会再次判断，
+    // 因此这里不提前失败，只在确实识别到广告视图时先坍陷一次。
+    if (contentView && FLEXingViewSubtreeLooksAdRelated(contentView, 0)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FLEXingCollapseSpaceForViewDepth(contentView, 0);
+        });
+    }
+    return YES;
+}
+
+- (void)uninstallAllPersistentRules {
+    // 两类钩子可能在同一个类上叠加安装（PersistentHidden + CollapseAdCell）：
+    // 后安装者的 originalIMP 会指向前一个钩子。若仍按旧逻辑“先恢复持久隐藏、
+    // 再恢复坍陷”，最终 layoutSubviews 会被恢复成另一个钩子函数，而其映射表
+    // 已被清空，导致 layoutSubviews 变成空实现、整个列表不再布局。
+    // 这里统一收集两张表，按“链头”（真正的原始 IMP）恢复一次。
+    NSDictionary<NSString *, FLEXingPersistentHideRecord *> *persistentSnapshot;
+    NSDictionary<NSString *, FLEXingPersistentHideRecord *> *collapseSnapshot;
+    [_lock lock];
+    persistentSnapshot = [FLEXingPersistentHideMap() copy];
+    collapseSnapshot = [FLEXingCollapseCellMap() copy];
+    [FLEXingPersistentHideMap() removeAllObjects];
+    [FLEXingCollapseCellMap() removeAllObjects];
+    [_lock unlock];
+
+    NSMutableSet<NSString *> *classNames = [NSMutableSet set];
+    [classNames addObjectsFromArray:persistentSnapshot.allKeys];
+    [classNames addObjectsFromArray:collapseSnapshot.allKeys];
+
+    // addedMethod=YES 的记录先不动：它的 originalIMP 可能是父类上的另一个钩子，
+    // 必须等父类恢复完、再取父类“最终”的实现，否则会留下指向空映射的钩子。
+    NSMutableArray<FLEXingPersistentHideRecord *> *deferredAddedMethods = [NSMutableArray array];
+
+    for (NSString *className in classNames) {
+        FLEXingPersistentHideRecord *persistent = persistentSnapshot[className];
+        FLEXingPersistentHideRecord *collapse = collapseSnapshot[className];
+        FLEXingPersistentHideRecord *base = persistent ?: collapse;
+        if (!base) continue;
+
+        if (base.addedMethod) {
+            [deferredAddedMethods addObject:base];
+            continue;
+        }
+
+        // 从 base 的 originalIMP 出发，遇到我们自己的钩子就继续追溯到更早的原始 IMP。
+        IMP original = base.originalIMP;
+        NSInteger guard = 0;
+        while (guard++ < 4 && original) {
+            FLEXingPersistentHideRecord *next = nil;
+            if (original == (IMP)FLEXingPersistentHideLayoutSubviews) {
+                next = persistent;
+            } else if (original == (IMP)FLEXingPersistentCollapseCellLayoutSubviews) {
+                next = collapse;
+            } else {
+                break;
             }
+            if (!next || next == base || !next.originalIMP) break;
+            original = next.originalIMP;
+        }
+
+        if (original) {
+            Method method = class_getInstanceMethod(base.cls, @selector(layoutSubviews));
+            if (method) {
+                method_setImplementation(method, original);
+            }
+        }
+    }
+
+    // 按继承深度升序处理：先恢复父类，子类再取父类最终实现。
+    [deferredAddedMethods sortUsingComparator:^NSComparisonResult(FLEXingPersistentHideRecord *a,
+                                                                  FLEXingPersistentHideRecord *b) {
+        NSInteger da = 0, db = 0;
+        for (Class c = a.cls; c; c = class_getSuperclass(c)) da++;
+        for (Class c = b.cls; c; c = class_getSuperclass(c)) db++;
+        if (da == db) return NSOrderedSame;
+        return da < db ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    for (FLEXingPersistentHideRecord *record in deferredAddedMethods) {
+        Class superclass = class_getSuperclass(record.cls);
+        IMP superIMP = superclass
+            ? class_getMethodImplementation(superclass, @selector(layoutSubviews)) : NULL;
+        if (superIMP) {
+            class_replaceMethod(record.cls, @selector(layoutSubviews), superIMP, "v@:");
         }
     }
 }

@@ -100,4 +100,11 @@ static const NSInteger kUnstableThreshold = 3; // 连续3次未稳定触发停�
     NSLog(@"[FlexPatch] 已退出安全模式（%@）", bundleID);
 }
 
+// 批次 2 新增：纯只读查询，不调用 _save:，不改变任何磁盘状态或崩溃计数。
+- (BOOL)isStableForBundle:(NSString *)bundleID {
+    NSDictionary *d = [self _loadForBundle:bundleID];
+    if ([d[@"safeMode"] boolValue]) return NO;
+    return ![d[@"pending"] boolValue];
+}
+
 @end

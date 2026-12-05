@@ -560,6 +560,145 @@ static BOOL FLEXingSelectorLooksLikeDataArrayGetter(NSString *selector) {
     return result;
 }
 
+// ─── 批次 1：信息流插入点识别（§6.3 F0）───────────────────────────────
+
+static NSArray<NSString *> *FLEXingInsertionMutatorTokens(void) {
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"insert", @"addobject", @"addobjects", @"append", @"appenditem",
+                   @"appenditems", @"merge", @"mergeitems", @"prepend", @"union",
+                   @"addentries", @"additem", @"additems"];
+    });
+    return tokens;
+}
+
+/// 插入方法的判定：必须带参数（不含冒号的方法不可能接收待插入条目），
+/// 不是 setter，命中 insert/addObject/append/merge 等词表。
+/// 与 FLEXingSelectorLooksLikeDataArrayGetter（F1，无参 getter）刻意互斥，
+/// 两者服务于不同的策略等级（F0 插入点 vs F1 数据源过滤）。
+static BOOL FLEXingSelectorLooksLikeInsertionMutator(NSString *selector) {
+    if (selector.length == 0 || ![selector containsString:@":"]) return NO;
+    NSString *lower = FLEXingLower(selector);
+    if ([lower hasPrefix:@"set"] || [lower hasPrefix:@"_"]) return NO;
+    return FLEXingNameContainsAny(lower, FLEXingInsertionMutatorTokens());
+}
+
+/// 系统结构性方法黑名单：UIView 的 addSubview: / insertSubview: 等绝不能被当成
+/// "插入数据条目"拦截，否则会直接破坏视图树、约束、手势等基础设施。
+static BOOL FLEXingInsertionSelectorIsSystemStructural(NSString *selector) {
+    NSString *lower = FLEXingLower(selector);
+    NSArray<NSString *> *blocked = @[
+        @"addsubview", @"insertsubview", @"addlayoutguide", @"addconstraint",
+        @"addgesturerecognizer", @"addobserver", @"addchildviewcontroller",
+        @"addanimation", @"addsublayer", @"insertsublayer", @"addarrangedsubview"
+    ];
+    for (NSString *b in blocked) {
+        if ([lower hasPrefix:b]) return YES;
+    }
+    return NO;
+}
+
++ (NSArray<FLEXingAdControlSuggestion *> *)insertionSuggestionsForClass:(Class)cls
+                                                                maxCount:(NSUInteger)maxCount {
+    if (!cls || maxCount == 0) return @[];
+
+    const char *image = class_getImageName(cls);
+    if (image && (strstr(image, "/System/Library/") || strstr(image, "/usr/lib"))) {
+        return @[];
+    }
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return @[];
+    if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"] ||
+        [className hasPrefix:@"FlexPatch"]) {
+        return @[];
+    }
+    // 广告插入点应该落在数据层对象（dataSource/model/数组持有者）上，
+    // 不是视图本身：宿主类是 UIView 及其子类时直接拒绝。
+    Class viewCursor = cls;
+    while (viewCursor) {
+        if (viewCursor == [UIView class]) return @[];
+        viewCursor = class_getSuperclass(viewCursor);
+    }
+
+    FLEXingAdControlRole role = [self classNameLooksLikePageController:className]
+        ? FLEXingAdControlRolePage : FLEXingAdControlRoleDataModel;
+
+    NSMutableArray<FLEXingAdControlSuggestion *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+    Class cursor = cls;
+    for (NSInteger depth = 0; cursor && depth < 3; depth++, cursor = class_getSuperclass(cursor)) {
+        if (cursor == [NSObject class]) break;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cursor, &count);
+        if (!methods) continue;
+
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *selector = NSStringFromSelector(method_getName(methods[i]));
+            if ([seen containsObject:selector]) continue;
+            if (!FLEXingSelectorLooksLikeInsertionMutator(selector)) continue;
+            if (FLEXingInsertionSelectorIsSystemStructural(selector)) continue;
+
+            const char *enc = method_getTypeEncoding(methods[i]);
+            NSString *encoding = enc ? [NSString stringWithUTF8String:enc] : @"";
+            if (encoding.length == 0) continue;
+            char ret = [encoding characterAtIndex:0];
+            // 只接受插入语义明确的返回类型：void（最常见）或 BOOL（插入是否成功）。
+            if (ret != 'v' && ret != 'B' && ret != 'c') continue;
+
+            NSUInteger userArgCount = method_getNumberOfArguments(methods[i]) - 2;
+            if (userArgCount == 0 || userArgCount > 2) continue;
+
+            BOOL hasObjectArg = NO;
+            BOOL allArgsWhitelisted = YES;
+            for (NSUInteger a = 0; a < userArgCount; a++) {
+                char *argType = method_copyArgumentType(methods[i], 2 + a);
+                char at = argType ? argType[0] : '\0';
+                free(argType);
+                if (at == '@') {
+                    hasObjectArg = YES;
+                } else if (at != 'B' && at != 'c' && at != 'i' && at != 'l' && at != 'q' &&
+                           at != 'I' && at != 'L' && at != 'Q' && at != 's') {
+                    allArgsWhitelisted = NO;
+                    break;
+                }
+            }
+            if (!hasObjectArg || !allArgsWhitelisted) continue;
+
+            FLEXingAdControlSuggestion *s = [FLEXingAdControlSuggestion new];
+            s.className = className;
+            s.selector = selector;
+            s.typeEncoding = encoding;
+            s.isClassMethod = NO;
+            s.role = role;
+            s.authority = [self authorityForRole:role];
+            s.action = FLEXingRuleActionSkipAdInsertion;
+            s.valueType = FLEXingRuleValueTypeVoid;
+            s.value = nil;
+            s.argumentIndex = 0;
+            s.explanation = @"这是信息流的插入方法：当待插入条目命中广告标记字段时直接跳过，"
+                             @"广告 model 不会进入数组，列表 diff 后对应 section/行直接不存在，不留空白（数据层，拦截插入点）。";
+            s.riskText = @"中：仅对象参数命中广告标记的调用会被跳过，其余调用正常执行原实现";
+
+            [seen addObject:selector];
+            [result addObject:s];
+            if (result.count >= maxCount) break;
+        }
+        free(methods);
+        if (result.count >= maxCount) break;
+    }
+
+    [result sortUsingComparator:^NSComparisonResult(FLEXingAdControlSuggestion *a,
+                                                    FLEXingAdControlSuggestion *b) {
+        NSInteger pa = FLEXingSelectorPriority(a.selector);
+        NSInteger pb = FLEXingSelectorPriority(b.selector);
+        if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+        return [a.selector compare:b.selector];
+    }];
+    return result;
+}
+
 + (NSArray<FLEXingAdControlSuggestion *> *)scanGlobalControlSuggestionsWithLimit:(NSUInteger)limit {
     unsigned int classCount = 0;
     Class *classes = objc_copyClassList(&classCount);

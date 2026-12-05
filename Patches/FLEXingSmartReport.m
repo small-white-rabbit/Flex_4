@@ -5,6 +5,8 @@
 
 #import "FLEXingSmartReport.h"
 #import <objc/runtime.h>
+#import "FLEXingLaunchLifecycleAnalyzer.h"
+#import "FLEXingFeedStructureAnalyzer.h"
 #import "FLEXingElementScorer.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingMethodAnalyzer.h"
@@ -126,6 +128,11 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
     report.descendantRoots = @[];
     report.methodCandidates = @[];
     report.sdkPresences = @[];
+    report.containerTypeText = @"未识别";
+    report.insertionCandidates = @[];
+    report.cellToModelLinkText = @"";
+    report.launchControlObjectClassName = nil;
+    report.launchFinishCandidates = @[];
     if (!view) return report;
 
     FLEXingElementScorer *scorer = [FLEXingElementScorer sharedScorer];
@@ -290,6 +297,20 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
 
     // ── 广告 SDK ─────────────────────────────────────────────────────────────
     report.sdkPresences = [FLEXingAdSDKPresets detectPresencesForBundle:report.bundleID];
+
+    // ── 批次 1：信息流列表架构判定 + 插入点候选（§6.1 / §6.3 F0）────────
+    FLEXingFeedContainerType containerType = [FLEXingFeedStructureAnalyzer containerTypeForView:view];
+    report.containerTypeText = FLEXingFeedContainerTypeDisplayName(containerType);
+    report.insertionCandidates = [FLEXingFeedStructureAnalyzer insertionCandidatesForView:view maxCount:20];
+    report.cellToModelLinkText = [FLEXingFeedStructureAnalyzer cellToModelLinkDescriptionForView:view];
+
+    // ── 批次 2：启动广告控制对象 + 结束/跳过 selector 候选（§5.1 L-R2/L-R3）───
+    id launchControlObject = [FLEXingLaunchLifecycleAnalyzer controlObjectCandidateForView:view];
+    if (launchControlObject) {
+        report.launchControlObjectClassName = NSStringFromClass([launchControlObject class]);
+        report.launchFinishCandidates =
+            [FLEXingLaunchLifecycleAnalyzer finishCandidatesForControlObject:launchControlObject maxCount:15];
+    }
 
     return report;
 }

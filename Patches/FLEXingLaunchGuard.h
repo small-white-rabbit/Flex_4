@@ -37,6 +37,12 @@ typedef NS_ENUM(NSInteger, FLEXingLaunchGuardState) {
 /// 退出安全模式（用户手动恢复）
 - (void)exitSafeModeForBundle:(NSString *)bundleID;
 
+/// 批次 2 新增：只读查询"本次启动是否已到达稳定点"，不产生任何副作用
+/// （不像 checkStateForBundle 会修改崩溃计数状态）。安全模式下视为"未稳定"
+/// （scope=launchOnly 规则不应该因为安全模式而被误判为"已过期可清理"）。
+/// 供 FLEXingRuleInstaller 判断 scope=launchOnly 规则是否应继续生效。
+- (BOOL)isStableForBundle:(NSString *)bundleID;
+
 @end
 
 NS_ASSUME_NONNULL_END

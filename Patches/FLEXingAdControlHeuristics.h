@@ -71,6 +71,13 @@ typedef NS_ENUM(NSInteger, FLEXingAdControlRole) {
 + (NSArray<FLEXingAdControlSuggestion *> *)dataFilterSuggestionsForClass:(Class)cls
                                                                 maxCount:(NSUInteger)maxCount;
 
+/// 批次 1 新增：信息流插入点识别。放开 insert / addObject / append / merge 类
+/// selector 的识别（之前被 FLEXingSuggestionSelectorUnsafe 的"数据层方法不识别"
+/// 盲区挡住），仍严格排除 UIView 的 addSubview: / insertSubview: 等系统结构方法。
+/// 产出 action = FLEXingRuleActionSkipAdInsertion 的建议（对应 §6.3 F0）。
++ (NSArray<FLEXingAdControlSuggestion *> *)insertionSuggestionsForClass:(Class)cls
+                                                                maxCount:(NSUInteger)maxCount;
+
 /// 生成一条与建议对应的规则（未落盘）。
 + (FLEXingRule *)draftRuleFromSuggestion:(FLEXingAdControlSuggestion *)suggestion
                                 bundleID:(NSString *)bundleID;

@@ -123,6 +123,13 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingGlobalClassPickerController.m \
 	Patches/FLEXingGlobalAdScoutController.m \
 	Patches/FLEXingAdControlHeuristics.m \
+	Patches/FLEXingLaunchLifecycleAnalyzer.m \
+	Patches/FLEXingFeedStructureAnalyzer.m \
+	Patches/FLEXingAdCandidate.m \
+	Patches/FLEXingAdClassifier.m \
+	Patches/FLEXingStrategyPlanner.m \
+	Patches/FLEXingAdVerification.m \
+	Patches/FLEXingAdCaseStore.m \
 	Patches/FLEXingNetworkAdBlocker.m \
 	Patches/FLEXingHitStats.m \
 	Patches/FLEXingHitReporter.m

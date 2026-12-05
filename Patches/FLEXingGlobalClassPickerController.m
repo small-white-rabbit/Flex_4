@@ -415,8 +415,25 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     [self _updateBatchState];
 }
 
+- (NSUInteger)_visibleSelectableCount {
+    NSUInteger count = 0;
+    for (NSDictionary *section in [self _visibleSections]) {
+        count += [(NSArray *)section[@"candidates"] count];
+    }
+    return count;
+}
+
 - (void)_updateBatchState {
     NSUInteger selectedCount = self.tableView.indexPathsForSelectedRows.count;
+    NSUInteger selectableCount = [self _visibleSelectableCount];
+    BOOL editing = self.tableView.editing;
+
+    // 「全选 / 全不选」的标题必须跟着实际勾选数量走，否则点完全选按钮仍显示
+    // 「全选」、再点一次才清空，用户会以为第一次点击没生效。
+    BOOL allSelected = (selectableCount > 0 && selectedCount >= selectableCount);
+    self.selectAllItem.title = allSelected ? @"全不选" : @"全选";
+    self.selectAllItem.enabled = (editing && selectableCount > 0);
+
     self.addSelectedItem.enabled = (selectedCount > 0);
     self.addSelectedItem.title = selectedCount > 0
         ? [NSString stringWithFormat:@"添加所选（%lu）", (unsigned long)selectedCount]
@@ -425,21 +442,24 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
 - (void)_toggleSelectAll {
     if (!self.tableView.editing) return;
+    NSUInteger selectableCount = [self _visibleSelectableCount];
+    if (selectableCount == 0) return;
+
     NSArray<NSIndexPath *> *selected = self.tableView.indexPathsForSelectedRows;
-    if (selected.count > 0) {
+    BOOL allSelected = (selected.count >= selectableCount);
+    if (allSelected) {
         for (NSIndexPath *indexPath in [selected copy]) {
             [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
         }
-        [self _updateBatchState];
-        return;
-    }
-    NSArray *sections = [self _visibleSections];
-    for (NSInteger s = 0; s < (NSInteger)sections.count; s++) {
-        NSArray *candidates = sections[(NSUInteger)s][@"candidates"];
-        for (NSInteger r = 0; r < (NSInteger)candidates.count; r++) {
-            [self.tableView selectRowAtIndexPath:[NSIndexPath indexPathForRow:r inSection:s]
-                                        animated:NO
-                                  scrollPosition:UITableViewScrollPositionNone];
+    } else {
+        NSArray *sections = [self _visibleSections];
+        for (NSInteger s = 0; s < (NSInteger)sections.count; s++) {
+            NSArray *candidates = sections[(NSUInteger)s][@"candidates"];
+            for (NSInteger r = 0; r < (NSInteger)candidates.count; r++) {
+                [self.tableView selectRowAtIndexPath:[NSIndexPath indexPathForRow:r inSection:s]
+                                            animated:NO
+                                      scrollPosition:UITableViewScrollPositionNone];
+            }
         }
     }
     [self _updateBatchState];
