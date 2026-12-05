@@ -135,7 +135,6 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingHitReporter.m \
 	Patches/FLEXingAICaptureIntent.m \
 	Patches/FLEXingAIRuleSpec.m \
-	Patches/FLEXingAIExporter.m \
 	Patches/FLEXingAIContextBuilder.m \
 	Patches/FLEXingAIRuleValidator.m \
 	Patches/FLEXingAICaptureViewController.m

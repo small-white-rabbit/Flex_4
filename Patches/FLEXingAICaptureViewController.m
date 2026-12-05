@@ -6,8 +6,6 @@
 #import "FLEXingAICaptureViewController.h"
 #import "FLEXingAICaptureIntent.h"
 #import "FLEXingAIContextBuilder.h"
-#import "FLEXingAIExporter.h"
-#import "FLEXingAIRuleSpec.h"
 #import "FLEXingAIRuleValidator.h"
 #import "FLEXingRuleStore.h"
 
@@ -184,7 +182,7 @@
     intro.numberOfLines = 0;
     intro.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     intro.textColor = UIColor.secondaryLabelColor;
-    intro.text = @"在广告仍可见时填写描述。插件只采集当前屏幕的关联候选，不联网、不上传；导出 ZIP 中包含规则规范、枚举、正反示例和给 AI 的提示词。";
+    intro.text = @"在广告仍可见时填写描述。插件会导出单个树形 JSON：包含完整视图树、全部已加载类、App/Framework 类的方法与成员、ViewController 内部对象、规则规范和真实规则示例；不联网、不上传。";
     [stack addArrangedSubview:intro];
 
     [stack addArrangedSubview:[self fieldLabel:@"一句话描述（必填）"]];
@@ -209,7 +207,7 @@
     [stack addArrangedSubview:[self choiceRowWithTitle:@"期望效果" value:self.intent.expectedEffect action:@selector(chooseEffect)]];
     [stack addArrangedSubview:[self choiceRowWithTitle:@"所在区域" value:self.intent.region action:@selector(chooseRegion)]];
 
-    UIView *screenshotSwitch = [self switchRowWithTitle:@"附带当前窗口截图" value:self.intent.screenshot action:@selector(screenshotChanged:)];
+    UIView *screenshotSwitch = [self switchRowWithTitle:@"在 JSON 中嵌入当前窗口截图" value:self.intent.screenshot action:@selector(screenshotChanged:)];
     UIView *privacySwitch = [self switchRowWithTitle:@"文本脱敏（手机号/邮箱/证件号）" value:self.intent.privacyRedact action:@selector(privacyChanged:)];
     [stack addArrangedSubview:screenshotSwitch];
     [stack addArrangedSubview:privacySwitch];
@@ -217,11 +215,11 @@
     self.summaryLabel = [[UILabel alloc] init];
     self.summaryLabel.numberOfLines = 0;
     self.summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-    self.summaryLabel.text = @"填写描述后可导出 ZIP 分析包。";
+    self.summaryLabel.text = @"填写描述后可导出单个树形 JSON 分析文件。";
     [stack addArrangedSubview:self.summaryLabel];
 
     UIButton *exportButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [exportButton setTitle:@"采集并导出 AI 分析包（ZIP）" forState:UIControlStateNormal];
+    [exportButton setTitle:@"采集并导出 AI 分析树（JSON）" forState:UIControlStateNormal];
     exportButton.titleLabel.font = [UIFont boldSystemFontOfSize:17];
     exportButton.backgroundColor = UIColor.systemBlueColor;
     [exportButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -385,48 +383,51 @@
     }
     self.navigationItem.rightBarButtonItem.enabled = NO;
     [self.activityIndicator startAnimating];
-    self.summaryLabel.text = @"正在采集当前屏幕并压缩 ZIP…";
+    self.summaryLabel.text = @"正在主线程采集完整视图树和运行时类目录…";
     FLEXingAICaptureIntent *intent = [self.intent copy];
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+
+    // UIKit 视图、响应链和对象 ivar 只能在主线程安全读取；先让进度 UI 完成一次绘制。
+    dispatch_async(dispatch_get_main_queue(), ^{
         FLEXingAIContextBundle *bundle = [FLEXingAIContextBuilder buildBundleWithIntent:intent];
         if (bundle.nodeCount == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                [strongSelf.activityIndicator stopAnimating];
-                strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
-                strongSelf.summaryLabel.text = @"没有采集到可用的 App 窗口。";
-                [strongSelf showAlert:@"无法采集当前屏幕" message:@"请回到广告页面，确认目标 App 仍在前台后再导出。"];
-            });
-            return;
-        }
-        NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-        formatter.dateFormat = @"yyyyMMdd-HHmm";
-        NSString *filename = [NSString stringWithFormat:@"FLEXingAIBundle-%@-%@.zip", NSBundle.mainBundle.bundleIdentifier.lastPathComponent ?: @"App", [formatter stringFromDate:NSDate.date]];
-        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:filename];
-        NSError *error = nil;
-        BOOL ok = [FLEXingAIExporter writeZipToPath:path files:bundle.files error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
             [strongSelf.activityIndicator stopAnimating];
             strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
-            if (!ok) {
-                strongSelf.summaryLabel.text = @"导出失败，请返回广告页面重试。";
-                [strongSelf showAlert:@"导出失败" message:error.localizedDescription ?: @"ZIP 写入失败。"];
-                return;
-            }
-            strongSelf.lastBundle = bundle;
-            NSUInteger archiveBytes = 0;
-            for (NSData *content in bundle.files.allValues) archiveBytes += content.length;
-            strongSelf.summaryLabel.text = [NSString stringWithFormat:@"已生成：%lu 个候选视图 · %lu 个方法 · %lu 个类 · 约 %lu tokens · 文件合计 %@", (unsigned long)bundle.nodeCount, (unsigned long)bundle.methodCount, (unsigned long)bundle.classCount, (unsigned long)bundle.estimatedTokens, [NSByteCountFormatter stringFromByteCount:archiveBytes countStyle:NSByteCountFormatterCountStyleFile]];
-            UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-            activity.popoverPresentationController.sourceView = strongSelf.view;
-            activity.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1, 1);
-            activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *activityError) {
-                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-            };
-            [strongSelf presentViewController:activity animated:YES completion:nil];
+            strongSelf.summaryLabel.text = @"没有采集到可用的 App 窗口。";
+            [strongSelf showAlert:@"无法采集当前屏幕" message:@"请回到广告页面，确认目标 App 仍在前台后再导出。"];
+            return;
+        }
+
+        // JSON 序列化和文件写入放到后台，避免完整类目录导致界面卡死。
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *data = [FLEXingAIContextBuilder dataForBundle:bundle];
+            NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+            formatter.dateFormat = @"yyyyMMdd-HHmm";
+            NSString *filename = [NSString stringWithFormat:@"FLEXingAIAnalysis-%@-%@.json", NSBundle.mainBundle.bundleIdentifier.lastPathComponent ?: @"App", [formatter stringFromDate:NSDate.date]];
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:filename];
+            NSError *error = nil;
+            BOOL ok = data.length > 0 && [data writeToFile:path options:NSDataWritingAtomic error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf.activityIndicator stopAnimating];
+                strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
+                if (!ok) {
+                    strongSelf.summaryLabel.text = @"导出失败，请返回广告页面重试。";
+                    [strongSelf showAlert:@"导出失败" message:error.localizedDescription ?: @"JSON 写入失败。"];
+                    return;
+                }
+                strongSelf.lastBundle = bundle;
+                strongSelf.summaryLabel.text = [NSString stringWithFormat:@"已生成单个 JSON：%lu 个视图节点 · %lu 个可达对象 · %lu 个已加载类 · %lu 个详细类 · %lu 个方法 · 约 %lu tokens · %@", (unsigned long)bundle.nodeCount, (unsigned long)bundle.objectCount, (unsigned long)bundle.loadedClassCount, (unsigned long)bundle.classCount, (unsigned long)bundle.methodCount, (unsigned long)bundle.estimatedTokens, [NSByteCountFormatter stringFromByteCount:data.length countStyle:NSByteCountFormatterCountStyleFile]];
+                UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+                activity.popoverPresentationController.sourceView = strongSelf.view;
+                activity.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1, 1);
+                activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *activityError) {
+                    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                };
+                [strongSelf presentViewController:activity animated:YES completion:nil];
+            });
         });
     });
 }
@@ -445,7 +446,7 @@
     NSData *data = [NSData dataWithContentsOfURL:url];
     if (access) [url stopAccessingSecurityScopedResource];
     if (!self.lastBundle) {
-        [self showAlert:@"请先完成一次采集" message:@"AI 规则必须引用本页导出的证据包。请先导出分析包，再导入对应 rules.json。"];
+        [self showAlert:@"请先完成一次采集" message:@"AI 规则必须引用本页导出的完整分析树。请先导出 JSON，再导入对应 rules.json。"];
         return;
     }
     NSError *error = nil;
