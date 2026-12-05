@@ -347,15 +347,21 @@
 }
 
 - (void)textFieldChanged:(UITextField *)field {
-    switch (field.accessibilityLabel) {
-        case @"页面名称": self.intent.pageName = field.text; break;
-        case @"时机": self.intent.timing = field.text; break;
-        case @"参照文案": self.intent.anchorText = field.text; break;
-        case @"列表序号（从 1 开始，可选）": self.intent.listIndex = field.text.integerValue; break;
-        case @"广告文案/外观（逗号分隔）": self.intent.visualCues = [self cuesFromString:field.text]; break;
-        case @"正常内容/反例（逗号分隔）": self.intent.negativeCues = [self cuesFromString:field.text]; break;
-        case @"类名/SDK 线索（可选）": self.intent.classCues = [self cuesFromString:field.text]; break;
-        default: break;
+    NSString *label = field.accessibilityLabel;
+    if ([label isEqualToString:@"页面名称"]) {
+        self.intent.pageName = field.text;
+    } else if ([label isEqualToString:@"时机"]) {
+        self.intent.timing = field.text;
+    } else if ([label isEqualToString:@"参照文案"]) {
+        self.intent.anchorText = field.text;
+    } else if ([label isEqualToString:@"列表序号（从 1 开始，可选）"]) {
+        self.intent.listIndex = field.text.integerValue;
+    } else if ([label isEqualToString:@"广告文案/外观（逗号分隔）"]) {
+        self.intent.visualCues = [self cuesFromString:field.text];
+    } else if ([label isEqualToString:@"正常内容/反例（逗号分隔）"]) {
+        self.intent.negativeCues = [self cuesFromString:field.text];
+    } else if ([label isEqualToString:@"类名/SDK 线索（可选）"]) {
+        self.intent.classCues = [self cuesFromString:field.text];
     }
 }
 
@@ -413,7 +419,7 @@
             strongSelf.lastBundle = bundle;
             NSUInteger archiveBytes = 0;
             for (NSData *content in bundle.files.allValues) archiveBytes += content.length;
-            strongSelf.summaryLabel.text = [NSString stringWithFormat:@"已生成：%lu 个候选视图 · %lu 个方法 · %lu 个类 · 约 %lu tokens · 文件合计 %@", (unsigned long)bundle.nodeCount, (unsigned long)bundle.methodCount, (unsigned long)bundle.classCount, (unsigned long)bundle.estimatedTokens, [NSByteNumberFormatter stringFromByteCount:archiveBytes countStyle:NSByteCountFormatterCountStyleFile]];
+            strongSelf.summaryLabel.text = [NSString stringWithFormat:@"已生成：%lu 个候选视图 · %lu 个方法 · %lu 个类 · 约 %lu tokens · 文件合计 %@", (unsigned long)bundle.nodeCount, (unsigned long)bundle.methodCount, (unsigned long)bundle.classCount, (unsigned long)bundle.estimatedTokens, [NSByteCountFormatter stringFromByteCount:archiveBytes countStyle:NSByteCountFormatterCountStyleFile]];
             UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
             activity.popoverPresentationController.sourceView = strongSelf.view;
             activity.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1, 1);

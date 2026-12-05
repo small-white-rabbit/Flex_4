@@ -6,6 +6,7 @@
 #import "FLEXingAIContextBuilder.h"
 #import "FLEXingElementScorer.h"
 #import "FLEXingMethodAnalyzer.h"
+#import "FLEXingAIRuleSpec.h"
 #import "FLEXingRuleStore.h"
 #import <objc/runtime.h>
 #import <sys/utsname.h>
@@ -47,10 +48,11 @@ static NSArray<NSString *> *FLEXingAITextsForView(UIView *view) {
             id value = [view valueForKey:key];
             if ([value isKindOfClass:NSAttributedString.class]) value = [(NSAttributedString *)value string];
             if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) [texts addObject:value];
-        } @catch (__unused __exception) {}
+        } @catch (NSException *exception) { (void)exception; }
     }
     NSMutableArray *result = [NSMutableArray array];
-    for (NSString *text in texts) {
+    for (NSString *sourceText in texts) {
+        NSString *text = sourceText;
         if (text.length > 200) text = [text substringToIndex:200];
         [result addObject:text];
     }
@@ -99,6 +101,10 @@ static NSString *FLEXingAIAncestorSignature(UIView *view) {
     return [[[parts reverseObjectEnumerator] allObjects] componentsJoinedByString:@">"];
 }
 
+static BOOL FLEXingAIContainsString(NSString *string, NSString *search) {
+    return search.length > 0 && [string rangeOfString:search options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 static NSInteger FLEXingAISameClassIndex(UIView *view) {
     NSInteger index = 0;
     for (UIView *sibling in view.superview.subviews) {
@@ -128,16 +134,16 @@ static CGFloat FLEXingAIScoreView(UIView *view, FLEXingAICaptureIntent *intent, 
     for (NSString *cue in intent.visualCues) {
         NSString *lower = cue.lowercaseString;
         for (NSString *text in texts) {
-            if ([text caseInsensitiveContainsString:lower]) { score += 35; break; }
+            if (FLEXingAIContainsString(text, lower)) { score += 35; break; }
         }
     }
     for (NSString *cue in intent.classCues) {
-        if ([className caseInsensitiveContainsString:cue]) score += 20;
+        if (FLEXingAIContainsString(className, cue)) score += 20;
     }
     if (intent.listIndex > 0 && intent.region.length > 0) score += 15;
     for (UIView *parent = view.superview; parent; parent = parent.superview) {
         for (NSString *text in FLEXingAITextsForView(parent)) {
-            if ([text caseInsensitiveContainsString:intent.anchorText]) { score += 10; parent = nil; break; }
+            if (FLEXingAIContainsString(text, intent.anchorText)) { score += 10; parent = nil; break; }
         }
     }
     score += elementScore.totalScore * 0.1;
@@ -290,7 +296,7 @@ static NSData *FLEXingAIScreenshot(NSArray<UIWindow *> *windows) {
         Class cls = objc_getClass(className.UTF8String);
         [classRows addObject:@{@"classId": classIDs[className], @"className": className,
                               @"superclassName": cls && class_getSuperclass(cls) ? NSStringFromClass(class_getSuperclass(cls)) : @"",
-                              @"isView": cls && class_getSuperclass(cls) && class_isSubclassOfClass(cls, UIView.class) ? @YES : @NO,
+                              @"isView": cls && [cls isSubclassOfClass:UIView.class] ? @YES : @NO,
                               @"methodIds": methodIDsByClass[className] ?: @[]}];
     }
 
@@ -328,7 +334,7 @@ static NSData *FLEXingAIScreenshot(NSArray<UIWindow *> *windows) {
         NSMutableArray *reasons = [NSMutableArray array];
         for (NSString *text in texts) {
             for (NSString *cue in intent.visualCues) {
-                if ([text caseInsensitiveContainsString:cue]) [reasons addObject:[NSString stringWithFormat:@"文本命中“%@”", cue]];
+                if (FLEXingAIContainsString(text, cue)) [reasons addObject:[NSString stringWithFormat:@"文本命中“%@”", cue]];
             }
         }
         if (reasons.count) candidate[@"matchedEvidence"] = reasons;
