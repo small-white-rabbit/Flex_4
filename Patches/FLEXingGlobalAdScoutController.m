@@ -40,9 +40,13 @@
 //  UILabel/UIButton 文字设置与可疑视图入窗事件钩子，抓短命跳过控件；③ 合成触摸
 //  KVC 造 UITouch 直投 touchesBegan/touchesEnded（打中只认触摸的自绘跳过按钮，
 //  这是此前「识别到了却打不中」的真正缺口）；④ 内嵌 WKWebView 用 AdSkip 原版 JS
-//  四连击脚本点击（仅提升层级窗口，启动 3 秒后，避开 WebKit 重入崩溃窗口）。
-//  所有手段只在备用跳过开关开启 + 启动 10 秒窗口 + 严格跳过文案命中后触发一次，
-//  命中即永久停止；不常驻、不合成系统级 HID 事件、不 OCR、不调亮度。
+//  四连击脚本点击（仅提升层级窗口，启动 3 秒后，避开 WebKit 重入崩溃窗口）；
+//  ⑤ 视图树文本通道全瞎时（跳过文案画成像素 / Flutter 自绘）用 Vision OCR 截图识别
+//  文字坐标；⑥ 合成触摸打不中只认系统事件链的按钮时，投 AdSkip 式 IOKit HID 点击
+//  （dlsym 私有符号构造 digitizer+finger 事件 → UIApplication _handleHIDEvent:）。
+//  Vision / IOKit 均未链进 Makefile，全部 dlopen + NSClassFromString / dlsym 动态取用，
+//  符号缺失即静默降级。所有手段只在备用跳过开关开启 + 启动 10 秒窗口 + 严格跳过文案
+//  命中后触发一次，命中即永久停止；不常驻、不调亮度。OCR 每进程 ≤5 次、HID ≤1 次。
 //
 
 #import "FLEXingGlobalAdScoutController.h"
@@ -61,6 +65,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <WebKit/WebKit.h>
+#import <dlfcn.h>
+#import <mach/mach_time.h>
 
 // 来自 libsubstrate / ElleKit（weak import，与 FLEXingUnitEngine 一致）。
 // 只在备用跳过开关开启、10 秒窗口内安装 UIKit 事件钩子，窗口结束即解除武装。
@@ -724,6 +730,167 @@ static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
     return webViews.count > 0;  // 已投递求值，视为本次尝试过（不重复扫同一窗口）
 }
 
+#pragma mark - Vision OCR（AdSkip 式像素文字兜底）
+
+/// Vision.framework 未链进 Makefile，全部动态加载：dlopen + NSClassFromString + objc_msgSend。
+/// 只加载一次；类缺失（低版本系统 / 越狱环境裁剪）直接静默降级返回 NO。
+static BOOL FLEXingScoutLoadVisionClasses(Class *outHandler, Class *outRequest) {
+    static dispatch_once_t once;
+    static Class handlerCls = Nil, requestCls = Nil;
+    dispatch_once(&once, ^{
+        if (dlopen("/System/Library/Frameworks/Vision.framework/Vision", RTLD_LAZY)) {
+            handlerCls = NSClassFromString(@"VNImageRequestHandler");
+            requestCls  = NSClassFromString(@"VNRecognizeTextRequest");
+        }
+    });
+    if (!handlerCls || !requestCls) return NO;
+    if (outHandler) *outHandler = handlerCls;
+    if (outRequest)  *outRequest  = requestCls;
+    return YES;
+}
+
+/// 对窗口截图跑 Vision OCR，命中严格跳过文案时把其中心点写回 outPoint（窗口坐标）。
+/// 这是视图树文本通道的兜底：Flutter / 自绘引擎 / 图片按钮把「跳过」画进像素时，
+/// accessibility / attributedText / CATextLayer 全部读不到，只有 OCR 能识别。
+/// 复刻 AdSkip engineTimerCallback：drawViewHierarchyInRect → VNImageRequestHandler +
+/// VNRecognizeTextRequest（recognitionLevel / recognitionLanguages / usesLanguageCorrection）
+/// → performRequests:error: 同步执行 → results → topCandidates:1 → string 子串匹配。
+/// 全程 @try 兜住；OCR 每窗口每轮最多一次、进程内总次数有上限，命中首个严格文案即停。
+static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint) {
+    if (!window || window.hidden || window.alpha <= 0.01) return NO;
+    // 截图 + OCR 开销大：整个冷启动窗口内最多跑 5 次，避免 33 轮定时器反复截图。
+    static NSInteger ocrRuns = 0;
+    if (ocrRuns >= 5) return NO;
+    Class handlerCls = Nil, requestCls = Nil;
+    if (!FLEXingScoutLoadVisionClasses(&handlerCls, &requestCls)) return NO;
+
+    BOOL found = NO;
+    @try {
+        CGSize size = window.bounds.size;
+        if (size.width < 1 || size.height < 1) return NO;
+        // 主线程截图，与 AdSkip 一致用 drawViewHierarchyInRect:afterScreenUpdates:。
+        UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        UIImage *snapshot = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        CGImageRef cg = snapshot.CGImage;
+        if (!cg) return NO;
+        ocrRuns++;
+
+        // KVC 设属性，避免编译期依赖 Vision 头文件。
+        id request = [[requestCls alloc] init];
+        [request setValue:@(1) forKey:@"recognitionLevel"];  // 1 = VNRequestTextRecognitionLevelAccurate
+        [request setValue:@[@"zh-Hans", @"en-US"] forKey:@"recognitionLanguages"];
+        [request setValue:@(NO) forKey:@"usesLanguageCorrection"];
+
+        id handler = ((id (*)(id, SEL, CGImageRef, id))objc_msgSend)(
+            [handlerCls alloc], NSSelectorFromString(@"initWithCGImage:options:"), cg, @{});
+        if (!handler) return NO;
+        NSError *error = nil;
+        NSArray *requests = @[request];
+        ((BOOL (*)(id, SEL, NSArray *, NSError **))objc_msgSend)(
+            handler, NSSelectorFromString(@"performRequests:error:"), requests, &error);
+
+        NSArray *results = [request valueForKey:@"results"] ?: @[];
+        for (id obs in results) {
+            NSArray *cands = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(
+                obs, NSSelectorFromString(@"topCandidates:"), 1);
+            NSString *text = [cands.firstObject valueForKey:@"string"];
+            if (text.length == 0 || !FLEXingScoutTextMatchesAdSkip(text, YES)) continue;
+
+            NSValue *boxValue = [obs valueForKey:@"boundingBox"];
+            if (!boxValue) continue;
+            CGRect bb = boxValue.CGRectValue;  // 归一化、原点左下
+            CGFloat px = (bb.origin.x + bb.size.width / 2) * size.width;
+            CGFloat py = (1.0 - bb.origin.y - bb.size.height / 2) * size.height;
+            if (outPoint) *outPoint = CGPointMake(px, py);
+            FLEXingTraceLaunch(@"adskip.ocr.text",
+                [NSString stringWithFormat:@"%@ @%.0f,%.0f", text, px, py]);
+            found = YES;
+            break;
+        }
+    } @catch (__unused NSException *e) { found = NO; }
+    return found;
+}
+
+#pragma mark - IOKit HID 系统级触摸（AdSkip 式最终兜底）
+
+// 私有 C 函数：dlsym 动态取符号，Makefile 不链 IOKit。typedef 用 IOKit 公开签名。
+typedef uint64_t FLEXingHIDAbsoluteTime;                 // AbsoluteTime
+typedef void *FLEXingHIDEventRef;
+typedef FLEXingHIDEventRef (*FLEXingCreateDigitizerFn)(
+    CFAllocatorRef, FLEXingHIDAbsoluteTime, uint32_t, uint32_t, uint32_t,
+    uint64_t, double, double, double, uint32_t, FLEXingHIDEventRef, uint32_t);
+typedef FLEXingHIDEventRef (*FLEXingCreateFingerQualityFn)(
+    CFAllocatorRef, FLEXingHIDAbsoluteTime, uint32_t, uint32_t, uint64_t,
+    float, float, float, float, float, float, uint32_t,
+    float, float, float, float, float, float, FLEXingHIDEventRef, uint32_t);
+typedef void (*FLEXingHIDAppendFn)(FLEXingHIDEventRef, FLEXingHIDEventRef);
+
+/// 一次性 dlsym 三个符号；任一缺失则整条 HID 通道禁用，绝不调用空函数指针。
+static BOOL FLEXingScoutLoadHIDSymbols(FLEXingCreateDigitizerFn *createDigitizer,
+                                       FLEXingCreateFingerQualityFn *createFinger,
+                                       FLEXingHIDAppendFn *append) {
+    static dispatch_once_t once;
+    static FLEXingCreateDigitizerFn sCreate = NULL;
+    static FLEXingCreateFingerQualityFn sFinger = NULL;
+    static FLEXingHIDAppendFn sAppend = NULL;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit", RTLD_LAZY);
+        if (!h) return;
+        sCreate = (FLEXingCreateDigitizerFn)dlsym(h, "IOHIDEventCreateDigitizerEvent");
+        sFinger = (FLEXingCreateFingerQualityFn)dlsym(h, "IOHIDEventCreateDigitizerFingerEventWithQuality");
+        sAppend = (FLEXingHIDAppendFn)dlsym(h, "IOHIDEventAppendEvent");
+    });
+    if (!sCreate || !sFinger || !sAppend) return NO;
+    if (createDigitizer) *createDigitizer = sCreate;
+    if (createFinger)    *createFinger    = sFinger;
+    if (append)          *append          = sAppend;
+    return YES;
+}
+
+/// 在屏幕点 pointOnScreen 投一次系统级点击：构造 digitizer + quality finger 事件
+/// 并 append，再投给 UIApplication 的 _handleHIDEvent:。这是 AdSkip hidInjectTapAtPoint
+/// 的核心，能打中只认真实系统事件（走 hitTest/手势/UIResponder）的跳过按钮。
+/// 安全边界：符号判空 + respondsToSelector 门禁 + 全程 @try；仅作为合成触摸失败后的
+/// 最后兜底，只在备用跳过开关 + 10 秒窗口 + 严格文案命中后由上层调用，全局只投一次。
+static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen) {
+    static BOOL hidTried = NO;
+    if (hidTried) return NO;
+    FLEXingCreateDigitizerFn create = NULL;
+    FLEXingCreateFingerQualityFn finger = NULL;
+    FLEXingHIDAppendFn append = NULL;
+    if (!FLEXingScoutLoadHIDSymbols(&create, &finger, &append)) return NO;
+    UIApplication *app = UIApplication.sharedApplication;
+    SEL handleSel = NSSelectorFromString(@"_handleHIDEvent:");
+    if (!app || ![app respondsToSelector:handleSel]) return NO;
+
+    BOOL fired = NO;
+    @try {
+        hidTried = YES;
+        FLEXingHIDAbsoluteTime ts = (FLEXingHIDAbsoluteTime)mach_absolute_time();
+        // eventMask=3（Range|Touch）—— 与 AdSkip hidInjectTapAtPoint 反汇编一致。
+        const uint64_t kMaskDown = 3;
+        FLEXingHIDEventRef digitizer = create(
+            kCFAllocatorDefault, ts, 3, 0, 0, kMaskDown,
+            pointOnScreen.x, pointOnScreen.y, 0.0, 0, NULL, 0);
+        if (digitizer) {
+            FLEXingHIDEventRef quality = finger(
+                kCFAllocatorDefault, ts, 0, 0, kMaskDown,
+                (float)pointOnScreen.x, (float)pointOnScreen.y, 0.0f,
+                5.0f, 5.0f, 0.0f, 0,
+                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, digitizer, 0);
+            if (quality) append(digitizer, quality);
+            ((void (*)(id, SEL, void *))objc_msgSend)(app, handleSel, digitizer);
+            CFRelease(digitizer);
+            fired = YES;
+            FLEXingTraceLaunch(@"adskip.hid.triggered",
+                [NSString stringWithFormat:@"%.0f,%.0f", pointOnScreen.x, pointOnScreen.y]);
+        }
+    } @catch (__unused NSException *e) { fired = NO; }
+    return fired;
+}
+
 /// 触发跳过目标：UIControl 走正规 sendActions；手势走 target/action（KVC 私有键）；
 /// 都不行（自绘按钮）时降级为合成触摸——造 UITouch 直接投递 touchesBegan/Ended，
 /// 这是 AdSkip 能打中自定义跳过控件而我们之前漏掉的关键一环。全程 @try。
@@ -871,6 +1038,15 @@ static BOOL FLEXingScoutTrySkipHookedView(UIView *view, NSString *text) {
     // target 为 nil（自绘跳过按钮）时，直接对文字视图本身投合成触摸。
     if (!fired && !target && FLEXingScoutSyntheticTapOnView(view, view.window)) fired = YES;
     if (!fired && FLEXingScoutTryCloseAdObject(view)) fired = YES;
+    // 终极兜底：以上都打不中（按钮只认真实系统事件链）时投一次 AdSkip 式 HID 点击。
+    if (!fired && view.window) {
+        CGRect rect = [view convertRect:view.bounds toView:view.window];
+        CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+        CGPoint onScreen = [view.window convertPoint:center toView:nil];
+        onScreen.x += view.window.frame.origin.x;
+        onScreen.y += view.window.frame.origin.y;
+        if (FLEXingScoutHIDTapAtScreenPoint(onScreen)) fired = YES;
+    }
     if (fired) {
         gFLEXingLaunchSkipFired = YES;
         FLEXingTraceLaunch(@"adskip.hook.triggered", cls);
@@ -952,9 +1128,9 @@ void FLEXingScoutDisarmLaunchSkipHooks(void) {
 /// 前置门禁（混淆类名的开屏广告此前因此全部漏过）。
 /// 硬预算：每个窗口最多 400 视图、深度 ≤10，总上限 1200；高 windowLevel
 /// 窗口优先，避免主业务界面吃光预算。命中后走完整触发链（sendActions / 手势 /
-/// 合成触摸 / 广告对象关闭方法 / 提升窗口的 WKWebView JS）。不改 hidden/alpha、
-/// 不做常驻轮询、不合成系统级 HID 事件、不 OCR、不调亮度；全部限定在开关 +
-/// 10 秒窗口内，命中一次即永久停止。
+/// 合成触摸 / 广告对象关闭方法 / 提升窗口的 WKWebView JS / Vision OCR /
+/// IOKit HID 系统级点击）。不改 hidden/alpha、不做常驻轮询、不调亮度；全部限定在
+/// 开关 + 10 秒窗口内，命中一次即永久停止。
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
     UIApplication *app = UIApplication.sharedApplication;
     if (!app) return NO;
@@ -1053,6 +1229,26 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             for (UIView *subview in view.subviews) {
                 [stack addObject:subview];
                 [depths addObject:@(depth + 1)];
+            }
+        }
+
+        // 视图树文本通道全瞎时的兜底：广告类名窗口或提升层级窗口跑一次像素 OCR。
+        // 命中「跳过」文字坐标后，先投合成触摸；打不中再投 AdSkip 式系统级 HID 事件。
+        // OCR/HID 各自有进程内次数上限，只在备用跳过开关 + 10 秒窗口内可达。
+        if (!didSkip && (elevatedWindow || FLEXingScoutIsAdRelatedClassName(windowClass))) {
+            CGPoint ocrPoint = CGPointZero;
+            if (FLEXingScoutOCRSkipPointInWindow(window, &ocrPoint)) {
+                textCandidates++;
+                UIView *hit = [window hitTest:ocrPoint withEvent:nil];
+                if (hit && FLEXingScoutSyntheticTapOnView(hit, window)) {
+                    didSkip = YES;
+                } else {
+                    // 坐标从窗口换算到屏幕投系统级点击（HID 用屏幕坐标）。
+                    CGPoint onScreen = [window convertPoint:ocrPoint toView:nil];
+                    onScreen.x += window.frame.origin.x;
+                    onScreen.y += window.frame.origin.y;
+                    if (FLEXingScoutHIDTapAtScreenPoint(onScreen)) didSkip = YES;
+                }
             }
         }
     }

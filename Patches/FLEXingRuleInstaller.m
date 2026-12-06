@@ -33,8 +33,8 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 // 用户显式开启 AdSkipFallbackEnabled 后才启动。只在进程启动后的 10 秒内每 0.3 秒
 // 做一次有界扫描，并按 AdSkip 1.3.1 的做法在 10 秒窗口内武装UILabel/UIButton/
 // 可疑视图入窗事件钩子（窗口结束即解除），命中一次即永久停止；命中后由探索页
-// 触发链走合成触摸 / 关闭方法 / WKWebView JS。不做常驻轮询、不 OCR、不改视图层
-// 状态，误触与性能风险都锁在启动窗口里。
+// 触发链走合成触摸 / 关闭方法 / WKWebView JS / Vision OCR / IOKit HID 系统级点击。
+// 不做常驻轮询、不改视图层状态，误触与性能风险都锁在启动窗口里。
 static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
     if (bundleID.length == 0) return;
     if (!FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)) return;

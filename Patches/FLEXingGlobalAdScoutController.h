@@ -9,7 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 冷启动「备用跳过」的一次性入口：在严格预算内扫描当前窗口树，命中启动/插屏
 /// 广告后调用广告对象的关闭方法或触发其跳过控件。返回 YES 表示本次触发成功。
-/// 只由 tweak 在启动后的有界窗口内调用，函数本身不做任何常驻轮询 / OCR / 合成触摸。
+/// 触发链含合成触摸 / WKWebView JS / Vision OCR / IOKit HID 系统级点击，全部只在
+/// 开关 + 10 秒窗口内可达、进程内有次数上限；函数本身不做常驻轮询。
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void);
 
 /// 启动期事件钩子：仅在备用跳过开关开启后的有界窗口内武装。
