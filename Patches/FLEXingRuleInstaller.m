@@ -387,7 +387,6 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
     // 只卸运行态，不清用户配置：下次 reloadRules 会按 plist 恢复。
     [FLEXingNetworkAdBlocker setCustomBlockedHosts:@[] enabled:NO];
-    [FLEXingNetworkAdBlocker stopDomainProbe];
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");

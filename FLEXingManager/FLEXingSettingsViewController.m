@@ -389,7 +389,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     if (section == 0) {
         return @"默认关闭。开启后，名单里的域名会在已注入 App 的 NSURLSession / NSURLConnection / UIWebView 请求层被拦截；WKWebView 子资源走独立网络进程，覆盖不到，需要 DNS 层拦截。";
     }
-    return @"探测结果不会自动写入这里，只能在目标 App 的「网络域名探测」页手动加入。";
+    return @"名单需手动添加，不会自动收集；只拦 NSURLSession / NSURLConnection / UIWebView 请求，WKWebView 子资源覆盖不到。";
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -719,7 +719,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                 ? [NSString stringWithFormat:@"%lu 个域名 · %@",
                     (unsigned long)count,
                     FLEXingIsCustomDomainBlockEnabled() ? @"已启用" : @"未启用"]
-                : @"手动添加域名，探测不会自动写入";
+                : @"手动添加域名";
             cell.textLabel.textColor = UIColor.systemBlueColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;

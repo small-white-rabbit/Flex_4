@@ -1217,16 +1217,6 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [strongSelf _toggleNetworkAdBlockWithHost:host];
     }]];
 
-    // 只读网络域名探测：45 秒记录 App 自身请求的 host，结果只在页面展示，
-    // 必须用户手动点「加入拦截名单」才会修改配置，且开关默认关闭。
-    [sheet addAction:[UIAlertAction actionWithTitle:@"网络域名探测…"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *alertAction) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [FLEXingNetworkAdBlocker presentDomainProbeFromHost:host];
-    }]];
-
     // WKCompositingView 以下的广告是 DOM，不是 UIView，FLEX 视图选择器选不到。
     // 用「刚才点选广告的位置」做 elementFromPoint，把精确 CSS 选择器存成一条可见规则。
     [sheet addAction:[UIAlertAction actionWithTitle:@"探测网页广告 → 存为规则…"

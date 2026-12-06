@@ -11,11 +11,12 @@
 //  用户在规则里手动填写的 adFilterKeys，以及用户显式添加的自定义名单；
 //  探测页必须用户手动点「加入拦截名单」才会写入，且需显式打开开关才生效。
 //
-//  启动期红线（重启闪退修复）：这里绝不 swizzle WKWebView 的 initWithFrame:/loadRequest:
-//  等核心加载方法，也绝不在进程启动后的安全窗口内对任何 WebView 调用
-//  evaluateJavaScript:。全局 method_setImplementation + 启动早期求值会让 App 一创建
-//  WebView 就重入未就绪的 WebKit，触发信号级崩溃（@catch 拦不住），与「域名误拦」
-//  同属启动期干预核心路径。注入只在启动安全窗口之后对在屏 WebView 执行。
+//  启动期红线（重启闪退修复）：启动安全窗口内绝不对任何 WebView 调用
+//  evaluateJavaScript:（历史上 App 一创建 WebView 就重入未就绪的 WebKit，
+//  触发信号级崩溃，@catch 拦不住）。隐藏脚本改为 document-start UserScript：
+//  在 WKWebView 创建时挂进 configuration，由 WebKit 在页面文档创建时执行，
+//  不经过宿主进程求值；只替换 init IMP 加脚本，绝不 hook loadRequest: 等加载方法。
+//  运行中新保存选择器仍走 evaluate 兜底，并受启动安全窗口门禁约束。
 //
 
 #import "FLEXingNetworkAdBlocker.h"
@@ -254,59 +255,6 @@ static void FLEXingUpdateAdBlockState(void) {
     }
 }
 
-// ─── 只读域名探测协议 ─────────────────────────────────────────────────────────
-// 只观察 host 和次数，canInitWithRequest 永远返回 NO：不接管、不改写、不断开请求。
-// 与拦截协议互不依赖——即使拦截开着，探测也能看到被拦的 host。
-// 上限保护：最多 300 个域名，超出后只给已记录域名计数，不无限增长。
-
-static NSMutableDictionary<NSString *, NSNumber *> *gFLEXingObservedHosts;
-static BOOL gFLEXingDomainProbeRunning = NO;
-static NSUInteger gFLEXingProbeToken = 0;
-static const NSUInteger kFLEXingProbeMaxHosts = 300;
-static const NSTimeInterval kFLEXingProbeDuration = 45.0;
-
-static NSLock *FLEXingProbeLock(void) {
-    static NSLock *lock;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        lock = [NSLock new];
-        gFLEXingObservedHosts = [NSMutableDictionary dictionary];
-    });
-    return lock;
-}
-
-@interface FLEXingDomainProbeURLProtocol : NSURLProtocol
-@end
-
-@implementation FLEXingDomainProbeURLProtocol
-
-+ (BOOL)canInitWithRequest:(NSURLRequest *)request {
-    if (!gFLEXingDomainProbeRunning) return NO;
-    NSString *host = request.URL.host.lowercaseString;
-    if (host.length < 4 || host.length > 120) return NO;
-    if ([host rangeOfString:@"."].location == NSNotFound) return NO;
-
-    NSLock *lock = FLEXingProbeLock();
-    [lock lock];
-    NSNumber *existing = gFLEXingObservedHosts[host];
-    if (existing) {
-        gFLEXingObservedHosts[host] = @(existing.unsignedIntegerValue + 1);
-    } else if (gFLEXingObservedHosts.count < kFLEXingProbeMaxHosts) {
-        gFLEXingObservedHosts[host] = @1;
-    }
-    [lock unlock];
-    return NO;
-}
-
-+ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
-    return request;
-}
-
-- (void)startLoading {}
-- (void)stopLoading {}
-
-@end
-
 // ─── 自定义精确选择器（DOM 探针结果持久化） ───────────────────────────────────
 
 /// 选择器来自规则库（HideWebAd 规则），不是 NSUserDefaults 缓存。
@@ -336,9 +284,10 @@ static NSString *FLEXingCustomSelectorsJS(void) {
 
 /// 隐藏脚本本体。全部字符串用单引号、CSS 属性选择器值用无引号 ident，
 /// 避免 ObjC 字符串里出现大量转义。
+///  · document-start 注入时 head/body 可能还不存在：先 guard，再挂监听/观察器；
 ///  · style() 每次覆盖 textContent：探测到新选择器后重新执行即可生效；
 ///  · MutationObserver 只注册一次并节流，覆盖「滚动到底部才插入」的广告；
-///  · CSS 变化才写 DOM，避免 observer 自触发死循环。
+///  · 广告词做分隔符/驼峰边界匹配，避免 header / gradient / download 被误伤。
 static NSString *FLEXingAdBlockBaseScript(void) {
     return @"(function(){"
            @"try{"
@@ -352,11 +301,13 @@ static NSString *FLEXingAdBlockBaseScript(void) {
            @"visibility:hidden !important;height:0 !important;min-height:0 !important;"
            @"margin:0 !important;padding:0 !important;overflow:hidden !important;"
            @"pointer-events:none !important;}';"
-           @"var W=/ad|advert|sponsor|promot|guanggao|banner/i;"
+           @"var W=/(^|[\\s_\\-])(ad|ads|adv|advert|advertisement|sponsor|sponsored|promot|promotion|guanggao|banner)(?=$|[\\s_\\-])/;"
            @"function style(){"
+           @"var root=document.head||document.documentElement;"
+           @"if(!root)return;"
            @"var s=document.getElementById('__flexing_adblock_style__');"
            @"if(!s){s=document.createElement('style');s.id='__flexing_adblock_style__';"
-           @"s.type='text/css';(document.head||document.documentElement).appendChild(s)}"
+           @"s.type='text/css';root.appendChild(s)}"
            @"if(s.textContent!==CSS)s.textContent=CSS;"
            @"}"
            @"function fixed(){"
@@ -365,37 +316,150 @@ static NSString *FLEXingAdBlockBaseScript(void) {
            @"var n=c.length>600?600:c.length;"
            @"for(var i=0;i<n;i++){"
            @"var e=c[i];var m=(e.id||'')+' '+(typeof e.className==='string'?e.className:'');"
+           @"m=m.replace(/([a-z0-9])([A-Z])/g,'$1 $2').toLowerCase();"
            @"if(!W.test(m))continue;"
            @"var cs;try{cs=window.getComputedStyle(e)}catch(x){continue}"
            @"if(cs&&(cs.position==='fixed'||cs.position==='sticky'))"
            @"e.style.setProperty('display','none','important');"
            @"}"
            @"}"
-           @"function sweep(){style();fixed()}"
-           @"sweep();"
-           @"if(!window.__flexingAdBlockV2__){"
-           @"window.__flexingAdBlockV2__=1;"
-           @"if(document.readyState==='loading')"
-           @"document.addEventListener('DOMContentLoaded',sweep,{once:true});"
-           @"window.addEventListener('load',sweep,{once:true});"
+           @"function sweep(){try{style()}catch(e){}try{fixed()}catch(e){}}"
+           @"if(!window.__flexingAdBlockHooks__){"
+           @"window.__flexingAdBlockHooks__=1;"
+           @"if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',sweep);"
+           @"document.addEventListener('readystatechange',sweep);"
+           @"window.addEventListener('load',sweep);"
            @"}"
            @"if(!window.__flexingAdBlockObserver__){"
            @"try{"
            @"var pending=false;"
            @"var mo=new MutationObserver(function(){"
            @"if(pending)return;pending=true;"
-           @"setTimeout(function(){pending=false;sweep()},250);"
+           @"setTimeout(function(){pending=false;sweep()},200);"
            @"});"
-           @"mo.observe(document.documentElement||document.body,{childList:true,subtree:true});"
+           @"mo.observe(document,{childList:true,subtree:true});"
            @"window.__flexingAdBlockObserver__=mo;"
            @"}catch(e){}"
            @"}"
+           @"sweep();"
+           @"setTimeout(sweep,0);setTimeout(sweep,150);setTimeout(sweep,600);"
            @"}catch(e){}"
            @"})();";
 }
 
 static NSString *FLEXingAdBlockScriptSource(void) {
     return [FLEXingCustomSelectorsJS() stringByAppendingString:FLEXingAdBlockBaseScript()];
+}
+
+// ─── document-start UserScript（解决「过早闪退 / 过晚广告已渲染」）──────────────
+//
+// 历史方案只在规则保存时对「当前在屏」的 WKWebView 调 evaluateJavaScript：
+//   · 启动期求值会重入尚未就绪的 WebKit（信号级崩溃，@catch 拦不住）；
+//   · 等安全窗口结束再求值，帖子详情页的广告早已画出来，看起来像没屏蔽。
+// 现在把同一段脚本在 WKWebView 创建时挂进 configuration.userContentController，
+// 由 WebKit 在 document-start 自行执行，不经过宿主进程的 evaluate：
+//   · 页面一解析就带 CSS，动态插入的广告由 MutationObserver 立即收掉；
+//   · 每次导航 / 新 WebView 自动生效，不再「只在保存规则那一刻有效」；
+//   · 启动阶段完全不调用任何 WebKit 求值接口，避开历史闪退路径。
+// 运行中修改选择器仍走 evaluate（此时进程早已稳定），只作为当前页的兜底。
+
+static BOOL FLEXingConfigurationHasWebAdScript(WKWebViewConfiguration *configuration) {
+    WKUserContentController *controller = configuration.userContentController;
+    if (!controller) return NO;
+    for (WKUserScript *script in controller.userScripts) {
+        if ([script.source containsString:@"__flexing_adblock_style__"]) return YES;
+    }
+    return NO;
+}
+
+static void FLEXingAddWebAdScriptToConfiguration(WKWebViewConfiguration *configuration) {
+    if (!configuration || !gFLEXingH5InjectionEnabled) return;
+    if (FLEXingConfigurationHasWebAdScript(configuration)) return;
+    NSString *source = FLEXingAdBlockScriptSource();
+    if (source.length == 0) return;
+    WKUserContentController *controller = configuration.userContentController;
+    if (!controller) {
+        controller = [WKUserContentController new];
+        configuration.userContentController = controller;
+    }
+    WKUserScript *script = [[WKUserScript alloc]
+        initWithSource:source
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+        forMainFrameOnly:NO];
+    [controller addUserScript:script];
+    FLEXingTraceLaunch(@"webad.userScript.add",
+        [NSString stringWithFormat:@"len=%lu", (unsigned long)source.length]);
+}
+
+/// 只判断方法是否由该类自己实现，避免把继承自 UIView 的 initWithFrame: 也改掉。
+static BOOL FLEXingClassDefinesSelector(Class cls, SEL selector) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    if (!methods) return NO;
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == selector) { found = YES; break; }
+    }
+    free(methods);
+    return found;
+}
+
+static IMP gFLEXingOrigInitWithFrameConfiguration = NULL;
+static IMP gFLEXingOrigInitWithFrame = NULL;
+
+static id FLEXingWebViewInitWithFrameConfiguration(WKWebView *self, SEL _cmd,
+                                                   CGRect frame,
+                                                   WKWebViewConfiguration *configuration) {
+    @try {
+        FLEXingAddWebAdScriptToConfiguration(configuration);
+    } @catch (NSException *exception) {
+        FLEXingTraceLaunch(@"webad.userScript.exception", exception.reason ?: @"unknown");
+    }
+    return ((id (*)(id, SEL, CGRect, WKWebViewConfiguration *))
+        gFLEXingOrigInitWithFrameConfiguration)(self, _cmd, frame, configuration);
+}
+
+static id FLEXingWebViewInitWithFrame(WKWebView *self, SEL _cmd, CGRect frame) {
+    if (gFLEXingH5InjectionEnabled && gFLEXingOrigInitWithFrameConfiguration) {
+        @try {
+            WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+            FLEXingAddWebAdScriptToConfiguration(configuration);
+            return ((id (*)(id, SEL, CGRect, WKWebViewConfiguration *))
+                gFLEXingOrigInitWithFrameConfiguration)(
+                    self, @selector(initWithFrame:configuration:), frame, configuration);
+        } @catch (NSException *exception) {
+            FLEXingTraceLaunch(@"webad.userScript.exception", exception.reason ?: @"unknown");
+        }
+    }
+    return ((id (*)(id, SEL, CGRect))gFLEXingOrigInitWithFrame)(self, _cmd, frame);
+}
+
+static void FLEXingInstallWebAdUserScriptHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = NSClassFromString(@"WKWebView");
+        if (!cls) return;
+        SEL designated = @selector(initWithFrame:configuration:);
+        if (FLEXingClassDefinesSelector(cls, designated)) {
+            Method method = class_getInstanceMethod(cls, designated);
+            if (method) {
+                gFLEXingOrigInitWithFrameConfiguration = method_getImplementation(method);
+                method_setImplementation(method, (IMP)FLEXingWebViewInitWithFrameConfiguration);
+            }
+        }
+        SEL frameOnly = @selector(initWithFrame:);
+        if (FLEXingClassDefinesSelector(cls, frameOnly)) {
+            Method method = class_getInstanceMethod(cls, frameOnly);
+            if (method) {
+                gFLEXingOrigInitWithFrame = method_getImplementation(method);
+                method_setImplementation(method, (IMP)FLEXingWebViewInitWithFrame);
+            }
+        }
+        FLEXingTraceLaunch(@"webad.userScript.hook",
+            [NSString stringWithFormat:@"designated=%@ frameOnly=%@",
+                gFLEXingOrigInitWithFrameConfiguration ? @"YES" : @"NO",
+                gFLEXingOrigInitWithFrame ? @"YES" : @"NO"]);
+    });
 }
 
 /// 坐标命中探针：对用户在屏幕上点选的位置执行 document.elementFromPoint，
@@ -469,14 +533,13 @@ static NSArray<WKWebView *> *FLEXingVisibleWebViews(void) {
     return out;
 }
 
-// ─── WKWebView 注入（无全局 hook，且严格避开启动窗口）────────────────────────
+// ─── WKWebView 注入（document-start 为主，evaluate 兜底）──────────────────────
 //
-// 历史：这里曾用 method_setImplementation 全局 hook WKWebView 的四个加载方法，
-// 并在 load 前同步 evaluateJavaScript。1.5.1 拆了 swizzle，但 setWebAdSelectors 仍
-// 在 constructor 安装链里同步 / 下一 runloop 求值，所以「还是一样的闪退」。
-// 真凶是启动期的 evaluateJavaScript 本身，而不是 swizzle。现在两层保险：
-//   ① scheduleWebAdInjectionIfNeeded 只在安全窗口之后才发起注入；
-//   ② FLEXingPrepareWebView / reapplyToVisibleWebViews 内部再查一次窗口，双门禁。
+// 主动路径：FLEXingAddWebAdScriptToConfiguration 在 WebView 创建时把脚本挂进
+// configuration（见上方 document-start 段），页面解析阶段就隐藏，解决「过晚」。
+// 兜底路径：运行中新保存选择器、或规则启用前就已存在的旧 WebView，用
+// evaluateJavaScript 补一次；这里保留启动安全窗口门禁，绝不在启动期求值
+// （历史上的信号级闪退正是启动期 evaluate 引起的）。
 
 /// 只对已经可见、已经完成布局的 WKWebView 注入脚本。
 /// 内置启动门禁：即使调用方漏判，这里也绝不 early-evaluate。
@@ -502,6 +565,9 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     if (self == FLEXingNetworkAdBlocker.class) {
         // 首次类方法调用（constructor 安装链）时记录进程起点，用于 WebKit 安全窗口。
         if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
+        // 必须在 App 创建第一个 WKWebView 之前装好：只是替换 init 的 IMP，
+        // 不做任何 WebKit 求值，真正写 UserScript 发生在 WebView 创建时。
+        FLEXingInstallWebAdUserScriptHook();
         // 旧域名清理可能改写规则文件并触发 Darwin 热重载通知；constructor 阶段做这件事
         // 等于在 App 启动最脆弱的时刻制造IO与重入，推迟到主线程安全窗口之后再跑。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -612,8 +678,9 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
         [NSString stringWithFormat:@"count=%lu uptime=%.1f",
             (unsigned long)clean.count, FLEXingProcessUptime()]);
 
-    // 这里只登记状态，绝不 evaluate。注入由下面的调度器在 WebKit 安全窗口之后执行。
-    // 1.5.1 在此处同步 + 下一 runloop 调 reapplyToVisibleWebViews，是重启闪退真凶。
+    // 状态先落内存：新建 WebView 在 init 时读选择器挂 document-start 脚本；
+    // 已在屏的旧 WebView 由下面的调度器在安全窗口之后 evaluate 兜底。
+    // 绝不在启动期同步 / 下一 runloop 求值（1.5.1 的重启闪退真凶）。
     [FLEXingNetworkAdBlocker scheduleWebAdInjectionIfNeeded];
 }
 
@@ -728,324 +795,6 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     // WKWebView 回调可能永不返回（页面被销毁），3 秒兜底保证 completion 一定触发。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-}
-
-#pragma mark - 只读域名探测 + 自定义名单
-
-+ (void)startDomainProbe {
-    NSLock *lock = FLEXingProbeLock();
-    [lock lock];
-    [gFLEXingObservedHosts removeAllObjects];
-    gFLEXingProbeToken++;
-    NSUInteger token = gFLEXingProbeToken;
-    gFLEXingDomainProbeRunning = YES;
-    [lock unlock];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [lock lock];
-        BOOL valid = (token == gFLEXingProbeToken) && gFLEXingDomainProbeRunning;
-        [lock unlock];
-        if (valid) [NSURLProtocol registerClass:[FLEXingDomainProbeURLProtocol class]];
-    });
-    // 硬超时：绝不常驻轮询，45 秒后自动停止。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFLEXingProbeDuration * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [lock lock];
-        BOOL valid = (token == gFLEXingProbeToken);
-        [lock unlock];
-        if (valid) [FLEXingNetworkAdBlocker stopDomainProbe];
-    });
-}
-
-+ (void)stopDomainProbe {
-    NSLock *lock = FLEXingProbeLock();
-    [lock lock];
-    gFLEXingProbeToken++;
-    gFLEXingDomainProbeRunning = NO;
-    [lock unlock];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSURLProtocol unregisterClass:[FLEXingDomainProbeURLProtocol class]];
-    });
-}
-
-+ (BOOL)isDomainProbeRunning {
-    NSLock *lock = FLEXingProbeLock();
-    [lock lock];
-    BOOL running = gFLEXingDomainProbeRunning;
-    [lock unlock];
-    return running;
-}
-
-+ (void)clearDomainProbe {
-    NSLock *lock = FLEXingProbeLock();
-    [lock lock];
-    [gFLEXingObservedHosts removeAllObjects];
-    [lock unlock];
-}
-
-+ (NSArray<NSDictionary *> *)domainProbeSnapshot {
-    NSLock *lock = FLEXingProbeLock();
-    [lock lock];
-    NSArray *pairs = [gFLEXingObservedHosts allKeys];
-    NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:pairs.count];
-    for (NSString *host in pairs) {
-        NSNumber *count = gFLEXingObservedHosts[host];
-        if ([host isKindOfClass:NSString.class] && count) {
-            [out addObject:@{@"host": host, @"count": count}];
-        }
-    }
-    [lock unlock];
-    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        NSInteger ca = [a[@"count"] integerValue], cb = [b[@"count"] integerValue];
-        if (ca != cb) return cb < ca ? NSOrderedAscending : NSOrderedDescending;
-        return [a[@"host"] compare:b[@"host"]];
-    }];
-    return out.copy;
-}
-
-@end
-
-#pragma mark - 探测结果 UI（只展示，加入名单必须用户手动点）
-
-@interface FLEXingDomainProbeViewController : UITableViewController
-@property (nonatomic, strong) UISwitch *customBlockSwitch;
-@property (nonatomic, strong) NSTimer *refreshTimer;
-@end
-
-@implementation FLEXingDomainProbeViewController
-
-- (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleGrouped];
-    if (self) self.title = @"网络域名探测";
-    return self;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-                             target:self action:@selector(manualAddHost)];
-}
-
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self.tableView reloadData];
-    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
-        target:self selector:@selector(tick) userInfo:nil repeats:YES];
-}
-
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    [self.refreshTimer invalidate];
-    self.refreshTimer = nil;
-}
-
-- (void)tick {
-    if (![FLEXingNetworkAdBlocker isDomainProbeRunning]) {
-        [self.refreshTimer invalidate];
-        self.refreshTimer = nil;
-    }
-    [self.tableView reloadData];
-}
-
-- (NSArray<NSDictionary *> *)rows {
-    return [FLEXingNetworkAdBlocker domainProbeSnapshot];
-}
-
-- (void)showMessage:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"网络域名探测"
-        message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)toggleProbe {
-    if ([FLEXingNetworkAdBlocker isDomainProbeRunning]) {
-        [FLEXingNetworkAdBlocker stopDomainProbe];
-        [self showMessage:@"已停止记录。结果仍保留在本页，可逐条加入拦截名单。"];
-    } else {
-        [self.tableView reloadData];
-        [FLEXingNetworkAdBlocker startDomainProbe];
-        [self.refreshTimer invalidate];
-        self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
-            target:self selector:@selector(tick) userInfo:nil repeats:YES];
-    }
-    [self.tableView reloadData];
-}
-
-- (void)customSwitchChanged:(UISwitch *)sender {
-    FLEXingSaveCustomDomainBlockEnabled(sender.isOn);
-    [FLEXingNetworkAdBlocker setCustomBlockedHosts:FLEXingCustomBlockedHosts() enabled:sender.isOn];
-    [self.tableView reloadData];
-}
-
-- (void)manualAddHost {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"手动添加域名"
-        message:@"只接受纯域名（如 ulogs.umeng.com），不会把路径或参数带进拦截规则。"
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.placeholder = @"ulogs.umeng.com";
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextAutocorrectionTypeNo;
-        field.keyboardType = UIKeyboardTypeURL;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"加入" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *raw = alert.textFields.firstObject.text ?: @"";
-        NSString *host = FLEXingNormalizeBlockedHost(raw);
-        if (!host) {
-            [self showMessage:@"域名格式不合法。请输入形如 example.com 的纯域名。"];
-            return;
-        }
-        [FLEXingNetworkAdBlocker addCustomBlockedHost:host];
-        [self.tableView reloadData];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)showActionsForHost:(NSString *)host {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:host
-        message:@"探测只记录域名，不会自动拦截。加入名单后需打开「自定义域名拦截」开关才生效。"
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"加入自定义拦截名单"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [FLEXingNetworkAdBlocker addCustomBlockedHost:host];
-        [self showMessage:[NSString stringWithFormat:@"已加入：%@\n请确认「自定义域名拦截」开关已打开。", host]];
-        [self.tableView reloadData];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"复制域名"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        UIPasteboard.generalPasteboard.string = host;
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
-        CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 1) return @"本次探测到的域名（按次数排序）";
-    if (section == 2) return @"自定义拦截名单";
-    return nil;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"探测 45 秒后自动停止，只记录 App 自身请求的域名与次数，不改包、不断网。WKWebView 子资源走独立网络进程，这里看不到。";
-    }
-    if (section == 1) return @"点域名可手动加入拦截名单；探测本身绝不修改名单。";
-    if (section == 2) return @"名单对所有已注入 App 生效；只拦 NSURLSession / NSURLConnection / UIWebView 请求，不影响 WKWebView 子资源。";
-    return nil;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 2;
-    if (section == 1) {
-        NSUInteger count = [self rows].count;
-        return count > 0 ? count : 1;
-    }
-    NSUInteger count = FLEXingCustomBlockedHosts().count;
-    return count > 0 ? count : 1;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DomainProbeCell"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                      reuseIdentifier:@"DomainProbeCell"];
-    }
-    cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    cell.textLabel.textColor = UIColor.labelColor;
-    cell.detailTextLabel.text = nil;
-
-    if (indexPath.section == 0) {
-        if (indexPath.row == 0) {
-            BOOL running = [FLEXingNetworkAdBlocker isDomainProbeRunning];
-            cell.textLabel.text = running ? @"停止探测" : @"开始 45 秒域名探测";
-            cell.textLabel.textColor = running ? UIColor.systemRedColor : UIColor.systemBlueColor;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"已记录 %lu 个域名",
-                                         (unsigned long)[self rows].count];
-        } else {
-            cell.textLabel.text = @"自定义域名拦截";
-            cell.detailTextLabel.text = @"只拦名单里的域名；需手动加入";
-            if (!self.customBlockSwitch) {
-                self.customBlockSwitch = [[UISwitch alloc] init];
-                [self.customBlockSwitch addTarget:self
-                    action:@selector(customSwitchChanged:)
-                          forControlEvents:UIControlEventValueChanged];
-            }
-            self.customBlockSwitch.on = FLEXingIsCustomDomainBlockEnabled();
-            cell.accessoryView = self.customBlockSwitch;
-        }
-        return cell;
-    }
-
-    NSArray<NSString *> *hosts;
-    if (indexPath.section == 1) {
-        NSArray<NSDictionary *> *rows = [self rows];
-        if (rows.count == 0) {
-            cell.textLabel.text = @"暂无记录，点上面开始探测";
-            cell.textLabel.textColor = UIColor.secondaryLabelColor;
-            return cell;
-        }
-        NSDictionary *row = rows[indexPath.row];
-        cell.textLabel.text = row[@"host"];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ 次", row[@"count"]];
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
-    }
-
-    hosts = FLEXingCustomBlockedHosts();
-    if (hosts.count == 0) {
-        cell.textLabel.text = @"名单为空，可手动添加或从探测结果加入";
-        cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        return cell;
-    }
-    cell.textLabel.text = hosts[indexPath.row];
-    return cell;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 0 && indexPath.row == 0) {
-        [self toggleProbe];
-        return;
-    }
-    if (indexPath.section == 1) {
-        NSArray<NSDictionary *> *rows = [self rows];
-        if (indexPath.row < rows.count) [self showActionsForHost:rows[indexPath.row][@"host"]];
-    }
-}
-
-@end
-
-// presentDomainProbeFromHost: 需要引用下面才定义的 FLEXingDomainProbeViewController，
-// 所以只能放在文件末尾。这里用分类实现，避免与主 @implementation 重名
-// （同名 @implementation 出现两次会报 reimplementation of class）。
-// 方法已在 .h 的主接口声明，调用方无感知。
-@implementation FLEXingNetworkAdBlocker (DomainProbePresentation)
-
-+ (void)presentDomainProbeFromHost:(UIViewController *)host {
-    if (![host isKindOfClass:UIViewController.class]) return;
-    FLEXingDomainProbeViewController *probe = [[FLEXingDomainProbeViewController alloc] init];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (host.navigationController) {
-            [host.navigationController pushViewController:probe animated:YES];
-            return;
-        }
-        if (host.presentedViewController) return;
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:probe];
-        [host presentViewController:nav animated:YES completion:nil];
-    });
 }
 
 @end
