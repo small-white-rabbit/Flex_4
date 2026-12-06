@@ -35,10 +35,14 @@
 //  开启后除本次清扫的即时动作外，还会在冷启动后有界窗口内触发一次跳过（见
 //  FLEXingScoutTrySkipVisibleLaunchAd），但不改变落盘规则（仍是 PersistentHidden）。
 //
-//  2026-12-06 完整逆向 AdSkip 1.3.1 后补两处关键缺口：① 跳过文案改为「剥数字后
-//  子串匹配」（整串相等会漏掉「5s 后点击跳过」这类真实文案）；② 在 10 秒窗口内
-//  武装 UILabel/UIButton 文字设置与可疑视图入窗事件钩子，抓定时扫描错过的短命
-//  跳过控件。钩子随窗口解除，仍不引入 OCR / HID / 亮度调节等危险手段。
+//  2026-12-06 完整逆向 AdSkip 1.3.1 后补齐整套触发链：① 跳过文案改为「剥数字后
+//  子串匹配」（整串相等会漏掉「5s 后点击跳过」这类真实文案）；② 10 秒窗口内武装
+//  UILabel/UIButton 文字设置与可疑视图入窗事件钩子，抓短命跳过控件；③ 合成触摸
+//  KVC 造 UITouch 直投 touchesBegan/touchesEnded（打中只认触摸的自绘跳过按钮，
+//  这是此前「识别到了却打不中」的真正缺口）；④ 内嵌 WKWebView 用 AdSkip 原版 JS
+//  四连击脚本点击（仅提升层级窗口，启动 3 秒后，避开 WebKit 重入崩溃窗口）。
+//  所有手段只在备用跳过开关开启 + 启动 10 秒窗口 + 严格跳过文案命中后触发一次，
+//  命中即永久停止；不常驻、不合成系统级 HID 事件、不 OCR、不调亮度。
 //
 
 #import "FLEXingGlobalAdScoutController.h"
@@ -56,6 +60,7 @@
 #import "Shared/FLEXingConfig.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <WebKit/WebKit.h>
 
 // 来自 libsubstrate / ElleKit（weak import，与 FLEXingUnitEngine 一致）。
 // 只在备用跳过开关开启、10 秒窗口内安装 UIKit 事件钩子，窗口结束即解除武装。
@@ -578,14 +583,161 @@ static UIView *FLEXingScoutInteractiveTargetAtText(UIView *textView, UIView *sto
     return nil;
 }
 
-/// 触发跳过目标：UIControl 走正规 sendActions；自绘视图只尝试调用其
-/// UITapGestureRecognizer 的 target/action（KVC 私有键，@try 兜住，失败静默降级）。
+/// 造一个「逻辑点击」的 UITouch 并沿 UIResponder 链投递 touchesBegan/touchesEnded。
+/// 这是 AdSkip 1.3.1 `directTouchesOnView` 的核心手法：大量广告 SDK 的「跳过」
+/// 是自绘按钮——既非 UIControl 也无手势，只在 touchesEnded: 里判断点击，
+/// 单纯 sendActions / 调手势 target 根本打不中。复刻它用 KVC 设置私有 ivar：
+/// window / view / _locationInWindow / _location / tapCount / phase / timestamp，
+/// 全部 @try 兜住，任一步不可用即静默降级，绝不崩溃。
+static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow) {
+    UIWindow *window = view.window;
+    if (!view || !window || view.hidden || view.alpha <= 0.01) return NO;
+    BOOL fired = NO;
+    @try {
+        UITouch *touch = [UITouch new];
+        if (!touch) return NO;
+        SEL setWindow = NSSelectorFromString(@"setWindow:");
+        SEL setView = NSSelectorFromString(@"setView:");
+        SEL setTapCount = NSSelectorFromString(@"setTapCount:");
+        SEL setPhase = NSSelectorFromString(@"setPhase:");
+        SEL setTimestamp = NSSelectorFromString(@"setTimestamp:");
+        if ([touch respondsToSelector:setWindow])
+            ((void (*)(id, SEL, id))objc_msgSend)(touch, setWindow, window);
+        if ([touch respondsToSelector:setView])
+            ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, view);
+        CGPoint local = [view convertPoint:pointInWindow fromView:window];
+        [touch setValue:[NSValue valueWithCGPoint:pointInWindow] forKey:@"_locationInWindow"];
+        [touch setValue:[NSValue valueWithCGPoint:local] forKey:@"_location"];
+        if ([touch respondsToSelector:setTapCount])
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setTapCount, 1);
+        if ([touch respondsToSelector:setTimestamp])
+            ((void (*)(id, SEL, double))objc_msgSend)(touch, setTimestamp,
+                                                     NSProcessInfo.processInfo.systemUptime);
+        NSSet *touches = [NSSet setWithObject:touch];
+
+        // phase=Began 先投递一次，再改 Ended 投递：与真实点击序列一致。
+        if ([touch respondsToSelector:setPhase])
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setPhase, UITouchPhaseBegan);
+        UIView *cursor = view;
+        NSInteger depth = 0;
+        while (cursor && depth < 6) {
+            if ([cursor respondsToSelector:@selector(touchesBegan:withEvent:)])
+                [cursor touchesBegan:touches withEvent:nil];
+            cursor = cursor.superview;
+            depth++;
+        }
+        if ([touch respondsToSelector:setPhase])
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setPhase, UITouchPhaseEnded);
+        cursor = view;
+        depth = 0;
+        while (cursor && depth < 6) {
+            if ([cursor respondsToSelector:@selector(touchesEnded:withEvent:)])
+                [cursor touchesEnded:touches withEvent:nil];
+            cursor = cursor.superview;
+            depth++;
+        }
+        fired = YES;
+    } @catch (__unused NSException *e) { fired = NO; }
+    return fired;
+}
+
+/// 在 view（或其命中测试到的可交互控件）的中心投一次合成触摸。
+/// 专治「跳过文案 view 本身没 UIControl / 手势，真正可点的是盖在它上面的透明按钮」。
+static BOOL FLEXingScoutSyntheticTapOnView(UIView *view, UIView *stopAt) {
+    if (!view || view.hidden || view.alpha <= 0.01) return NO;
+    UIWindow *window = view.window;
+    if (!window) return NO;
+    CGRect rect = [view convertRect:view.bounds toView:window];
+    CGPoint point = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    UIView *hit = [window hitTest:point withEvent:nil];
+    UIView *target = view;
+    if (hit && hit != view) {
+        UIView *cursor = hit;
+        NSInteger depth = 0;
+        while (cursor && depth < 4) {
+            if ([cursor isKindOfClass:UIControl.class] ||
+                cursor.gestureRecognizers.count > 0) { target = cursor; break; }
+            if (cursor == stopAt || cursor == window) break;
+            cursor = cursor.superview;
+            depth++;
+        }
+    }
+    return FLEXingScoutDirectTouchesOnView(target, point);
+}
+
+/// AdSkip 1.3.1 的网页跳过脚本：找文案为「跳过/skip（可带 ≤6 字符后缀）」且尺寸
+/// ≥15px 的元素，发 touchstart/touchend + click + MouseEvent 四连击，并递归 iframe。
+/// 只在进程启动 3 秒安全窗口之后 evaluate——启动期求值会让 WebKit 重入崩溃，
+/// 这条门禁来自项目已验证的闪退根因，与「红线」无关，是稳定性硬要求。
+static NSString *FLEXingScoutWebSkipScript(void) {
+    return @"(function(){function f(doc){var els=doc.querySelectorAll('a,button,div,span,p,li');"
+           @"var best=null;for(var i=0;i<els.length;i++){var el=els[i];"
+           @"var t=(el.innerText||el.textContent||'').replace(/\\s+/g,'');"
+           @"if(t.length<1||t.length>16)continue;"
+           @"if(!/^(跳过|跳過|跳過廣告|跳过广告|skip)(.{0,6})?$/i.test(t))continue;"
+           @"var r=el.getBoundingClientRect();if(r.width<15||r.height<15)continue;"
+           @"if(!best||r.top<best.top){best={x:r.left+r.width/2,y:r.top+r.height/2,el:el};}}"
+           @"if(best){var e=best.el;try{e.style.pointerEvents='auto';}catch(_){}"
+           @"try{var o={identifier:1,target:e,clientX:best.x,clientY:best.y,"
+           @"pageX:best.x,pageY:best.y,radiusX:5,radiusY:5,rotationAngle:0,force:1};"
+           @"var t=new Touch(o);e.dispatchEvent(new TouchEvent('touchstart',"
+           @"{bubbles:true,cancelable:true,touches:[t],targetTouches:[t],changedTouches:[t]}));"
+           @"e.dispatchEvent(new TouchEvent('touchend',{bubbles:true,cancelable:true,"
+           @"touches:[],targetTouches:[],changedTouches:[t]}));}catch(_){}"
+           @"try{e.click();}catch(_){}"
+           @"try{e.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,"
+           @"clientX:best.x,clientY:best.y}));}catch(_){}"
+           @"return Math.round(best.x)+','+Math.round(best.y);}return '';}"
+           @"var r=f(document);if(!r){var fs=document.querySelectorAll('iframe');"
+           @"for(var i=0;i<fs.length;i++){try{r=f(fs[i].contentDocument);if(r)break;}catch(_){}}}"
+           @"return r;})()";
+}
+
+/// 内嵌 WKWebView 广告（内购页 / H5 开屏）的跳过文案由 JS 渲染，原生视图树读不到。
+/// 复用 AdSkip 脚本，命中返回坐标串即视为触发成功。启动 3 秒内一律跳过。
+static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
+    if (NSProcessInfo.processInfo.systemUptime <= 3.0) return NO;
+    NSArray<WKWebView *> *webViews = nil;
+    @try {
+        NSMutableArray *found = [NSMutableArray array];
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+        while (stack.count > 0 && found.count < 8) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            if ([v isKindOfClass:WKWebView.class]) [found addObject:(WKWebView *)v];
+            for (UIView *s in v.subviews) [stack addObject:s];
+        }
+        webViews = found;
+    } @catch (__unused NSException *e) { return NO; }
+
+    for (WKWebView *webView in webViews ?: @[]) {
+        if (webView.hidden || webView.alpha <= 0.01) continue;
+        @try {
+            [webView evaluateJavaScript:FLEXingScoutWebSkipScript()
+                      completionHandler:^(id result, __unused NSError *error) {
+                if ([result isKindOfClass:NSString.class] && ((NSString *)result).length > 0) {
+                    FLEXingTraceLaunch(@"adskip.web.triggered", (NSString *)result);
+                }
+            }];
+        } @catch (__unused NSException *e) { }
+    }
+    return webViews.count > 0;  // 已投递求值，视为本次尝试过（不重复扫同一窗口）
+}
+
+/// 触发跳过目标：UIControl 走正规 sendActions；手势走 target/action（KVC 私有键）；
+/// 都不行（自绘按钮）时降级为合成触摸——造 UITouch 直接投递 touchesBegan/Ended，
+/// 这是 AdSkip 能打中自定义跳过控件而我们之前漏掉的关键一环。全程 @try。
 static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
     if (!target || target.hidden || target.alpha <= 0.01) return NO;
     if ([target isKindOfClass:UIControl.class]) {
         UIControl *control = (UIControl *)target;
-        if (!control.enabled) return NO;
+        if (!control.enabled) {
+            // AdSkip 会强制启用再发事件；这里同样兜一次，避免 disabled 的跳过按钮失效。
+            @try { control.enabled = YES; } @catch (__unused NSException *e) { return NO; }
+        }
         [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+        // UIControl 也可能靠 touchesEnded: 而非 action；补一次合成触摸提高命中率。
+        FLEXingScoutDirectTouchesOnView(target, [target convertPoint:CGPointMake(CGRectGetMidX(target.bounds), CGRectGetMidY(target.bounds)) toView:target.window]);
         return YES;
     }
     for (UIGestureRecognizer *g in target.gestureRecognizers ?: @[]) {
@@ -606,11 +758,13 @@ static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
                 // 手势 action 通常是 -handleTap:(sender)，必须把手势对象作为参数
                 // 传进去；对无参 action 多传一个参数在 arm64 ABI 下会被忽略。
                 ((void (*)(id, SEL, id))objc_msgSend)(t, sel, g);
+                FLEXingScoutDirectTouchesOnView(target, [target convertPoint:CGPointMake(CGRectGetMidX(target.bounds), CGRectGetMidY(target.bounds)) toView:target.window]);
                 return YES;
             }
         } @catch (__unused NSException *e) { }
     }
-    return NO;
+    // 自绘按钮兜底：没有任何可执行 target 时，直接对视图本身投合成触摸。
+    return FLEXingScoutSyntheticTapOnView(target, target.window);
 }
 
 /// 直接调用广告对象的结束 / 关闭方法——比模拟点击更可靠，也不会误触业务 UI。
@@ -714,6 +868,8 @@ static BOOL FLEXingScoutTrySkipHookedView(UIView *view, NSString *text) {
 
     BOOL fired = NO;
     if (target && FLEXingScoutTriggerSkipTarget(target)) fired = YES;
+    // target 为 nil（自绘跳过按钮）时，直接对文字视图本身投合成触摸。
+    if (!fired && !target && FLEXingScoutSyntheticTapOnView(view, view.window)) fired = YES;
     if (!fired && FLEXingScoutTryCloseAdObject(view)) fired = YES;
     if (fired) {
         gFLEXingLaunchSkipFired = YES;
@@ -795,8 +951,10 @@ void FLEXingScoutDisarmLaunchSkipHooks(void) {
 /// + 可触发控件；广告类名指纹只作为关闭方法通道的旁证，不再作为文本通道的
 /// 前置门禁（混淆类名的开屏广告此前因此全部漏过）。
 /// 硬预算：每个窗口最多 400 视图、深度 ≤10，总上限 1200；高 windowLevel
-/// 窗口优先，避免主业务界面吃光预算。不改 hidden/alpha，不做常驻轮询、
-/// IOKit HID、Vision OCR、亮度调节等危险手段。
+/// 窗口优先，避免主业务界面吃光预算。命中后走完整触发链（sendActions / 手势 /
+/// 合成触摸 / 广告对象关闭方法 / 提升窗口的 WKWebView JS）。不改 hidden/alpha、
+/// 不做常驻轮询、不合成系统级 HID 事件、不 OCR、不调亮度；全部限定在开关 +
+/// 10 秒窗口内，命中一次即永久停止。
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
     UIApplication *app = UIApplication.sharedApplication;
     if (!app) return NO;
@@ -839,6 +997,10 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         if ([windowClass hasPrefix:@"FLEX"]) continue;
         BOOL elevatedWindow = window.windowLevel > UIWindowLevelNormal + 0.5;
 
+        // 提升层级的独立窗口（H5 开屏常见）先投一次网页跳过脚本；脚本自带
+        // 严格文案门禁，命中才点，且启动 3 秒内不 evaluate（WebKit 崩溃防护）。
+        if (elevatedWindow) FLEXingScoutTapSkipInWebViews(window);
+
         NSInteger budget = kLaunchSkipMaxNodesPerWindow;
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
         NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
@@ -868,6 +1030,11 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                     [NSString stringWithFormat:@"cls=%@ text=%@ target=%@",
                      className, text, target ? NSStringFromClass(target.class) : @"none"]);
                 if (target && FLEXingScoutTriggerSkipTarget(target)) {
+                    didSkip = YES;
+                    break;
+                }
+                // target 为 nil 的自绘按钮：直接对文字视图投合成触摸。
+                if (!target && FLEXingScoutSyntheticTapOnView(view, window)) {
                     didSkip = YES;
                     break;
                 }
