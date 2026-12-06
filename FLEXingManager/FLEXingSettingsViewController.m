@@ -436,8 +436,8 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 - (void)confirmClearLearnedPoints {
     NSUInteger count = FLEXingAdSkipLearnedPointCount();
     NSString *message = [NSString stringWithFormat:
-        @"当前记录了 %lu 个 App 的跳过按钮坐标。\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
-        (unsigned long)count];
+        @"当前记录了 %lu 个 App 的跳过按钮坐标。\n\n%@\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
+        (unsigned long)count, FLEXingAdSkipLearnedPointDiagnostics(nil)];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除已学习的跳过位置"
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];

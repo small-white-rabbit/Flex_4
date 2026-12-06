@@ -39,6 +39,10 @@ NSString * const FLEXingAdSkipPointKeyChannel       = @"ch";
 NSString * const FLEXingAdSkipPointKeyTime          = @"ts";
 static NSString * const kAdSkipPointToken           = @"token";
 static NSString * const kAdSkipPointGlobalToken     = @"gtoken";
+// 阈值 >1e9 表示「清除时刻的 Unix 时间戳」，<=1e9 是升级前遗留的递增计数令牌。
+static const NSTimeInterval kAdSkipThresholdEpoch   = 1e9;
+// 实现在「统计」段；FLEXingAdSkipLearnedPoint 定义在它前面，先声明避免隐式声明。
+static NSDictionary<NSString *, NSDictionary *> *_adSkipAllRecords(void);
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────────
 
@@ -184,19 +188,24 @@ static NSString *_adSkipContainerPath(void) {
             stringByAppendingPathComponent:FLEXingAdSkipPointsFile];
 }
 
-static NSInteger _adSkipGlobalToken(void) {
+// 清除阈值。旧版写的是递增计数（0/1/2…），新版写的是清除时刻时间戳。
+static NSTimeInterval _adSkipGlobalThreshold(void) {
     id v = FLEXingLoadPreferences()[kAdSkipLearnedToken];
-    return [v respondsToSelector:@selector(integerValue)] ? [v integerValue] : 0;
+    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0.0;
 }
 
-static NSInteger _adSkipAppToken(NSString *bundleID) {
+static NSTimeInterval _adSkipAppThreshold(NSString *bundleID) {
     NSDictionary *tokens = FLEXingLoadPreferences()[kAdSkipLearnedTokens];
-    if (![tokens isKindOfClass:NSDictionary.class]) return 0;
+    if (![tokens isKindOfClass:NSDictionary.class]) return 0.0;
     id v = tokens[bundleID];
-    return [v respondsToSelector:@selector(integerValue)] ? [v integerValue] : 0;
+    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0.0;
 }
 
-/// 记录是否仍可用于抢跑：坐标合法 + 两级重置令牌都还是保存时的值。
+/// 记录是否仍可用于抢跑：坐标合法 + 学习时间晚于最后一次清除。
+/// 2026-12-07 修复：旧版用「记录里的 token == 共享 plist 里的 token」判定，隐含
+/// 要求注入进程能读到共享配置。注入进程实际读不到/写入被拒，用户点过一次清除后
+/// 新记录永远带着旧 token，被判死 → 独立 App 里永远显示「未学习」。现在只比时间戳，
+/// 保存端不需要读任何共享配置；旧版计数型令牌与无 ts 的记录仍兼容。
 static BOOL _adSkipRecordValid(NSDictionary *rec, NSString *bundleID) {
     if (![rec isKindOfClass:NSDictionary.class]) return NO;
     NSNumber *nx = rec[FLEXingAdSkipPointKeyNX];
@@ -205,10 +214,23 @@ static BOOL _adSkipRecordValid(NSDictionary *rec, NSString *bundleID) {
         ![ny respondsToSelector:@selector(doubleValue)]) return NO;
     double x = nx.doubleValue, y = ny.doubleValue;
     if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) return NO;
+
+    NSTimeInterval global = _adSkipGlobalThreshold();
+    NSTimeInterval app = _adSkipAppThreshold(bundleID);
+    id tsValue = rec[FLEXingAdSkipPointKeyTime];
+    NSTimeInterval ts = [tsValue respondsToSelector:@selector(doubleValue)]
+        ? [tsValue doubleValue] : 0.0;
+
+    if (global > kAdSkipThresholdEpoch || app > kAdSkipThresholdEpoch) {
+        // 有清除动作：必须是在那之后重新学到的坐标。
+        return ts > global && ts > app;
+    }
+    if (ts > 0.0) return YES;  // 旧版计数型阈值无法与时间戳比较，不把新记录判死
+    // 极老的升级前记录（无 ts）：退回 token 字段比较。
     id t = rec[kAdSkipPointToken], gt = rec[kAdSkipPointGlobalToken];
-    NSInteger rt  = [t respondsToSelector:@selector(integerValue)]  ? [t integerValue]  : 0;
-    NSInteger rgt = [gt respondsToSelector:@selector(integerValue)] ? [gt integerValue] : 0;
-    return rt == _adSkipAppToken(bundleID) && rgt == _adSkipGlobalToken();
+    double rt  = [t respondsToSelector:@selector(doubleValue)]  ? [t doubleValue]  : 0.0;
+    double rgt = [gt respondsToSelector:@selector(doubleValue)] ? [gt doubleValue] : 0.0;
+    return rt == app && rgt == global;
 }
 
 static NSDictionary *_adSkipSharedRecords(void) {
@@ -239,50 +261,39 @@ static BOOL _adSkipWriteShared(NSMutableDictionary *prefs) {
 
 NSDictionary *FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return nil;
-    NSDictionary *shared = _adSkipSharedRecords()[bundleIdentifier];
-    NSDictionary *local  = _adSkipLocalRecords()[bundleIdentifier];
-    BOOL sharedOK = _adSkipRecordValid(shared, bundleIdentifier);
-    BOOL localOK  = _adSkipRecordValid(local, bundleIdentifier);
-    if (!sharedOK && !localOK) return nil;
-    if (sharedOK && !localOK) return shared;
-    if (localOK && !sharedOK) return local;
-    // 都有效时取更新时间更近的一条（容器记录通常更贴近本进程最近一次成功）。
-    id a = local[FLEXingAdSkipPointKeyTime], b = shared[FLEXingAdSkipPointKeyTime];
-    double ta = [a respondsToSelector:@selector(doubleValue)] ? [a doubleValue] : 0;
-    double tb = [b respondsToSelector:@selector(doubleValue)] ? [b doubleValue] : 0;
-    return ta >= tb ? local : shared;
+    // 关键修复：学习记录由注入进程写在「目标 App 的数据容器」里，管理 App 自己
+    // 的容器没有。旧实现只查共享 plist + 本进程容器，导致独立 App 的单 App 设置页
+    // 永远显示「未学习」（共享写入在沙盒里通常失败）。统一走全容器汇总。
+    NSDictionary *rec = _adSkipAllRecords()[bundleIdentifier];
+    return _adSkipRecordValid(rec, bundleIdentifier) ? rec : nil;
 }
 
 BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *record) {
     if (bundleIdentifier.length == 0 || ![record isKindOfClass:NSDictionary.class]) return NO;
     NSMutableDictionary *rec = [record mutableCopy];
-    rec[kAdSkipPointToken]       = @(_adSkipAppToken(bundleIdentifier));
-    rec[kAdSkipPointGlobalToken] = @(_adSkipGlobalToken());
-
-    BOOL anyOK = NO;
-    // ① 本进程容器：注入进程唯一保证可写的位置。
-    NSString *path = _adSkipContainerPath();
-    if (path.length > 0) {
-        NSString *dir = [path stringByDeletingLastPathComponent];
-        NSFileManager *fm = NSFileManager.defaultManager;
-        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSMutableDictionary *local = [_adSkipLocalRecords() mutableCopy] ?: [NSMutableDictionary dictionary];
-        local[bundleIdentifier] = rec;
-        if ([local writeToFile:path atomically:YES]) {
-            anyOK = YES;
-            // 放开权限，让有 no-sandbox 权限的管理 App 能扫到这份记录。
-            [fm setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:path error:nil];
-            [fm setAttributes:@{NSFilePosixPermissions: @(0755)} ofItemAtPath:dir error:nil];
-        }
+    // 令牌字段仅为兼容旧版读取路径保留；新版有效性只看 ts，不依赖注入进程读共享配置。
+    rec[kAdSkipPointToken]       = @(_adSkipAppThreshold(bundleIdentifier));
+    rec[kAdSkipPointGlobalToken] = @(_adSkipGlobalThreshold());
+    if (![rec[FLEXingAdSkipPointKeyTime] respondsToSelector:@selector(doubleValue)]) {
+        rec[FLEXingAdSkipPointKeyTime] = @([NSDate date].timeIntervalSince1970);
     }
-    // ② 共享 plist：best-effort。写成功时管理 App 能直接显示统计并直接删记录；
-    //    注入进程被沙盒拒绝也没关系，容器记录 + 重置令牌机制照样完整生效。
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy] ?: [NSMutableDictionary dictionary];
-    shared[bundleIdentifier] = rec;
-    prefs[kAdSkipLearnedPoints] = shared;
-    if (_adSkipWriteShared(prefs)) anyOK = YES;
-    return anyOK;
+
+    // 只写本进程容器。绝不 read-modify-write 共享 plist：注入进程拿到的是旧快照，
+    // 一旦写成功会把管理 App 刚写入的清除阈值 / 其它配置整体覆盖回去，属于
+    // 「影响原有功能」。管理 App 现在会扫全部容器，共享表只作历史兼容读取。
+    NSString *path = _adSkipContainerPath();
+    if (path.length == 0) return NO;
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableDictionary *local = [_adSkipLocalRecords() mutableCopy] ?: [NSMutableDictionary dictionary];
+    local[bundleIdentifier] = rec;
+    if (![local writeToFile:path atomically:YES]) return NO;
+    // 注入进程常以 root 运行，默认 0600 会让管理 App 读不到；文件与目录都放开，
+    // 与 FLEXingRuleStore 的容器镜像同一套权限处理。
+    [fm setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:path error:nil];
+    [fm setAttributes:@{NSFilePosixPermissions: @(0755)} ofItemAtPath:dir error:nil];
+    return YES;
 }
 
 static BOOL _adSkipClearLocalRecords(BOOL all, NSString *bundleID) {
@@ -299,9 +310,9 @@ BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return NO;
     NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
     NSMutableDictionary *tokens = [prefs[kAdSkipLearnedTokens] mutableCopy] ?: [NSMutableDictionary dictionary];
-    NSInteger t = [tokens[bundleIdentifier] respondsToSelector:@selector(integerValue)]
-        ? [tokens[bundleIdentifier] integerValue] : 0;
-    tokens[bundleIdentifier] = @(t + 1);
+    // 写「清除时刻」而不是递增计数：目标 App 冷启动学到的新记录 ts 必然更晚，
+    // 无需跨进程同步令牌就能自动变成有效记录。
+    tokens[bundleIdentifier] = @([NSDate date].timeIntervalSince1970);
     prefs[kAdSkipLearnedTokens] = tokens;
     NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy] ?: [NSMutableDictionary dictionary];
     [shared removeObjectForKey:bundleIdentifier];
@@ -313,36 +324,81 @@ BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier) {
 
 BOOL FLEXingClearAllAdSkipLearnedPoints(void) {
     NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    prefs[kAdSkipLearnedToken] = @(_adSkipGlobalToken() + 1);
+    prefs[kAdSkipLearnedToken] = @([NSDate date].timeIntervalSince1970);
     [prefs removeObjectForKey:kAdSkipLearnedPoints];
     _adSkipClearLocalRecords(YES, nil);
     return _adSkipWriteShared(prefs);
 }
 
-/// 管理 App 编译期带 FLEXING_MANAGER_APP 且有 no-sandbox 权限，扫描全部数据容器汇总；
-/// 注入进程只看到共享 plist + 自己的容器，双方读到的有效记录集合一致（令牌校验统一）。
-static NSDictionary<NSString *, NSDictionary *> *_adSkipAllRecords(void) {
-    NSMutableDictionary *all = [NSMutableDictionary dictionary];
-    NSDictionary *shared = _adSkipSharedRecords();
-    if (shared) [all addEntriesFromDictionary:shared];
-    NSDictionary *local = _adSkipLocalRecords();
-    if (local) [all addEntriesFromDictionary:local];
-#ifdef FLEXING_MANAGER_APP
-    NSFileManager *fm = NSFileManager.defaultManager;
+/// 所有可能的记忆文件路径。管理 App 下用与 FLEXingRuleStore 容器镜像完全相同的
+/// 发现逻辑（LSApplicationWorkspace 的真实容器 + 自身容器父目录 + 常见挂载点兜底），
+/// 不再只硬编码两个 /var/mobile 前缀——roothide 下前缀与实际路径不一致会全漏。
+/// 注入进程只返回「本进程容器」，不越权扫别的 App。
+static NSArray<NSString *> *_adSkipContainerPaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
     NSString *relative = [@"Library/Preferences" stringByAppendingPathComponent:FLEXingAdSkipPointsFile];
-    NSArray<NSString *> *roots = @[@"/var/mobile/Containers/Data/Application",
-                                   @"/private/var/mobile/Containers/Data/Application"];
+    void (^add)(NSString *) = ^(NSString *container) {
+        if (container.length == 0) return;
+        NSString *p = [container stringByAppendingPathComponent:relative];
+        if (![paths containsObject:p]) [paths addObject:p];
+    };
+    NSString *home = NSHomeDirectory();
+    add(home);
+#ifdef FLEXING_MANAGER_APP
+    @try {
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        SEL defaultSelector = NSSelectorFromString(@"defaultWorkspace");
+        SEL listSelector = NSSelectorFromString(@"allInstalledApplications");
+        if (workspaceClass && [workspaceClass respondsToSelector:defaultSelector]) {
+            id workspace = ((id (*)(id, SEL))[workspaceClass methodForSelector:defaultSelector])(workspaceClass, defaultSelector);
+            if (workspace && [workspace respondsToSelector:listSelector]) {
+                NSArray *proxies = ((id (*)(id, SEL))[workspace methodForSelector:listSelector])(workspace, listSelector);
+                if (![proxies isKindOfClass:NSArray.class]) proxies = nil;
+                for (id proxy in proxies) {
+                    SEL containerSelector = NSSelectorFromString(@"dataContainerURL");
+                    if (![proxy respondsToSelector:containerSelector]) continue;
+                    id url = ((id (*)(id, SEL))[proxy methodForSelector:containerSelector])(proxy, containerSelector);
+                    if ([url isKindOfClass:NSURL.class]) add([(NSURL *)url path]);
+                }
+            }
+        }
+    } @catch (__unused NSException *e) { }
+
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    NSString *parent = [home stringByDeletingLastPathComponent];
+    if ([parent.lastPathComponent isEqualToString:@"Application"]) [roots addObject:parent];
+    [roots addObject:@"/var/mobile/Containers/Data/Application"];
+    [roots addObject:@"/private/var/mobile/Containers/Data/Application"];
+    NSFileManager *fm = NSFileManager.defaultManager;
     for (NSString *root in roots) {
         NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
-        for (NSString *child in children) {
-            NSString *p = [[root stringByAppendingPathComponent:child]
-                           stringByAppendingPathComponent:relative];
-            NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
-            if (![d isKindOfClass:NSDictionary.class]) continue;
-            for (NSString *k in d) if (!all[k]) all[k] = d[k];
-        }
+        for (NSString *child in children) add([root stringByAppendingPathComponent:child]);
     }
 #endif
+    return paths;
+}
+
+/// 汇总共享 plist + 所有可见容器的记录；同一 bundleID 存在多份时取 ts 最新的
+/// （App 重装会换容器 UUID，旧容器里可能残留过期记录）。
+static NSDictionary<NSString *, NSDictionary *> *_adSkipAllRecords(void) {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    void (^merge)(NSDictionary *) = ^(NSDictionary *d) {
+        if (![d isKindOfClass:NSDictionary.class]) return;
+        for (NSString *key in d) {
+            NSDictionary *rec = d[key];
+            if (![rec isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *old = all[key];
+            if (!old) { all[key] = rec; continue; }
+            id newTS = rec[FLEXingAdSkipPointKeyTime], oldTS = old[FLEXingAdSkipPointKeyTime];
+            double a = [newTS respondsToSelector:@selector(doubleValue)] ? [newTS doubleValue] : 0.0;
+            double b = [oldTS respondsToSelector:@selector(doubleValue)] ? [oldTS doubleValue] : 0.0;
+            if (a >= b) all[key] = rec;
+        }
+    };
+    merge(_adSkipSharedRecords());
+    for (NSString *path in _adSkipContainerPaths()) {
+        merge([NSDictionary dictionaryWithContentsOfFile:path]);
+    }
     return all;
 }
 
@@ -357,7 +413,12 @@ NSUInteger FLEXingAdSkipLearnedPointCount(void) {
 
 NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier) {
     NSDictionary *rec = FLEXingAdSkipLearnedPoint(bundleIdentifier);
-    if (!rec) return @"未学习：下次成功跳过后自动记录坐标";
+    if (!rec) {
+        // 区分「压根没学到」与「学到了但被清除 / 坐标非法」，避免用户以为功能没工作。
+        NSDictionary *raw = _adSkipAllRecords()[bundleIdentifier];
+        return raw ? @"未学习：发现已失效的旧坐标，下次成功跳过后自动记录"
+                   : @"未学习：下次成功跳过后自动记录坐标";
+    }
     NSNumber *nx = rec[FLEXingAdSkipPointKeyNX], *ny = rec[FLEXingAdSkipPointKeyNY];
     NSNumber *hits = rec[FLEXingAdSkipPointKeyHits], *ts = rec[FLEXingAdSkipPointKeyTime];
     NSString *ch = rec[FLEXingAdSkipPointKeyChannel] ?: @"?";
@@ -372,6 +433,33 @@ NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier) {
             nx.doubleValue * 100, ny.doubleValue * 100,
             (long)([hits respondsToSelector:@selector(integerValue)] ? hits.integerValue : 1),
             ch, when];
+}
+
+/// 给设置页确认框用的只读自检：能扫到几份容器记录文件、本 App 那条是否找到 / 有效。
+/// 传 nil 时只报全局统计。用于「成功跳过却显示未学习」时快速分辨写入失败与读取失败。
+NSString *FLEXingAdSkipLearnedPointDiagnostics(NSString * _Nullable bundleIdentifier) {
+    NSUInteger files = 0, readable = 0;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *path in _adSkipContainerPaths()) {
+        if (![fm fileExistsAtPath:path]) continue;
+        files++;
+        if ([NSDictionary dictionaryWithContentsOfFile:path]) readable++;
+    }
+    NSDictionary *shared = _adSkipSharedRecords();
+    NSMutableString *report = [NSMutableString stringWithFormat:
+        @"容器记录文件：%lu 份（可读 %lu 份）\n共享配置记录：%lu 条",
+        (unsigned long)files, (unsigned long)readable, (unsigned long)shared.count];
+    if (bundleIdentifier.length > 0) {
+        NSDictionary *raw = _adSkipAllRecords()[bundleIdentifier];
+        NSString *state = !raw ? @"未找到"
+            : (_adSkipRecordValid(raw, bundleIdentifier) ? @"已找到且有效"
+                                                        : @"已找到但已失效（清除时间晚于学习时间 / 坐标非法）");
+        [report appendFormat:@"\n本 App 记录：%@", state];
+        if (!raw) {
+            [report appendString:@"\n若刚成功跳过仍是「未找到」，请回传目标 App 诊断页里的 adskip.learned.save 记录。"];
+        }
+    }
+    return report;
 }
 
 // ─── 自定义域名拦截名单 ───────────────────────────────────────────────────────

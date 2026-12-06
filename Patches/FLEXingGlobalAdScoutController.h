@@ -27,6 +27,10 @@ void FLEXingScoutMarkLaunchSkipFired(void);
 /// 由 FLEXingRuleInstaller 的冷启动 watcher 在每轮扫描前调用。
 BOOL FLEXingScoutTryLearnedSkipTap(void);
 
+/// watcher 退出 10 秒窗口前调用：最后一次复核 pending，确认广告已消失时把坐标落盘。
+/// 广告常在窗口末端才撤掉，不 flush 会让最后一次触发永远等不到验证。
+void FLEXingScoutFlushLaunchSkipPending(void);
+
 /// 真正的全局探索：不再只沿选中元素的本链路分析，而是扫描 App 内所有窗口，
 /// 对全部视图做广告特征分析，并按类聚合一键清扫 + 生成持久规则。
 @interface FLEXingGlobalAdScoutController : UITableViewController

@@ -69,7 +69,12 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pass * 0.3 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
-                if (pass == 33) FLEXingScoutDisarmLaunchSkipHooks();
+                if (pass == 33) {
+                    // 窗口最后一轮：先复核 pending（广告常在窗口末端才撤掉），
+                    // 否则最后一次触发永远等不到确认，坐标也就不会落盘。
+                    FLEXingScoutFlushLaunchSkipPending();
+                    FLEXingScoutDisarmLaunchSkipHooks();
+                }
                 if (FLEXingScoutLaunchSkipDidFire()) {
                     // 提前确认成功会让第 33 轮的 Disarm 永远不执行；这里补一次，
                     // 保证 5 个 UIKit 高频 hook 的 IMP 在窗口结束前被还原。
@@ -80,6 +85,7 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
                 // 时长），开机超过 10 秒后恒 >10，导致 33 次扫描全部在扫描前 return、
                 // 功能完全空转——这是连续五轮「没用」的真正根因。
                 if (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipWatcherMark > 10.5) {
+                    FLEXingScoutFlushLaunchSkipPending();
                     FLEXingScoutDisarmLaunchSkipHooks();
                     return;
                 }

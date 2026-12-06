@@ -38,6 +38,9 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
+/// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
+/// 让每次滚动都重扫。清除后主动重算。
+@property (nonatomic, copy) NSString *adSkipLearnedSummary;
 // 批量选择
 @property (nonatomic, strong) UIBarButtonItem *selectBarButton;
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
@@ -132,6 +135,16 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
     [self updateStateControlAppearance];
+    // 每次进入页面重读：目标 App 刚成功跳过后回到独立 App 应立刻显示「已学习」。
+    // 首次进入时 cellForRow 会直接读这个属性，不必 reload；之后返回本页才刷新那一行，
+    // 避免 tableView 尚未 reloadData 时 reloadRows 抛异常。
+    BOOL hadSummary = self.adSkipLearnedSummary.length > 0;
+    self.adSkipLearnedSummary = FLEXingAdSkipLearnedPointSummary(bundleIdentifier);
+    if (hadSummary && self.isViewLoaded) {
+        [self.tableView reloadRowsAtIndexPaths:
+            @[[NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch]]
+                              withRowAnimation:UITableViewRowAnimationNone];
+    }
 
     // 从规则详情返回，或在目标 App 里新建规则后进入本页：先导入再刷新。
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
@@ -213,10 +226,10 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 - (void)confirmClearLearnedPoint {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
-    NSString *summary = FLEXingAdSkipLearnedPointSummary(bundleID);
     NSString *message = [NSString stringWithFormat:
-        @"%@\n\n清除后本 App 的旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。识别成功会自动校准，通常无需手动清除。",
-        summary];
+        @"%@\n\n%@\n\n清除后本 App 的旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。识别成功会自动校准，通常无需手动清除。",
+        FLEXingAdSkipLearnedPointSummary(bundleID),
+        FLEXingAdSkipLearnedPointDiagnostics(bundleID)];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除本 App 跳过位置"
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -225,6 +238,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
         BOOL ok = FLEXingClearAdSkipLearnedPoint(bundleID);
+        weakSelf.adSkipLearnedSummary = FLEXingAdSkipLearnedPointSummary(bundleID);
         [weakSelf.tableView reloadRowsAtIndexPaths:
             @[[NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch]]
                                   withRowAnimation:UITableViewRowAnimationNone];
@@ -730,7 +744,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = self.adSkipFallbackSwitch;
         } else if (indexPath.row == 3) {
             cell.textLabel.text = @"清除本 App 跳过位置";
-            cell.detailTextLabel.text = FLEXingAdSkipLearnedPointSummary(bundleID);
+            cell.detailTextLabel.text = self.adSkipLearnedSummary
+                ?: FLEXingAdSkipLearnedPointSummary(bundleID);
             cell.detailTextLabel.numberOfLines = 2;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;

@@ -67,9 +67,11 @@ BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier);
 // ─── 启动广告跳过「位置记忆」（跨进程：目标 App 容器写入 + 共享重置令牌）─────────
 // 识别成功一次后把跳过按钮的归一化屏幕坐标记下来；下次启动在广告刚出现时按记忆坐标
 // 抢跑点击一次，识别通道仍全程兜底，成功后自动校准新坐标，位置变动可自愈。
-// 注入进程写不了共享 Preferences（见 FLEXingConfig.m），所以记录落在目标 App 自己的
-// 数据容器里；管理 App 有 no-sandbox 权限，扫描全部容器汇总显示。清除动作发生在管理
-// App，靠共享 plist 的重置令牌让各 App 容器里的旧记录下次冷启动失效，无需跨容器删文件。
+// 注入进程写不了共享 Preferences（见 FLEXingConfig.m），所以记录只落在目标 App 自己的
+// 数据容器里；管理 App 有 no-sandbox 权限，读写统一扫描全部容器（与 FLEXingRuleStore
+// 容器镜像同一套发现逻辑）。注入进程绝不回写共享 plist，避免覆盖管理 App 的配置。
+// 清除动作发生在管理 App，只在共享 plist 记一个「清除时刻时间戳」：记录的 ts 早于它
+// 就失效，不依赖注入进程能否读到共享配置，也无需跨容器删文件。
 
 extern NSString * const FLEXingAdSkipPointKeyNX;             // 归一化 x（0~1）
 extern NSString * const FLEXingAdSkipPointKeyNY;             // 归一化 y（0~1）
@@ -80,20 +82,22 @@ extern NSString * const FLEXingAdSkipPointKeyHits;          // 累计确认成�
 extern NSString * const FLEXingAdSkipPointKeyChannel;      // 最后成功的触发通道
 extern NSString * const FLEXingAdSkipPointKeyTime;         // 最后更新时间戳
 
-/// 取出仍有效的记忆记录；被清除 / 重置令牌不符 / 坐标非法时返回 nil。
+/// 取出仍有效的记忆记录；被清除 / 学习时间早于清除时刻 / 坐标非法时返回 nil。
+/// 管理 App 下会扫全部 App 数据容器，注入进程下只扫本进程容器 + 共享历史记录。
 NSDictionary * _Nullable FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier);
 
-/// 保存或校准一次成功点击。record 需含 nx/ny/sw/sh/ori/hits/ch/ts；重置令牌由本函数补齐。
-/// 同时写「本进程容器」与「共享 plist」（后者 best-effort），任一成功即返回 YES。
+/// 保存或校准一次成功点击。record 需含 nx/ny/sw/sh/ori/hits/ch/ts；ts 由本函数兜底补齐。
+/// 只写本进程容器（注入进程唯一保证可写的位置），不碰共享 plist。
 BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *record);
 
-/// 清除：单 App 递增其重置令牌；全局递增全局令牌并清空共享记录。
+/// 清除：写入「清除时刻时间戳」（单 App / 全局两级），并清掉共享历史记录。
 BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier);
 BOOL FLEXingClearAllAdSkipLearnedPoints(void);
 
-/// 供设置页展示：有效记忆数量、单 App 的可读摘要。
+/// 供设置页展示：有效记忆数量、单 App 的可读摘要、容器扫描自检（bundleID 传 nil 只看全局）。
 NSUInteger FLEXingAdSkipLearnedPointCount(void);
 NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier);
+NSString *FLEXingAdSkipLearnedPointDiagnostics(NSString * _Nullable bundleIdentifier);
 
 // ─── 自定义域名拦截名单（跨进程共享）────────────────────────────────────────────
 // 与规则里的 BlockAdHosts 完全独立：必须用户显式开启并显式添加域名才生效。

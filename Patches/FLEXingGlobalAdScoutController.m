@@ -84,6 +84,8 @@
 // 触发后验证登记（实现在「启动期事件钩子」段之前，供网页跳过脚本的异步回调使用，
 // 避免 H5 已点中却要等满 10 秒窗口）。
 static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel);
+// 实现在「位置记忆抢跑」段；pending 验证要用它判断开屏广告上下文是否消失。
+static BOOL FLEXingScoutHasLaunchAdContext(void);
 
 #pragma mark - 常量 / 分档 / 动作
 
@@ -1104,6 +1106,11 @@ static NSInteger gFLEXingPendingOrientation = 0;
 static NSString *gFLEXingPendingBundleID = nil;
 static NSInteger gFLEXingLearnedTapTries = 0;
 static const NSInteger kFLEXingMaxLearnedTapTries = 2;
+// 触发时是否观察到开屏广告上下文。部分 App 的 anchor 是常驻视图（广告只是覆盖层
+// 被撤掉），anchor 永远 visible/在窗内，旧判定会一直 retry 到 giveup、坐标从不落盘。
+// 用「触发前 YES → 验证时 NO」补一条广告确实消失的判据，且打偏时广告仍在，不会误固化。
+static BOOL gFLEXingPendingHadAdContext = NO;
+static BOOL gFLEXingLearnedPointSaved = NO;
 
 // 钩子武装状态与武装时刻（单调时钟，窗口从「武装」而非「dylib 加载」算起）。
 // 位置记忆抢跑段也要读，故提到 hook 段之前统一定义，避免隐式声明。
@@ -1136,7 +1143,15 @@ static void FLEXingScoutCapturePendingPoint(UIView *anchor) {
 
 /// 确认跳过后把坐标写入记忆（下一轮抢跑用）；已有记录时累加 hits，等同自动校准。
 static void FLEXingScoutPersistLearnedPoint(NSString *channel) {
-    if (!gFLEXingPendingPointValid) return;
+    // 幂等：watcher 退出点会再 flush 一次，避免重复累加 hits / 重复写盘。
+    if (gFLEXingLearnedPointSaved) return;
+    if (!gFLEXingPendingPointValid) {
+        // 不留无声失败：anchor 在登记时还没入窗（拿不到 window 换屏幕坐标）时，
+        // 诊断页要能直接看到原因，而不是只显示「未学习」。
+        FLEXingTraceLaunch(@"adskip.learned.save",
+            @"NO：锚点未入窗，坐标未捕获，本次不落盘");
+        return;
+    }
     NSString *bundleID = gFLEXingPendingBundleID.length
         ? gFLEXingPendingBundleID : (NSBundle.mainBundle.bundleIdentifier ?: @"");
     CGSize size = gFLEXingPendingScreenSize;
@@ -1156,6 +1171,7 @@ static void FLEXingScoutPersistLearnedPoint(NSString *channel) {
         FLEXingAdSkipPointKeyTime:          @([NSDate date].timeIntervalSince1970),
     };
     BOOL ok = FLEXingSaveAdSkipLearnedPoint(bundleID, record);
+    if (ok) gFLEXingLearnedPointSaved = YES;
     FLEXingTraceLaunch(@"adskip.learned.save",
         [NSString stringWithFormat:@"%@ @%.3f,%.3f hits=%ld ok=%@",
          bundleID, gFLEXingPendingScreenPoint.x / size.width,
@@ -1185,6 +1201,9 @@ static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
     if (anchor && !gFLEXingPendingAnchor) gFLEXingPendingAnchor = anchor;
     // 每次登记都用最新触发视图重算坐标：换通道重试时，最后一次点中的位置才该被记住。
     if (anchor) FLEXingScoutCapturePendingPoint(anchor);
+    // 记一次「触发时确实有开屏广告」，供 validate 在 anchor 常驻的情况下也能判定广告已消失。
+    if (!gFLEXingPendingHadAdContext && NSThread.isMainThread &&
+        FLEXingScoutHasLaunchAdContext()) gFLEXingPendingHadAdContext = YES;
     FLEXingTraceLaunch(@"adskip.pending",
         [NSString stringWithFormat:@"channel=%@ tries=%ld cls=%@",
          c, (long)gFLEXingPendingTries,
@@ -1214,6 +1233,11 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
             depth++;
         }
         if (!gone && !anchor.window) gone = YES;
+        // 补判：部分 App 的跳过按钮挂在常驻视图上，广告只是覆盖层被撤掉，anchor
+        // 一直 visible 且在窗内。触发前观察到开屏广告上下文、现在上下文消失，同样
+        // 说明广告走了。打偏时广告仍在，这个条件不会成立，不会固化错误坐标。
+        if (!gone && gFLEXingPendingHadAdContext && NSThread.isMainThread &&
+            !FLEXingScoutHasLaunchAdContext()) gone = YES;
     }
     if (gone) {
         FLEXingTraceLaunch(@"adskip.confirmed",
@@ -1228,6 +1252,14 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
         [NSString stringWithFormat:@"channel=%@ tries=%ld visible=YES",
          gFLEXingPendingChannel, (long)gFLEXingPendingTries]);
     return NO;
+}
+
+/// watcher 结束窗口前调用：最后一次复核 pending。广告常在窗口末端才真正撤掉，
+/// 之前的实现一到第 33 轮 / 超时就 Disarm 并 return，最后一次触发没机会被确认，
+/// 坐标也就永远不落盘 —— 这是「看着跳过了，独立 App 却显示未学习」的成因之一。
+void FLEXingScoutFlushLaunchSkipPending(void) {
+    if (gFLEXingPendingChannel.length == 0) return;
+    FLEXingScoutValidatePendingSkip();
 }
 
 #pragma mark - 位置记忆抢跑（识别前的第一击）
