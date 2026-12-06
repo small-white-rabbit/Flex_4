@@ -119,7 +119,8 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     [text appendString:@"ctor.reached  = tweak 已被注入器加载进进程（这是最关键的一条）\n"];
     [text appendString:@"skip.*        = %ctor 主动退出，后面写明原因\n"];
     [text appendString:@"ctor.done     = 走完 %ctor，initialized=YES 才算 FLEX 可用\n"];
-    [text appendString:@"adskip.*      = 备用跳过链路：watcher.start / scan.* / skiptext / triggered\n"];
+    [text appendString:@"adskip.*      = 备用跳过：config.* / hooks.* / hooktext / scan.* / skiptext / pending / confirmed / watcher.stop\n"];
+    [text appendString:@"adskip.learned.* = 位置记忆：tap（按记录坐标抢跑）/ save（确认成功后记录或校准）/ stale / miss / wait\n"];
     [text appendString:@"\n=== 写入路径自检（关键：先看这里）===\n"];
     [text appendString:@"若下面每条都是「可写=NO」，说明是 trace 落盘失败，不是 tweak 没注入；\n"];
     [text appendString:@"此时请把 errno 一并复制发出来。\n\n"];
@@ -432,6 +433,32 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     FLEXingSaveAdSkipFallbackEnabled(sender.isOn);
 }
 
+- (void)confirmClearLearnedPoints {
+    NSUInteger count = FLEXingAdSkipLearnedPointCount();
+    NSString *message = [NSString stringWithFormat:
+        @"当前记录了 %lu 个 App 的跳过按钮坐标。\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
+        (unsigned long)count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除已学习的跳过位置"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        BOOL ok = FLEXingClearAllAdSkipLearnedPoints();
+        [weakSelf.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:3 inSection:0]]
+                                  withRowAnimation:UITableViewRowAnimationNone];
+        UIAlertController *done = [UIAlertController
+            alertControllerWithTitle:ok ? @"已清除" : @"清除失败"
+                             message:ok ? @"已让全部旧坐标失效。请从后台彻底退出目标 App，重新冷启动后会自动重新识别并记录。"
+                                        : @"写入共享配置失败，请检查偏好设置目录权限后重试。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [weakSelf presentViewController:done animated:YES completion:nil];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)persistPreferences:(NSMutableDictionary *)preferences {
     NSString *path = FLEXingPreferencesPath();
     [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
@@ -546,7 +573,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 3;
+        case 0: return 4;   // 第 4 行：清除已学习的跳过位置
         case 1: return 3;
         case 2: return 6;
         case 3: return 3;
@@ -581,7 +608,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                                                        actions:[self loadTriggerActions]];
         } else if (indexPath.row == 2) {
             cell.textLabel.text = @"启动广告备用跳过";
-            cell.detailTextLabel.text = @"默认关：识别即隐藏；开：冷启动 10 秒内及时拦截跳过文字/控件并每 0.3 秒兜底扫描，清扫时先跳过后隐藏（慢一层）";
+            cell.detailTextLabel.text = @"默认关：识别即隐藏；开：冷启动 10 秒内即时拦截跳过文字/控件 + 0.3 秒兜底扫描，并记住跳过按钮坐标供下次抢跑（识别成功后自动校准）";
             cell.detailTextLabel.numberOfLines = 2;
             if (!self.adSkipFallbackSwitch) {
                 self.adSkipFallbackSwitch = [[UISwitch alloc] init];
@@ -591,6 +618,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             }
             self.adSkipFallbackSwitch.on = FLEXingGetAdSkipFallbackEnabled();
             cell.accessoryView = self.adSkipFallbackSwitch;
+        } else if (indexPath.row == 3) {
+            cell.textLabel.text = @"清除已学习的跳过位置";
+            cell.detailTextLabel.text = @"点击可查看已学习的 App 数量并清除 · 识别成功会自动校准；按钮位置彻底变了再清，下次冷启动重新学习";
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
     }
@@ -690,7 +723,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-    if (indexPath.section == 0) return;
+    if (indexPath.section == 0) {
+        if (indexPath.row == 3) [self confirmClearLearnedPoints];
+        return;
+    }
 
     if (indexPath.section == 1) {
         if (indexPath.row == 1) [self promptToAddApplication];

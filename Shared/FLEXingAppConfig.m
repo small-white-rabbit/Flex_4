@@ -22,6 +22,23 @@ static NSString * const kAdSkipFallback         = @"AdSkipFallbackEnabled";
 // 自定义域名拦截：root 级名单 + 总开关。默认空名单、关闭。
 static NSString * const kCustomBlockedHosts     = @"CustomBlockedHosts";
 static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
+// 启动广告跳过位置记忆：共享 plist 里的记录表 + 两级重置令牌；明细落在目标 App 容器。
+static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
+static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
+static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
+static NSString * const FLEXingAdSkipPointsFile =
+    @"com.github.devnoname120.flexing.adskippoints.plist";
+
+NSString * const FLEXingAdSkipPointKeyNX            = @"nx";
+NSString * const FLEXingAdSkipPointKeyNY            = @"ny";
+NSString * const FLEXingAdSkipPointKeyScreenWidth   = @"sw";
+NSString * const FLEXingAdSkipPointKeyScreenHeight  = @"sh";
+NSString * const FLEXingAdSkipPointKeyOrientation   = @"ori";
+NSString * const FLEXingAdSkipPointKeyHits          = @"hits";
+NSString * const FLEXingAdSkipPointKeyChannel       = @"ch";
+NSString * const FLEXingAdSkipPointKeyTime          = @"ts";
+static NSString * const kAdSkipPointToken           = @"token";
+static NSString * const kAdSkipPointGlobalToken     = @"gtoken";
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────────
 
@@ -151,6 +168,210 @@ BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
     NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleIdentifier);
     if (override) return override.boolValue;
     return FLEXingGetAdSkipFallbackEnabled();
+}
+
+// ─── 启动广告跳过位置记忆 ──────────────────────────────────────────────────────
+// 注入进程写不了共享 Preferences（见 FLEXingConfig.m 的 trace 落盘注释），因此记录
+// 落在目标 App 自己的数据容器 Library/Preferences 下——读写都在同一进程，永远可靠。
+// 管理 App 的「清除」不跨容器删文件，只递增共享 plist 里的重置令牌：目标 App 下次
+// 冷启动发现记录里的旧令牌 != 当前令牌，就当作失效丢弃并重新走识别。
+
+static NSString *_adSkipContainerPath(void) {
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
+                                                             NSUserDomainMask, YES) firstObject];
+    if (library.length == 0) return nil;
+    return [[library stringByAppendingPathComponent:@"Preferences"]
+            stringByAppendingPathComponent:FLEXingAdSkipPointsFile];
+}
+
+static NSInteger _adSkipGlobalToken(void) {
+    id v = FLEXingLoadPreferences()[kAdSkipLearnedToken];
+    return [v respondsToSelector:@selector(integerValue)] ? [v integerValue] : 0;
+}
+
+static NSInteger _adSkipAppToken(NSString *bundleID) {
+    NSDictionary *tokens = FLEXingLoadPreferences()[kAdSkipLearnedTokens];
+    if (![tokens isKindOfClass:NSDictionary.class]) return 0;
+    id v = tokens[bundleID];
+    return [v respondsToSelector:@selector(integerValue)] ? [v integerValue] : 0;
+}
+
+/// 记录是否仍可用于抢跑：坐标合法 + 两级重置令牌都还是保存时的值。
+static BOOL _adSkipRecordValid(NSDictionary *rec, NSString *bundleID) {
+    if (![rec isKindOfClass:NSDictionary.class]) return NO;
+    NSNumber *nx = rec[FLEXingAdSkipPointKeyNX];
+    NSNumber *ny = rec[FLEXingAdSkipPointKeyNY];
+    if (![nx respondsToSelector:@selector(doubleValue)] ||
+        ![ny respondsToSelector:@selector(doubleValue)]) return NO;
+    double x = nx.doubleValue, y = ny.doubleValue;
+    if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) return NO;
+    id t = rec[kAdSkipPointToken], gt = rec[kAdSkipPointGlobalToken];
+    NSInteger rt  = [t respondsToSelector:@selector(integerValue)]  ? [t integerValue]  : 0;
+    NSInteger rgt = [gt respondsToSelector:@selector(integerValue)] ? [gt integerValue] : 0;
+    return rt == _adSkipAppToken(bundleID) && rgt == _adSkipGlobalToken();
+}
+
+static NSDictionary *_adSkipSharedRecords(void) {
+    id v = FLEXingLoadPreferences()[kAdSkipLearnedPoints];
+    return [v isKindOfClass:NSDictionary.class] ? v : nil;
+}
+
+static NSDictionary *_adSkipLocalRecords(void) {
+    NSString *path = _adSkipContainerPath();
+    if (!path) return nil;
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+    return [d isKindOfClass:NSDictionary.class] ? d : nil;
+}
+
+static BOOL _adSkipWriteShared(NSMutableDictionary *prefs) {
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0 error:&err];
+    if (!data) return NO;
+    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (ok) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
+    }
+    return ok;
+}
+
+NSDictionary *FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    NSDictionary *shared = _adSkipSharedRecords()[bundleIdentifier];
+    NSDictionary *local  = _adSkipLocalRecords()[bundleIdentifier];
+    BOOL sharedOK = _adSkipRecordValid(shared, bundleIdentifier);
+    BOOL localOK  = _adSkipRecordValid(local, bundleIdentifier);
+    if (!sharedOK && !localOK) return nil;
+    if (sharedOK && !localOK) return shared;
+    if (localOK && !sharedOK) return local;
+    // 都有效时取更新时间更近的一条（容器记录通常更贴近本进程最近一次成功）。
+    id a = local[FLEXingAdSkipPointKeyTime], b = shared[FLEXingAdSkipPointKeyTime];
+    double ta = [a respondsToSelector:@selector(doubleValue)] ? [a doubleValue] : 0;
+    double tb = [b respondsToSelector:@selector(doubleValue)] ? [b doubleValue] : 0;
+    return ta >= tb ? local : shared;
+}
+
+BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *record) {
+    if (bundleIdentifier.length == 0 || ![record isKindOfClass:NSDictionary.class]) return NO;
+    NSMutableDictionary *rec = [record mutableCopy];
+    rec[kAdSkipPointToken]       = @(_adSkipAppToken(bundleIdentifier));
+    rec[kAdSkipPointGlobalToken] = @(_adSkipGlobalToken());
+
+    BOOL anyOK = NO;
+    // ① 本进程容器：注入进程唯一保证可写的位置。
+    NSString *path = _adSkipContainerPath();
+    if (path.length > 0) {
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSMutableDictionary *local = [_adSkipLocalRecords() mutableCopy] ?: [NSMutableDictionary dictionary];
+        local[bundleIdentifier] = rec;
+        if ([local writeToFile:path atomically:YES]) {
+            anyOK = YES;
+            // 放开权限，让有 no-sandbox 权限的管理 App 能扫到这份记录。
+            [fm setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:path error:nil];
+            [fm setAttributes:@{NSFilePosixPermissions: @(0755)} ofItemAtPath:dir error:nil];
+        }
+    }
+    // ② 共享 plist：best-effort。写成功时管理 App 能直接显示统计并直接删记录；
+    //    注入进程被沙盒拒绝也没关系，容器记录 + 重置令牌机制照样完整生效。
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy] ?: [NSMutableDictionary dictionary];
+    shared[bundleIdentifier] = rec;
+    prefs[kAdSkipLearnedPoints] = shared;
+    if (_adSkipWriteShared(prefs)) anyOK = YES;
+    return anyOK;
+}
+
+static BOOL _adSkipClearLocalRecords(BOOL all, NSString *bundleID) {
+    NSString *path = _adSkipContainerPath();
+    if (!path) return NO;
+    if (all) return [@{ } writeToFile:path atomically:YES];
+    NSMutableDictionary *local = [_adSkipLocalRecords() mutableCopy];
+    if (!local || !local[bundleID]) return YES;
+    [local removeObjectForKey:bundleID];
+    return [local writeToFile:path atomically:YES];
+}
+
+BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *tokens = [prefs[kAdSkipLearnedTokens] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSInteger t = [tokens[bundleIdentifier] respondsToSelector:@selector(integerValue)]
+        ? [tokens[bundleIdentifier] integerValue] : 0;
+    tokens[bundleIdentifier] = @(t + 1);
+    prefs[kAdSkipLearnedTokens] = tokens;
+    NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy] ?: [NSMutableDictionary dictionary];
+    [shared removeObjectForKey:bundleIdentifier];
+    if (shared.count) prefs[kAdSkipLearnedPoints] = shared;
+    else [prefs removeObjectForKey:kAdSkipLearnedPoints];
+    _adSkipClearLocalRecords(NO, bundleIdentifier);
+    return _adSkipWriteShared(prefs);
+}
+
+BOOL FLEXingClearAllAdSkipLearnedPoints(void) {
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    prefs[kAdSkipLearnedToken] = @(_adSkipGlobalToken() + 1);
+    [prefs removeObjectForKey:kAdSkipLearnedPoints];
+    _adSkipClearLocalRecords(YES, nil);
+    return _adSkipWriteShared(prefs);
+}
+
+/// 管理 App 编译期带 FLEXING_MANAGER_APP 且有 no-sandbox 权限，扫描全部数据容器汇总；
+/// 注入进程只看到共享 plist + 自己的容器，双方读到的有效记录集合一致（令牌校验统一）。
+static NSDictionary<NSString *, NSDictionary *> *_adSkipAllRecords(void) {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    NSDictionary *shared = _adSkipSharedRecords();
+    if (shared) [all addEntriesFromDictionary:shared];
+    NSDictionary *local = _adSkipLocalRecords();
+    if (local) [all addEntriesFromDictionary:local];
+#ifdef FLEXING_MANAGER_APP
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *relative = [@"Library/Preferences" stringByAppendingPathComponent:FLEXingAdSkipPointsFile];
+    NSArray<NSString *> *roots = @[@"/var/mobile/Containers/Data/Application",
+                                   @"/private/var/mobile/Containers/Data/Application"];
+    for (NSString *root in roots) {
+        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
+        for (NSString *child in children) {
+            NSString *p = [[root stringByAppendingPathComponent:child]
+                           stringByAppendingPathComponent:relative];
+            NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
+            if (![d isKindOfClass:NSDictionary.class]) continue;
+            for (NSString *k in d) if (!all[k]) all[k] = d[k];
+        }
+    }
+#endif
+    return all;
+}
+
+NSUInteger FLEXingAdSkipLearnedPointCount(void) {
+    NSUInteger count = 0;
+    NSDictionary *all = _adSkipAllRecords();
+    for (NSString *bundleID in all) {
+        if (_adSkipRecordValid(all[bundleID], bundleID)) count++;
+    }
+    return count;
+}
+
+NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier) {
+    NSDictionary *rec = FLEXingAdSkipLearnedPoint(bundleIdentifier);
+    if (!rec) return @"未学习：下次成功跳过后自动记录坐标";
+    NSNumber *nx = rec[FLEXingAdSkipPointKeyNX], *ny = rec[FLEXingAdSkipPointKeyNY];
+    NSNumber *hits = rec[FLEXingAdSkipPointKeyHits], *ts = rec[FLEXingAdSkipPointKeyTime];
+    NSString *ch = rec[FLEXingAdSkipPointKeyChannel] ?: @"?";
+    static NSDateFormatter *fmt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [NSDateFormatter new];
+        fmt.dateFormat = @"MM-dd HH:mm";
+    });
+    NSString *when = ts ? [fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts.doubleValue]] : @"?";
+    return [NSString stringWithFormat:@"已学习：屏幕 %.0f%% × %.0f%% · 成功 %ld 次 · %@ · %@",
+            nx.doubleValue * 100, ny.doubleValue * 100,
+            (long)([hits respondsToSelector:@selector(integerValue)] ? hits.integerValue : 1),
+            ch, when];
 }
 
 // ─── 自定义域名拦截名单 ───────────────────────────────────────────────────────

@@ -58,19 +58,43 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
         FLEXingTraceLaunch(@"adskip.watcher.start",
             [NSString stringWithFormat:@"%@ processElapsed=%.2f", bundleID,
              gFLEXingLaunchSkipWatcherMark]);
+        // 位置记忆抢跑比首个 0.3 秒轮次更早试一次：部分 App 的开屏广告窗口在
+        // 0.15 秒左右就挂出来了。没有广告上下文时函数直接返回，不消耗 2 次上限。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (FLEXingScoutLaunchSkipDidFire()) return;
+            FLEXingScoutTryLearnedSkipTap();
+        });
         for (NSInteger pass = 1; pass <= 33; pass++) {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pass * 0.3 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
                 if (pass == 33) FLEXingScoutDisarmLaunchSkipHooks();
-                if (FLEXingScoutLaunchSkipDidFire()) return;
+                if (FLEXingScoutLaunchSkipDidFire()) {
+                    // 提前确认成功会让第 33 轮的 Disarm 永远不执行；这里补一次，
+                    // 保证 5 个 UIKit 高频 hook 的 IMP 在窗口结束前被还原。
+                    FLEXingScoutDisarmLaunchSkipHooks();
+                    return;
+                }
                 // 用 watcher 启动时的单调时钟基准。此前误用 systemUptime（设备开机
                 // 时长），开机超过 10 秒后恒 >10，导致 33 次扫描全部在扫描前 return、
                 // 功能完全空转——这是连续五轮「没用」的真正根因。
-                if (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipWatcherMark > 10.5) return;
-                if (FLEXingScoutTrySkipVisibleLaunchAd()) {
+                if (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipWatcherMark > 10.5) {
+                    FLEXingScoutDisarmLaunchSkipHooks();
+                    return;
+                }
+                // 位置记忆抢跑：已学过跳过坐标的 App，在广告刚出现时先按记忆点一次。
+                // 只作加速、不停止 watcher；打偏时下一轮 validate 返回 NO 后识别继续兜底，
+                // 识别确认成功会自动校准坐标。函数内自带 3 秒窗口 + 2 次上限 + 误触校验。
+                BOOL learnedFired = FLEXingScoutTryLearnedSkipTap();
+                // TrySkip 返回 YES 只代表「pending 已确认成功 / 换满通道可收尾」；
+                // 本轮刚发起的触发返回 NO，由下一轮开头的 FLEXingScoutValidatePendingSkip
+                // 复核广告是否真的消失，不再「打偏一次即永久停」。
+                // 抢跑已登记 pending 时本轮不再叠加识别，避免同一帧重复点击。
+                if (!learnedFired && FLEXingScoutTrySkipVisibleLaunchAd()) {
                     FLEXingScoutMarkLaunchSkipFired();
-                    FLEXingTraceLaunch(@"adskip.triggered", bundleID);
+                    FLEXingScoutDisarmLaunchSkipHooks();
+                    FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
                 }
             });
         }

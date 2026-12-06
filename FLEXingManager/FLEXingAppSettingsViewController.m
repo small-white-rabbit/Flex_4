@@ -210,6 +210,31 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     FLEXingSaveAdSkipFallbackOverride(bundleID, sender.isOn);
 }
 
+- (void)confirmClearLearnedPoint {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleID.length == 0) return;
+    NSString *summary = FLEXingAdSkipLearnedPointSummary(bundleID);
+    NSString *message = [NSString stringWithFormat:
+        @"%@\n\n清除后本 App 的旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。识别成功会自动校准，通常无需手动清除。",
+        summary];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除本 App 跳过位置"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        BOOL ok = FLEXingClearAdSkipLearnedPoint(bundleID);
+        [weakSelf.tableView reloadRowsAtIndexPaths:
+            @[[NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch]]
+                                  withRowAnimation:UITableViewRowAnimationNone];
+        [weakSelf showAlertWithTitle:ok ? @"已清除" : @"清除失败"
+                             message:ok ? @"请从后台彻底退出本 App，重新冷启动后会自动重新识别并记录。"
+                                        : @"写入共享配置失败，请检查偏好设置目录权限后重试。"];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)textViewDidEndEditing:(UITextView *)textView {
     [self saveCurrentSettings];
 }
@@ -608,7 +633,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return 1;
-        case FLEXingAppSettingsSectionLaunch:  return 3;
+        case FLEXingAppSettingsSectionLaunch:  return 4;   // 第 4 行：清除本 App 跳过位置
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
@@ -630,7 +655,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return @"关闭：不加载 FLEX 面板；开启：面板随 App 加载，三指长按屏幕约 0.5 秒呼出；自动打开：进入 App 即自动显示面板。\n\n无论 FLEX 状态如何，已启用的去广告规则都会继续生效。";
     }
     if (section == FLEXingAppSettingsSectionLaunch) {
-        return @"备用跳过默认跟随「设置 → 启动广告备用跳过」总开关；在此按 App 单独覆盖。开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描（最多 33 次，命中一次即停）；全局探索清扫启动/插屏广告时也会先试跳过，失败再隐藏。慢一层，不落盘为常驻规则。";
+        return @"备用跳过默认跟随「设置 → 启动广告备用跳过」总开关；在此按 App 单独覆盖。开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描；确认跳过后会记住按钮坐标，下次启动在广告刚出现时按记忆抢跑点击一次，识别通道仍全程兜底，成功后自动校准。下方「清除本 App 跳过位置」用于按钮位置彻底变动时重置。不落盘为常驻规则。";
     }
     if (section == FLEXingAppSettingsSectionRules) {
         return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。";
@@ -686,7 +711,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.text = @"FLEX UI 加载时机";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetExplorerLoadTrigger(bundleID))
                                                        actions:[self loadTriggerActions]];
-        } else {
+        } else if (indexPath.row == 2) {
             NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleID);
             cell.textLabel.text = @"启动广告备用跳过";
             cell.detailTextLabel.text = override
@@ -703,6 +728,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }
             self.adSkipFallbackSwitch.on = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
             cell.accessoryView = self.adSkipFallbackSwitch;
+        } else if (indexPath.row == 3) {
+            cell.textLabel.text = @"清除本 App 跳过位置";
+            cell.detailTextLabel.text = FLEXingAdSkipLearnedPointSummary(bundleID);
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
     }
@@ -808,6 +839,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 3) {
+        [self confirmClearLearnedPoint];
+        return;
+    }
     if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) return;
 
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";

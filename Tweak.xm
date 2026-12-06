@@ -1369,16 +1369,31 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     // 只要「去广告 / Hook 规则」开着，该 App 的规则仍要安装并生效。
     BOOL currentBundleAllowsPatches =
         springBoardProcess || currentBundleForceOpen || FLEXingIsPatchesEnabled(currentBundleIdentifier);
+    // 「启动广告备用跳过」是独立开关：用户可能只为某 App 打开它而关掉 FLEX UI
+    // 与规则。此时下面这道门禁会直接 return，installer 根本不被调用，而 watcher
+    // 位于 installForCurrentBundle 最开头——错过启动窗口等于功能完全不运行。
+    BOOL currentBundleAllowsAdSkipFallback =
+        FLEXingIsAdSkipFallbackEnabledForBundle(currentBundleIdentifier);
 
     FLEXingTraceLaunch(@"settings",
-        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ forceOpen=%@ autoShow=%@",
+        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ forceOpen=%@ autoShow=%@ adSkipFallback=%@",
             FLEXingPreferencesPath(),
             [[NSFileManager defaultManager] fileExistsAtPath:FLEXingPreferencesPath()] ? @"YES" : @"NO",
             FLEXingIsBundleEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
             FLEXingIsPatchesEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
             currentBundleForceOpen ? @"YES" : @"NO",
-            FLEXingShouldAutoShowBundle(currentBundleIdentifier) ? @"YES" : @"NO"]);
+            FLEXingShouldAutoShowBundle(currentBundleIdentifier) ? @"YES" : @"NO",
+            currentBundleAllowsAdSkipFallback ? @"YES" : @"NO"]);
     if (!currentBundleAllowsFLEX && !currentBundleAllowsPatches) {
+        if (currentBundleAllowsAdSkipFallback) {
+            // 只开备用跳过：不加载 FLEX UI、不装规则、不改 flexpatchRulesActive，
+            // 仅在进程最早期同步调一次 installer，把 watcher + 事件钩子武装起来。
+            FLEXingTraceLaunch(@"adskip.ctor.only",
+                [NSString stringWithFormat:@"%@ processElapsed=%.2f",
+                 currentBundleIdentifier, FLEXingProcessElapsedSinceLaunch()]);
+            [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
+            return;
+        }
         FLEXingTraceLaunch(@"skip.disabled", @"Neither FLEX UI nor patches are enabled for this bundle.");
         HBLogInfo(@"FLEXing: Disabled for %@. Enable FLEX or patches for this app and restart it.", currentBundleIdentifier);
         return;

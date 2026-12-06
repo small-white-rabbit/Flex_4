@@ -64,6 +64,37 @@ BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled)
 BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier);
 
+// ─── 启动广告跳过「位置记忆」（跨进程：目标 App 容器写入 + 共享重置令牌）─────────
+// 识别成功一次后把跳过按钮的归一化屏幕坐标记下来；下次启动在广告刚出现时按记忆坐标
+// 抢跑点击一次，识别通道仍全程兜底，成功后自动校准新坐标，位置变动可自愈。
+// 注入进程写不了共享 Preferences（见 FLEXingConfig.m），所以记录落在目标 App 自己的
+// 数据容器里；管理 App 有 no-sandbox 权限，扫描全部容器汇总显示。清除动作发生在管理
+// App，靠共享 plist 的重置令牌让各 App 容器里的旧记录下次冷启动失效，无需跨容器删文件。
+
+extern NSString * const FLEXingAdSkipPointKeyNX;             // 归一化 x（0~1）
+extern NSString * const FLEXingAdSkipPointKeyNY;             // 归一化 y（0~1）
+extern NSString * const FLEXingAdSkipPointKeyScreenWidth;   // 学习时屏幕宽（pt）
+extern NSString * const FLEXingAdSkipPointKeyScreenHeight;  // 学习时屏幕高（pt）
+extern NSString * const FLEXingAdSkipPointKeyOrientation;   // 学习时 statusBarOrientation
+extern NSString * const FLEXingAdSkipPointKeyHits;          // 累计确认成功次数
+extern NSString * const FLEXingAdSkipPointKeyChannel;      // 最后成功的触发通道
+extern NSString * const FLEXingAdSkipPointKeyTime;         // 最后更新时间戳
+
+/// 取出仍有效的记忆记录；被清除 / 重置令牌不符 / 坐标非法时返回 nil。
+NSDictionary * _Nullable FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier);
+
+/// 保存或校准一次成功点击。record 需含 nx/ny/sw/sh/ori/hits/ch/ts；重置令牌由本函数补齐。
+/// 同时写「本进程容器」与「共享 plist」（后者 best-effort），任一成功即返回 YES。
+BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *record);
+
+/// 清除：单 App 递增其重置令牌；全局递增全局令牌并清空共享记录。
+BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier);
+BOOL FLEXingClearAllAdSkipLearnedPoints(void);
+
+/// 供设置页展示：有效记忆数量、单 App 的可读摘要。
+NSUInteger FLEXingAdSkipLearnedPointCount(void);
+NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier);
+
 // ─── 自定义域名拦截名单（跨进程共享）────────────────────────────────────────────
 // 与规则里的 BlockAdHosts 完全独立：必须用户显式开启并显式添加域名才生效。
 // 探测功能只展示域名，绝不调用这里的写入函数。

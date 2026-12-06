@@ -21,6 +21,12 @@ void FLEXingScoutDisarmLaunchSkipHooks(void);
 BOOL FLEXingScoutLaunchSkipDidFire(void);
 void FLEXingScoutMarkLaunchSkipFired(void);
 
+/// 位置记忆抢跑：若本 App 已学过跳过按钮坐标，且当前确实出现开屏广告上下文，
+/// 就在识别之前按记忆坐标投一次合成触摸。只作加速，不影响 watcher 与识别兜底；
+/// 返回 YES 仅代表发起过一次点击，是否成功由 pending 验证机制复核。
+/// 由 FLEXingRuleInstaller 的冷启动 watcher 在每轮扫描前调用。
+BOOL FLEXingScoutTryLearnedSkipTap(void);
+
 /// 真正的全局探索：不再只沿选中元素的本链路分析，而是扫描 App 内所有窗口，
 /// 对全部视图做广告特征分析，并按类聚合一键清扫 + 生成持久规则。
 @interface FLEXingGlobalAdScoutController : UITableViewController
