@@ -10,6 +10,11 @@
 //  安全红线：探测结果绝不进入域名拦截列表。域名拦截只认内置高置信列表，以及
 //  用户在规则里手动填写的 adFilterKeys（不经过探测自动写入）。
 //
+//  启动期红线（重启闪退修复）：不再 swizzle WKWebView 的 initWithFrame:/loadRequest:
+//  等核心加载方法。全局 method_setImplementation + 启动早期同步 evaluateJavaScript
+//  会让 App 一创建 WebView 就走我们的 hook，WebKit 尚未就绪时重入求值 → 启动闪退，
+//  与「域名误拦」同属启动期干预核心路径。改为 App 稳定后对在屏 WebView 一次性注入。
+//
 
 #import "FLEXingNetworkAdBlocker.h"
 #import <UIKit/UIKit.h>
@@ -325,117 +330,25 @@ static NSArray<WKWebView *> *FLEXingVisibleWebViews(void) {
     return out;
 }
 
-// ─── WKWebView 注入与 hook ───────────────────────────────────────────────────
+// ─── WKWebView 注入（无全局 hook）────────────────────────────────────────────
+//
+// 历史：这里曾用 method_setImplementation 全局 hook WKWebView 的
+// initWithFrame:/loadRequest:/loadHTMLString:/loadFileURL:，并在 load 前同步
+// evaluateJavaScript。实测后果：保存网页隐藏规则后重启 App，启动阶段一创建 WebView
+// 就进入 hook，WebKit 尚未就绪时重入求值 → 闪退，无法进入 App。与「域名误拦」同属
+// 启动期干预核心路径，因此整套 swizzle 移除，改为下面「对在屏 WebView 一次性注入」。
 
-static IMP gFLEXingOrigInitWithFrameConfiguration = NULL;
-static IMP gFLEXingOrigWKLoadRequest = NULL;
-static IMP gFLEXingOrigWKLoadHTMLString = NULL;
-static IMP gFLEXingOrigWKLoadFileURL = NULL;
 static const void *kFLEXingWebViewInjectedKey = &kFLEXingWebViewInjectedKey;
-static const void *kFLEXingConfigInjectedKey = &kFLEXingConfigInjectedKey;
 
-/// 关键修复：在 WKWebView 初始化「之前」把 userScript 加进 configuration。
-/// WKWebView 创建时会 copy configuration，之后再对 webView.configuration
-/// addUserScript 对已加载/即将加载的文档往往已经太晚，这正是旧实现无效的根因。
-static void FLEXingInjectUserScriptsIntoConfiguration(WKWebViewConfiguration *config) {
-    if (!config) return;
-    if (objc_getAssociatedObject(config, kFLEXingConfigInjectedKey)) return;
-    objc_setAssociatedObject(config, kFLEXingConfigInjectedKey, @YES,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    WKUserContentController *controller = config.userContentController;
-    if (!controller) {
-        controller = [WKUserContentController new];
-        config.userContentController = controller;
-    }
-    WKUserScript *script = [[WKUserScript alloc]
-        initWithSource:FLEXingAdBlockScriptSource()
-         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-      forMainFrameOnly:NO];
-    [controller addUserScript:script];
-}
-
-/// 对已经存在的 WKWebView 补注入（配置阶段没 hook 到、或自定义选择器刚更新）。
-/// 持久化脚本仍 add 一次；每次都 evaluateJavaScript 最新脚本，保证 EXTRA 立即生效。
+/// 只对已经可见、已经完成布局的 WKWebView 注入脚本。
+/// 关键：只读 webView.window 判断是否在屏，不做任何 method swizzle；evaluate 全部包在
+/// @try 里且 completionHandler=nil，避免任何同步等待/重入。
 static void FLEXingPrepareWebView(WKWebView *webView) {
     if (!webView || !gFLEXingH5InjectionEnabled) return;
-    if (!objc_getAssociatedObject(webView, kFLEXingWebViewInjectedKey)) {
-        objc_setAssociatedObject(webView, kFLEXingWebViewInjectedKey, @YES,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        WKUserContentController *controller = webView.configuration.userContentController;
-        if (controller) {
-            WKUserScript *script = [[WKUserScript alloc]
-                initWithSource:FLEXingAdBlockScriptSource()
-                 injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-              forMainFrameOnly:NO];
-            [controller addUserScript:script];
-        }
-    }
+    if (webView.window == nil || webView.hidden || webView.alpha <= 0.01) return;
     @try {
         [webView evaluateJavaScript:FLEXingAdBlockScriptSource() completionHandler:nil];
     } @catch (NSException *exception) { }
-}
-
-static BOOL FLEXingSwizzleWKMethod(SEL selector, id block, IMP *outOriginal) {
-    Class cls = NSClassFromString(@"WKWebView");
-    if (!cls) return NO;
-    if (*outOriginal != NULL) return YES; // 已 hook，可重入
-    Method method = class_getInstanceMethod(cls, selector);
-    if (!method) return NO;
-    IMP original = method_getImplementation(method);
-    IMP replacement = imp_implementationWithBlock(block);
-    if (!replacement) return NO;
-    *outOriginal = original;
-    method_setImplementation(method, replacement);
-    return YES;
-}
-
-/// 可重试安装：constructor 阶段 WebKit 可能尚未加载，NSClassFromString 返回 nil，
-/// dispatch_once 会把这次失败「固化」。改为按 IMP 指针记录成功状态，每次调用重试未完成的。
-static void FLEXingInstallWKWebViewHookIfNeeded(void) {
-    if (NSClassFromString(@"WKWebView") == Nil) return;
-
-    // ① 初始化前注入：最可靠的时机
-        FLEXingSwizzleWKMethod(@selector(initWithFrame:configuration:),
-            ^id(id self, CGRect frame, WKWebViewConfiguration *configuration) {
-                WKWebViewConfiguration *config = configuration ?: [WKWebViewConfiguration new];
-                if (gFLEXingH5InjectionEnabled) FLEXingInjectUserScriptsIntoConfiguration(config);
-                if (gFLEXingOrigInitWithFrameConfiguration) {
-                    return ((id (*)(id, SEL, CGRect, id))gFLEXingOrigInitWithFrameConfiguration)(
-                        self, @selector(initWithFrame:configuration:), frame, config);
-                }
-                return self;
-            }, &gFLEXingOrigInitWithFrameConfiguration);
-
-        // ② 三个加载入口兜底：覆盖配置 hook 未命中的 WebView，并立即注入当前文档
-        FLEXingSwizzleWKMethod(@selector(loadRequest:),
-            ^id(WKWebView *webView, NSURLRequest *request) {
-                FLEXingPrepareWebView(webView);
-                if (gFLEXingOrigWKLoadRequest) {
-                    return ((id (*)(id, SEL, id))gFLEXingOrigWKLoadRequest)(
-                        webView, @selector(loadRequest:), request);
-                }
-                return nil;
-            }, &gFLEXingOrigWKLoadRequest);
-
-        FLEXingSwizzleWKMethod(@selector(loadHTMLString:baseURL:),
-            ^id(WKWebView *webView, NSString *string, NSURL *baseURL) {
-                FLEXingPrepareWebView(webView);
-                if (gFLEXingOrigWKLoadHTMLString) {
-                    return ((id (*)(id, SEL, id, id))gFLEXingOrigWKLoadHTMLString)(
-                        webView, @selector(loadHTMLString:baseURL:), string, baseURL);
-                }
-                return nil;
-            }, &gFLEXingOrigWKLoadHTMLString);
-
-        FLEXingSwizzleWKMethod(@selector(loadFileURL:allowingReadAccessToURL:),
-            ^id(WKWebView *webView, NSURL *URL, NSURL *readAccessURL) {
-                FLEXingPrepareWebView(webView);
-                if (gFLEXingOrigWKLoadFileURL) {
-                    return ((id (*)(id, SEL, id, id))gFLEXingOrigWKLoadFileURL)(
-                        webView, @selector(loadFileURL:allowingReadAccessToURL:), URL, readAccessURL);
-                }
-                return nil;
-            }, &gFLEXingOrigWKLoadFileURL);
 }
 
 @implementation FLEXingNetworkAdBlocker
@@ -519,30 +432,27 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     gFLEXingH5InjectionEnabled = (clean.count > 0);
     [FLEXingAdBlockLock() unlock];
 
-    if (!gFLEXingH5InjectionEnabled) return;
-    FLEXingInstallWKWebViewHookIfNeeded();
+    // 关键：不在 constructor 期做任何 WKWebView 方法 hook。
+    // 注入只针对当前在屏、已布局的 WebView，且分两次（立即 + 下一 runloop），
+    // 覆盖「规则刚保存时就在屏」与「稍后才布局完成」两种情况。
     [self reapplyToVisibleWebViews];
-    // constructor 阶段 WebKit 可能尚未加载；延迟到下一个主线程 runloop 重试安装。
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gFLEXingH5InjectionEnabled) return;
-        FLEXingInstallWKWebViewHookIfNeeded();
         [FLEXingNetworkAdBlocker reapplyToVisibleWebViews];
     });
 }
 
 + (void)reapplyToVisibleWebViews {
     if (!gFLEXingH5InjectionEnabled) return;
-    FLEXingInstallWKWebViewHookIfNeeded();
     for (WKWebView *webView in FLEXingVisibleWebViews()) {
-        // 补上持久化 userScript（配置阶段没 hook 到时），并立即用最新脚本
-        // （含探测到的精确选择器）注入当前已加载的文档。
+        // 只对在屏、已布局、正在显示文档的实例注入，且 evaluate 全程在 @try 内，
+        // completionHandler=nil 不做同步等待，避免启动期重入 WebKit。
         FLEXingPrepareWebView(webView);
     }
 }
 
 + (void)probeAdAtScreenPoint:(CGPoint)point
                   completion:(FLEXingAdProbeCompletion)completion {
-    FLEXingInstallWKWebViewHookIfNeeded();
     NSMutableArray<WKWebView *> *targets = [NSMutableArray array];
     for (WKWebView *webView in FLEXingVisibleWebViews()) {
         CGPoint local = [webView convertPoint:point fromView:nil];

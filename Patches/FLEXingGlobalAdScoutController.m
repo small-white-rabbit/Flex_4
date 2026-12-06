@@ -11,9 +11,10 @@
 //   2) 多维特征打分：广告标识文本 / 跳过倒计时 / CTA / 角标 / 尺寸占比 /
 //      全屏遮罩 / windowLevel / SDK 类名 / 异构 Cell / 负面业务特征；
 //   3) 广告类型分类（启动 / 横幅 / 信息流 / 插屏 / 悬浮 / 内嵌）+ 嫌疑度分档；
-//   4) 分级屏蔽：临时隐藏 / 类级持久隐藏 / 信息流 Cell 受控折叠 / 触发跳过控件；
-//   5) 误杀兜底：证据冲突钳制、共用 Cell 类不生成类级规则、一键撤销本次、
-//      规则特征指纹（App 版本 + 命中理由）便于复核；
+//   4) 分级屏蔽：类级持久隐藏 / 信息流 Cell 受控折叠 / 触发跳过控件；
+//   5) 误杀兜底：只收录 >=80 高置信项（低分 / 冲突不进清单）、共用 Cell 类不生成
+//      类级规则、规则特征指纹（App 版本 + 命中理由）便于复核；
+//      开启 / 关闭 / 删除规则统一由独立管理 App 负责（本页无撤销入口）；
 //   6) 可取消 / 超时自动停止 / 硬预算 / 分批让出主线程 / 扫描统计反馈。
 //
 //  复用现有能力（不改动它们）：FLEXingElementPriors、FLEXingAdSDKPresets、
@@ -119,7 +120,7 @@ static NSString *FLEXingScoutActionName(FLEXingScoutAction action, BOOL adSkipFa
                 ? @"备用跳过已开：先调关闭方法 / 触发跳过控件，再隐藏全屏遮罩"
                 : @"直接隐藏全屏遮罩（更快）；可开启右上角「备用跳过」再尝试跳过";
         case FLEXingScoutActionDataLayerOnly:  return @"不生成类级规则，请用下方数据层控制点根治";
-        default:                               return @"仅本次临时隐藏，可一键撤销";
+        default:                               return @"仅本次隐藏，不落盘";
     }
 }
 
@@ -459,7 +460,7 @@ static NSHashTable *FLEXingScoutCloseFiredTable(void) {
     return table;
 }
 
-/// 每次「清扫」开始前重置，保证撤销后重新清扫时同一广告对象仍可再次尝试。
+/// 每次「清扫」开始前重置，保证同一广告对象在每次清扫里都能尝试一次关闭方法。
 static void FLEXingScoutResetCloseFired(void) {
     [FLEXingScoutCloseFiredTable() removeAllObjects];
 }
@@ -643,6 +644,17 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
 
 @implementation FLEXingScoutProfile
 @end
+
+/// 「大概率是广告」准入：只有建议屏蔽档（>=80）、无证据冲突、且能落盘为规则的画像
+/// 才进入清单。观察 / 可疑 / 冲突 / 共用 Cell 的数据层建议都不列入，避免误伤。
+static BOOL FLEXingScoutProfileAdmits(FLEXingScoutProfile *p) {
+    if (!p) return NO;
+    if (p.tier < FLEXingScoutTierRecommend) return NO;
+    if (p.conflicted) return NO;
+    if (p.action == FLEXingScoutActionTemporary ||
+        p.action == FLEXingScoutActionDataLayerOnly) return NO;
+    return YES;
+}
 
 /// 子树特征采集：一次 DFS 同时拿文本 / 跳过控件 / CTA / 大图 / 业务负面 / 可点特征。
 /// 深度、单视图节点数、全局节点数三重硬预算，避免全树扫描卡死主线程。
@@ -917,9 +929,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) UIBarButtonItem *cleanItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *reportItem;
-@property (nonatomic, strong) UIBarButtonItem *revertItem;
 @property (nonatomic, strong) UIBarButtonItem *adSkipFallbackItem;
 @property (nonatomic, strong) UILabel *headerLabel;
+@property (nonatomic, copy) NSString *headerText;
 
 // 扫描状态（分批让出主线程 + 可取消 + 超时自动停止）
 @property (nonatomic) BOOL scanning;
@@ -944,10 +956,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *cellSignatureCounts;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *cellClassSignatures;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FLEXingGlobalAdGroup *> *scanGroupsByClass;
-
-// 回滚状态
-@property (nonatomic, strong) NSMutableArray<NSString *> *lastAppliedRuleUUIDs;
-@property (nonatomic, strong) NSMutableArray<NSDictionary *> *lastAppliedViewStates;
 
 // 统计
 @property (nonatomic) NSInteger countLaunch;
@@ -1027,8 +1035,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.cellSignatureCounts = [NSMutableDictionary dictionary];
     self.cellClassSignatures = [NSMutableDictionary dictionary];
     self.scanGroupsByClass = [NSMutableDictionary dictionary];
-    self.lastAppliedRuleUUIDs = [NSMutableArray array];
-    self.lastAppliedViewStates = [NSMutableArray array];
 
     // SDK 集成证据：只认「真实集成 + 至少 Medium」的类，作为最高权重加分项。
     NSMutableSet<NSString *> *integrated = [NSMutableSet set];
@@ -1051,25 +1057,40 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.reportItem.title = @"停止";
     self.selectAllItem.enabled = NO;
     self.cleanItem.enabled = NO;
-    self.revertItem.enabled = NO;
     [self _setHeaderText:@"正在分层扫描…\n阶段 1/5 · 枚举窗口与视图树"];
     [self _advanceScan];
 }
 
+/// header 高度必须按「最终宽度」计算：viewDidLoad 时 tableView 尚未布局（formSheet
+/// present 会二次改宽度），用 sizeToFit 的旧宽度算高度会导致刚载入时文字错位。
+/// 这里缓存文本，先定宽度再 sizeThatFits 算高度，并在 viewDidLayoutSubviews 里按真实
+/// 宽度重排，彻底解决初次载入错位。
 - (void)_setHeaderText:(NSString *)text {
-    if (!self.headerLabel) return;
-    self.headerLabel.text = text;
-    [self.headerLabel sizeToFit];
-    UIView *container = self.headerLabel.superview;
-    if (container) {
-        CGRect frame = container.frame;
-        frame.size.height = MAX(44.0, CGRectGetHeight(self.headerLabel.frame) + 20.0);
-        container.frame = frame;
-        self.headerLabel.frame = CGRectMake(16, 10,
-                                            CGRectGetWidth(self.tableView.bounds) - 32,
-                                            CGRectGetHeight(self.headerLabel.frame));
-        self.tableView.tableHeaderView = container;
-    }
+    self.headerText = text ?: @"";
+    [self _layoutHeaderForWidth:CGRectGetWidth(self.tableView.bounds)];
+}
+
+- (void)_layoutHeaderForWidth:(CGFloat)width {
+    UILabel *label = self.headerLabel;
+    UIView *container = label.superview;
+    if (!label || !container) return;
+    CGFloat safeWidth = width > 0 ? width : CGRectGetWidth(self.tableView.bounds);
+    if (safeWidth <= 0) return;
+    CGFloat textWidth = safeWidth - 32.0;
+    label.text = self.headerText;
+    // 先在固定宽度下算真实高度，再设置 frame（顺序不能反）。
+    CGSize fit = [label sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)];
+    CGFloat labelHeight = MAX(24.0, ceil(fit.height));
+    label.frame = CGRectMake(16, 10, textWidth, labelHeight);
+    container.frame = CGRectMake(0, 0, safeWidth, labelHeight + 20.0);
+    // 重新赋值以触发 tableView 重新计算 tableHeaderView 高度。
+    self.tableView.tableHeaderView = container;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // 用布局完成后的真实宽度重排 header，修正首屏错位。
+    [self _layoutHeaderForWidth:CGRectGetWidth(self.tableView.bounds)];
 }
 
 - (void)_advanceScan {
@@ -1340,60 +1361,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 }
 
 /// 阶段 4：运行时类表里的潜在广告类（当前界面未出现，如已消失的启动广告 / 未滚到的信息流广告）。
+/// 阶段 4（已按用户要求停用静态类）：运行时类表里的潜在广告类可信度最高仅 65（可疑档），
+/// 达不到「大概率是广告」的准入线，因此不再扫描类表、不进入清单。
+/// 本阶段仍承担必要职责：为阶段 5 准备打分候选（全量收集 → 高分优先粗排 → 硬截断）。
 - (void)_scanStageStaticClasses {
-    NSMutableArray<FLEXingGlobalAdGroup *> *staticGroups = [NSMutableArray array];
-    unsigned int classCount = 0;
-    Class *classes = objc_copyClassList(&classCount);
-    if (classes) {
-        for (unsigned int i = 0; i < classCount; i++) {
-            @autoreleasepool {
-                Class cls = classes[i];
-                if (!cls) continue;
-                NSString *className = NSStringFromClass(cls);
-                if (className.length == 0) continue;
-                if (FLEXingScoutClassExcluded(className)) continue;
-                if ([self.scanLiveClassNames containsObject:className]) continue;
-                if (!FLEXingScoutClassIsView(cls)) continue;
-
-                const char *imageName = class_getImageName(cls);
-                if (!imageName) continue;
-                NSString *imagePath = @(imageName);
-                if ([imagePath hasPrefix:@"/System/Library/"] ||
-                    [imagePath hasPrefix:@"/usr/lib/"]) continue;
-
-                NSString *sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
-                BOOL suspicious = [FLEXingElementPriors isSuspiciousClassName:className];
-                if (!suspicious && sdkName.length == 0) continue;
-
-                FLEXingGlobalAdGroup *group = [FLEXingGlobalAdGroup new];
-                group.className = className;
-                group.sdkName = sdkName;
-                group.isStatic = YES;
-                group.adType = FLEXingScoutClassAdType(className);
-                // 静态类没有视图特征，置信度保守封顶 65（可疑档），默认不勾选。
-                NSInteger score = 35 + (sdkName.length > 0 ? 15 : 0) +
-                                  ([self.sdkIntegratedClasses containsObject:className] ? 12 : 0) +
-                                  (group.adType == FLEXingAdTypeLaunch ? 8 : 0);
-                group.score = MIN(65, score);
-                group.tier = FLEXingScoutTierSuspect;
-                group.action = FLEXingScoutActionPersistentHide;
-                group.reasons = @[sdkName.length > 0
-                    ? [NSString stringWithFormat:@"运行时类表命中广告 SDK 前缀（%@）", sdkName]
-                    : @"运行时类表命中广告命名特征（当前界面未出现）"];
-                [staticGroups addObject:group];
-                if (staticGroups.count >= 80) break;
-            }
-        }
-        free(classes);
-    }
-    self.staticGroups = [staticGroups sortedArrayUsingComparator:
-        ^NSComparisonResult(FLEXingGlobalAdGroup *a, FLEXingGlobalAdGroup *b) {
-            if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
-            NSInteger pa = FLEXingScoutStaticClassPriority(a.className);
-            NSInteger pb = FLEXingScoutStaticClassPriority(b.className);
-            if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
-            return [a.className compare:b.className];
-        }];
+    self.staticGroups = @[];
 
     // 准备打分候选：先全量收集有信号的视图，再粗排并截断到硬上限。
     // 必须先排序后截断，否则高分候选可能因为排在视图树后面被丢掉。
@@ -1435,8 +1407,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         FLEXingScoutEvaluateProfile(p, self.scanTotalCells,
                                     self.cellSignatureCounts, self.cellClassSignatures);
 
-        // 无任何信号且分数极低的不进清单（提升精准度，避免"类名沾 ad 就列"）。
-        if (p.score < 18 && p.sdkName.length == 0 && !p.suspiciousClass && !p.sdkIntegrated) continue;
+        // 只保留「大概率就是广告」的高置信项进入清单：观察档 / 可疑档 / 证据冲突
+        // 一律不列入，避免低分误伤；进入清单的项默认勾选，可直接清扫落盘为规则。
+        if (FLEXingScoutProfileAdmits(p) == NO) continue;
         [self _mergeProfileIntoGroups:p];
     }
     self.scanTextBudget = budget;
@@ -1493,8 +1466,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.scanElapsed = [NSDate date].timeIntervalSince1970 - self.scanStart;
     self.reportItem.title = @"清单";
     self.selectAllItem.enabled = YES;
-    self.revertItem.enabled = (self.lastAppliedRuleUUIDs.count > 0 ||
-                               self.lastAppliedViewStates.count > 0);
 
     // 取消 / 超时 / 文本预算耗尽时，把已经聚合出的结果保留下来（不丢已有成果）。
     if (self.groups.count == 0 && self.scanGroupsByClass.count > 0) {
@@ -1567,15 +1538,14 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (NSString *)_scanSummaryText {
     NSInteger total = (NSInteger)self.groups.count;
     return [NSString stringWithFormat:
-        @"扫描 %ld 个视图节点 · 识别 %ld 类疑似广告 · 耗时 %.2fs\n"
+        @"扫描 %ld 个视图节点 · 识别 %ld 类高置信广告 · 耗时 %.2fs\n"
         @"启动 %ld · 横幅 %ld · 信息流 %ld · 插屏 %ld · 悬浮 %ld · 内嵌 %ld\n"
-        @"建议屏蔽 %ld（默认勾选）· 可疑 %ld · 观察 %ld · 证据冲突 %ld\n"
-        @"建议屏蔽会自动处理；可疑/观察项保留在清单里，可逐条勾选或撤销。",
+        @"清单仅收录大概率广告 %ld 项（默认全勾选，可直接清扫落盘）；"
+        @"低分 / 可疑 / 证据冲突项已过滤，不进入清单。",
         (long)self.scannedViewCount, (long)total, self.scanElapsed,
         (long)self.countLaunch, (long)self.countBanner, (long)self.countFeed,
         (long)self.countInterstitial, (long)self.countFloating, (long)self.countEmbedded,
-        (long)self.countRecommend, (long)self.countSuspect,
-        (long)self.countObserve, (long)self.countConflict];
+        (long)self.countRecommend];
 }
 
 #pragma mark - 规则联动 / 默认勾选
@@ -1715,13 +1685,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.cleanItem = [[UIBarButtonItem alloc]
         initWithTitle:@"清扫选中" style:UIBarButtonItemStyleDone
                target:self action:@selector(_cleanSelected)];
-    self.revertItem = [[UIBarButtonItem alloc]
-        initWithTitle:@"撤销本次" style:UIBarButtonItemStylePlain
-               target:self action:@selector(_revertTapped)];
-    self.revertItem.enabled = NO;
+    // 撤销能力已移交独立管理 App，底部工具栏只保留「清扫选中」，居中显示。
     UIBarButtonItem *space = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    self.toolbarItems = @[self.revertItem, space, self.cleanItem, space];
+    self.toolbarItems = @[space, self.cleanItem, space];
     [self.navigationController setToolbarHidden:NO animated:NO];
 
     [self _startScan];
@@ -1844,9 +1811,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     NSInteger total = 0;
     for (FLEXingGlobalAdGroup *group in self.groups) total += group.views.count;
     return [NSString stringWithFormat:
-            @"视图控制点 · %lu 类 / %ld 个视图 · 建议屏蔽 %ld · 可疑 %ld · 观察 %ld",
-            (unsigned long)self.groups.count, (long)total,
-            (long)self.countRecommend, (long)self.countSuspect, (long)self.countObserve];
+            @"视图控制点 · %lu 类高置信广告 / %ld 个视图（默认全勾选）",
+            (unsigned long)self.groups.count, (long)total];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -1984,18 +1950,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         self.scanCancelled = YES;
         return;
     }
+    // 撤销 / 清空移交给独立管理 App（可快速开启、关闭、删除规则），这里只展示汇总。
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:@"本次探索清单"
                          message:[self _scanSummaryText]
                   preferredStyle:UIAlertControllerStyleAlert];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"撤销本次清扫" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [self _revertTapped];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"清空本 App 探索规则" style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
-        [self _clearAllScoutRules];
-    }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -2027,8 +1986,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     BOOL allSelected = (selectable > 0 && count >= selectable);
     self.allSelected = allSelected;
     self.selectAllItem.title = allSelected ? @"取消全选" : @"全选";
-    self.revertItem.enabled = (self.lastAppliedRuleUUIDs.count > 0 ||
-                               self.lastAppliedViewStates.count > 0);
 }
 
 - (void)_cleanSelected {
@@ -2078,8 +2035,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
                             "里的数据层过滤 / 插入点拦截规则根治。", (long)dataLayerCount];
     }
     if (temporaryCount > 0 || self.countConflict > 0) {
-        [risk appendFormat:@"\n⚠️ %ld 类属低分或证据冲突项，只做本次临时隐藏、不落盘，"
-                            "可用左下角「撤销本次」恢复。", (long)temporaryCount];
+        [risk appendFormat:@"\n⚠️ 已跳过 %ld 类低分 / 证据冲突项，未列入清单、未落盘。",
+                            (long)temporaryCount];
     }
 
     __weak typeof(self) weakSelf = self;
@@ -2107,7 +2064,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (void)_applyViewGroups:(NSArray<FLEXingGlobalAdGroup *> *)groups
             methodGroups:(NSArray<FLEXingGlobalAdMethodGroup *> *)methodGroups {
     NSString *bundleID = self.bundleID ?: @"";
-    // 本轮清扫重新允许对所有广告对象尝试一次关闭方法（撤销后再次清扫仍有效）。
+    // 每轮清扫重新允许对所有广告对象尝试一次关闭方法。
     FLEXingScoutResetCloseFired();
     NSArray<FLEXingRule *> *existingRules =
         [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
@@ -2122,7 +2079,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     // 关键约束：复用 Cell 实例绝不写 hidden / alpha / userInteractionEnabled。
     // 该实例随后会被普通行复用，这些状态会原样带过去，造成空白行 / 不可点击，
     // 正是「信息流广告不能一刀切 hidden」的原因。这里与 F5 的安装逻辑对齐：
-    // 只对 contentView 做可恢复坍陷，并在撤销时走 F5 分支还原 contentView。
+    // 只对 contentView 做可恢复坍陷，由 F5 钩子在该实例被普通行复用时自动还原。
     for (FLEXingGlobalAdGroup *group in groups) {
         if (!group.isStatic) {
             for (UIView *view in group.views) {
@@ -2136,15 +2093,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
                     contentView = [(id)view contentView];
                 }
 
-                // 原始状态必须在任何修改之前记录，否则撤销时拿到的是改后的值。
-                // contentViewCollapsed 标记决定撤销时走哪条 revert 分支。
-                [self.lastAppliedViewStates addObject:@{
-                    @"view": view,
-                    @"hidden": @(view.hidden),
-                    @"alpha": @(view.alpha),
-                    @"interaction": @(view.userInteractionEnabled),
-                    @"contentViewCollapsed": @(contentView != nil)
-                }];
                 appliedViewCount++;
 
                 // 启动 / 插屏：默认直接隐藏（我们识别到广告即不显示，主动、快、无副作用）。
@@ -2196,8 +2144,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
             if (existing.action != rule.action) continue;
             if (existing.enabled && FLEXingRuleMatchesSuggestion(existing, rule)) continue;
             rule.ruleUUID = existing.ruleUUID;
-        } else {
-            [self.lastAppliedRuleUUIDs addObject:rule.ruleUUID];
         }
         [rulesToSave addObject:rule];
 
@@ -2230,8 +2176,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
                 if (existing.action != rule.action) continue;
                 if (existing.enabled && FLEXingRuleMatchesSuggestion(existing, rule)) continue;
                 rule.ruleUUID = existing.ruleUUID;
-            } else {
-                [self.lastAppliedRuleUUIDs addObject:rule.ruleUUID];
             }
             [rulesToSave addObject:rule];
         }
@@ -2255,8 +2199,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         ? [NSString stringWithFormat:
             @"已处理 %ld 个视图（其中 %ld 个直接隐藏、%ld 个复用 Cell 只坍陷 contentView），生成/更新 %lu 条持久规则。\n"
             @"启动/插屏 %ld 条%@ · 横幅/悬浮 %ld 条 · 信息流折叠 %ld 条（已折叠 %ld 个 Cell 内容）。\n"
-            @"低分 / 证据冲突 / 共用 Cell 的项只做临时隐藏，未落盘。\n"
-            @"规则已按当前 App 版本记录特征指纹；若效果不对，点左下角「撤销本次」一键恢复。",
+            @"清单只收录高置信广告（>=80），低分 / 冲突项未列入。\n"
+            @"规则已按当前 App 版本记录特征指纹；如需关闭或删除，请在独立管理 App 里操作。",
             (long)appliedViewCount, (long)hiddenCount, (long)collapsedCount,
             (unsigned long)rulesToSave.count,
             (long)generatedSkip, skipResult,
@@ -2311,130 +2255,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     return rule;
 }
 
-#pragma mark - 误杀兜底：一键撤销 / 清空本 App 探索规则
-
-- (void)_revertTapped {
-    if (self.lastAppliedRuleUUIDs.count == 0 && self.lastAppliedViewStates.count == 0) {
-        [self _showAlertWithTitle:@"无可撤销内容"
-                          message:@"本次还没有执行过清扫，或已撤销完毕。" onClose:NO];
-        return;
-    }
-    __weak typeof(self) weakSelf = self;
-    UIAlertController *confirm = [UIAlertController
-        alertControllerWithTitle:@"撤销本次清扫"
-                         message:[NSString stringWithFormat:
-                             @"将删除本次生成的 %lu 条规则，并恢复 %lu 个视图的可见性 / 交互 / 占位。\n"
-                             @"其它已存在的规则不受影响。",
-                             (unsigned long)self.lastAppliedRuleUUIDs.count,
-                             (unsigned long)self.lastAppliedViewStates.count]
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [confirm addAction:[UIAlertAction actionWithTitle:@"撤销" style:UIAlertActionStyleDestructive
-                                              handler:^(UIAlertAction *action) {
-        [weakSelf _performRevert];
-    }]];
-    [self presentViewController:confirm animated:YES completion:nil];
-}
-
-- (void)_performRevert {
-    // 1) 恢复视图的 hidden / alpha / 交互，并借现有 revertRule: 还原占位回收改动。
-    for (NSDictionary *state in self.lastAppliedViewStates) {
-        UIView *view = state[@"view"];
-        if (!view) continue;
-        BOOL originalHidden = [state[@"hidden"] boolValue];
-        CGFloat originalAlpha = [state[@"alpha"] floatValue];
-        BOOL originalInteraction = [state[@"interaction"] boolValue];
-        BOOL contentViewCollapsed = [state[@"contentViewCollapsed"] boolValue];
-
-        FLEXingViewEngine *engine = [FLEXingViewEngine sharedEngine];
-        BOOL needsReboot = NO;
-        FLEXingRule *temp = [FLEXingRule newLocalRuleForBundle:self.bundleID ?: @""];
-        temp.layer = FLEXingRuleLayerL2;
-        temp.recoverable = YES;
-        if (contentViewCollapsed) {
-            // contentView 的坍陷必须走 CollapseAdCell 分支还原；用 Hidden 分支
-            // 只还原 cell 自身占位，contentView 仍保持零高度 → 撤销后空白行残留。
-            temp.action = FLEXingRuleActionCollapseAdCell;
-        } else {
-            temp.action = FLEXingRuleActionHidden;
-        }
-        [engine revertRule:temp forView:view needsReboot:&needsReboot];
-
-        // revertRule: 内部异步还原占位；排在它之后覆盖回真实原值。
-        dispatch_async(dispatch_get_main_queue(), ^{
-            view.hidden = originalHidden;
-            view.alpha = originalAlpha;
-            view.userInteractionEnabled = originalInteraction;
-            [view.superview setNeedsLayout];
-            [view.superview layoutIfNeeded];
-        });
-    }
-
-    // 2) 删除本次生成的规则（只删本次，不动用户其它规则）。
-    if (self.lastAppliedRuleUUIDs.count > 0) {
-        [[FLEXingRuleStore sharedStore]
-            deleteLocalRulesWithUUIDs:self.lastAppliedRuleUUIDs error:nil];
-    }
-    // 3) 热重载：卸载类级持久钩子，避免已删除规则继续生效。
-    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-
-    NSInteger ruleCount = (NSInteger)self.lastAppliedRuleUUIDs.count;
-    NSInteger viewCount = (NSInteger)self.lastAppliedViewStates.count;
-    [self.lastAppliedRuleUUIDs removeAllObjects];
-    [self.lastAppliedViewStates removeAllObjects];
-    [self _refreshAppliedState];
-    [self.tableView reloadData];
-    [self _updateCleanButton];
-
-    [self _showAlertWithTitle:@"已撤销本次清扫"
-                      message:[NSString stringWithFormat:
-                          @"已删除 %ld 条规则、恢复 %ld 个视图。\n"
-                          @"布局正在重新计算；若个别占位仍有残留，重启目标 App 即可完全复原。",
-                          (long)ruleCount, (long)viewCount]
-                       onClose:NO];
-}
-
-/// 清空本 App 由全局探索生成的全部规则（按备注前缀识别，跨重启仍有效）。
-- (void)_clearAllScoutRules {
-    NSArray<FLEXingRule *> *rules =
-        [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID ?: @""];
-    NSMutableArray<NSString *> *uuids = [NSMutableArray array];
-    for (FLEXingRule *rule in rules) {
-        BOOL byNote = [rule.note hasPrefix:kScoutRuleNotePrefix];
-        BOOL byName = [rule.name hasPrefix:@"全局广告清扫 ·"];
-        if (byNote || byName) [uuids addObject:rule.ruleUUID];
-    }
-    if (uuids.count == 0) {
-        [self _showAlertWithTitle:@"没有探索规则"
-                          message:@"当前 App 下没有由「全局广告探索」生成的规则。" onClose:NO];
-        return;
-    }
-    __weak typeof(self) weakSelf = self;
-    UIAlertController *confirm = [UIAlertController
-        alertControllerWithTitle:@"清空本 App 探索规则"
-                         message:[NSString stringWithFormat:
-                             @"将删除当前 App 下 %lu 条由全局探索生成的规则（含往次）。\n"
-                             @"手工创建 / 订阅导入的规则不受影响。",
-                             (unsigned long)uuids.count]
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [confirm addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive
-                                              handler:^(UIAlertAction *action) {
-        [[FLEXingRuleStore sharedStore] deleteLocalRulesWithUUIDs:uuids error:nil];
-        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-        [weakSelf.lastAppliedRuleUUIDs removeAllObjects];
-        [weakSelf _refreshAppliedState];
-        [weakSelf.tableView reloadData];
-        [weakSelf _updateCleanButton];
-        [weakSelf _showAlertWithTitle:@"已清空"
-                              message:[NSString stringWithFormat:@"已删除 %lu 条探索规则。",
-                                       (unsigned long)uuids.count]
-                               onClose:NO];
-    }]];
-    [self presentViewController:confirm animated:YES completion:nil];
-}
-
 #pragma mark - 提示
+
+// 撤销 / 清空本 App 探索规则的能力已移交独立管理 App：那里可快速开启、关闭、删除规则，
+// 因此本页不再保留「撤销本次 / 清空探索规则」入口与视图状态回滚逻辑。
 
 - (void)_showAlertWithTitle:(NSString *)title
                     message:(NSString *)message
