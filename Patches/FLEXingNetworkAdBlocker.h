@@ -39,7 +39,12 @@ typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
                   completion:(FLEXingAdProbeCompletion)completion;
 
 /// 对当前在屏 WKWebView 重新注入最新脚本（选择器变更后立即生效）。
+/// 内部带启动期安全门禁：进程启动后数秒内一律不 evaluateJavaScript。
 + (void)reapplyToVisibleWebViews;
+
+/// 内部调度：启动窗口内只登记延迟任务，窗口结束后才注入；稳定期下一 runloop 注入。
+/// 由 setWebAdSelectors: 调用，无需外部直接使用。
++ (void)scheduleWebAdInjectionIfNeeded;
 
 @end
 

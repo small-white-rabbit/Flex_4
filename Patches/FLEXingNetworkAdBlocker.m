@@ -10,10 +10,11 @@
 //  安全红线：探测结果绝不进入域名拦截列表。域名拦截只认内置高置信列表，以及
 //  用户在规则里手动填写的 adFilterKeys（不经过探测自动写入）。
 //
-//  启动期红线（重启闪退修复）：不再 swizzle WKWebView 的 initWithFrame:/loadRequest:
-//  等核心加载方法。全局 method_setImplementation + 启动早期同步 evaluateJavaScript
-//  会让 App 一创建 WebView 就走我们的 hook，WebKit 尚未就绪时重入求值 → 启动闪退，
-//  与「域名误拦」同属启动期干预核心路径。改为 App 稳定后对在屏 WebView 一次性注入。
+//  启动期红线（重启闪退修复）：这里绝不 swizzle WKWebView 的 initWithFrame:/loadRequest:
+//  等核心加载方法，也绝不在进程启动后的安全窗口内对任何 WebView 调用
+//  evaluateJavaScript:。全局 method_setImplementation + 启动早期求值会让 App 一创建
+//  WebView 就重入未就绪的 WebKit，触发信号级崩溃（@catch 拦不住），与「域名误拦」
+//  同属启动期干预核心路径。注入只在启动安全窗口之后对在屏 WebView 执行。
 //
 
 #import "FLEXingNetworkAdBlocker.h"
@@ -70,6 +71,23 @@ static NSArray<NSString *> *gFLEXingWebAdSelectors;
 static BOOL gFLEXingH5InjectionEnabled = NO;
 /// 本次进程内需要忽略的旧探测域名：即使规则文件还没刷新，也绝不拿它们拦请求。
 static NSMutableSet<NSString *> *gLegacyBadHosts;
+
+// ─── 启动期 WebKit 安全窗口 ───────────────────────────────────────────────────
+//  1.5.1 只拆掉了 WKWebView swizzle，却仍在 constructor 安装链里同步 / 下一个 runloop
+//  对 WebView 调 evaluateJavaScript: —— 这才是重启闪退的真凶：WebKit 尚未就绪时求值
+//  触发信号级崩溃，Objective-C 的 @catch 根本拦不住。
+//  铁律：进程启动 kFLEXingWebKitSafeWindow 秒内，任何路径都不得 evaluateJavaScript。
+//  注入改为「登记一次延迟任务，等安全窗口结束后再做」，用户运行中点选探测不受影响。
+static NSDate *gFLEXingProcessBootDate;
+static BOOL gFLEXingInjectionScheduled = NO;
+static const NSTimeInterval kFLEXingWebKitSafeWindow = 3.0;
+
+static NSTimeInterval FLEXingProcessUptime(void) {
+    // +initialize 一定在首次类方法调用前设置；极端情况未设置时按「已稳定」处理，
+    // 避免把用户运行时的正常注入误推迟。
+    if (!gFLEXingProcessBootDate) return kFLEXingWebKitSafeWindow + 1.0;
+    return -[gFLEXingProcessBootDate timeIntervalSinceNow];
+}
 
 /// 旧版「探测网页广告」有两个遗留问题，升级后一次性清理：
 ///  ① 把页面里所有第三方域名（含 App 自己的 API/CDN）写进 customHosts / adFilterKeys，
@@ -330,21 +348,20 @@ static NSArray<WKWebView *> *FLEXingVisibleWebViews(void) {
     return out;
 }
 
-// ─── WKWebView 注入（无全局 hook）────────────────────────────────────────────
+// ─── WKWebView 注入（无全局 hook，且严格避开启动窗口）────────────────────────
 //
-// 历史：这里曾用 method_setImplementation 全局 hook WKWebView 的
-// initWithFrame:/loadRequest:/loadHTMLString:/loadFileURL:，并在 load 前同步
-// evaluateJavaScript。实测后果：保存网页隐藏规则后重启 App，启动阶段一创建 WebView
-// 就进入 hook，WebKit 尚未就绪时重入求值 → 闪退，无法进入 App。与「域名误拦」同属
-// 启动期干预核心路径，因此整套 swizzle 移除，改为下面「对在屏 WebView 一次性注入」。
-
-static const void *kFLEXingWebViewInjectedKey = &kFLEXingWebViewInjectedKey;
+// 历史：这里曾用 method_setImplementation 全局 hook WKWebView 的四个加载方法，
+// 并在 load 前同步 evaluateJavaScript。1.5.1 拆了 swizzle，但 setWebAdSelectors 仍
+// 在 constructor 安装链里同步 / 下一 runloop 求值，所以「还是一样的闪退」。
+// 真凶是启动期的 evaluateJavaScript 本身，而不是 swizzle。现在两层保险：
+//   ① scheduleWebAdInjectionIfNeeded 只在安全窗口之后才发起注入；
+//   ② FLEXingPrepareWebView / reapplyToVisibleWebViews 内部再查一次窗口，双门禁。
 
 /// 只对已经可见、已经完成布局的 WKWebView 注入脚本。
-/// 关键：只读 webView.window 判断是否在屏，不做任何 method swizzle；evaluate 全部包在
-/// @try 里且 completionHandler=nil，避免任何同步等待/重入。
+/// 内置启动门禁：即使调用方漏判，这里也绝不 early-evaluate。
 static void FLEXingPrepareWebView(WKWebView *webView) {
     if (!webView || !gFLEXingH5InjectionEnabled) return;
+    if (FLEXingProcessUptime() < kFLEXingWebKitSafeWindow) return;
     if (webView.window == nil || webView.hidden || webView.alpha <= 0.01) return;
     @try {
         [webView evaluateJavaScript:FLEXingAdBlockScriptSource() completionHandler:nil];
@@ -354,7 +371,11 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
 @implementation FLEXingNetworkAdBlocker
 
 + (void)initialize {
-    if (self == FLEXingNetworkAdBlocker.class) FLEXingCleanupLegacyProbeHostsIfNeeded();
+    if (self == FLEXingNetworkAdBlocker.class) {
+        // 首次类方法调用（constructor 安装链）时记录进程起点，用于 WebKit 安全窗口。
+        if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
+        FLEXingCleanupLegacyProbeHostsIfNeeded();
+    }
 }
 
 + (NSArray<NSString *> *)defaultHostKeywords {
@@ -432,10 +453,31 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     gFLEXingH5InjectionEnabled = (clean.count > 0);
     [FLEXingAdBlockLock() unlock];
 
-    // 关键：不在 constructor 期做任何 WKWebView 方法 hook。
-    // 注入只针对当前在屏、已布局的 WebView，且分两次（立即 + 下一 runloop），
-    // 覆盖「规则刚保存时就在屏」与「稍后才布局完成」两种情况。
-    [self reapplyToVisibleWebViews];
+    // 这里只登记状态，绝不 evaluate。注入由下面的调度器在 WebKit 安全窗口之后执行。
+    // 1.5.1 在此处同步 + 下一 runloop 调 reapplyToVisibleWebViews，是重启闪退真凶。
+    [FLEXingNetworkAdBlocker scheduleWebAdInjectionIfNeeded];
+}
+
+/// 启动期禁止求值：若仍在安全窗口内，只登记一次延迟任务，等窗口结束再注入；
+/// 若 App 早已稳定运行，则下一 runloop 注入（用户保存规则后仍即时生效）。
++ (void)scheduleWebAdInjectionIfNeeded {
+    if (!gFLEXingH5InjectionEnabled) return;
+
+    NSTimeInterval uptime = FLEXingProcessUptime();
+    if (uptime < kFLEXingWebKitSafeWindow) {
+        if (gFLEXingInjectionScheduled) return;
+        gFLEXingInjectionScheduled = YES;
+        NSTimeInterval delay = kFLEXingWebKitSafeWindow - uptime;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            gFLEXingInjectionScheduled = NO;
+            if (!gFLEXingH5InjectionEnabled) return;
+            [FLEXingNetworkAdBlocker reapplyToVisibleWebViews];
+        });
+        return;
+    }
+
+    // 稳定期：主队列下一次 tick 注入即可；重复调度只会重复写同一份 CSS，幂等。
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gFLEXingH5InjectionEnabled) return;
         [FLEXingNetworkAdBlocker reapplyToVisibleWebViews];
@@ -444,9 +486,9 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
 
 + (void)reapplyToVisibleWebViews {
     if (!gFLEXingH5InjectionEnabled) return;
+    // 双门禁：任何调用路径（含外部直接调用）都不允许在启动窗口内碰 WebKit。
+    if (FLEXingProcessUptime() < kFLEXingWebKitSafeWindow) return;
     for (WKWebView *webView in FLEXingVisibleWebViews()) {
-        // 只对在屏、已布局、正在显示文档的实例注入，且 evaluate 全程在 @try 内，
-        // completionHandler=nil 不做同步等待，避免启动期重入 WebKit。
         FLEXingPrepareWebView(webView);
     }
 }
