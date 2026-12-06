@@ -9,6 +9,7 @@
 #import "FLEXingAppIconLoader.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
+#import "../Shared/FLEXingConfig.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
@@ -18,6 +19,7 @@ static NSString * const FLEXingBundleIDKey = @"bundleID";
 static NSString * const FLEXingAppNameKey = @"appName";
 static NSString * const FLEXingRulesKey = @"rules";
 static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSections";
+static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBenchQuickControlHidden";
 
 /// 开关记录 ruleUUID，避免按 row 定位在排序/刷新后错位。
 @interface FLEXingRuleSwitch : UISwitch
@@ -132,11 +134,24 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
 @property (nonatomic, copy) NSDictionary<NSString *, FLEXingAppInfo *> *appInfoByBundle;
 /// 图标缓存，避免每次重建滚轮都重新读取。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
+/// 占位图缓存，避免每次刷新都在主线程重绘首字图标。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *placeholderIconCache;
+/// 正在后台加载的 bundleID，防止重复发起图标 IO。
+@property (nonatomic, strong) NSMutableSet<NSString *> *loadingIconBundleIDs;
 /// 顶部 App 滚轮、滚轮数据、当前选中的 App。
 @property (nonatomic, strong) FLEXingAppWheelView *appWheel;
 @property (nonatomic, copy) NSArray<FLEXingAppWheelItem *> *wheelItems;
 @property (nonatomic, copy) NSString *selectedBundleID;
 @property (nonatomic, strong) UILabel *summaryLabel;
+/// 滚轮下方的 FLEX 快速控制条（可收起）。
+@property (nonatomic, strong) UIView *flexQuickBar;
+@property (nonatomic, strong) NSLayoutConstraint *flexQuickBarHeightConstraint;
+@property (nonatomic, strong) UIImageView *flexQuickIconView;
+@property (nonatomic, strong) UILabel *flexQuickStatusLabel;
+@property (nonatomic, strong) UISwitch *flexQuickSwitch;
+@property (nonatomic, strong) UIButton *flexDiscloseButton;
+@property (nonatomic, strong) UIButton *flexCompactButton;
+@property (nonatomic, assign) BOOL flexQuickControlHidden;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
@@ -157,6 +172,10 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 
 - (void)setupHeaderView;
+- (void)setupFlexQuickControlInHeader:(UIView *)container;
+- (void)updateFlexQuickControl;
+- (void)flexQuickSwitchChanged:(UISwitch *)sender;
+- (void)toggleFlexQuickControlHidden;
 - (void)rebuildWheel;
 - (void)wheelDidSelectIndex:(NSInteger)index;
 - (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name;
@@ -172,6 +191,8 @@ static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSect
     self.title = @"测试台";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.iconCache = [NSMutableDictionary dictionary];
+    self.placeholderIconCache = [NSMutableDictionary dictionary];
+    self.loadingIconBundleIDs = [NSMutableSet set];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64;
@@ -489,10 +510,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 
-/// 顶部固定为「概况 + App 图标滚轮」：滚轮只列出有规则的 App，
-/// 下方列表跟随当前选中的 App，不再用「全部 / 元素 / 布局 / 方法 / 启动」分段筛选。
+/// 顶部固定为「概况 + App 图标滚轮 + 可收起的 FLEX 快速控制条」。
+/// 滚轮只列出有规则的 App，下方列表跟随当前选中的 App。
 - (void)setupHeaderView {
-    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 156)];
+    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 220)];
     container.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     container.backgroundColor = UIColor.clearColor;
 
@@ -510,6 +531,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [strongSelf wheelDidSelectIndex:index];
     };
+    // 再点一次当前已选中的图标 = 直接启动目标 App；滑选本身不触发。
+    self.appWheel.onActivate = ^(NSInteger index) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf activateSelectedApp];
+    };
     [container addSubview:self.appWheel];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -521,10 +547,174 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.appWheel.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
         [self.appWheel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
         [self.appWheel.heightAnchor constraintEqualToConstant:100],
-        [self.appWheel.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
     ]];
 
+    [self setupFlexQuickControlInHeader:container];
     self.tableView.tableHeaderView = container;
+}
+
+/// 当前 App 的 FLEX 开关：展开态显示状态文字 + UISwitch，收起态只留一个紧凑入口。
+/// 与 App 详情页共用 FLEXingEnabled / AutoShow 配置，保存后详情页下次出现会重读。
+- (void)setupFlexQuickControlInHeader:(UIView *)container {
+    self.flexQuickBar = [[UIView alloc] init];
+    self.flexQuickBar.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flexQuickBar.backgroundColor = UIColor.clearColor;
+    [container addSubview:self.flexQuickBar];
+
+    self.flexQuickBarHeightConstraint = [self.flexQuickBar.heightAnchor constraintEqualToConstant:44.0];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.flexQuickBar.topAnchor constraintEqualToAnchor:self.appWheel.bottomAnchor constant:4],
+        [self.flexQuickBar.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [self.flexQuickBar.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [self.flexQuickBar.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
+        self.flexQuickBarHeightConstraint,
+    ]];
+
+    self.flexQuickIconView = [[UIImageView alloc] init];
+    self.flexQuickIconView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flexQuickIconView.image = [UIImage systemImageNamed:@"hammer"];
+    self.flexQuickIconView.tintColor = UIColor.secondaryLabelColor;
+    self.flexQuickIconView.contentMode = UIViewContentModeScaleAspectFit;
+    [self.flexQuickBar addSubview:self.flexQuickIconView];
+
+    self.flexQuickStatusLabel = [[UILabel alloc] init];
+    self.flexQuickStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flexQuickStatusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    self.flexQuickStatusLabel.textColor = UIColor.secondaryLabelColor;
+    [self.flexQuickBar addSubview:self.flexQuickStatusLabel];
+
+    self.flexQuickSwitch = [[UISwitch alloc] init];
+    self.flexQuickSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flexQuickSwitch.accessibilityLabel = @"FLEX 启用状态";
+    [self.flexQuickSwitch addTarget:self action:@selector(flexQuickSwitchChanged:)
+                   forControlEvents:UIControlEventValueChanged];
+    [self.flexQuickBar addSubview:self.flexQuickSwitch];
+
+    self.flexDiscloseButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.flexDiscloseButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flexDiscloseButton.tintColor = UIColor.tertiaryLabelColor;
+    [self.flexDiscloseButton setImage:[UIImage systemImageNamed:@"chevron.up"] forState:UIControlStateNormal];
+    [self.flexDiscloseButton addTarget:self action:@selector(toggleFlexQuickControlHidden)
+                      forControlEvents:UIControlEventTouchUpInside];
+    self.flexDiscloseButton.accessibilityLabel = @"收起 FLEX 快速开关";
+    [self.flexQuickBar addSubview:self.flexDiscloseButton];
+
+    self.flexCompactButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.flexCompactButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flexCompactButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    self.flexCompactButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.flexCompactButton.tintColor = UIColor.secondaryLabelColor;
+    [self.flexCompactButton addTarget:self action:@selector(toggleFlexQuickControlHidden)
+                     forControlEvents:UIControlEventTouchUpInside];
+    [self.flexQuickBar addSubview:self.flexCompactButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.flexQuickIconView.leadingAnchor constraintEqualToAnchor:self.flexQuickBar.leadingAnchor constant:16],
+        [self.flexQuickIconView.centerYAnchor constraintEqualToAnchor:self.flexQuickBar.centerYAnchor],
+        [self.flexQuickIconView.widthAnchor constraintEqualToConstant:22],
+        [self.flexQuickIconView.heightAnchor constraintEqualToConstant:22],
+
+        [self.flexQuickStatusLabel.leadingAnchor constraintEqualToAnchor:self.flexQuickIconView.trailingAnchor constant:8],
+        [self.flexQuickStatusLabel.centerYAnchor constraintEqualToAnchor:self.flexQuickBar.centerYAnchor],
+        [self.flexQuickStatusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.flexQuickSwitch.leadingAnchor constant:-8],
+
+        [self.flexQuickSwitch.trailingAnchor constraintEqualToAnchor:self.flexDiscloseButton.leadingAnchor constant:-4],
+        [self.flexQuickSwitch.centerYAnchor constraintEqualToAnchor:self.flexQuickBar.centerYAnchor],
+
+        [self.flexDiscloseButton.trailingAnchor constraintEqualToAnchor:self.flexQuickBar.trailingAnchor constant:-12],
+        [self.flexDiscloseButton.centerYAnchor constraintEqualToAnchor:self.flexQuickBar.centerYAnchor],
+        [self.flexDiscloseButton.widthAnchor constraintEqualToConstant:28],
+        [self.flexDiscloseButton.heightAnchor constraintEqualToConstant:28],
+
+        [self.flexCompactButton.leadingAnchor constraintEqualToAnchor:self.flexQuickBar.leadingAnchor constant:16],
+        [self.flexCompactButton.trailingAnchor constraintEqualToAnchor:self.flexQuickBar.trailingAnchor constant:-12],
+        [self.flexCompactButton.topAnchor constraintEqualToAnchor:self.flexQuickBar.topAnchor],
+        [self.flexCompactButton.bottomAnchor constraintEqualToAnchor:self.flexQuickBar.bottomAnchor],
+    ]];
+}
+
+- (void)updateFlexQuickControl {
+    NSString *bundleID = self.selectedBundleID ?: @"";
+    BOOL enabled = bundleID.length > 0 && FLEXingIsBundleEnabled(bundleID);
+    BOOL autoShow = enabled && FLEXingShouldAutoShowBundle(bundleID);
+    NSString *status = !enabled ? @"FLEX 已关闭" : (autoShow ? @"FLEX · 自动打开" : @"FLEX 已开启");
+    UIColor *color = !enabled ? UIColor.secondaryLabelColor : (autoShow ? UIColor.systemBlueColor : UIColor.systemGreenColor);
+
+    self.flexQuickStatusLabel.text = status;
+    self.flexQuickStatusLabel.textColor = color;
+    self.flexQuickIconView.tintColor = color;
+    self.flexQuickSwitch.on = enabled;
+    [self.flexCompactButton setTitle:[NSString stringWithFormat:@"%@  ›", status]
+                            forState:UIControlStateNormal];
+    self.flexCompactButton.tintColor = color;
+
+    self.flexQuickControlHidden = [[NSUserDefaults standardUserDefaults]
+        boolForKey:FLEXingTestBenchQuickControlHiddenKey];
+    self.flexQuickIconView.hidden = self.flexQuickControlHidden;
+    self.flexQuickStatusLabel.hidden = self.flexQuickControlHidden;
+    self.flexQuickSwitch.hidden = self.flexQuickControlHidden;
+    self.flexDiscloseButton.hidden = self.flexQuickControlHidden;
+    self.flexCompactButton.hidden = !self.flexQuickControlHidden;
+    self.flexQuickBarHeightConstraint.constant = self.flexQuickControlHidden ? 32.0 : 44.0;
+}
+
+- (void)flexQuickSwitchChanged:(UISwitch *)sender {
+    NSString *bundleID = self.selectedBundleID ?: @"";
+    if (bundleID.length == 0) return;
+
+    // 只切换 Enabled，保留 AutoShow 与备注：关闭后再次开启会恢复原来的自动打开偏好。
+    BOOL autoShow = FLEXingShouldAutoShowBundle(bundleID);
+    NSString *adjustments = FLEXingAdjustmentsForBundle(bundleID);
+    BOOL saved = FLEXingSaveSettingsForBundle(bundleID, sender.isOn, autoShow, adjustments);
+    if (!saved) {
+        sender.on = !sender.isOn;
+        [self showAlertWithTitle:@"保存失败" message:@"无法写入 FLEX 配置，请稍后重试。"];
+        return;
+    }
+    [self updateFlexQuickControl];
+}
+
+- (void)toggleFlexQuickControlHidden {
+    self.flexQuickControlHidden = !self.flexQuickControlHidden;
+    [[NSUserDefaults standardUserDefaults] setBool:self.flexQuickControlHidden
+                                            forKey:FLEXingTestBenchQuickControlHiddenKey];
+    [self updateFlexQuickControl];
+    // tableHeaderView 的高度需要重新拟合，viewDidLayoutSubviews 会接管。
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+}
+
+/// 点击当前已选中图标：直接打开目标 App，不改动它的 FLEX / 规则开关状态。
+- (void)activateSelectedApp {
+    NSString *bundleID = self.selectedBundleID;
+    if (bundleID.length == 0) {
+        [self showAlertWithTitle:@"无法打开" message:@"当前没有选中任何 App。"];
+        return;
+    }
+    if ([self openApplicationWithBundleID:bundleID]) return;
+
+    [self showAlertWithTitle:@"无法打开应用"
+                     message:@"系统拒绝了启动请求，请手动打开目标应用。"];
+}
+
+/// 与 App 详情页一致：越狱环境用 LSApplicationWorkspace 启动指定 Bundle ID。
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID {
+    if (bundleID.length == 0) return NO;
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    if (!workspaceClass) return NO;
+    id workspace = [workspaceClass performSelector:@selector(defaultWorkspace)];
+    SEL openSelector = NSSelectorFromString(@"openApplicationWithBundleID:");
+    if (!workspace || ![workspace respondsToSelector:openSelector]) return NO;
+    BOOL (*openFunction)(id, SEL, id) = (BOOL (*)(id, SEL, id))[workspace methodForSelector:openSelector];
+    return openFunction(workspace, openSelector, bundleID);
+}
+
+- (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 /// 用户滑动 / 点选滚轮：只切换下方列表的数据源，其它 App 的规则一律不显示。
@@ -546,6 +736,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                                   forKey:FLEXingCollapsedSectionsKey];
     }
     [self rebuildSections];
+    [self updateFlexQuickControl];
 }
 
 /// 滚轮只包含「有规则的 App」，顺序按规则首次出现的顺序；
@@ -593,19 +784,45 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     [self.appWheel setItems:items];
     [self.appWheel selectItemAtIndex:index animated:NO];
+    [self updateFlexQuickControl];
 }
 
-/// 滚轮用的圆角图标；真图标取不到时退回应用名首字占位图。
+/// 滚轮用的圆角图标：先立即返回占位图，真实图标后台加载，完成后只刷新可见 cell。
+/// 避免首屏 / Tab 切换时同步读 .app 图标卡主线程。
 - (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name {
     UIImage *cached = self.iconCache[bundleID];
-    if (!cached) {
-        NSString *bundlePath = self.appInfoByBundle[bundleID].bundlePath;
-        cached = [FLEXingAppIconLoader iconForBundleIdentifier:bundleID
-                                                  bundlePath:bundlePath
-                                                        side:54.0];
-        if (cached) self.iconCache[bundleID] = cached;
+    if (cached) return cached;
+
+    UIImage *placeholder = self.placeholderIconCache[bundleID];
+    if (!placeholder) {
+        placeholder = [FLEXingAppIconLoader placeholderIconForDisplayName:name side:54.0];
+        if (bundleID.length > 0) self.placeholderIconCache[bundleID] = placeholder;
     }
-    return cached ?: [FLEXingAppIconLoader placeholderIconForDisplayName:name side:54.0];
+    if (bundleID.length == 0 || [self.loadingIconBundleIDs containsObject:bundleID]) {
+        return placeholder;
+    }
+
+    [self.loadingIconBundleIDs addObject:bundleID];
+    NSString *bundlePath = self.appInfoByBundle[bundleID].bundlePath;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        UIImage *icon = [FLEXingAppIconLoader iconForBundleIdentifier:bundleID
+                                                        bundlePath:bundlePath
+                                                              side:54.0];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.loadingIconBundleIDs removeObject:bundleID];
+            if (!icon) return;
+            strongSelf.iconCache[bundleID] = icon;
+            for (FLEXingAppWheelItem *item in strongSelf.wheelItems) {
+                if ([item.bundleIdentifier isEqualToString:bundleID]) item.icon = icon;
+            }
+            // 局部刷新可见 cell，不 reloadData、不重置 offset。
+            [strongSelf.appWheel refreshVisibleCells];
+        });
+    });
+    return placeholder;
 }
 
 - (void)viewWillAppear:(BOOL)animated {

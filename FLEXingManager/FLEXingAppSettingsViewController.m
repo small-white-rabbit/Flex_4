@@ -126,6 +126,12 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // 测试台的 FLEX 快速开关与这里共用同一份配置；每次出现都重读，
+    // 避免已经入栈的详情页仍显示旧状态。
+    NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
+    [self updateStateControlAppearance];
+
     // 从规则详情返回，或在目标 App 里新建规则后进入本页：先导入再刷新。
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
     if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {

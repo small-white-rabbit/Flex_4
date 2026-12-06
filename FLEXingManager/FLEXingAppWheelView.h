@@ -30,9 +30,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *emptyText;
 /// 用户滑动 / 点选导致选中项变化时回调（程序调用 selectItemAtIndex: 不回调）。
 @property (nonatomic, copy, nullable) void (^onSelect)(NSInteger index);
+/// 点击**当前已选中**的图标时回调，用于直接打开目标 App；点其它图标只切换选中。
+@property (nonatomic, copy, nullable) void (^onActivate)(NSInteger index);
 
-/// 程序化选中（不触发 onSelect）。
+/// 程序化选中（不触发 onSelect / onActivate）。
 - (void)selectItemAtIndex:(NSInteger)index animated:(BOOL)animated;
+/// 仅刷新当前可见 cell 的图标/名称（用于异步图标加载、规则刷新），不重建布局。
+- (void)refreshVisibleCells;
 
 @end
 

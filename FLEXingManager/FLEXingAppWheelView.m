@@ -19,12 +19,13 @@ static CGFloat const FLEXingWheelSpacing = 12.0;
 static CGFloat const FLEXingWheelIconSide = 54.0;
 
 /// 循环模式的虚拟组数：按 App 数量动态取奇数，中间那一组是初始落点。
-/// 下限 21 组保证一次快速滑动撞不到物理边界，上限让 flow layout 预计算不超过约 4000 个 cell。
+/// 流畅度优先：虚拟 cell 总数控制在约 1200 个，组数上限 51、下限 21。
+/// 21 组缓冲足够一次快速滑动；每次停止后都会归一化回中间组，不会累积漂移。
 static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
     if (itemCount <= 0) return 1;
-    NSInteger repeat = (NSInteger)(4000 / itemCount);
+    NSInteger repeat = (NSInteger)(1200 / itemCount);
     if (repeat < 21) repeat = 21;
-    if (repeat > 201) repeat = 201;
+    if (repeat > 51) repeat = 51;
     if (repeat % 2 == 0) repeat += 1; // 奇数：中间组唯一
     return repeat;
 }
@@ -37,6 +38,9 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
 @interface FLEXingAppWheelCell : UICollectionViewCell
 @property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *nameLabel;
+/// 选中外观缓存：滚动每帧只更新 transform/alpha，只有「中间项变了」才改字体/边框。
+@property (nonatomic, assign) BOOL selectedAppearance;
+- (void)setSelectedAppearance:(BOOL)selected;
 @end
 
 @implementation FLEXingAppWheelCell
@@ -74,6 +78,19 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
     self.nameLabel.text = nil;
     self.contentView.transform = CGAffineTransformIdentity;
     self.contentView.alpha = 1.0;
+    [self setSelectedAppearance:NO];
+}
+
+- (void)setSelectedAppearance:(BOOL)selected {
+    if (_selectedAppearance == selected) return;
+    _selectedAppearance = selected;
+    self.iconView.layer.borderWidth = selected ? 2.5 : 0.0;
+    self.iconView.layer.borderColor = selected
+        ? UIColor.systemBlueColor.CGColor : UIColor.clearColor.CGColor;
+    self.nameLabel.textColor = selected ? UIColor.labelColor : UIColor.secondaryLabelColor;
+    self.nameLabel.font = selected
+        ? [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]
+        : [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
 }
 
 @end
@@ -187,6 +204,7 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
 #pragma mark - 数据 / 模式
 
 - (void)setItems:(NSArray<FLEXingAppWheelItem *> *)items {
+    BOOL sameIdentity = [self itemsHaveSameIdentity:items];
     _items = [items copy];
 
     BOOL empty = _items.count == 0;
@@ -197,7 +215,39 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
     if (self.selectedIndex >= (NSInteger)_items.count) {
         self.selectedIndex = MAX(0, (NSInteger)_items.count - 1);
     }
+
+    // viewWillAppear / 规则增删刷新时，App 顺序和数量通常没变。
+    // 这种高频路径只更新可见 cell，不 reloadData、不重算 layout、不重置 offset，
+    // 避免 Tab 切换或返回时整条滚轮闪一下。
+    if (sameIdentity) {
+        [self refreshVisibleCells];
+        return;
+    }
     [self reconfigure];
+}
+
+- (BOOL)itemsHaveSameIdentity:(NSArray<FLEXingAppWheelItem *> *)items {
+    if (items.count != self.items.count) return NO;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSString *oldID = self.items[i].bundleIdentifier ?: @"";
+        NSString *newID = items[i].bundleIdentifier ?: @"";
+        if (![oldID isEqualToString:newID]) return NO;
+    }
+    return YES;
+}
+
+- (void)refreshVisibleCells {
+    NSInteger count = (NSInteger)self.items.count;
+    if (count == 0) return;
+    for (UICollectionViewCell *cell in self.collectionView.visibleCells) {
+        if (![cell isKindOfClass:FLEXingAppWheelCell.class]) continue;
+        NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
+        if (!indexPath) continue;
+        FLEXingAppWheelItem *item = self.items[(NSUInteger)(indexPath.item % count)];
+        FLEXingAppWheelCell *appCell = (FLEXingAppWheelCell *)cell;
+        appCell.iconView.image = item.icon;
+        appCell.nameLabel.text = item.displayName;
+    }
 }
 
 - (void)setEmptyText:(NSString *)emptyText {
@@ -263,6 +313,11 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
 
 - (void)selectItemAtIndex:(NSInteger)index animated:(BOOL)animated {
     NSInteger clamped = [self clampedIndex:index];
+    // 数据刷新时经常重复选中同一个 App：不重置 offset、不打断正在进行的滚动。
+    if (clamped == self.selectedIndex) {
+        [self updateCellAppearance];
+        return;
+    }
     self.selectedIndex = clamped;
     if (!self.looping || self.items.count == 0) {
         [self updateCellAppearance];
@@ -316,7 +371,7 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
         BOOL scrolling = self.collectionView.isDragging || self.collectionView.isDecelerating;
         if (!scrolling) [self reconfigure];
     }
-    [self updateCellAppearance];
+    // 滚动外观统一由 scrollViewDidScroll 驱动，避免 layout 期间每帧重复计算。
 }
 
 #pragma mark - 视觉
@@ -345,13 +400,8 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
             NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
             selected = indexPath && indexPath.item == self.selectedIndex;
         }
-        appCell.iconView.layer.borderWidth = selected ? 2.5 : 0.0;
-        appCell.iconView.layer.borderColor = selected
-            ? UIColor.systemBlueColor.CGColor : UIColor.clearColor.CGColor;
-        appCell.nameLabel.textColor = selected ? UIColor.labelColor : UIColor.secondaryLabelColor;
-        appCell.nameLabel.font = selected
-            ? [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]
-            : [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+        // setter 内部有状态缓存，只有中间项真正变化时才碰 font/border。
+        [appCell setSelectedAppearance:selected];
     }
 }
 
@@ -384,19 +434,27 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
     NSInteger count = (NSInteger)self.items.count;
     if (count == 0) return;
     NSInteger real = indexPath.item % count;
-    BOOL changed = real != self.selectedIndex;
+    // 点「当前已选中」的图标 = 直接打开 App；点其它图标仍只负责滚动切换，
+    // 避免用户滑选 App 时误触启动。
+    if (real == self.selectedIndex) {
+        if (self.onActivate) self.onActivate(real);
+        return;
+    }
+
     self.selectedIndex = real;
     // 点哪个就把哪个滚到正中（循环模式）；对称模式一屏放得下，只换高亮。
     if (self.looping) [self scrollToVirtualIndex:indexPath.item animated:YES];
     else [self updateCellAppearance];
-    if (changed && self.onSelect) self.onSelect(real);
+    if (self.onSelect) self.onSelect(real);
 }
 
 #pragma mark - 滚动 / 吸附 / 回卷
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    // 回卷 / 重建期间的嵌套回调直接跳过，减少每帧重复遍历 visibleCells。
+    if (self.rebasing) return;
     [self updateCellAppearance];
-    if (!self.looping || self.rebasing || self.groupWidth <= 0) return;
+    if (!self.looping || self.groupWidth <= 0) return;
 
     // 极端快速滑动的边界兜底：越过一整组缓冲时平移一组宽度回来。
     // 因为数据是首尾相接重复的，这个「瞬移」在视觉上无缝。
