@@ -31,26 +31,28 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 
 // ─── 冷启动「备用跳过」有界观察器 ────────────────────────────────────────────
 // 用户显式开启 AdSkipFallbackEnabled 后才启动。只在进程启动后的 10 秒内每 0.3 秒
-// 做一次有界扫描（最多 33 次，每次最多 500 视图），命中一次即永久停止；绝非常驻
-// 轮询、不装全局 swizzle、不合成触摸、不 OCR、不改视图层状态，误触与性能风险都
-// 锁在启动窗口里。
-static BOOL gFLEXingLaunchSkipFired = NO;
-
+// 做一次有界扫描，并按 AdSkip 1.3.1 的做法在 10 秒窗口内武装UILabel/UIButton/
+// 可疑视图入窗事件钩子（窗口结束即解除），命中一次即永久停止。不做常驻轮询、
+// 不合成触摸、不 OCR、不改视图层状态，误触与性能风险都锁在启动窗口里。
 static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
     if (bundleID.length == 0) return;
     if (!FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)) return;
 
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // 除定时扫描外，同时武装 AdSkip 式事件钩子：UILabel/UIButton 文字一设置、
+        // 可疑视图一入窗就即时拦截，补上 0.3 秒扫描抓不到的短命跳过按钮。
+        FLEXingScoutArmLaunchSkipHooks();
         FLEXingTraceLaunch(@"adskip.watcher.start", bundleID);
         for (NSInteger pass = 1; pass <= 33; pass++) {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pass * 0.3 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
-                if (gFLEXingLaunchSkipFired) return;
+                if (pass == 33) FLEXingScoutDisarmLaunchSkipHooks();
+                if (FLEXingScoutLaunchSkipDidFire()) return;
                 if (NSProcessInfo.processInfo.systemUptime > 10.0) return;
                 if (FLEXingScoutTrySkipVisibleLaunchAd()) {
-                    gFLEXingLaunchSkipFired = YES;
+                    FLEXingScoutMarkLaunchSkipFired();
                     FLEXingTraceLaunch(@"adskip.triggered", bundleID);
                 }
             });

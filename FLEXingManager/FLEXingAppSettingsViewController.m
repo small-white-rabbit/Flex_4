@@ -630,7 +630,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return @"关闭：不加载 FLEX 面板；开启：面板随 App 加载，三指长按屏幕约 0.5 秒呼出；自动打开：进入 App 即自动显示面板。\n\n无论 FLEX 状态如何，已启用的去广告规则都会继续生效。";
     }
     if (section == FLEXingAppSettingsSectionLaunch) {
-        return @"备用跳过默认跟随「设置 → 启动广告备用跳过」总开关；在此按 App 单独覆盖。开启后，冷启动 10 秒内每 0.3 秒尝试触发广告自带的跳过/关闭控件（最多 33 次，命中一次即停）；全局探索清扫启动/插屏广告时也会先试跳过，失败再隐藏。慢一层，不落盘为常驻规则。";
+        return @"备用跳过默认跟随「设置 → 启动广告备用跳过」总开关；在此按 App 单独覆盖。开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描（最多 33 次，命中一次即停）；全局探索清扫启动/插屏广告时也会先试跳过，失败再隐藏。慢一层，不落盘为常驻规则。";
     }
     if (section == FLEXingAppSettingsSectionRules) {
         return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。";

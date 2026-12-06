@@ -12,6 +12,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// 只由 tweak 在启动后的有界窗口内调用，函数本身不做任何常驻轮询 / OCR / 合成触摸。
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void);
 
+/// 启动期事件钩子：仅在备用跳过开关开启后的有界窗口内武装。
+/// 复刻 AdSkip 的「文字一设置 / 视图一入窗就拦截」链路，补上定时扫描
+/// 抓不到的短命跳过控件；10 秒窗口结束后自动解除，不做常驻 hook。
+void FLEXingScoutArmLaunchSkipHooks(void);
+void FLEXingScoutDisarmLaunchSkipHooks(void);
+BOOL FLEXingScoutLaunchSkipDidFire(void);
+void FLEXingScoutMarkLaunchSkipFired(void);
+
 /// 真正的全局探索：不再只沿选中元素的本链路分析，而是扫描 App 内所有窗口，
 /// 对全部视图做广告特征分析，并按类聚合一键清扫 + 生成持久规则。
 @interface FLEXingGlobalAdScoutController : UITableViewController
