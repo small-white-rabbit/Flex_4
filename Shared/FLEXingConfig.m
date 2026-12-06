@@ -5,6 +5,10 @@
 
 #import "FLEXingConfig.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <dispatch/dispatch.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <string.h>
 
 // The tweak and the Settings pane resolve the same preference file through this
 // helper. ROOT_PATH_NS maps to jbroot() on roothide and to
@@ -33,6 +37,102 @@ NSString *FLEXingPreferencesPath(void) {
     // rootful installs and silently returns nil settings on roothide, where the
     // jailbreak root lives under a randomized jbroot directory.
     return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.github.devnoname120.flexing.plist");
+}
+
+// ─── 启动链路追踪（注入诊断）──────────────────────────────────────────────
+// 核心约束：日志必须在 tweak 生命周期的最早期、且完全不依赖 FLEX / plist 写入 /
+// 主线程 UI 就能落盘。用 POSIX open(O_APPEND) + write 单行追加，多进程并发不会
+// 互相覆盖（不像共享 plist 的 read-modify-write）。同时写一份到 /tmp，规避
+// roothide 下「jbroot() 对不存在的文件返回真实路径」导致管理 App 读不到的情况。
+static NSString * const FLEXingLaunchTraceFileName = @"com.github.devnoname120.flexing.launchtrace.log";
+
+NSString *FLEXingLaunchTracePath(void) {
+    return [[FLEXingPreferencesPath() stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+}
+
+static NSString *FLEXingLaunchTraceTmpPath(void) {
+    return [@"/tmp" stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+}
+
+static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        formatter = [NSDateFormatter new];
+        formatter.dateFormat = @"MM-dd HH:mm:ss.SSS";
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    });
+    return formatter;
+}
+
+static void FLEXingAppendLaunchTraceLine(NSString *path, NSString *line) {
+    const char *fsPath = path.fileSystemRepresentation;
+    if (!fsPath) return;
+    int fd = open(fsPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return;
+    const char *bytes = line.UTF8String;
+    if (bytes) {
+        size_t length = strlen(bytes);
+        if (length) (void)write(fd, bytes, length);
+    }
+    close(fd);
+}
+
+void FLEXingTraceLaunch(NSString *event, NSString *detail) {
+    NSCharacterSet *newlines = [NSCharacterSet newlineCharacterSet];
+    NSString *cleanEvent = [[event ?: @"event" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
+    NSString *cleanDetail = [[detail ?: @"" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
+    NSString *line = [NSString stringWithFormat:@"%@ | pid=%d | bundle=%@ | proc=%@ | %@ | %@\n",
+                      [FLEXingLaunchTraceFormatter() stringFromDate:[NSDate date]],
+                      getpid(),
+                      NSBundle.mainBundle.bundleIdentifier ?: @"(none)",
+                      NSProcessInfo.processInfo.processName ?: @"(none)",
+                      cleanEvent, cleanDetail];
+    FLEXingAppendLaunchTraceLine(FLEXingLaunchTracePath(), line);
+    FLEXingAppendLaunchTraceLine(FLEXingLaunchTraceTmpPath(), line);
+}
+
+static NSArray<NSString *> *FLEXingLaunchTraceCandidatePaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    void (^add)(NSString *) = ^(NSString *path) {
+        if (path.length && ![paths containsObject:path]) [paths addObject:path];
+    };
+    add(FLEXingLaunchTracePath());
+#ifdef FLEXING_MANAGER_APP
+    NSString *relative = [@"/var/mobile/Library/Preferences"
+                          stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+    for (NSString *prefix in FLEXingRootPrefixCandidates()) {
+        add([prefix stringByAppendingString:relative]);
+    }
+#endif
+    add(FLEXingLaunchTraceTmpPath());
+    return paths;
+}
+
+NSString *FLEXingLaunchTraceContents(void) {
+    NSMutableString *combined = [NSMutableString string];
+    for (NSString *path in FLEXingLaunchTraceCandidatePaths()) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) continue;
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!text.length) continue;
+        [combined appendFormat:@"--- %@ ---\n%@\n", path, text];
+    }
+    const NSUInteger limit = 240 * 1024;
+    if (combined.length > limit) return [combined substringFromIndex:combined.length - limit];
+    return combined;
+}
+
+BOOL FLEXingClearLaunchTrace(void) {
+    BOOL removed = NO;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSString *path in FLEXingLaunchTraceCandidatePaths()) {
+        if ([fileManager fileExistsAtPath:path] && [fileManager removeItemAtPath:path error:nil]) {
+            removed = YES;
+        }
+    }
+    return removed;
 }
 
 NSDictionary *FLEXingLoadPreferences(void) {

@@ -2,6 +2,13 @@
 //  FLEXingAppWheelView.m
 //  FLEXingManager
 //
+//  两种布局，按「一圈 App 能否占满一屏」自动切换：
+//   · 循环模式（占得满）：数据首尾相接重复若干组，滚动到缓冲边缘时无感回卷，
+//     永远能一直滚；停下时**正中间**那个图标就是选中项，左右两侧始终有图标，
+//     视觉上以选中项为中心左右对称。
+//   · 对称模式（占不满）：不循环（否则一屏里会重复出现同一批 App），只放一组，
+//     整体水平居中、左右留白相等，所有 App 一次可见，点选即切换。
+//
 
 #import "FLEXingAppWheelView.h"
 #import <math.h>
@@ -10,6 +17,17 @@ static CGFloat const FLEXingWheelItemWidth = 66.0;
 static CGFloat const FLEXingWheelItemHeight = 94.0;
 static CGFloat const FLEXingWheelSpacing = 12.0;
 static CGFloat const FLEXingWheelIconSide = 54.0;
+
+/// 循环模式的虚拟组数：按 App 数量动态取奇数，中间那一组是初始落点。
+/// 下限 21 组保证一次快速滑动撞不到物理边界，上限让 flow layout 预计算不超过约 4000 个 cell。
+static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
+    if (itemCount <= 0) return 1;
+    NSInteger repeat = (NSInteger)(4000 / itemCount);
+    if (repeat < 21) repeat = 21;
+    if (repeat > 201) repeat = 201;
+    if (repeat % 2 == 0) repeat += 1; // 奇数：中间组唯一
+    return repeat;
+}
 
 @implementation FLEXingAppWheelItem
 @end
@@ -66,8 +84,19 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
                                    UICollectionViewDelegateFlowLayout,
                                    UIScrollViewDelegate>
 @property (nonatomic, strong) UICollectionView *collectionView;
+@property (nonatomic, strong) UICollectionViewFlowLayout *flowLayout;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, assign, readwrite) NSInteger selectedIndex;
+/// 是否循环（一圈占满一屏且至少 2 个 App）；否则对称居中平铺。
+@property (nonatomic, assign) BOOL looping;
+/// 循环模式下的虚拟组数 / 虚拟 cell 总数 / 一组宽度。
+@property (nonatomic, assign) NSInteger repeatCount;
+@property (nonatomic, assign) NSInteger virtualCount;
+@property (nonatomic, assign) CGFloat groupWidth;
+/// 上一次布局宽度，用于旋转 / 首帧布局后重算模式。
+@property (nonatomic, assign) CGFloat lastWidth;
+/// scrollViewDidScroll 里改 contentOffset 的防递归标志。
+@property (nonatomic, assign) BOOL rebasing;
 @end
 
 @implementation FLEXingAppWheelView
@@ -79,22 +108,27 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
         self.clipsToBounds = YES;
         _selectedIndex = 0;
         _emptyText = @"暂无有规则的 App";
+        _lastWidth = 0;
 
         UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
         layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
         layout.itemSize = CGSizeMake(FLEXingWheelItemWidth, FLEXingWheelItemHeight);
         layout.minimumLineSpacing = FLEXingWheelSpacing;
         layout.minimumInteritemSpacing = 0;
-        // 上下各留 3pt，使 94pt 的块在 100pt 高的滚轮里垂直居中。
+        // 上下各留 3pt，使 94pt 的块在 100pt 高的滚轮里垂直居中；
+        // 左右留白在 reconfigure 里按模式动态设置。
         layout.sectionInset = UIEdgeInsetsMake(3.0, 0, 3.0, 0);
+        _flowLayout = layout;
 
         _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero
                                              collectionViewLayout:layout];
         _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
         _collectionView.backgroundColor = UIColor.clearColor;
         _collectionView.showsHorizontalScrollIndicator = NO;
-        _collectionView.alwaysBounceHorizontal = YES;
         _collectionView.decelerationRate = UIScrollViewDecelerationRateFast;
+        if ([_collectionView respondsToSelector:@selector(setContentInsetAdjustmentBehavior:)]) {
+            _collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        }
         _collectionView.dataSource = self;
         _collectionView.delegate = self;
         [_collectionView registerClass:FLEXingAppWheelCell.class
@@ -127,7 +161,30 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
     return self;
 }
 
-#pragma mark - 数据
+#pragma mark - 几何
+
+- (CGFloat)stride {
+    return FLEXingWheelItemWidth + FLEXingWheelSpacing;
+}
+
+/// 一组 App 实际占用的宽度（最后一个块后面不再加间距）。
+- (CGFloat)oneGroupContentWidth {
+    NSInteger count = (NSInteger)self.items.count;
+    if (count == 0) return 0;
+    return (CGFloat)count * [self stride] - FLEXingWheelSpacing;
+}
+
+- (NSInteger)clampedIndex:(NSInteger)index {
+    if (self.items.count == 0) return 0;
+    return MAX(0, MIN((NSInteger)self.items.count - 1, index));
+}
+
+/// 中间组的起始虚拟下标。
+- (NSInteger)middleGroupStart {
+    return (self.repeatCount / 2) * (NSInteger)self.items.count;
+}
+
+#pragma mark - 数据 / 模式
 
 - (void)setItems:(NSArray<FLEXingAppWheelItem *> *)items {
     _items = [items copy];
@@ -137,12 +194,10 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
     self.emptyLabel.hidden = !empty;
     self.emptyLabel.text = self.emptyText;
 
-    [self.collectionView reloadData];
     if (self.selectedIndex >= (NSInteger)_items.count) {
         self.selectedIndex = MAX(0, (NSInteger)_items.count - 1);
     }
-    [self updateContentInset];
-    [self scrollToSelectedIndexAnimated:NO];
+    [self reconfigure];
 }
 
 - (void)setEmptyText:(NSString *)emptyText {
@@ -150,71 +205,146 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
     self.emptyLabel.text = _emptyText;
 }
 
+/// 依据当前宽度决定循环 / 对称模式，重建数据源并把选中项摆正。
+/// reloadData 之后必须 layoutIfNeeded 再设 offset，否则 contentSize 尚未更新，
+/// offset 会被 clamp 回 0 —— 这正是旧版「最左才是选中」的根因。
+- (void)reconfigure {
+    CGFloat width = CGRectGetWidth(self.collectionView.bounds);
+    NSInteger count = (NSInteger)self.items.count;
+    self.lastWidth = width;
+
+    if (count == 0 || width <= 0) {
+        self.looping = NO;
+        self.repeatCount = 1;
+        self.virtualCount = count;
+        self.groupWidth = 0;
+        self.collectionView.scrollEnabled = NO;
+        [self.collectionView reloadData];
+        return;
+    }
+
+    // 一圈占不满一屏 → 对称模式：不循环，避免屏幕上重复出现同一批 App。
+    BOOL looping = count >= 2 && [self oneGroupContentWidth] >= width;
+    self.looping = looping;
+    self.repeatCount = looping ? FLEXingWheelRepeatCount(count) : 1;
+    self.virtualCount = looping ? count * self.repeatCount : count;
+    self.groupWidth = (CGFloat)count * [self stride];
+
+    CGFloat inset;
+    if (looping) {
+        // 左右各留「半屏减半块」，使任意块都能滚到正中。
+        inset = MAX(0, floor((width - FLEXingWheelItemWidth) / 2.0));
+    } else {
+        // 整组居中：左右留白相等，形成对称式布局。
+        inset = MAX(0, floor((width - [self oneGroupContentWidth]) / 2.0));
+    }
+    // 留白走 flow layout 的 sectionInset，而不是 scrollView.contentInset：
+    // sectionInset 会真实计入内容坐标系，cell.frame.x 与 contentOffset 同坐标系，
+    // 「第 i 块居中 ⇔ offset = i * stride」才严格成立，按 cell.center 算缩放/高亮
+    // 也不会整体偏移半个屏幕（旧版「最左是选中」的根因）。
+    // 改 inset / reloadData / 设 offset 都会触发 scrollViewDidScroll，统一屏蔽。
+    self.rebasing = YES;
+    self.flowLayout.sectionInset = UIEdgeInsetsMake(3.0, inset, 3.0, inset);
+    [self.flowLayout invalidateLayout];
+    self.collectionView.contentInset = UIEdgeInsetsZero;
+    self.collectionView.scrollEnabled = looping;
+    self.collectionView.alwaysBounceHorizontal = looping;
+
+    [self.collectionView reloadData];
+    [self.collectionView layoutIfNeeded];
+
+    CGFloat initialOffset = looping
+        ? (CGFloat)([self middleGroupStart] + self.selectedIndex) * [self stride]
+        : 0.0;
+    [self.collectionView setContentOffset:CGPointMake(initialOffset, 0) animated:NO];
+    self.rebasing = NO;
+    [self updateCellAppearance];
+}
+
 - (void)selectItemAtIndex:(NSInteger)index animated:(BOOL)animated {
     NSInteger clamped = [self clampedIndex:index];
     self.selectedIndex = clamped;
-    [self scrollToSelectedIndexAnimated:animated];
-}
-
-- (NSInteger)clampedIndex:(NSInteger)index {
-    if (self.items.count == 0) return 0;
-    return MAX(0, MIN((NSInteger)self.items.count - 1, index));
-}
-
-- (CGFloat)stride {
-    return FLEXingWheelItemWidth + FLEXingWheelSpacing;
-}
-
-/// 左右各留半个屏幕宽度减半个块宽的空白，使首尾图标也能滚到正中。
-- (void)updateContentInset {
-    CGFloat width = CGRectGetWidth(self.collectionView.bounds);
-    if (width <= 0) return;
-    CGFloat inset = MAX(0, floor((width - FLEXingWheelItemWidth) / 2.0));
-    UIEdgeInsets current = self.collectionView.contentInset;
-    if (fabs(current.left - inset) > 0.5 || fabs(current.right - inset) > 0.5) {
-        self.collectionView.contentInset = UIEdgeInsetsMake(0, inset, 0, inset);
+    if (!self.looping || self.items.count == 0) {
+        [self updateCellAppearance];
+        return;
     }
+
+    NSInteger count = (NSInteger)self.items.count;
+    CGFloat stride = [self stride];
+    // 保持当前所在的虚拟组，避免只为了换个选中项就多滚一整圈。
+    NSInteger currentVirtual = (NSInteger)round(self.collectionView.contentOffset.x / stride);
+    NSInteger group = (NSInteger)floor((double)currentVirtual / (double)count);
+    NSInteger targetVirtual = group * count + clamped;
+    [self scrollToVirtualIndex:targetVirtual animated:animated];
 }
 
-- (void)scrollToSelectedIndexAnimated:(BOOL)animated {
-    if (self.items.count == 0) return;
-    CGFloat offset = (CGFloat)self.selectedIndex * [self stride];
+- (void)scrollToVirtualIndex:(NSInteger)virtualIndex animated:(BOOL)animated {
+    if (self.items.count == 0 || !self.looping) {
+        [self updateCellAppearance];
+        return;
+    }
+    CGFloat offset = (CGFloat)virtualIndex * [self stride];
     [self.collectionView setContentOffset:CGPointMake(offset, 0) animated:animated];
     [self updateCellAppearance];
 }
+
+/// 把 offset 平移整数个「组宽」回到中间组：内容首尾相接，视觉完全不变，
+/// 这样长时间反复滚动也不会逐渐漂到物理边界。
+- (void)rebaseToMiddleGroupIfNeeded {
+    if (!self.looping || self.items.count == 0) return;
+    CGFloat gw = self.groupWidth;
+    if (gw <= 0) return;
+    CGFloat middle = (CGFloat)(self.repeatCount / 2) * gw;
+    CGFloat offset = self.collectionView.contentOffset.x;
+    CGFloat groups = floor((offset - middle) / gw);
+    CGFloat target = offset - groups * gw;
+    if (fabs(target - offset) > 0.5) {
+        self.rebasing = YES;
+        self.collectionView.contentOffset = CGPointMake(target, 0);
+        self.rebasing = NO;
+    }
+}
+
+#pragma mark - 布局
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat width = CGRectGetWidth(self.collectionView.bounds);
     if (width <= 0) return;
-    CGFloat inset = MAX(0, floor((width - FLEXingWheelItemWidth) / 2.0));
-    if (fabs(self.collectionView.contentInset.left - inset) > 0.5) {
+    if (fabs(width - self.lastWidth) > 0.5) {
+        // 旋转 / 首帧布局导致宽度变化：重算模式并重新摆正；拖动中不打断。
         BOOL scrolling = self.collectionView.isDragging || self.collectionView.isDecelerating;
-        self.collectionView.contentInset = UIEdgeInsetsMake(0, inset, 0, inset);
-        // 宽度变化（旋转 / 首帧布局）时重新把选中项摆正；用户正在拖动则不打断。
-        if (!scrolling) [self scrollToSelectedIndexAnimated:NO];
+        if (!scrolling) [self reconfigure];
     }
     [self updateCellAppearance];
 }
 
 #pragma mark - 视觉
 
-/// 居中的图标最大最亮，两侧逐级缩小变淡，形成「滚轮」的层次感。
+/// 正中间的图标最大最亮并带蓝框（即选中项），两侧逐级缩小变淡。
+/// 循环模式下「选中」按几何中心判定，滚动时高亮自然跟着中间走。
 - (void)updateCellAppearance {
     if (self.items.count == 0) return;
+    CGFloat stride = [self stride];
     CGFloat centerX = self.collectionView.contentOffset.x
         + CGRectGetWidth(self.collectionView.bounds) / 2.0;
     for (UICollectionViewCell *cell in self.collectionView.visibleCells) {
         if (![cell isKindOfClass:FLEXingAppWheelCell.class]) continue;
         FLEXingAppWheelCell *appCell = (FLEXingAppWheelCell *)cell;
         CGFloat distance = fabs(cell.center.x - centerX);
-        CGFloat ratio = MIN(1.0, distance / [self stride]);
+        // 对称模式一屏放得下：所有图标等大等亮，只用蓝框区分选中，保持左右对称。
+        CGFloat ratio = self.looping ? MIN(1.0, distance / stride) : 0.0;
         appCell.contentView.transform = CGAffineTransformMakeScale(1.0 - 0.16 * ratio,
                                                                    1.0 - 0.16 * ratio);
         appCell.contentView.alpha = 1.0 - 0.45 * ratio;
 
-        NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
-        BOOL selected = indexPath && indexPath.item == self.selectedIndex;
+        BOOL selected;
+        if (self.looping) {
+            selected = distance < stride * 0.5;
+        } else {
+            NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
+            selected = indexPath && indexPath.item == self.selectedIndex;
+        }
         appCell.iconView.layer.borderWidth = selected ? 2.5 : 0.0;
         appCell.iconView.layer.borderColor = selected
             ? UIColor.systemBlueColor.CGColor : UIColor.clearColor.CGColor;
@@ -231,7 +361,7 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView
      numberOfItemsInSection:(NSInteger)section {
-    return (NSInteger)self.items.count;
+    return self.virtualCount;
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
@@ -239,8 +369,10 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
     FLEXingAppWheelCell *cell = [collectionView
         dequeueReusableCellWithReuseIdentifier:@"FLEXingAppWheelCell"
                                   forIndexPath:indexPath];
-    if (indexPath.item < (NSInteger)self.items.count) {
-        FLEXingAppWheelItem *item = self.items[(NSUInteger)indexPath.item];
+    NSInteger count = (NSInteger)self.items.count;
+    if (count > 0) {
+        NSInteger real = indexPath.item % count;
+        FLEXingAppWheelItem *item = self.items[(NSUInteger)real];
         cell.iconView.image = item.icon;
         cell.nameLabel.text = item.displayName;
     }
@@ -249,26 +381,48 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
 
 - (void)collectionView:(UICollectionView *)collectionView
         didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
-    NSInteger index = [self clampedIndex:indexPath.item];
-    BOOL changed = index != self.selectedIndex;
-    [self selectItemAtIndex:index animated:YES];
-    [self updateCellAppearance];
-    if (changed && self.onSelect) self.onSelect(index);
+    NSInteger count = (NSInteger)self.items.count;
+    if (count == 0) return;
+    NSInteger real = indexPath.item % count;
+    BOOL changed = real != self.selectedIndex;
+    self.selectedIndex = real;
+    // 点哪个就把哪个滚到正中（循环模式）；对称模式一屏放得下，只换高亮。
+    if (self.looping) [self scrollToVirtualIndex:indexPath.item animated:YES];
+    else [self updateCellAppearance];
+    if (changed && self.onSelect) self.onSelect(real);
 }
 
-#pragma mark - 滚动吸附
+#pragma mark - 滚动 / 吸附 / 回卷
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     [self updateCellAppearance];
+    if (!self.looping || self.rebasing || self.groupWidth <= 0) return;
+
+    // 极端快速滑动的边界兜底：越过一整组缓冲时平移一组宽度回来。
+    // 因为数据是首尾相接重复的，这个「瞬移」在视觉上无缝。
+    CGFloat gw = self.groupWidth;
+    CGFloat offset = scrollView.contentOffset.x;
+    CGFloat lower = gw;
+    CGFloat upper = gw * (CGFloat)(self.repeatCount - 1);
+    CGFloat target = offset;
+    // 一次极快滑动可能跨过多组，循环平移直到落回缓冲区间。
+    while (target < lower) target += gw;
+    while (target > upper) target -= gw;
+    if (fabs(target - offset) > 0.5) {
+        self.rebasing = YES;
+        scrollView.contentOffset = CGPointMake(target, 0);
+        self.rebasing = NO;
+    }
 }
 
 - (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
                      withVelocity:(CGPoint)velocity
               targetContentOffset:(inout CGPoint *)targetContentOffset {
-    if (self.items.count == 0) return;
-    NSInteger index = [self clampedIndex:(NSInteger)round(targetContentOffset->x / [self stride])];
+    if (!self.looping || self.items.count == 0) return;
+    CGFloat stride = [self stride];
+    NSInteger virtualIndex = (NSInteger)round(targetContentOffset->x / stride);
     // 以块为单位吸附，保证松手后一定有一个图标停在正中。
-    targetContentOffset->x = (CGFloat)index * [self stride];
+    targetContentOffset->x = (CGFloat)virtualIndex * stride;
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
@@ -279,18 +433,34 @@ static CGFloat const FLEXingWheelIconSide = 54.0;
     if (!decelerate) [self snapToNearestItem];
 }
 
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
+    // 吸附或点击滚动结束后都归一化回中间组，避免长时间使用逐渐漂到边界。
+    [self rebaseToMiddleGroupIfNeeded];
+}
+
 - (void)snapToNearestItem {
-    if (self.items.count == 0) return;
-    NSInteger index = [self clampedIndex:(NSInteger)round(self.collectionView.contentOffset.x
-                                                          / [self stride])];
-    CGFloat target = (CGFloat)index * [self stride];
-    if (fabs(self.collectionView.contentOffset.x - target) > 0.5) {
+    if (!self.looping || self.items.count == 0) {
+        [self updateCellAppearance];
+        return;
+    }
+    CGFloat stride = [self stride];
+    CGFloat offset = self.collectionView.contentOffset.x;
+    NSInteger virtualIndex = (NSInteger)round(offset / stride);
+    CGFloat target = (CGFloat)virtualIndex * stride;
+    BOOL animating = fabs(offset - target) > 0.5;
+    if (animating) {
         [self.collectionView setContentOffset:CGPointMake(target, 0) animated:YES];
     }
-    BOOL changed = index != self.selectedIndex;
-    self.selectedIndex = index;
+
+    NSInteger count = (NSInteger)self.items.count;
+    NSInteger real = virtualIndex % count;
+    if (real < 0) real += count;
+    BOOL changed = real != self.selectedIndex;
+    self.selectedIndex = real;
     [self updateCellAppearance];
-    if (changed && self.onSelect) self.onSelect(index);
+    // 吸附无需动画时立刻归一化；需要动画则等动画结束再做，避免打断减速。
+    if (!animating) [self rebaseToMiddleGroupIfNeeded];
+    if (changed && self.onSelect) self.onSelect(real);
 }
 
 @end

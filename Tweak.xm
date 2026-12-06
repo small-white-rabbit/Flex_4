@@ -1328,14 +1328,25 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEX4BetaAppendForceOpenLaunchLog(currentBundleIdentifier, FLEXingDisplayNameForCurrentProcess(), @"Constructor Reached", earlyDetail);
     }
 
+    FLEXingTraceLaunch(@"ctor.reached",
+        [NSString stringWithFormat:@"exec=%@ bundlePath=%@ mainExec=%@",
+            NSProcessInfo.processInfo.arguments.firstObject ?: @"",
+            NSBundle.mainBundle.bundlePath ?: @"",
+            NSBundle.mainBundle.executablePath ?: @""]);
+
     if (isFLEXingManagerProcess()) {
+        FLEXingTraceLaunch(@"skip.manager", @"FLEXingManager process; tweak intentionally inactive.");
         HBLogInfo(@"FLEXing: Skipping manager app process.");
         return;
     }
 
     BOOL likelyUIProcess = isLikelyUIProcess();
     BOOL currentBundleForceOpen = FLEX4BetaIsForceOpenBundle(currentBundleIdentifier);
+    FLEXingTraceLaunch(@"guard.process",
+        [NSString stringWithFormat:@"likelyUI=%@ forceOpen=%@ bundle=%@",
+            likelyUIProcess ? @"YES" : @"NO", currentBundleForceOpen ? @"YES" : @"NO", currentBundleIdentifier]);
     if (!likelyUIProcess && !currentBundleForceOpen) {
+        FLEXingTraceLaunch(@"skip.non-ui", @"isLikelyUIProcess() returned NO and Force Open is off.");
         HBLogInfo(@"FLEXing: Skipping non-app process %@.", currentBundleIdentifier.length ? currentBundleIdentifier : NSProcessInfo.processInfo.processName);
         return;
     }
@@ -1359,7 +1370,16 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     BOOL currentBundleAllowsPatches =
         springBoardProcess || currentBundleForceOpen || FLEXingIsPatchesEnabled(currentBundleIdentifier);
 
+    FLEXingTraceLaunch(@"settings",
+        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ forceOpen=%@ autoShow=%@",
+            FLEXingPreferencesPath(),
+            [[NSFileManager defaultManager] fileExistsAtPath:FLEXingPreferencesPath()] ? @"YES" : @"NO",
+            FLEXingIsBundleEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
+            FLEXingIsPatchesEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
+            currentBundleForceOpen ? @"YES" : @"NO",
+            FLEXingShouldAutoShowBundle(currentBundleIdentifier) ? @"YES" : @"NO"]);
     if (!currentBundleAllowsFLEX && !currentBundleAllowsPatches) {
+        FLEXingTraceLaunch(@"skip.disabled", @"Neither FLEX UI nor patches are enabled for this bundle.");
         HBLogInfo(@"FLEXing: Disabled for %@. Enable FLEX or patches for this app and restart it.", currentBundleIdentifier);
         return;
     }
@@ -1400,6 +1420,11 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         }
     }
 
+    FLEXingTraceLaunch(libflex ? @"libflex.found" : @"skip.no-libflex",
+        [NSString stringWithFormat:@"standard=%@ exists=%@ chosen=%@ reflex=%@",
+            standardPath,
+            [[NSFileManager defaultManager] fileExistsAtPath:standardPath] ? @"YES" : @"NO",
+            libflex ?: @"(none)", libreflex ?: @"(none)"]);
     if (libflex) {
         // Hey Snapchat / Snap Inc devs,
         // This is so users don't get their accounts locked.
@@ -1424,6 +1449,8 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
                 dlopen(libreflex.UTF8String, RTLD_NOW);
             }
 
+            FLEXingTraceLaunch(handle ? @"libflex.dlopen.ok" : @"libflex.dlopen.failed",
+                [NSString stringWithFormat:@"path=%@ handle=%@", libflex ?: @"", handle ? @"OK" : @"NULL"]);
             HBLogInfo(@"FLEXing: Initialized for %@", currentBundleIdentifier);
             if (currentBundleForceOpen && handle) {
                 FLEX4BetaLogForceOpenLaunch(@"Loaded libFLEX", [NSString stringWithFormat:@"Loaded %@", libflex ?: @""]);
@@ -1444,6 +1471,9 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLXRevealSEL = (SEL(*)())dlsym(handle, "FLXRevealSEL");
         FLXWindowClass = (Class(*)())dlsym(handle, "FLXWindowClass");
 
+        FLEXingTraceLaunch(@"flex.symbols",
+            [NSString stringWithFormat:@"getManager=%@ revealSEL=%@ windowClass=%@",
+                FLXGetManager ? @"OK" : @"NULL", FLXRevealSEL ? @"OK" : @"NULL", FLXWindowClass ? @"OK" : @"NULL"]);
         if (FLXGetManager && FLXRevealSEL) {
             manager = FLXGetManager();
             show = FLXRevealSEL();
@@ -1473,6 +1503,11 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
             FLEXingBootstrapNewModules(currentBundleIdentifier, manager);
         }
     }
+
+    FLEXingTraceLaunch(@"ctor.done",
+        [NSString stringWithFormat:@"initialized=%@ manager=%@ show=%@ flexImage=%@",
+            initialized ? @"YES" : @"NO", manager ? @"OK" : @"nil", show ? @"OK" : @"nil",
+            (handle || flexAlreadyLoaded()) ? @"YES" : @"NO"]);
 
     // 未勾选「启用 FLEX」时不会 dlopen libFLEX（initialized 保持 NO），但只要
     // 「去广告 / Hook 规则」开着，规则仍要安装生效：走一条不依赖 FLEX 的规则路径。

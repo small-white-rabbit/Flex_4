@@ -42,6 +42,15 @@ NSArray<NSString *> *FLEXingRootPrefixCandidates(void);
 
 NSString *FLEXingPreferencesPath(void);
 NSDictionary *FLEXingLoadPreferences(void);
+
+// ─── 启动链路追踪（注入诊断）──────────────────────────────────────────────
+// tweak 若被注入器静默拒载，宿主进程不崩溃、不报错、不产生任何日志。因此 %ctor
+// 每个阶段都往一个 append-only 文本日志追加一行；独立管理 App 直接读它，
+// 不依赖 FLEX 面板、不读写共享 plist，也不怕多进程并发覆盖。
+NSString *FLEXingLaunchTracePath(void);
+void FLEXingTraceLaunch(NSString *event, NSString *detail);
+NSString *FLEXingLaunchTraceContents(void);
+BOOL FLEXingClearLaunchTrace(void);
 NSMutableDictionary *FLEXingLoadMutablePreferences(void);
 NSDictionary *FLEXingSettingsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingHasSettingsForBundle(NSString *bundleIdentifier);

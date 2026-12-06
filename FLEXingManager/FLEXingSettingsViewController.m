@@ -13,6 +13,139 @@
 
 static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
+#pragma mark - 注入诊断页
+// roothide 的 App 级「tweak 注入」开关可以单独关闭某个 App 的注入：此时注入器
+// 根本不加载 tweak（不崩溃、不报错、没有任何日志），改插件侧配置无效。
+// 这里直接读 %ctor 写下的 append-only 启动追踪日志，用来区分
+// 「tweak 根本没进进程」和「进来了但在某一步 return」。
+
+@interface FLEXingInjectionDiagnosticsViewController : UIViewController
+@end
+
+@implementation FLEXingInjectionDiagnosticsViewController {
+    UITextView *_textView;
+}
+
++ (NSString *)summaryForRawTrace:(NSString *)raw {
+    NSArray<NSString *> *lines = [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *byBundle = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+
+    for (NSString *line in lines) {
+        NSRange marker = [line rangeOfString:@"bundle="];
+        if (marker.location == NSNotFound) continue;
+        NSString *rest = [line substringFromIndex:NSMaxRange(marker)];
+        NSRange separator = [rest rangeOfString:@" | "];
+        NSString *bundle = separator.location == NSNotFound ? rest : [rest substringToIndex:separator.location];
+        if (bundle.length == 0) continue;
+        if (!byBundle[bundle]) {
+            byBundle[bundle] = [NSMutableArray array];
+            [order addObject:bundle];
+        }
+        [byBundle[bundle] addObject:line];
+    }
+
+    if (order.count == 0) {
+        return @"（暂无任何启动记录）\n"
+               @"如果目标 App 刚刚冷启动过却仍没有记录，说明 tweak 根本没进入该进程。\n"
+               @"最常见原因：roothide 里对该 App 关闭了 tweak 注入（勾选了禁用 / 排除），"
+               @"请取消勾选后重新打开 App；其次才考虑反注入或 __RESTRICT。\n";
+    }
+
+    NSMutableString *out = [NSMutableString string];
+    for (NSString *bundle in order) {
+        NSArray<NSString *> *rows = byBundle[bundle];
+        [out appendFormat:@"\n● %@（共 %lu 条，显示最近 12 条）\n", bundle, (unsigned long)rows.count];
+        NSUInteger start = rows.count > 12 ? rows.count - 12 : 0;
+        for (NSUInteger i = start; i < rows.count; i++) {
+            [out appendFormat:@"  %@\n", rows[i]];
+        }
+    }
+    return out;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"注入诊断";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"清空" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(clearTrace)],
+        [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(copyTrace)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                      target:self action:@selector(reloadTrace)]
+    ];
+
+    UILabel *hint = [[UILabel alloc] init];
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    hint.numberOfLines = 0;
+    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    hint.textColor = UIColor.secondaryLabelColor;
+    hint.text = @"先「清空」→ 从后台彻底退出目标 App → 重新打开 → 回本页刷新。若目标 App 没有任何记录，表示 tweak 根本没进进程：先检查 roothide 是否对该 App 关闭了 tweak 注入（与 FLEX 逻辑无关）。";
+    [self.view addSubview:hint];
+
+    UITextView *textView = [[UITextView alloc] initWithFrame:CGRectZero];
+    textView.translatesAutoresizingMaskIntoConstraints = NO;
+    textView.editable = NO;
+    textView.alwaysBounceVertical = YES;
+    textView.font = [UIFont fontWithName:@"Menlo" size:10] ?: [UIFont systemFontOfSize:10];
+    textView.backgroundColor = UIColor.systemBackgroundColor;
+    textView.textColor = UIColor.labelColor;
+    [self.view addSubview:textView];
+    _textView = textView;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [hint.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:12],
+        [hint.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [hint.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [textView.topAnchor constraintEqualToAnchor:hint.bottomAnchor constant:12],
+        [textView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [textView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [textView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
+    ]];
+
+    [self reloadTrace];
+}
+
+- (void)reloadTrace {
+    NSString *raw = FLEXingLaunchTraceContents();
+    NSMutableString *text = [NSMutableString string];
+    [text appendString:@"=== 判定方法 ===\n"];
+    [text appendString:@"ctor.reached  = tweak 已被注入器加载进进程（这是最关键的一条）\n"];
+    [text appendString:@"skip.*        = %ctor 主动退出，后面写明原因\n"];
+    [text appendString:@"ctor.done     = 走完 %ctor，initialized=YES 才算 FLEX 可用\n"];
+    [text appendString:@"\n=== 按 App 汇总 ===\n"];
+    [text appendString:[FLEXingInjectionDiagnosticsViewController summaryForRawTrace:raw]];
+    [text appendString:@"\n=== 原始日志 ===\n"];
+    [text appendString:raw.length ? raw : @"（日志文件为空或不可读）\n"];
+    [text appendFormat:@"\n=== 日志位置 ===\n%@\n", FLEXingLaunchTracePath()];
+    [text appendString:@"/tmp/com.github.devnoname120.flexing.launchtrace.log\n"];
+    _textView.text = text;
+}
+
+- (void)copyTrace {
+    UIPasteboard.generalPasteboard.string = _textView.text ?: @"";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已复制"
+                                                                  message:@"诊断内容已复制到剪贴板，可直接粘贴发出来排查。"
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)clearTrace {
+    FLEXingClearLaunchTrace();
+    [self reloadTrace];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已清空"
+                                                                  message:@"现在请从后台彻底退出目标 App，重新打开后回到本页刷新。"
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
 #pragma mark - 路径诊断页
 // 没有 Xcode/Console 时的替代方案：
 //   · 本页展示 manager 自己的路径解析结果；
@@ -401,7 +534,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     switch (section) {
         case 0: return 2;
         case 1: return 3;
-        case 2: return 5;
+        case 2: return 6;
         case 3: return 3;
         default: return 0;
     }
@@ -496,6 +629,13 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                 cell.detailTextLabel.text = FLEXingPreferencesPath();
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
+            case 5:
+                cell.textLabel.text = @"注入诊断";
+                cell.detailTextLabel.text = @"查看 tweak 是否进入目标 App、在哪一步退出";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
             default:
                 break;
         }
@@ -538,6 +678,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         }
         else if (indexPath.row == 3) [self copyPath:[FLEXingRuleStore localRulesPath]];
         else if (indexPath.row == 4) [self copyPath:FLEXingPreferencesPath()];
+        else if (indexPath.row == 5) {
+            [self.navigationController pushViewController:[[FLEXingInjectionDiagnosticsViewController alloc] init]
+                                                 animated:YES];
+        }
         return;
     }
 
