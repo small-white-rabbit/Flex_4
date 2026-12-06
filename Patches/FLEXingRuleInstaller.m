@@ -81,6 +81,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     self.currentBundleID = bundleID;
+    FLEXingTraceLaunch(@"install.begin", bundleID);
 
     // ── 序 1：补丁开关判断（与 FLEX UI 启用状态无关）─────────────────────────
     // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。
@@ -122,6 +123,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
 
     NSLog(@"[FlexPatch] 开始为 %@ 安装 %lu 条规则", bundleID, (unsigned long)snapshot.rules.count);
+    FLEXingTraceLaunch(@"install.rules.loaded",
+        [NSString stringWithFormat:@"count=%lu", (unsigned long)snapshot.rules.count]);
 
     // ── 序 3+4：按 HookEngine 策略过滤并分拣规则 ─────────────────────────────
     FLEXingHookEngine engine = FLEXingGetHookEngine(bundleID);
@@ -166,8 +169,14 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         }
     }
 
+    FLEXingTraceLaunch(@"install.l1.begin",
+        [NSString stringWithFormat:@"count=%lu", (unsigned long)l1Rules.count]);
     NSDictionary *l1Results = [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
+    FLEXingTraceLaunch(@"install.l1.done", @"ok");
+    FLEXingTraceLaunch(@"install.network.begin",
+        [NSString stringWithFormat:@"count=%lu", (unsigned long)adHostRules.count]);
     [self _applyNetworkAdBlockRules:adHostRules];
+    FLEXingTraceLaunch(@"install.network.done", @"ok");
     [FLEXingHitReporter startForBundle:bundleID];
     NSInteger l1Success = 0, l1Failed = 0;
     for (NSNumber *res in l1Results.allValues) {
@@ -186,10 +195,13 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
 
     // ── 序 5+6：L2/L3 注册（视图出现时触发，不阻塞构造期） ──────────────────
+    FLEXingTraceLaunch(@"install.view.begin",
+        [NSString stringWithFormat:@"count=%lu", (unsigned long)l2l3Rules.count]);
     FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
     for (FLEXingRule *r in l2l3Rules) {
         [viewEngine registerDeferredRule:r];
     }
+    FLEXingTraceLaunch(@"install.view.done", @"ok");
     NSLog(@"[FlexPatch] L2/L3 已注册 %lu 条延迟规则", (unsigned long)l2l3Rules.count);
 
     // ── 注册 Darwin 通知（热重载） ──────────────────────────────────────────────
@@ -202,11 +214,13 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingLazyLoadController sharedController] startForBundle:bundleID];
 
     // ── 稳定点：2 秒后标记（此时大部分 SDK 已初始化） ────────────────────────────
+    FLEXingTraceLaunch(@"install.done", @"constructor install finished");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [guard markStableForBundle:bundleID];
         [self _disableLaunchOnlyRulesForBundle:bundleID fromRules:snapshot.rules];
         NSLog(@"[FlexPatch] 稳定点已标记：%@", bundleID);
+        FLEXingTraceLaunch(@"install.stable", bundleID);
     });
 }
 
@@ -402,10 +416,14 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         }
     }
 
+    FLEXingTraceLaunch(@"install.network.selectors",
+        [NSString stringWithFormat:@"selectors=%lu enabled=%@",
+            (unsigned long)selectors.count, blockEnabled ? @"YES" : @"NO"]);
     [FLEXingNetworkAdBlocker setWebAdSelectors:selectors];
     // 没有启用的 BlockAdHosts 规则时关闭拦截，恢复 App 原始网络行为。
     [FLEXingNetworkAdBlocker setEnabled:blockEnabled
                            hostKeywords:keywords.count > 0 ? keywords : nil];
+    FLEXingTraceLaunch(@"install.network.flags.done", @"ok");
 }
 
 // ─── Darwin 通知注册 ──────────────────────────────────────────────────────────

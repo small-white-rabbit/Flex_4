@@ -23,6 +23,7 @@
 #import <WebKit/WebKit.h>
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleModel.h"
+#import "Shared/FLEXingConfig.h"
 
 static NSString * const kFLEXingAdBlockHandledKey = @"FLEXingAdBlockHandled";
 /// 旧版探测把选择器藏在 NSUserDefaults 里（规则库看不到），现已废弃，仅用于一次性清理。
@@ -363,9 +364,16 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     if (!webView || !gFLEXingH5InjectionEnabled) return;
     if (FLEXingProcessUptime() < kFLEXingWebKitSafeWindow) return;
     if (webView.window == nil || webView.hidden || webView.alpha <= 0.01) return;
+    FLEXingTraceLaunch(@"webad.eval.begin",
+        [NSString stringWithFormat:@"uptime=%.1f webView=%p", FLEXingProcessUptime(), webView]);
     @try {
         [webView evaluateJavaScript:FLEXingAdBlockScriptSource() completionHandler:nil];
-    } @catch (NSException *exception) { }
+    } @catch (NSException *exception) {
+        FLEXingTraceLaunch(@"webad.eval.exception", exception.reason ?: @"unknown");
+        return;
+    }
+    FLEXingTraceLaunch(@"webad.eval.done",
+        [NSString stringWithFormat:@"webView=%p", webView]);
 }
 
 @implementation FLEXingNetworkAdBlocker
@@ -374,7 +382,13 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     if (self == FLEXingNetworkAdBlocker.class) {
         // 首次类方法调用（constructor 安装链）时记录进程起点，用于 WebKit 安全窗口。
         if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
-        FLEXingCleanupLegacyProbeHostsIfNeeded();
+        // 旧域名清理可能改写规则文件并触发 Darwin 热重载通知；constructor 阶段做这件事
+        // 等于在 App 启动最脆弱的时刻制造IO与重入，推迟到主线程安全窗口之后再跑。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(kFLEXingWebKitSafeWindow * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            FLEXingCleanupLegacyProbeHostsIfNeeded();
+        });
     }
 }
 
@@ -452,6 +466,9 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     gFLEXingWebAdSelectors = [clean copy];
     gFLEXingH5InjectionEnabled = (clean.count > 0);
     [FLEXingAdBlockLock() unlock];
+    FLEXingTraceLaunch(@"webad.set.selectors",
+        [NSString stringWithFormat:@"count=%lu uptime=%.1f",
+            (unsigned long)clean.count, FLEXingProcessUptime()]);
 
     // 这里只登记状态，绝不 evaluate。注入由下面的调度器在 WebKit 安全窗口之后执行。
     // 1.5.1 在此处同步 + 下一 runloop 调 reapplyToVisibleWebViews，是重启闪退真凶。
@@ -465,9 +482,14 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
 
     NSTimeInterval uptime = FLEXingProcessUptime();
     if (uptime < kFLEXingWebKitSafeWindow) {
-        if (gFLEXingInjectionScheduled) return;
+        if (gFLEXingInjectionScheduled) {
+            FLEXingTraceLaunch(@"webad.schedule.dedup", @"already scheduled");
+            return;
+        }
         gFLEXingInjectionScheduled = YES;
         NSTimeInterval delay = kFLEXingWebKitSafeWindow - uptime;
+        FLEXingTraceLaunch(@"webad.schedule.deferred",
+            [NSString stringWithFormat:@"delay=%.1f uptime=%.1f", delay, uptime]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             gFLEXingInjectionScheduled = NO;
@@ -478,6 +500,8 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     }
 
     // 稳定期：主队列下一次 tick 注入即可；重复调度只会重复写同一份 CSS，幂等。
+    FLEXingTraceLaunch(@"webad.schedule.now",
+        [NSString stringWithFormat:@"uptime=%.1f", uptime]);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gFLEXingH5InjectionEnabled) return;
         [FLEXingNetworkAdBlocker reapplyToVisibleWebViews];
@@ -487,10 +511,19 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
 + (void)reapplyToVisibleWebViews {
     if (!gFLEXingH5InjectionEnabled) return;
     // 双门禁：任何调用路径（含外部直接调用）都不允许在启动窗口内碰 WebKit。
-    if (FLEXingProcessUptime() < kFLEXingWebKitSafeWindow) return;
-    for (WKWebView *webView in FLEXingVisibleWebViews()) {
+    if (FLEXingProcessUptime() < kFLEXingWebKitSafeWindow) {
+        FLEXingTraceLaunch(@"webad.reapply.blocked-by-window",
+            [NSString stringWithFormat:@"uptime=%.1f", FLEXingProcessUptime()]);
+        return;
+    }
+    NSArray<WKWebView *> *webViews = FLEXingVisibleWebViews();
+    FLEXingTraceLaunch(@"webad.reapply.begin",
+        [NSString stringWithFormat:@"count=%lu", (unsigned long)webViews.count]);
+    for (WKWebView *webView in webViews) {
         FLEXingPrepareWebView(webView);
     }
+    FLEXingTraceLaunch(@"webad.reapply.done",
+        [NSString stringWithFormat:@"count=%lu", (unsigned long)webViews.count]);
 }
 
 + (void)probeAdAtScreenPoint:(CGPoint)point
