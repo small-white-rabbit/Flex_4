@@ -1028,7 +1028,11 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
 
 @end
 
-@implementation FLEXingNetworkAdBlocker
+// presentDomainProbeFromHost: 需要引用下面才定义的 FLEXingDomainProbeViewController，
+// 所以只能放在文件末尾。这里用分类实现，避免与主 @implementation 重名
+// （同名 @implementation 出现两次会报 reimplementation of class）。
+// 方法已在 .h 的主接口声明，调用方无感知。
+@implementation FLEXingNetworkAdBlocker (DomainProbePresentation)
 
 + (void)presentDomainProbeFromHost:(UIViewController *)host {
     if (![host isKindOfClass:UIViewController.class]) return;
