@@ -32,7 +32,8 @@
 //  2026-12-06 再追加：「触发跳过」比「识别到广告直接不显示」慢一层（要等广告主真的
 //  放了可点控件），因此做成默认关闭的可选备用方案。开关经 Shared/FLEXingAppConfig
 //  走共享 plist，探索页右上角与管理 App（全局设置页 + 单 App 设置页）均可切换；
-//  开启仅影响本次清扫的即时动作，不改变落盘规则（仍是 PersistentHidden），不常驻。
+//  开启后除本次清扫的即时动作外，还会在冷启动后有界窗口内触发一次跳过（见
+//  FLEXingScoutTrySkipVisibleLaunchAd），但不改变落盘规则（仍是 PersistentHidden）。
 //
 
 #import "FLEXingGlobalAdScoutController.h"
@@ -506,6 +507,79 @@ static BOOL FLEXingScoutTryCloseAdObject(UIView *view) {
         depth++;
     }
     return NO;
+}
+
+#pragma mark - 冷启动备用跳过（一次性、有界）
+
+// 前置声明：实现在下方「运行时类判定」段，此处先声明避免 C99 隐式声明错误。
+static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className);
+
+/// 给 tweak 启动期调用的一次性跳过入口。与探索页「清扫」共用同一套启发式，
+/// 但准入更严：必须有「广告/启动类指纹或提升层级窗口」+「严格跳过文案」或
+/// 「广告对象白名单关闭方法」才动作，宁可漏过也不误触业务按钮。
+/// 硬预算：单次最多 500 个视图、深度 ≤10；不改任何视图的 hidden/alpha，
+/// 不做常驻轮询、IOKit HID、Vision OCR、亮度调节等危险手段。
+BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) return NO;
+
+    // 关闭方法每次调用都允许尝试一次（探索页清扫时也会重置，互不干扰）。
+    FLEXingScoutResetCloseFired();
+
+    const NSInteger kLaunchSkipMaxNodes = 500;
+    const NSInteger kLaunchSkipMaxDepth = 10;
+    NSInteger budget = kLaunchSkipMaxNodes;
+    BOOL didSkip = NO;
+
+    for (UIWindow *window in app.windows) {
+        if (didSkip || budget <= 0) break;
+        if (![window isKindOfClass:UIWindow.class]) continue;
+        if (window.hidden || window.alpha <= 0.01) continue;
+        NSString *windowClass = NSStringFromClass(window.class) ?: @"";
+        if ([windowClass hasPrefix:@"FLEX"]) continue;
+
+        BOOL elevatedWindow = window.windowLevel > UIWindowLevelNormal + 0.5;
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+        NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+
+        while (stack.count > 0 && budget > 0 && !didSkip) {
+            UIView *view = stack.lastObject;
+            [stack removeLastObject];
+            NSInteger depth = depths.lastObject.integerValue;
+            [depths removeLastObject];
+            budget--;
+
+            NSString *className = NSStringFromClass(view.class) ?: @"";
+            BOOL adClass = FLEXingScoutIsAdRelatedClassName(className) ||
+                           FLEXingScoutClassLooksLaunchRelated(className);
+            BOOL adContext = adClass || elevatedWindow;
+
+            // 优先走广告对象自带的关闭方法（白名单 + 无参 + 非系统类，最安全）。
+            if (adClass && FLEXingScoutTryCloseAdObject(view)) {
+                didSkip = YES;
+                break;
+            }
+
+            // 再找「5s 跳过 / Skip / 跳过广告」这类严格文案的控件。
+            // 只认严格文案，不认单独的 × ——普通弹窗也用 ×，容易误触。
+            NSString *text = FLEXingScoutTextFromView(view);
+            if (adContext && text.length > 0 &&
+                FLEXingScoutTextMatchesStrictSkip(text)) {
+                UIView *target = FLEXingScoutSkipTarget(view, window);
+                if (FLEXingScoutTriggerSkipTarget(target)) {
+                    didSkip = YES;
+                    break;
+                }
+            }
+
+            if (depth >= kLaunchSkipMaxDepth) continue;
+            for (UIView *subview in view.subviews) {
+                [stack addObject:subview];
+                [depths addObject:@(depth + 1)];
+            }
+        }
+    }
+    return didSkip;
 }
 
 #pragma mark - 结构 / 几何辅助
@@ -1053,7 +1127,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         [self.scanStack addObject:window];
     }
 
-    self.navigationItem.rightBarButtonItems = @[self.selectAllItem, self.reportItem];
+    // 必须把「备用跳过」一起放进数组：单独设 rightBarButtonItem 会被这里的
+    // rightBarButtonItems 整体覆盖，导致开关在探索页永远不显示。
+    self.navigationItem.rightBarButtonItems =
+        @[self.adSkipFallbackItem, self.selectAllItem, self.reportItem];
     self.reportItem.title = @"停止";
     self.selectAllItem.enabled = NO;
     self.cleanItem.enabled = NO;
@@ -1457,7 +1534,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         group.conflicted = p.conflicted;
         group.isReusableCell = p.reusableCell;
         group.screenCoverage = p.areaRatio;
-        group.skipTarget = p.skipTarget;
+        // 只在更高分画像确实找到跳过控件时覆盖：否则会用 nil 抹掉低分画像
+        // 已经找到的有效目标，导致清扫时的备用跳过静默失效。
+        if (p.skipTarget) group.skipTarget = p.skipTarget;
     }
 }
 
@@ -1726,9 +1805,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"启动广告备用跳过"
         message:[NSString stringWithFormat:
-            @"%@\n\n我们识别到广告会直接隐藏（更快、无副作用）。开启备用跳过后，"
-            @"启动/插屏广告会先尝试触发广告主提供的跳过/关闭控件，失败再隐藏——"
-            @"这一步慢一层，且依赖广告真的放了可点控件。仅本次清扫生效，不落盘为常驻规则。",
+            @"%@\n\n我们识别到广告会直接隐藏（更快、无副作用）。开启备用跳过后："
+            @"冷启动后 10 秒内每 0.3 秒尝试触发广告自带的跳过/关闭控件（最多 33 次），命中一次即停止；"
+            @"探索页清扫启动/插屏广告时也会先试跳过，失败再隐藏。"
+            @"这一步慢一层，依赖广告真的放了可点控件，且不会落盘为常驻规则。",
             current]
         preferredStyle:UIAlertControllerStyleActionSheet];
 

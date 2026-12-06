@@ -574,7 +574,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                                                        actions:[self loadTriggerActions]];
         } else if (indexPath.row == 2) {
             cell.textLabel.text = @"启动广告备用跳过";
-            cell.detailTextLabel.text = @"默认关：识别即隐藏（更快）；开：先试跳过控件再隐藏（慢一层）";
+            cell.detailTextLabel.text = @"默认关：识别即隐藏；开：冷启动 10 秒内每 0.3 秒试跳过控件，清扫时先跳过后隐藏（慢一层）";
             cell.detailTextLabel.numberOfLines = 2;
             if (!self.adSkipFallbackSwitch) {
                 self.adSkipFallbackSwitch = [[UISwitch alloc] init];

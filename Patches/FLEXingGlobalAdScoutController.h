@@ -7,6 +7,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 冷启动「备用跳过」的一次性入口：在严格预算内扫描当前窗口树，命中启动/插屏
+/// 广告后调用广告对象的关闭方法或触发其跳过控件。返回 YES 表示本次触发成功。
+/// 只由 tweak 在启动后的有界窗口内调用，函数本身不做任何常驻轮询 / OCR / 合成触摸。
+BOOL FLEXingScoutTrySkipVisibleLaunchAd(void);
+
 /// 真正的全局探索：不再只沿选中元素的本链路分析，而是扫描 App 内所有窗口，
 /// 对全部视图做广告特征分析，并按类聚合一键清扫 + 生成持久规则。
 @interface FLEXingGlobalAdScoutController : UITableViewController
