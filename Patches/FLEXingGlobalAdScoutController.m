@@ -1095,8 +1095,11 @@ static const NSInteger kFLEXingMaxPendingTries = 6;
 // 位置记忆：pending 首次登记时就把「被点视图中心」换算成屏幕坐标存下来。必须现在
 // 存——等到确认成功时锚点往往已被广告容器拆掉释放，再取坐标就晚了。
 static BOOL gFLEXingPendingPointValid = NO;
-static CGPoint gFLEXingPendingScreenPoint = CGPointZero;
-static CGSize gFLEXingPendingScreenSize = CGSizeZero;
+// 注意：CGPointZero / CGSizeZero 在新版 SDK 中是 extern const 变量，不是编译期常量，
+// 用作静态变量初始值会报 "initializer element is not a compile-time constant"。
+// 用 C 聚合字面量，任何 SDK / 编译器下都合法；零值本身也只作占位，受 PointValid 保护。
+static CGPoint gFLEXingPendingScreenPoint = {0, 0};
+static CGSize gFLEXingPendingScreenSize = {0, 0};
 static NSInteger gFLEXingPendingOrientation = 0;
 static NSString *gFLEXingPendingBundleID = nil;
 static NSInteger gFLEXingLearnedTapTries = 0;
