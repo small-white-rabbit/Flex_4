@@ -2,11 +2,10 @@
 //  FLEXingNetworkAdBlocker.h
 //  FlexPatch — 网络层广告拦截 + WKWebView 内 H5 广告隐藏
 //
-//  三个互不自动触发的开关：
-//   · setEnabled:hostKeywords:  → NSURLProtocol 域名拦截，只由手动启用的 BlockAdHosts 规则驱动；
-//   · setCustomBlockedHosts:    → 用户显式填写的自定义域名名单，与规则来源并列；
-//   · setWebAdSelectors:        → WKWebView CSS 注入，只由启用中的 HideWebAd 规则驱动。
-//  网页广告探测只展示 DOM 命中结果，绝不自动打开域名拦截或写入名单。
+//  当前生效：WKWebView CSS 注入，只由启用中的 HideWebAd 规则驱动。
+//  域名拦截（setEnabled / setCustomBlockedHosts）已下线：Manager 设置入口与规则动作
+//  均已移除，installer 每次都会传 NO / 空名单；保留 API 仅为兼容旧规则与旧配置，
+//  不再产生实际拦截。网页广告探测只写 CSS 隐藏选择器，绝不碰域名名单。
 //
 
 #import <Foundation/Foundation.h>
@@ -22,10 +21,9 @@ typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
 
 @interface FLEXingNetworkAdBlocker : NSObject
 
-/// 开关 A：打开/关闭域名拦截。keywords 为空时使用内置的高置信广告域名列表。
+/// 已下线：installer 恒传 NO；保留 API 用于兼容旧规则/旧配置，不再注册拦截。
 + (void)setEnabled:(BOOL)enabled hostKeywords:(nullable NSArray<NSString *> *)keywords;
 + (BOOL)isEnabled;
-+ (NSArray<NSString *> *)defaultHostKeywords;
 
 /// 开关 B：设置 WKWebView CSS 隐藏选择器（来自规则库），空数组即关闭注入。
 /// 新创建的 WKWebView 会在 configuration 里挂 document-start UserScript，
@@ -34,12 +32,12 @@ typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
 + (NSArray<NSString *> *)webAdSelectors;
 + (BOOL)isWebAdInjectionEnabled;
 
-/// 开关 C：自定义域名拦截名单（用户显式填写，探测不会自动写入）。
-/// 与 BlockAdHosts 规则并列生效；任一开启即注册 NSURLProtocol。
+/// 已下线：自定义域名名单入口已从 Manager 删除，installer 恒传空名单 + NO。
+/// 保留 API 仅用于读取/清理旧配置，不再注册拦截。
 + (void)setCustomBlockedHosts:(NSArray<NSString *> *)hosts enabled:(BOOL)enabled;
 + (NSArray<NSString *> *)customBlockedHosts;
 + (BOOL)isCustomDomainBlockEnabled;
-/// 仅供用户手动操作调用（UI 里的「加入拦截名单」/「移除」）。
+/// 旧接口，仅为兼容调用方；新代码不应再调用。
 + (void)addCustomBlockedHost:(NSString *)host;
 + (void)removeCustomBlockedHost:(NSString *)host;
 

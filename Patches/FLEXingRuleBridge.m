@@ -60,7 +60,6 @@
 - (void)_presentAdSDKPresetsWithHost:(UIViewController *)host;
 - (void)_commitAdSDKPresets:(NSArray<NSDictionary<NSString *, id> *> *)presets
                        host:(UIViewController *)host;
-- (void)_toggleNetworkAdBlockWithHost:(UIViewController *)host;
 - (void)_saveWebAdRuleWithSelector:(NSString *)selector host:(UIViewController *)host;
 - (void)_clearWebAdRulesWithHost:(UIViewController *)host;
 @end
@@ -1199,23 +1198,8 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [strongSelf _commitQuickRule:draft sourceView:view host:host];
     }]];
 
-    // 广告 SDK 初始化 / 加载入口：一键 Skip。
-    [sheet addAction:[UIAlertAction actionWithTitle:@"广告 SDK 一键拦截…"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *alertAction) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf _presentAdSDKPresetsWithHost:host];
-    }]];
-
-    // 网络层：只按域名拦请求。与网页广告探测完全独立，不会被探测自动开启。
-    [sheet addAction:[UIAlertAction actionWithTitle:@"广告域名拦截（仅网络层）…"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *alertAction) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf _toggleNetworkAdBlockWithHost:host];
-    }]];
+    // 广告 SDK 初始化 / 加载入口的「一键拦截」已收进智能识别中心，快捷动作里不再重复。
+    // 网络层「广告域名拦截」也从快捷动作里去掉，不再提供一键入口。
 
     // WKCompositingView 以下的广告是 DOM，不是 UIView，FLEX 视图选择器选不到。
     // 用「刚才点选广告的位置」做 elementFromPoint，把精确 CSS 选择器存成一条可见规则。
@@ -2092,40 +2076,6 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [message appendFormat:@"\n跳过 %lu 条已存在的规则。", (unsigned long)skippedCount];
     }
     [self _showAlert:message host:host];
-}
-
-- (void)_toggleNetworkAdBlockWithHost:(UIViewController *)host {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
-
-    FLEXingRule *marker = nil;
-    for (FLEXingRule *rule in rules) {
-        if (rule.action == FLEXingRuleActionBlockAdHosts) { marker = rule; break; }
-    }
-
-    if (marker) {
-        // 已存在：点击即启停，保留规则本体方便再次打开。
-        marker.enabled = !marker.enabled;
-        [[FLEXingRuleStore sharedStore] saveLocalRule:marker error:nil];
-        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-        [self _showAlert:[NSString stringWithFormat:@"广告域名拦截已%@。\n只影响 NSURLProtocol 域名拦截，与网页广告规则互不影响。",
-                          marker.enabled ? @"开启" : @"关闭"] host:host];
-        return;
-    }
-
-    FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID];
-    rule.layer = FLEXingRuleLayerL1;
-    rule.className = @"FLEXingAdHostBlocker";
-    rule.selector = @"blockAdHosts";
-    rule.typeEncoding = @"v@:";
-    rule.action = FLEXingRuleActionBlockAdHosts;
-    rule.valueType = FLEXingRuleValueTypeVoid;
-    rule.name = @"广告域名拦截（网络层）";
-    rule.note = [NSString stringWithFormat:@"域名关键词：%@",
-                 [[FLEXingNetworkAdBlocker defaultHostKeywords] componentsJoinedByString:@", "]];
-    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
-    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-    [self _showAlert:@"已开启广告域名拦截（仅网络层）。\n命中内置广告域名（穿山甲 / 优量汇 / Google 等）的请求会直接失败；不会注入 H5 CSS，也不会碰网页广告规则。\n可在规则列表里关闭。" host:host];
 }
 
 /// WKWebView 内 DOM 广告定位：FLEX 选不到 WKCompositingView 以下，

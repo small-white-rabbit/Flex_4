@@ -1316,7 +1316,7 @@ static NSDictionary *FLEXingAIWebContentRows(NSArray *windowNodes,
             @"configHint": @"规则的 adFilterKeys 存精确 CSS 选择器（逗号分隔），由插件探测后自动写入；留空则不注入",
             @"aiRuleChannel": @"unsupported",
             @"aiRuleChannelReason": @"FLEXingAIRuleValidator 要求 L1 规则的 className/selector/typeEncoding 必须存在于 runtime.detailedClasses；该动作使用虚拟类 FLEXingWebAdHider，无法通过 AI 导入校验，因此不要输出 action=20 的 AI 规则。",
-            @"manualSteps": @"在插件里先在广告位置点一下（FLEX 会选中 WKCompositingView）→ 点「＋ 添加到规则」→「探测网页广告 → 存为规则」→ 选隐藏层级；插件会自动创建并启用一条 action=20 可见规则，可在测试台规则列表里改选择器/禁用，或随规则 JSON 导出。不要开启「广告域名拦截（仅网络层）」，探测不会自动开启它。"
+            @"manualSteps": @"在插件里先在广告位置点一下（FLEX 会选中 WKCompositingView）→ 点「＋ 添加到规则」→「探测网页广告 → 存为规则」→ 选隐藏层级；插件会自动创建并启用一条 action=20 可见规则，可在测试台规则列表里改选择器/禁用，或随规则 JSON 导出。网页广告规则只在 WKWebView 内注入 CSS，不会拦截网络请求。"
         },
         @"businessViewControllers": businessVCs,
         @"items": items,

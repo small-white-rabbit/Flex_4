@@ -26,9 +26,9 @@ static NSString *FLEXingHitAgeText(NSTimeInterval lastHitTime) {
     return [NSString stringWithFormat:@"%ld 天前", (long)(delta / 86400)];
 }
 
-// 这四个动作都复用 adFilterKeys 字段：FilterAdItems 是 KVC 键，
-// AutoCleanAdSubviews 是类名关键词，BlockAdHosts 是域名关键词，
-// HideWebAd 是 WKWebView DOM 广告的精确 CSS 选择器。
+// 这些动作都复用 adFilterKeys 字段：FilterAdItems 是 KVC 键，
+// AutoCleanAdSubviews 是类名关键词，HideWebAd 是 WKWebView DOM 广告的精确 CSS 选择器。
+// BlockAdHosts 已从动作目录下线，下面只保留旧规则的展示兼容。
 static BOOL FLEXingActionUsesAdKeys(FLEXingRuleAction action) {
     return (action == FLEXingRuleActionFilterAdItems ||
             action == FLEXingRuleActionAutoCleanAdSubviews ||
@@ -743,7 +743,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         case RuleDetailSectionInfo:    return 2; // 名称、备注
         case RuleDetailSectionL1:      return 4; // className, selector, typeEncoding, abiValidated
         case RuleDetailSectionAction: {
-            // 过滤广告 / 自动清扫 / 域名拦截：动作 + 关键字。
+            // 过滤广告 / 自动清扫：动作 + 关键字（域名拦截仅兼容旧规则展示）。
             if (FLEXingActionUsesAdKeys(_rule.action)) return 2;
             NSInteger rows = (_rule.action == FLEXingRuleActionSetArgument) ? 4 : 3;
             // 方法级动作额外提供两行条件（带判断拦截）。
@@ -1056,8 +1056,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @[@(FLEXingRuleActionSkipAdInsertion),      @"拦截广告插入点", @"在 insert/atIndex 处条件跳过，广告 model 根本不进列表", @"信息流"],
         @[@(FLEXingRuleActionAutoCleanAdSubviews),  @"自动清扫广告子视图", @"布局后按类名关键词清扫子视图，适合广告 SDK 模板视图", @"信息流"],
         @[@(FLEXingRuleActionCollapseAdCell),       @"广告 Cell 受控坍陷", @"把已确认的广告 cell 高度收到 0；要求置信度≥80 且可恢复", @"信息流"],
-        // ── 网络层 / 网页 DOM ──
-        @[@(FLEXingRuleActionBlockAdHosts),         @"拦截广告域名", @"按域名拦广告请求；实验性、影响全局，不会自动开启", @"网络"],
+        // ── 网页 DOM ──
         @[@(FLEXingRuleActionHideWebAd),            @"隐藏网页广告元素", @"WKWebView DOM 广告；adFilterKeys 填精确 CSS 选择器，只隐藏不拦域名", @"网页"],
         // ── 视图层（L2）：作用在 UIView 实例 ──
         @[@(FLEXingRuleActionHidden),               @"隐藏元素", @"hidden=YES 并回收占位，最常用；顺带去掉广告留下的空白", @"视图"],
@@ -1083,7 +1082,6 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                          act == FLEXingRuleActionCallOrigThenOverride ||
                          act == FLEXingRuleActionFilterAdItems ||
                          act == FLEXingRuleActionAutoCleanAdSubviews ||
-                         act == FLEXingRuleActionBlockAdHosts ||
                          act == FLEXingRuleActionHideWebAd ||
                          act == FLEXingRuleActionSkipAdInsertion ||
                          act == FLEXingRuleActionInvokeAdFinish);
@@ -1186,7 +1184,6 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         case FLEXingRuleActionCallOrigThenOverride:
         case FLEXingRuleActionFilterAdItems:
         case FLEXingRuleActionAutoCleanAdSubviews:
-        case FLEXingRuleActionBlockAdHosts:
         case FLEXingRuleActionHideWebAd:
         case FLEXingRuleActionSkipAdInsertion:
         case FLEXingRuleActionInvokeAdFinish:

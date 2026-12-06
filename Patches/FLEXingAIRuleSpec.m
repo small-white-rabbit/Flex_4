@@ -171,8 +171,6 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
           @"requires": @"hook layoutSubviews/didMoveToSuperview；视图类；adFilterKeys 为类名关键词", @"risk": @"medium"},
         @{@"action": @15, @"name": @"PersistentHidden", @"displayName": @"持久隐藏", @"layer": @2,
           @"requires": @"selector 必须为 layoutSubviews；仅独立广告类；className 在 viewTree", @"risk": @"low"},
-        @{@"action": @16, @"name": @"BlockAdHosts", @"displayName": @"拦截广告域名", @"layer": @1,
-          @"requires": @"仅 NSURLProtocol 按域名拦截请求；adFilterKeys 为域名关键词；与 WKWebView DOM 广告无关，也不注入 H5 CSS；使用虚拟类 FLEXingAdHostBlocker，无法通过 AI 导入校验；影响全局、有误拦业务域名风险，需手动开启", @"risk": @"high"},
         @{@"action": @17, @"name": @"SkipAdInsertion", @"displayName": @"拦截广告插入点", @"layer": @1,
           @"requires": @"插入点方法应带参数；条件跳过后广告 model 不进列表", @"risk": @"medium"},
         @{@"action": @18, @"name": @"InvokeAdFinish", @"displayName": @"触发结束/跳过", @"layer": @1,

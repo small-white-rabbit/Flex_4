@@ -392,42 +392,32 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }
 
-// ─── 网络层广告域名拦截 ───────────────────────────────────────────────────────
+// ─── 网页广告隐藏（WKWebView DOM CSS）──────────────────────────────────────────
 
 - (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules {
-    // 两个完全独立的开关：
-    //  · BlockAdHosts → NSURLProtocol 域名拦截（只有手动开启的这类规则才会打开）；
-    //  · HideWebAd    → WKWebView CSS 注入（由规则里的精确选择器驱动）。
-    // 探测只会创建/更新 HideWebAd 规则，永远不会打开域名拦截。
-    BOOL blockEnabled = NO;
-    NSMutableArray<NSString *> *keywords = [NSMutableArray array];
+    // 域名拦截（BlockAdHosts / 自定义名单）已下线：只收集 HideWebAd 的 CSS 选择器，
+    // 并强制关闭网络层拦截，避免删除设置页后旧名单仍在后台生效。
     NSMutableArray<NSString *> *selectors = [NSMutableArray array];
 
     for (FLEXingRule *rule in rules) {
         if (!rule.enabled) continue;
-        // 先置位：adFilterKeys 为空时域名拦截仍要用内置列表生效。
-        if (rule.action == FLEXingRuleActionBlockAdHosts) blockEnabled = YES;
+        if (rule.action != FLEXingRuleActionHideWebAd) continue;
         if (rule.adFilterKeys.length == 0) continue;
         NSArray<NSString *> *parts = [rule.adFilterKeys componentsSeparatedByString:@","];
         for (NSString *part in parts) {
             NSString *item = [part stringByTrimmingCharactersInSet:
                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (item.length == 0) continue;
-            if (rule.action == FLEXingRuleActionHideWebAd) [selectors addObject:item];
-            else if (rule.action == FLEXingRuleActionBlockAdHosts) [keywords addObject:item];
+            [selectors addObject:item];
         }
     }
 
     FLEXingTraceLaunch(@"install.network.selectors",
-        [NSString stringWithFormat:@"selectors=%lu enabled=%@",
-            (unsigned long)selectors.count, blockEnabled ? @"YES" : @"NO"]);
+        [NSString stringWithFormat:@"selectors=%lu", (unsigned long)selectors.count]);
     [FLEXingNetworkAdBlocker setWebAdSelectors:selectors];
-    // 没有启用的 BlockAdHosts 规则时关闭拦截，恢复 App 原始网络行为。
-    [FLEXingNetworkAdBlocker setEnabled:blockEnabled
-                           hostKeywords:keywords.count > 0 ? keywords : nil];
-    // 自定义名单是独立来源：PreferencesChanged 通知也会走到这里，运行时开关即时生效。
-    [FLEXingNetworkAdBlocker setCustomBlockedHosts:FLEXingCustomBlockedHosts()
-                                           enabled:FLEXingIsCustomDomainBlockEnabled()];
+    // 网络层域名拦截彻底关闭，恢复 App 原始网络行为。
+    [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+    [FLEXingNetworkAdBlocker setCustomBlockedHosts:@[] enabled:NO];
     FLEXingTraceLaunch(@"install.network.flags.done", @"ok");
 }
 

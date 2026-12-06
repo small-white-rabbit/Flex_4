@@ -7,16 +7,17 @@
 //  原生视图树都钻不进去，L2/L3 动作物理上无效。这里用「用户在广告上点选的坐标」
 //  做 document.elementFromPoint，拿到真实元素并只写回 CSS 隐藏选择器。
 //
-//  安全红线：探测结果绝不自动进入域名拦截列表。域名拦截只认内置高置信列表、
-//  用户在规则里手动填写的 adFilterKeys，以及用户显式添加的自定义名单；
-//  探测页必须用户手动点「加入拦截名单」才会写入，且需显式打开开关才生效。
+//  安全红线：网页广告探测只写 CSS 隐藏选择器，绝不自动创建域名拦截规则、
+//  也不改自定义名单。域名拦截功能已整体下线，installer 每次恒传关闭 + 空名单，
+//  旧 BlockAdHosts 规则不再产生实际拦截。
 //
 //  启动期红线（重启闪退修复）：启动安全窗口内绝不对任何 WebView 调用
 //  evaluateJavaScript:（历史上 App 一创建 WebView 就重入未就绪的 WebKit，
 //  触发信号级崩溃，@catch 拦不住）。隐藏脚本改为 document-start UserScript：
 //  在 WKWebView 创建时挂进 configuration，由 WebKit 在页面文档创建时执行，
-//  不经过宿主进程求值；只替换 init IMP 加脚本，绝不 hook loadRequest: 等加载方法。
-//  运行中新保存选择器仍走 evaluate 兜底，并受启动安全窗口门禁约束。
+//  不经过宿主进程求值；只替换 init IMP 加脚本、透明包裹 navigationDelegate，
+//  绝不 hook loadRequest: 等加载方法。运行中新保存选择器仍走 evaluate 兜底，
+//  并受启动安全窗口门禁约束。
 //
 
 #import "FLEXingNetworkAdBlocker.h"
@@ -434,32 +435,42 @@ static id FLEXingWebViewInitWithFrame(WKWebView *self, SEL _cmd, CGRect frame) {
     return ((id (*)(id, SEL, CGRect))gFLEXingOrigInitWithFrame)(self, _cmd, frame);
 }
 
-static void FLEXingInstallWebAdUserScriptHook(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        Class cls = NSClassFromString(@"WKWebView");
-        if (!cls) return;
-        SEL designated = @selector(initWithFrame:configuration:);
-        if (FLEXingClassDefinesSelector(cls, designated)) {
-            Method method = class_getInstanceMethod(cls, designated);
-            if (method) {
-                gFLEXingOrigInitWithFrameConfiguration = method_getImplementation(method);
-                method_setImplementation(method, (IMP)FLEXingWebViewInitWithFrameConfiguration);
-            }
+static void FLEXingInstallNavigationDelegateHook(void);
+
+/// 启动时安装两条透明钩子（+load 与 +initialize 都会调用，内部只装一次）：
+///   · init：给新 WKWebView 的 configuration 挂 document-start 隐藏脚本；
+///   · navigationDelegate：包一层代理，页面每次提交/完成都补一次注入。
+/// 运行中新增规则时，旧 WebView 的 configuration 已复制、无法补脚本，但它的
+/// navigationDelegate 在启动时就被代理接管了，后续页面仍能持续隐藏。
+static BOOL gFLEXingWebAdHooksInstalled = NO;
+
+static void FLEXingInstallWebAdHooks(void) {
+    if (gFLEXingWebAdHooksInstalled) return;
+    Class cls = NSClassFromString(@"WKWebView");
+    if (!cls) return;
+
+    SEL designated = @selector(initWithFrame:configuration:);
+    if (FLEXingClassDefinesSelector(cls, designated)) {
+        Method method = class_getInstanceMethod(cls, designated);
+        if (method) {
+            gFLEXingOrigInitWithFrameConfiguration = method_getImplementation(method);
+            method_setImplementation(method, (IMP)FLEXingWebViewInitWithFrameConfiguration);
         }
-        SEL frameOnly = @selector(initWithFrame:);
-        if (FLEXingClassDefinesSelector(cls, frameOnly)) {
-            Method method = class_getInstanceMethod(cls, frameOnly);
-            if (method) {
-                gFLEXingOrigInitWithFrame = method_getImplementation(method);
-                method_setImplementation(method, (IMP)FLEXingWebViewInitWithFrame);
-            }
+    }
+    SEL frameOnly = @selector(initWithFrame:);
+    if (FLEXingClassDefinesSelector(cls, frameOnly)) {
+        Method method = class_getInstanceMethod(cls, frameOnly);
+        if (method) {
+            gFLEXingOrigInitWithFrame = method_getImplementation(method);
+            method_setImplementation(method, (IMP)FLEXingWebViewInitWithFrame);
         }
-        FLEXingTraceLaunch(@"webad.userScript.hook",
-            [NSString stringWithFormat:@"designated=%@ frameOnly=%@",
-                gFLEXingOrigInitWithFrameConfiguration ? @"YES" : @"NO",
-                gFLEXingOrigInitWithFrame ? @"YES" : @"NO"]);
-    });
+    }
+    FLEXingInstallNavigationDelegateHook();
+    gFLEXingWebAdHooksInstalled = YES;
+    FLEXingTraceLaunch(@"webad.userScript.hook",
+        [NSString stringWithFormat:@"designated=%@ frameOnly=%@",
+            gFLEXingOrigInitWithFrameConfiguration ? @"YES" : @"NO",
+            gFLEXingOrigInitWithFrame ? @"YES" : @"NO"]);
 }
 
 /// 坐标命中探针：对用户在屏幕上点选的位置执行 document.elementFromPoint，
@@ -559,15 +570,124 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
         [NSString stringWithFormat:@"webView=%p", webView]);
 }
 
+// ─── 导航代理：每次页面提交 / 完成都补一次注入 ───────────────────────────────
+//
+// 规则往往是运行中才创建的：此时 App 的 WKWebView 早已创建、navigationDelegate
+// 也已设置，document-start UserScript 无法再补进旧 configuration。这里在启动时
+// 就把 navigationDelegate 透明包一层，页面每次 didCommit / didFinish（含前进、
+// 后退、刷新、JS 跳转）都对当前文档注入一次，解决「只有第一个页面有效」。
+// 其余代理方法通过 respondsToSelector / forwardingTarget 原样转发给 App 自己。
+
+@interface FLEXingWKWebViewNavigationProxy : NSObject <WKNavigationDelegate>
+@property (nonatomic, weak) id<WKNavigationDelegate> target;
+@end
+
+@implementation FLEXingWKWebViewNavigationProxy
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    id<WKNavigationDelegate> target = self.target;
+    return target ? [target respondsToSelector:aSelector] : NO;
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    id<WKNavigationDelegate> target = self.target;
+    if (target && [target respondsToSelector:aSelector]) return target;
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    FLEXingPrepareWebView(webView);
+    id<WKNavigationDelegate> target = self.target;
+    if ([target respondsToSelector:_cmd]) [target webView:webView didCommitNavigation:navigation];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    FLEXingPrepareWebView(webView);
+    id<WKNavigationDelegate> target = self.target;
+    if ([target respondsToSelector:_cmd]) [target webView:webView didFinishNavigation:navigation];
+}
+
+@end
+
+static IMP gFLEXingOrigSetNavigationDelegate = NULL;
+static IMP gFLEXingOrigNavigationDelegate = NULL;
+static void *kFLEXingNavigationProxyKey = &kFLEXingNavigationProxyKey;
+
+static void FLEXingWebViewSetNavigationDelegate(WKWebView *self, SEL _cmd,
+                                                id<WKNavigationDelegate> delegate) {
+    FLEXingWKWebViewNavigationProxy *proxy =
+        objc_getAssociatedObject(self, kFLEXingNavigationProxyKey);
+    if (delegate == nil) {
+        proxy.target = nil;
+        ((void (*)(id, SEL, id))gFLEXingOrigSetNavigationDelegate)(self, _cmd, nil);
+        return;
+    }
+    if ([delegate isKindOfClass:FLEXingWKWebViewNavigationProxy.class]) {
+        ((void (*)(id, SEL, id))gFLEXingOrigSetNavigationDelegate)(self, _cmd, delegate);
+        return;
+    }
+    if (!proxy) {
+        proxy = [FLEXingWKWebViewNavigationProxy new];
+        objc_setAssociatedObject(self, kFLEXingNavigationProxyKey, proxy,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    proxy.target = delegate;
+    ((void (*)(id, SEL, id))gFLEXingOrigSetNavigationDelegate)(self, _cmd, proxy);
+}
+
+static id FLEXingWebViewNavigationDelegate(WKWebView *self, SEL _cmd) {
+    FLEXingWKWebViewNavigationProxy *proxy =
+        objc_getAssociatedObject(self, kFLEXingNavigationProxyKey);
+    if (proxy) return proxy.target;
+    return ((id (*)(id, SEL))gFLEXingOrigNavigationDelegate)(self, _cmd);
+}
+
+static void FLEXingInstallNavigationDelegateHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = NSClassFromString(@"WKWebView");
+        if (!cls) return;
+        SEL setter = NSSelectorFromString(@"setNavigationDelegate:");
+        SEL getter = NSSelectorFromString(@"navigationDelegate");
+        if (FLEXingClassDefinesSelector(cls, setter)) {
+            Method method = class_getInstanceMethod(cls, setter);
+            if (method) {
+                gFLEXingOrigSetNavigationDelegate = method_getImplementation(method);
+                method_setImplementation(method, (IMP)FLEXingWebViewSetNavigationDelegate);
+            }
+        }
+        if (FLEXingClassDefinesSelector(cls, getter)) {
+            Method method = class_getInstanceMethod(cls, getter);
+            if (method) {
+                gFLEXingOrigNavigationDelegate = method_getImplementation(method);
+                method_setImplementation(method, (IMP)FLEXingWebViewNavigationDelegate);
+            }
+        }
+        FLEXingTraceLaunch(@"webad.nav.hook",
+            [NSString stringWithFormat:@"set=%@ get=%@",
+                gFLEXingOrigSetNavigationDelegate ? @"YES" : @"NO",
+                gFLEXingOrigNavigationDelegate ? @"YES" : @"NO"]);
+    });
+}
+
 @implementation FLEXingNetworkAdBlocker
+
++ (void)load {
+    // 进程刚加载时记录真实起点；这样运行中才创建规则时，安全窗口已经过去，
+    // 当前页可以立即 evaluate，不会把「首次使用类的时刻」误当成进程起点。
+    if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
+    // +load 早于 App 创建任何 WKWebView：先把 init 与 navigationDelegate 两条
+    // 透明钩子装好，运行中新增规则也能覆盖到已经存在的旧 WebView。
+    FLEXingInstallWebAdHooks();
+}
 
 + (void)initialize {
     if (self == FLEXingNetworkAdBlocker.class) {
         // 首次类方法调用（constructor 安装链）时记录进程起点，用于 WebKit 安全窗口。
         if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
-        // 必须在 App 创建第一个 WKWebView 之前装好：只是替换 init 的 IMP，
-        // 不做任何 WebKit 求值，真正写 UserScript 发生在 WebView 创建时。
-        FLEXingInstallWebAdUserScriptHook();
+        // +load 未命中时（极少数加载顺序差异）在这里补装；内部保证只装一次。
+        FLEXingInstallWebAdHooks();
         // 旧域名清理可能改写规则文件并触发 Darwin 热重载通知；constructor 阶段做这件事
         // 等于在 App 启动最脆弱的时刻制造IO与重入，推迟到主线程安全窗口之后再跑。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -576,10 +696,6 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
             FLEXingCleanupLegacyProbeHostsIfNeeded();
         });
     }
-}
-
-+ (NSArray<NSString *> *)defaultHostKeywords {
-    return FLEXingDefaultAdHostKeywords();
 }
 
 + (BOOL)isEnabled {
@@ -594,8 +710,8 @@ static void FLEXingPrepareWebView(WKWebView *webView) {
     return gFLEXingH5InjectionEnabled;
 }
 
-/// 开关 A：NSURLProtocol 域名拦截。只由「手动创建并启用的 BlockAdHosts 规则」驱动，
-/// 探测与网页广告隐藏规则永远不会打开它，也不会碰 WKWebView 注入。
+/// 已下线：域名拦截实现仅保留用于旧规则兼容；installer 恒传 NO，
+/// 不会再注册 NSURLProtocol，也不影响 WKWebView CSS 注入。
 + (void)setEnabled:(BOOL)enabled hostKeywords:(NSArray<NSString *> *)keywords {
     // 架构保险：即使某一轮 installer 拿的是旧 snapshot（历史规则还没被清理），
     // 只要规则库里当前没有启用中的 BlockAdHosts 规则，就绝不开「规则来源」拦截。
