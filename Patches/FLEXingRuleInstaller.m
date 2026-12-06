@@ -135,8 +135,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     NSMutableArray<FLEXingRule *> *onViewAppearRules = [NSMutableArray array];
 
     for (FLEXingRule *r in snapshot.rules) {
-        // 网络层域名拦截不针对具体类/方法，单独交给 NetworkAdBlocker。
-        if (r.action == FLEXingRuleActionBlockAdHosts) {
+        // 域名拦截与网页 DOM CSS 隐藏都不针对具体类/方法，
+        // 且两者互不触发，统一交给 NetworkAdBlocker 分别开开关。
+        if (r.action == FLEXingRuleActionBlockAdHosts ||
+            r.action == FLEXingRuleActionHideWebAd) {
             [adHostRules addObject:r];
             continue;
         }
@@ -263,8 +265,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     NSMutableArray<FLEXingRule *> *onViewAppearRules = [NSMutableArray array];
 
     for (FLEXingRule *r in snapshot.rules) {
-        // 网络层域名拦截不针对具体类/方法，单独交给 NetworkAdBlocker。
-        if (r.action == FLEXingRuleActionBlockAdHosts) {
+        // 域名拦截与网页 DOM CSS 隐藏都不针对具体类/方法，
+        // 且两者互不触发，统一交给 NetworkAdBlocker 分别开开关。
+        if (r.action == FLEXingRuleActionBlockAdHosts ||
+            r.action == FLEXingRuleActionHideWebAd) {
             [adHostRules addObject:r];
             continue;
         }
@@ -367,6 +371,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
     [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
     [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+    [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }
@@ -374,22 +379,32 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 // ─── 网络层广告域名拦截 ───────────────────────────────────────────────────────
 
 - (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules {
-    BOOL enabled = NO;
+    // 两个完全独立的开关：
+    //  · BlockAdHosts → NSURLProtocol 域名拦截（只有手动开启的这类规则才会打开）；
+    //  · HideWebAd    → WKWebView CSS 注入（由规则里的精确选择器驱动）。
+    // 探测只会创建/更新 HideWebAd 规则，永远不会打开域名拦截。
+    BOOL blockEnabled = NO;
     NSMutableArray<NSString *> *keywords = [NSMutableArray array];
+    NSMutableArray<NSString *> *selectors = [NSMutableArray array];
 
     for (FLEXingRule *rule in rules) {
         if (!rule.enabled) continue;
-        enabled = YES;
+        // 先置位：adFilterKeys 为空时域名拦截仍要用内置列表生效。
+        if (rule.action == FLEXingRuleActionBlockAdHosts) blockEnabled = YES;
         if (rule.adFilterKeys.length == 0) continue;
-        for (NSString *part in [rule.adFilterKeys componentsSeparatedByString:@","]) {
-            NSString *keyword = [part stringByTrimmingCharactersInSet:
-                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (keyword.length > 0) [keywords addObject:keyword];
+        NSArray<NSString *> *parts = [rule.adFilterKeys componentsSeparatedByString:@","];
+        for (NSString *part in parts) {
+            NSString *item = [part stringByTrimmingCharactersInSet:
+                              [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (item.length == 0) continue;
+            if (rule.action == FLEXingRuleActionHideWebAd) [selectors addObject:item];
+            else if (rule.action == FLEXingRuleActionBlockAdHosts) [keywords addObject:item];
         }
     }
 
-    // 没有启用项时关闭拦截，恢复 App 原始网络行为。
-    [FLEXingNetworkAdBlocker setEnabled:enabled
+    [FLEXingNetworkAdBlocker setWebAdSelectors:selectors];
+    // 没有启用的 BlockAdHosts 规则时关闭拦截，恢复 App 原始网络行为。
+    [FLEXingNetworkAdBlocker setEnabled:blockEnabled
                            hostKeywords:keywords.count > 0 ? keywords : nil];
 }
 

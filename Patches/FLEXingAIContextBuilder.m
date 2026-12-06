@@ -1237,11 +1237,11 @@ static NSDictionary *FLEXingAIWebContentRows(NSArray *windowNodes,
         row[@"compositingViewCount"] = @0;
         row[@"contentType"] = @"webContent";
         row[@"nativeSelectableBelowCompositingLayer"] = @NO;
-        row[@"recommendedAction"] = @16;
-        row[@"recommendedActionName"] = @"BlockAdHosts";
+        row[@"recommendedAction"] = @20;
+        row[@"recommendedActionName"] = @"HideWebAd";
         row[@"hint"] = (tiny && offscreen)
             ? @"离屏/极小尺寸 WKWebView，通常是预加载或 JS 桥，不代表用户看到的广告位；本包没有采集到目标广告所在的 WebView，请在该广告真实显示的页面重新导出。"
-            : @"WKCompositingView 及以下是 WebCore 合成层，DOM 元素不是 UIView，FLEX 视图选择器与原生视图树都无法选择具体广告元素；不要生成 L2 视图规则，请用 action=16 域名拦截 + H5 CSS 注入。";
+            : @"WKCompositingView 及以下是 WebCore 合成层，DOM 元素不是 UIView，FLEX 视图选择器与原生视图树都无法选择具体广告元素；不要生成 L2 视图规则，请用插件内「探测网页广告 → 存为规则」生成 action=20 HideWebAd 规则（CSS 隐藏，不拦域名）。";
         rowMap[nid] = row;
         [order addObject:nid];
     }
@@ -1272,15 +1272,20 @@ static NSDictionary *FLEXingAIWebContentRows(NSArray *windowNodes,
         [items addObject:row];
     }
 
-    BOOL blockEnabled = NO;
+    BOOL blockEnabled = NO;   // action=16 域名拦截（仅网络层，与 DOM 广告无关）
+    BOOL webAdRuleEnabled = NO; // action=20 网页广告 CSS 隐藏
     for (NSDictionary *rule in rules) {
-        if ([rule[@"action"] integerValue] == 16 && [rule[@"enabled"] boolValue]) { blockEnabled = YES; break; }
+        NSInteger act = [rule[@"action"] integerValue];
+        if (![rule[@"enabled"] boolValue]) continue;
+        if (act == 16) blockEnabled = YES;
+        if (act == 20 && [rule[@"adFilterKeys"] isKindOfClass:NSString.class] &&
+            [rule[@"adFilterKeys"] length] > 0) webAdRuleEnabled = YES;
     }
 
     NSMutableArray *warnings = [NSMutableArray array];
-    [warnings addObject:@"WKCompositingView 以下的广告是 DOM 元素，不是 UIView：FLEX 视图选择器最多只能选到这一层，原生视图树也无法再向下展开。此类广告不能生成 L2/L3 视图规则，只能走 action=16 BlockAdHosts（网络层域名拦截 + WKWebView 注入 CSS）或输出 []。"];
-    if (!blockEnabled) {
-        [warnings addObject:@"existingRules 中没有已启用的 action=16 BlockAdHosts 规则：网络层广告域名拦截与 WKWebView 的 H5 广告 CSS 注入当前完全没有生效，内容页/主贴内由网页渲染的广告因此无法被去除。"];
+    [warnings addObject:@"WKCompositingView 以下的广告是 DOM 元素，不是 UIView：FLEX 视图选择器最多只能选到这一层，原生视图树也无法再向下展开。此类广告不能生成 L2/L3 视图规则，只能用插件内「探测网页广告 → 存为规则」生成 action=20 HideWebAd 规则（按精确 CSS 选择器隐藏），或输出 []；action=16 域名拦截不解决 DOM 广告且有误拦风险。"];
+    if (!webAdRuleEnabled) {
+        [warnings addObject:@"existingRules 中没有已启用且带 adFilterKeys 的 action=20 HideWebAd 规则：WKWebView 的 DOM 广告 CSS 注入当前没有生效。请在插件内长按任意视图 → 「探测网页广告 → 存为规则」，把精确选择器写成一条可见规则；不要为此开启 action=16 域名拦截。"];
     }
     if (visible == 0 && items.count > 0) {
         [warnings addObject:[NSString stringWithFormat:
@@ -1302,15 +1307,16 @@ static NSDictionary *FLEXingAIWebContentRows(NSArray *windowNodes,
         @"visibleWebContentCount": @(visible),
         @"offscreenCount": @(off),
         @"blockAdHostsEnabled": @(blockEnabled),
+        @"webAdRuleEnabled": @(webAdRuleEnabled),
         @"nativeViewTreeLimitation": @"WKCompositingView / WKContentView 之下没有 UIView 子节点，DOM 由 WebCore 合成渲染；视图隐藏、frame 归零、约束回收等 L2/L3 动作在这里都无效。",
         @"recommendedAction": @{
-            @"action": @16,
-            @"name": @"BlockAdHosts",
-            @"reason": @"唯一能触达 WKWebView 内广告的现有动作：按域名拦截请求 + 注入隐藏广告容器的 CSS",
-            @"configHint": @"规则的 adFilterKeys 可补充该广告实际请求域名关键词（逗号分隔），留空则用内置列表",
+            @"action": @20,
+            @"name": @"HideWebAd",
+            @"reason": @"唯一能触达 WKWebView 内广告的现有动作：把精确 CSS 选择器写进规则，由 WKWebView userScript 隐藏广告元素；只隐藏 DOM，不拦截任何域名",
+            @"configHint": @"规则的 adFilterKeys 存精确 CSS 选择器（逗号分隔），由插件探测后自动写入；留空则不注入",
             @"aiRuleChannel": @"unsupported",
-            @"aiRuleChannelReason": @"FLEXingAIRuleValidator 要求 L1 规则的 className/selector/typeEncoding 必须存在于 runtime.detailedClasses；该动作使用虚拟类 FLEXingAdHostBlocker，无法通过 AI 导入校验，因此不要输出 action=16 的 AI 规则。",
-            @"manualSteps": @"在插件里对任意视图长按 → 「广告域名拦截（网络层 / H5）…」开启；或手动新建 action=16 规则（className=FLEXingAdHostBlocker、selector=blockAdHosts、typeEncoding=v@:），并在 adFilterKeys 填入该广告实际请求域名关键词。"
+            @"aiRuleChannelReason": @"FLEXingAIRuleValidator 要求 L1 规则的 className/selector/typeEncoding 必须存在于 runtime.detailedClasses；该动作使用虚拟类 FLEXingWebAdHider，无法通过 AI 导入校验，因此不要输出 action=20 的 AI 规则。",
+            @"manualSteps": @"在插件里先在广告位置点一下（FLEX 会选中 WKCompositingView）→ 点「＋ 添加到规则」→「探测网页广告 → 存为规则」→ 选隐藏层级；插件会自动创建并启用一条 action=20 可见规则，可在测试台规则列表里改选择器/禁用，或随规则 JSON 导出。不要开启「广告域名拦截（仅网络层）」，探测不会自动开启它。"
         },
         @"businessViewControllers": businessVCs,
         @"items": items,
@@ -1722,7 +1728,8 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
             mutableCoverage[@"webContent"] = @{
                 @"count": webViews[@"count"] ?: @0,
                 @"visibleWebContentCount": webViews[@"visibleWebContentCount"] ?: @0,
-                @"blockAdHostsEnabled": webViews[@"blockAdHostsEnabled"] ?: @NO
+                @"blockAdHostsEnabled": webViews[@"blockAdHostsEnabled"] ?: @NO,
+                @"webAdRuleEnabled": webViews[@"webAdRuleEnabled"] ?: @NO
             };
             coverage = mutableCoverage;
         }

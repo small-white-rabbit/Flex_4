@@ -19,7 +19,19 @@
 //  复用现有能力（不改动它们）：FLEXingElementPriors、FLEXingAdSDKPresets、
 //  FLEXingAdControlHeuristics、FLEXingFeedStructureAnalyzer、
 //  FLEXingLaunchLifecycleAnalyzer、FLEXingRuleStore、FLEXingRuleInstaller、
-//  FLEXingViewEngine。不改引擎、不改 Tweak.xm、不改规则 schema、不改 Makefile。
+//  FLEXingViewEngine。不改 Tweak.xm、不改规则 schema、不改 Makefile、不新增源文件。
+//
+//  2026-12-06 追加：逆向 com.mg.adskip 1.3.1 后，吸收其「通用规则跳过」中适用于
+//  一次性探索的部分——多通道文本采集（accessibility* / attributedText / titleLabel）、
+//  倒计时剥离后严格匹配跳过词、跳过目标从 UIControl 扩展到任意可触发视图、以及
+//  「直接调用广告对象关闭方法」白名单通道。刻意不引入它的常驻定时器 / IOHID 合成
+//  触摸 / Vision OCR 截图 / 屏幕亮度调节：那些是常驻 tweak 才需要的手段，对「用户
+//  点一次清扫」的探索页只会增加误触、隐私与稳定性风险。
+//
+//  2026-12-06 再追加：「触发跳过」比「识别到广告直接不显示」慢一层（要等广告主真的
+//  放了可点控件），因此做成默认关闭的可选备用方案。开关经 Shared/FLEXingAppConfig
+//  走共享 plist，探索页右上角与管理 App（全局设置页 + 单 App 设置页）均可切换；
+//  开启仅影响本次清扫的即时动作，不改变落盘规则（仍是 PersistentHidden），不常驻。
 //
 
 #import "FLEXingGlobalAdScoutController.h"
@@ -33,7 +45,9 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingAppConfig.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 #pragma mark - 常量 / 分档 / 动作
 
@@ -95,11 +109,15 @@ static NSString *FLEXingScoutTierName(FLEXingScoutTier tier) {
     }
 }
 
-static NSString *FLEXingScoutActionName(FLEXingScoutAction action) {
+static NSString *FLEXingScoutActionName(FLEXingScoutAction action, BOOL adSkipFallback) {
     switch (action) {
         case FLEXingScoutActionPersistentHide: return @"隐藏并回收占位，生成类级持久规则";
         case FLEXingScoutActionCollapseCell:   return @"折叠 Cell 内容并收紧高度（抗复用）";
-        case FLEXingScoutActionSkipControl:    return @"尝试触发跳过控件，再隐藏全屏遮罩";
+        // 备用跳过默认关闭：直接隐藏（更快）；开启后才先尝试跳过（慢一层，依赖广告主放了控件）。
+        case FLEXingScoutActionSkipControl:
+            return adSkipFallback
+                ? @"备用跳过已开：先调关闭方法 / 触发跳过控件，再隐藏全屏遮罩"
+                : @"直接隐藏全屏遮罩（更快）；可开启右上角「备用跳过」再尝试跳过";
         case FLEXingScoutActionDataLayerOnly:  return @"不生成类级规则，请用下方数据层控制点根治";
         default:                               return @"仅本次临时隐藏，可一键撤销";
     }
@@ -139,6 +157,136 @@ static NSArray<NSString *> *FLEXingScoutSkipTexts(void) {
         list = @[@"跳过", @"跳过广告", @"关闭广告", @"Skip", @"Skip Ad", @"倒计时", @"秒后"];
     });
     return list;
+}
+
+/// 严格跳过词：整串匹配才算，避免「跳过」出现在普通句子里就把任意控件当成跳过按钮。
+/// 参考 com.mg.adskip 的 containsSkipWordStrict。ASCII 单字母 X/x 误命中太多，不收。
+static NSArray<NSString *> *FLEXingScoutStrictSkipTexts(void) {
+    static NSArray *list;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        list = @[@"跳过", @"跳過", @"跳过广告", @"跳過廣告", @"关闭广告", @"關閉廣告",
+                 @"skip", @"skipad", @"skipads", @">>"];
+    });
+    return list;
+}
+
+/// 关闭 / 跳过按钮上的纯符号（很多 App 用图片按钮，只有 × 或 accessibilityLabel 是符号）。
+/// 只用于定位目标，不计入 +30 的跳过强证据，避免普通弹窗的 × 把页面推到建议屏蔽档。
+static NSArray<NSString *> *FLEXingScoutCloseSymbols(void) {
+    static NSArray *list;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        list = @[@"×", @"✕", @"✖", @"✗", @"✘", @"╳"];
+    });
+    return list;
+}
+
+/// 逆向 com.mg.adskip 1.3.1 得到的广告容器 / SDK 类名指纹（小写，子串命中）。
+/// 只作为「这是广告对象」的旁证，不单独构成屏蔽依据。
+static NSArray<NSString *> *FLEXingScoutAdClassTokens(void) {
+    static NSArray *list;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        list = @[@"launchad", @"launch_ad", @"adsplash", @"ad_splash", @"splashad",
+                 @"adview", @"adcontainer", @"advert", @"shakead", @"shake_ad",
+                 @"shakeview", @"yaoyao", @"yao_yao", @"adlogo", @"adtag", @"adflag",
+                 @"popad", @"adpop", @"insertad", @"screenad", @"feedad",
+                 @"fullscreenad", @"interstitialad", @"rewardedad", @"halfdl",
+                 @"expressfeed", @"nativeexpress", @"unifiednative", @"templatead",
+                 @"gdt", @"udk", @"buad", @"csj", @"pag", @"mtg", @"ksad",
+                 @"baidumobad", @"abu", @"atad", @"windmill", @"sigmob", @"tanx",
+                 @"admob", @"applovin", @"unityads", @"vungle", @"ironsource",
+                 @"mintegral", @"bytedancead", @"qqad", @"bunative", @"busplash",
+                 @"buinterstitial", @"buexpress", @"bufullscreen", @"burewarded",
+                 @"ksinterstitial", @"pangolin"];
+    });
+    return list;
+}
+
+/// 广告对象自带的结束/关闭方法白名单（精确匹配、无参）。
+/// 绝不放宽成前缀匹配，否则 removeFromSuperview / dismissViewControllerAnimated:
+/// 这类危险方法会被误调。参考 AdSkip 的 invokeCloseMethodOn.exact。
+static NSSet<NSString *> *FLEXingScoutCloseMethodNames(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // 只收成对的「动作 + 广告」语义名，刻意不收 remove / hide / cancel / close
+        // 这类泛词：普通业务对象也可能有同名无参方法，误调会直接破坏页面。
+        set = [NSSet setWithArray:@[@"closeAd", @"closeSelf", @"dismissAd", @"dismissSelf",
+                                    @"skipAd", @"hideAd", @"removeAd", @"closeInterstitial",
+                                    @"dismissInterstitial", @"closeSplash", @"dismissSplash",
+                                    @"skipSplash"]];
+    });
+    return set;
+}
+
+/// 方法名里出现这些片段一律不调用（生命周期 / 动画 / 布局 / 代理回调）。
+static NSArray<NSString *> *FLEXingScoutBannedMethodTokens(void) {
+    static NSArray *list;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        list = @[@"dealloc", @"release", @"observer", @"note", @"animate", @"will",
+                 @"did", @"should", @"can", @"layout", @"delegate"];
+    });
+    return list;
+}
+
+static BOOL FLEXingScoutIsAdRelatedClassName(NSString *name) {
+    if (name.length == 0) return NO;
+    if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:name]) return YES;
+    NSString *lower = name.lowercaseString;
+    for (NSString *t in FLEXingScoutAdClassTokens()) {
+        if ([lower containsString:t]) return YES;
+    }
+    return NO;
+}
+
+/// 剥掉倒计时装饰："5s 跳过" / "跳过 3" / "3秒后关闭广告" 清掉数字与
+/// s/S/秒/秒后/:/|/空白后应等于严格跳过词。既能识别带倒计时的跳过按钮，
+/// 又不会把 "S2 阶段" / "iOS 17" 当成跳过（清洗后是「阶段」/「iOS」）。
+static NSString *FLEXingScoutStripCountdown(NSString *text) {
+    if (text.length == 0) return @"";
+    // 只删「数字 + 可选秒单位」这一段，不能用字符集全局剥 s/S——那样 "Skip"
+    // 会被清成 "kip" 从而漏判。参考 AdSkip 的 containsCountdownSkipWord。
+    static NSRegularExpression *numRe;
+    static NSCharacterSet *sep;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        numRe = [NSRegularExpression regularExpressionWithPattern:
+                 @"[0-9]{1,3}\\s*(?:seconds?|secs?|秒后|秒|s)?[:|/]?"
+                                                          options:NSRegularExpressionCaseInsensitive
+                                                            error:NULL];
+        NSMutableCharacterSet *cs = [NSMutableCharacterSet whitespaceAndNewlineCharacterSet];
+        [cs addCharactersInString:@":|/"];
+        sep = [cs copy];
+    });
+    NSString *s = [numRe stringByReplacingMatchesInString:text options:0
+                                                   range:NSMakeRange(0, text.length)
+                                            withTemplate:@""];
+    return [[s componentsSeparatedByCharactersInSet:sep] componentsJoinedByString:@""];
+}
+
+static BOOL FLEXingScoutCleanMatchesSkipWord(NSString *clean) {
+    if (clean.length == 0 || clean.length > 12) return NO;
+    NSString *lower = clean.lowercaseString;
+    for (NSString *w in FLEXingScoutStrictSkipTexts()) {
+        if ([lower isEqualToString:w.lowercaseString]) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingScoutTextMatchesStrictSkip(NSString *text) {
+    return FLEXingScoutCleanMatchesSkipWord(FLEXingScoutStripCountdown(text));
+}
+
+static BOOL FLEXingScoutTextLooksLikeSkipControl(NSString *text) {
+    NSString *clean = FLEXingScoutStripCountdown(text);
+    if (FLEXingScoutCleanMatchesSkipWord(clean)) return YES;
+    for (NSString *s in FLEXingScoutCloseSymbols()) {
+        if ([clean isEqualToString:s]) return YES;
+    }
+    return NO;
 }
 
 /// 高价值业务特征（负面证据）：这些视图即便含广告词也不应被自动屏蔽。
@@ -207,6 +355,8 @@ static BOOL FLEXingScoutIsCountdownText(NSString *text) {
 }
 
 /// 单个视图的可读文本（不做任何消息发送，只读 UIKit 已知属性）。
+/// 无障碍属性是「图片按钮 / 自绘控件」唯一可读的文本通道，AdSkip 也依赖它们，
+/// 因此除了 text / title，还要收 accessibilityLabel / Value / Hint。
 static NSString *FLEXingScoutTextFromView(UIView *view) {
     NSMutableString *out = nil;
     if ([view isKindOfClass:UILabel.class]) {
@@ -214,16 +364,22 @@ static NSString *FLEXingScoutTextFromView(UIView *view) {
         NSString *t = label.text.length > 0 ? label.text : label.attributedText.string;
         if (t.length > 0) out = [t mutableCopy];
     } else if ([view isKindOfClass:UIButton.class]) {
-        NSString *t = [(UIButton *)view currentTitle];
+        UIButton *button = (UIButton *)view;
+        NSString *t = button.currentTitle.length > 0 ? button.currentTitle
+                    : button.currentAttributedTitle.string;
+        if (t.length == 0) t = button.titleLabel.text;
         if (t.length > 0) out = [t mutableCopy];
     } else if ([view isKindOfClass:UITextField.class]) {
         NSString *t = [(UITextField *)view text];
         if (t.length > 0) out = [t mutableCopy];
     }
-    if (view.accessibilityLabel.length > 0) {
+    for (NSString *extra in @[view.accessibilityLabel ?: @"",
+                              view.accessibilityValue ?: @"",
+                              view.accessibilityHint ?: @""]) {
+        if (extra.length == 0) continue;
         if (!out) out = [NSMutableString string];
         if (out.length > 0) [out appendString:@" "];
-        [out appendString:view.accessibilityLabel];
+        [out appendString:extra];
     }
     return out;
 }
@@ -243,17 +399,112 @@ static BOOL FLEXingScoutIsHighValueBusinessView(UIView *view) {
     return NO;
 }
 
-/// 从某个文本控件向上找最近的 UIControl（用于触发跳过按钮）。
-static UIControl *FLEXingScoutNearestControl(UIView *from, UIView *stopAt) {
+/// 跳过目标不再限定 UIControl：自绘广告常把「跳过」画在普通 UIView 上，靠
+/// 手势识别器或无障碍元素响应。沿父链找最近的可触发视图（≤5 层）。
+static UIView *FLEXingScoutSkipTarget(UIView *from, UIView *stopAt) {
     UIView *cursor = from;
     NSInteger depth = 0;
     while (cursor && depth < 5) {
-        if ([cursor isKindOfClass:UIControl.class]) return (UIControl *)cursor;
+        if ([cursor isKindOfClass:UIControl.class]) return cursor;
+        if (cursor.gestureRecognizers.count > 0) return cursor;
         if (cursor == stopAt) return nil;
         cursor = cursor.superview;
         depth++;
     }
     return nil;
+}
+
+/// 触发跳过目标：UIControl 走正规 sendActions；自绘视图只尝试调用其
+/// UITapGestureRecognizer 的 target/action（KVC 私有键，@try 兜住，失败静默降级）。
+static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
+    if (!target || target.hidden || target.alpha <= 0.01) return NO;
+    if ([target isKindOfClass:UIControl.class]) {
+        UIControl *control = (UIControl *)target;
+        if (!control.enabled) return NO;
+        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return YES;
+    }
+    for (UIGestureRecognizer *g in target.gestureRecognizers ?: @[]) {
+        if (![g isKindOfClass:UITapGestureRecognizer.class] || !g.enabled) continue;
+        @try {
+            id targets = [g valueForKey:@"_targets"];
+            if (![targets conformsToProtocol:@protocol(NSFastEnumeration)]) continue;
+            for (id holder in (id<NSFastEnumeration>)targets) {
+                id t = [holder valueForKey:@"_target"];
+                id action = [holder valueForKey:@"_action"];
+                SEL sel = NULL;
+                if ([action isKindOfClass:NSValue.class]) {
+                    [((NSValue *)action) getValue:&sel];
+                } else if ([action isKindOfClass:NSString.class]) {
+                    sel = NSSelectorFromString((NSString *)action);
+                }
+                if (!t || !sel || ![t respondsToSelector:sel]) continue;
+                // 手势 action 通常是 -handleTap:(sender)，必须把手势对象作为参数
+                // 传进去；对无参 action 多传一个参数在 arm64 ABI 下会被忽略。
+                ((void (*)(id, SEL, id))objc_msgSend)(t, sel, g);
+                return YES;
+            }
+        } @catch (__unused NSException *e) { }
+    }
+    return NO;
+}
+
+/// 直接调用广告对象的结束 / 关闭方法——比模拟点击更可靠，也不会误触业务 UI。
+/// 四重门禁：类名带广告/SDK 指纹、方法名精确命中白名单、无参、非系统类；
+/// 弱引用表保证同一对象在本次探索里只触发一次。参考 AdSkip invokeCloseMethodOn。
+static NSHashTable *FLEXingScoutCloseFiredTable(void) {
+    static NSHashTable *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ table = [NSHashTable weakObjectsHashTable]; });
+    return table;
+}
+
+/// 每次「清扫」开始前重置，保证撤销后重新清扫时同一广告对象仍可再次尝试。
+static void FLEXingScoutResetCloseFired(void) {
+    [FLEXingScoutCloseFiredTable() removeAllObjects];
+}
+
+static BOOL FLEXingScoutTryCloseAdObject(UIView *view) {
+    if (!view) return NO;
+    NSHashTable *fired = FLEXingScoutCloseFiredTable();
+
+    UIView *cursor = view;
+    NSInteger depth = 0;
+    while (cursor && depth < 6) {
+        NSString *name = NSStringFromClass(cursor.class);
+        BOOL systemClass = [name hasPrefix:@"UI"] || [name hasPrefix:@"_UI"] ||
+                           [name hasPrefix:@"NS"] || [name hasPrefix:@"_NS"];
+        if (!systemClass && FLEXingScoutIsAdRelatedClassName(name) &&
+            ![fired containsObject:cursor]) {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(object_getClass(cursor), &count);
+            SEL hit = NULL;
+            for (unsigned int i = 0; i < count; i++) {
+                SEL sel = method_getName(methods[i]);
+                NSString *m = NSStringFromSelector(sel);
+                if (![FLEXingScoutCloseMethodNames() containsObject:m]) continue;
+                if (method_getNumberOfArguments(methods[i]) != 2) continue;  // 只接受无参方法
+                NSString *lower = m.lowercaseString;
+                BOOL banned = NO;
+                for (NSString *b in FLEXingScoutBannedMethodTokens()) {
+                    if ([lower containsString:b]) { banned = YES; break; }
+                }
+                if (banned) continue;
+                hit = sel;
+                break;
+            }
+            free(methods);
+            if (hit) {
+                [fired addObject:cursor];
+                @try { ((void (*)(id, SEL))objc_msgSend)(cursor, hit); }
+                @catch (__unused NSException *e) { return NO; }
+                return YES;
+            }
+        }
+        cursor = cursor.superview;
+        depth++;
+    }
+    return NO;
 }
 
 #pragma mark - 结构 / 几何辅助
@@ -378,7 +629,7 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
 @property (nonatomic) NSInteger ctaHits;
 @property (nonatomic) NSInteger skipHits;
 @property (nonatomic) NSInteger negativeTextHits;
-@property (nonatomic, strong, nullable) UIControl *skipControl;
+@property (nonatomic, weak, nullable) UIView *skipTarget;
 @property (nonatomic, copy, nullable) NSString *cellSignature;
 // 评估结果
 @property (nonatomic) NSInteger score;
@@ -411,11 +662,15 @@ static void FLEXingScoutInspectSubtree(UIView *root, FLEXingScoutProfile *p, NSI
         if (text.length > 0) {
             if (FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES)) p.strongTextHits++;
             if (FLEXingScoutTextMatchesAny(text, FLEXingScoutCTATexts(), NO)) p.ctaHits++;
+            // 倒计时剥离后的严格匹配补上「5s 跳过」这类真实跳过按钮；
+            // 原有的宽松词表与倒计时形状判定保持不变。
+            BOOL strictSkip = FLEXingScoutTextMatchesStrictSkip(text);
             BOOL skip = FLEXingScoutTextMatchesAny(text, FLEXingScoutSkipTexts(), NO) ||
-                        FLEXingScoutIsCountdownText(text);
-            if (skip) {
-                p.skipHits++;
-                if (!p.skipControl) p.skipControl = FLEXingScoutNearestControl(v, root);
+                        FLEXingScoutIsCountdownText(text) || strictSkip;
+            if (skip) p.skipHits++;
+            // 关闭符号（× ✕ …）只用于定位目标，不推高分数，避免普通弹窗误入建议屏蔽档。
+            if ((skip || FLEXingScoutTextLooksLikeSkipControl(text)) && !p.skipTarget) {
+                p.skipTarget = FLEXingScoutSkipTarget(v, root);
             }
             if (text.length > 60) p.negativeTextHits++;
         }
@@ -613,7 +868,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) BOOL isReusableCell;
 @property (nonatomic) BOOL versionReview;
 @property (nonatomic) CGFloat screenCoverage;
-@property (nonatomic, weak, nullable) UIControl *skipControl;
+@property (nonatomic, weak, nullable) UIView *skipTarget;
 @end
 
 @implementation FLEXingGlobalAdGroup
@@ -663,6 +918,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *reportItem;
 @property (nonatomic, strong) UIBarButtonItem *revertItem;
+@property (nonatomic, strong) UIBarButtonItem *adSkipFallbackItem;
 @property (nonatomic, strong) UILabel *headerLabel;
 
 // 扫描状态（分批让出主线程 + 可取消 + 超时自动停止）
@@ -707,6 +963,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSTimeInterval scanElapsed;
 
 - (void)_refreshAppliedState;
+/// 备用跳过在当前 bundle 的最终生效值（App 覆盖 > 总开关 > NO）。
+- (BOOL)_adSkipFallbackEnabled;
 - (BOOL)_hasExistingViewRuleForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
 - (BOOL)_isStaticSection:(NSInteger)section;
 - (void)_addListHostClass:(id)object to:(NSMutableOrderedSet<NSString *> *)set;
@@ -717,6 +975,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 + (instancetype)scoutController {
     // 扫描改为 viewDidLoad 后分批异步进行（可显示进度 / 可取消 / 不卡主线程）。
     return [[self alloc] initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (BOOL)_adSkipFallbackEnabled {
+    return FLEXingIsAdSkipFallbackEnabledForBundle(self.bundleID ?: @"");
 }
 
 #pragma mark - 分层扫描
@@ -1222,7 +1484,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         group.conflicted = p.conflicted;
         group.isReusableCell = p.reusableCell;
         group.screenCoverage = p.areaRatio;
-        group.skipControl = p.skipControl;
+        group.skipTarget = p.skipTarget;
     }
 }
 
@@ -1436,6 +1698,13 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose
                              target:self action:@selector(_closeTapped)];
+
+    // 启动/插屏「备用跳过」：默认关闭（直接隐藏更快），可在这里或管理 App 里开启。
+    self.adSkipFallbackItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"备用跳过:关" style:UIBarButtonItemStylePlain
+               target:self action:@selector(_adSkipFallbackTapped)];
+    self.navigationItem.rightBarButtonItem = self.adSkipFallbackItem;
+
     self.selectAllItem = [[UIBarButtonItem alloc]
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
                target:self action:@selector(_toggleSelectAll)];
@@ -1466,6 +1735,58 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.navigationController setToolbarHidden:NO animated:animated];
+    [self _refreshAdSkipFallbackItem];
+}
+
+/// 导航栏按钮标题反映当前 App 的有效状态；同时提供「跟随全局默认 / 开启 / 关闭」三选。
+- (void)_refreshAdSkipFallbackItem {
+    BOOL enabled = [self _adSkipFallbackEnabled];
+    NSNumber *override = FLEXingGetAdSkipFallbackOverride(self.bundleID ?: @"");
+    NSString *suffix = override
+        ? (enabled ? @"开(本App)" : @"关(本App)")
+        : (enabled ? @"开(全局)" : @"关");
+    self.adSkipFallbackItem.title = [NSString stringWithFormat:@"备用跳过:%@", suffix];
+    self.adSkipFallbackItem.tintColor = enabled ? UIColor.systemOrangeColor : nil;
+}
+
+- (void)_adSkipFallbackTapped {
+    NSString *bundleID = self.bundleID ?: NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleID);
+    NSString *current = override
+        ? [NSString stringWithFormat:@"当前：%@（仅本 App 覆盖）", override.boolValue ? @"开启" : @"关闭"]
+        : [NSString stringWithFormat:@"当前：跟随全局默认（%@）",
+           FLEXingGetAdSkipFallbackEnabled() ? @"开启" : @"关闭"];
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"启动广告备用跳过"
+        message:[NSString stringWithFormat:
+            @"%@\n\n我们识别到广告会直接隐藏（更快、无副作用）。开启备用跳过后，"
+            @"启动/插屏广告会先尝试触发广告主提供的跳过/关闭控件，失败再隐藏——"
+            @"这一步慢一层，且依赖广告真的放了可点控件。仅本次清扫生效，不落盘为常驻规则。",
+            current]
+        preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"跟随全局默认（清除本 App 覆盖）"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FLEXingClearAdSkipFallbackOverride(bundleID);
+        [self _refreshAdSkipFallbackItem];
+        [self.tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"开启（仅本 App）"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FLEXingSaveAdSkipFallbackOverride(bundleID, YES);
+        [self _refreshAdSkipFallbackItem];
+        [self.tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"关闭（仅本 App）"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FLEXingSaveAdSkipFallbackOverride(bundleID, NO);
+        [self _refreshAdSkipFallbackItem];
+        [self.tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.barButtonItem = self.adSkipFallbackItem;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (BOOL)_isMethodSection:(NSInteger)section {
@@ -1600,7 +1921,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     NSString *added = group.hasExistingRule ? @"已添加 · " : @"";
     [lines addObject:[NSString stringWithFormat:@"%@%@ · %ld 分 · %@ · %lu 个视图",
                       added, FLEXingScoutTierName(group.tier), (long)group.score,
-                      FLEXingScoutActionName(group.action),
+                      FLEXingScoutActionName(group.action, [self _adSkipFallbackEnabled]),
                       (unsigned long)group.views.count]];
     if (!isStatic && group.screenCoverage > 0) {
         [lines addObject:[NSString stringWithFormat:@"屏幕占比约 %.0f%%",
@@ -1745,6 +2066,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         }
     }
 
+    BOOL adSkipFallback = [self _adSkipFallbackEnabled];
+    NSString *skipDescription = adSkipFallback
+        ? @"先尝试触发跳过控件 / 关闭方法，失败再隐藏遮罩（备用跳过已开，慢一层）；"
+        : @"直接隐藏遮罩（备用跳过未开，更快更稳）；";
+
     NSMutableString *risk = [NSMutableString string];
     if (dataLayerCount > 0) {
         [risk appendFormat:@"\n⚠️ %ld 类信息流广告疑似与普通内容共用 Cell 类，"
@@ -1761,11 +2087,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         alertControllerWithTitle:@"确认全局清扫"
                          message:[NSString stringWithFormat:
                              @"将处理 %ld 个视图，并为 %lu 类生成规则（另有 %ld 条方法控制点建议）。\n"
-                             @"启动/插屏 %ld：尝试触发跳过控件后隐藏遮罩；"
+                             @"启动/插屏 %ld：%@"
                              @"横幅/悬浮 %ld：隐藏并回收占位；"
                              @"信息流 %ld：折叠 Cell 内容、不留白且抗复用。%@",
                              (long)viewCount, (unsigned long)viewGroups.count, (long)methodCount,
-                             (long)skipCount, (long)persistentCount, (long)collapseCount, risk]
+                             (long)skipCount, skipDescription,
+                             (long)persistentCount, (long)collapseCount, risk]
                   preferredStyle:UIAlertControllerStyleAlert];
     [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [confirm addAction:[UIAlertAction actionWithTitle:@"清扫" style:UIAlertActionStyleDestructive
@@ -1780,12 +2107,14 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (void)_applyViewGroups:(NSArray<FLEXingGlobalAdGroup *> *)groups
             methodGroups:(NSArray<FLEXingGlobalAdMethodGroup *> *)methodGroups {
     NSString *bundleID = self.bundleID ?: @"";
+    // 本轮清扫重新允许对所有广告对象尝试一次关闭方法（撤销后再次清扫仍有效）。
+    FLEXingScoutResetCloseFired();
     NSArray<FLEXingRule *> *existingRules =
         [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
 
     NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
-    NSInteger hiddenCount = 0, skipTriggered = 0, collapsedCount = 0;
+    NSInteger hiddenCount = 0, skipTriggered = 0, collapsedCount = 0, closeMethodTriggered = 0;
     NSInteger appliedViewCount = 0;
     NSInteger generatedPersistent = 0, generatedCollapse = 0, generatedSkip = 0;
 
@@ -1818,12 +2147,15 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
                 }];
                 appliedViewCount++;
 
-                // 启动 / 插屏：优先触发真实跳过控件（比单纯 hidden 更安全，
-                // 避免 window 挡住点击、计时器结束后突然闪现）。
-                if (group.action == FLEXingScoutActionSkipControl && group.skipControl) {
-                    UIControl *control = group.skipControl;
-                    if (control.enabled && !control.hidden) {
-                        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+                // 启动 / 插屏：默认直接隐藏（我们识别到广告即不显示，主动、快、无副作用）。
+                // 只有用户显式开启「备用跳过」才走 AdSkip 式三级降级：先调广告对象关闭方法、
+                // 再触发跳过控件，失败仍隐藏兜底。这条路径慢一层（等广告主真的放了可跳过控件），
+                // 且触发动作不落盘成常驻规则——本轮清扫结束后不再监听，避免误触与性能开销。
+                if (group.action == FLEXingScoutActionSkipControl &&
+                    [self _adSkipFallbackEnabled]) {
+                    if (FLEXingScoutTryCloseAdObject(view)) {
+                        closeMethodTriggered++;
+                    } else if (FLEXingScoutTriggerSkipTarget(group.skipTarget)) {
                         skipTriggered++;
                     }
                 }
@@ -1915,16 +2247,20 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     [self.tableView reloadData];
     [self _updateCleanButton];
 
+    NSString *skipResult = [self _adSkipFallbackEnabled]
+        ? [NSString stringWithFormat:@"（备用跳过已开：关闭方法 %ld 次 / 跳过控件 %ld 次，失败均隐藏兜底）",
+           (long)closeMethodTriggered, (long)skipTriggered]
+        : @"（备用跳过未开：直接隐藏）";
     NSString *message = saved
         ? [NSString stringWithFormat:
             @"已处理 %ld 个视图（其中 %ld 个直接隐藏、%ld 个复用 Cell 只坍陷 contentView），生成/更新 %lu 条持久规则。\n"
-            @"启动/插屏 %ld 条（已尝试触发跳过控件 %ld 次）· 横幅/悬浮 %ld 条 · 信息流折叠 %ld 条（已折叠 %ld 个 Cell 内容）。\n"
+            @"启动/插屏 %ld 条%@ · 横幅/悬浮 %ld 条 · 信息流折叠 %ld 条（已折叠 %ld 个 Cell 内容）。\n"
             @"低分 / 证据冲突 / 共用 Cell 的项只做临时隐藏，未落盘。\n"
             @"规则已按当前 App 版本记录特征指纹；若效果不对，点左下角「撤销本次」一键恢复。",
             (long)appliedViewCount, (long)hiddenCount, (long)collapsedCount,
             (unsigned long)rulesToSave.count,
-            (long)generatedSkip, (long)skipTriggered, (long)generatedPersistent,
-            (long)generatedCollapse, (long)collapsedCount]
+            (long)generatedSkip, skipResult,
+            (long)generatedPersistent, (long)generatedCollapse, (long)collapsedCount]
         : @"视图已临时隐藏，但规则保存失败，重启后可能恢复。请检查存储权限。";
     [self _showAlertWithTitle:saved ? @"全局清扫完成" : @"保存失败"
                      message:message
@@ -1951,7 +2287,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     NSMutableString *note = [NSMutableString stringWithString:kScoutRuleNotePrefix];
     [note appendFormat:@" 类型=%@；置信度=%ld；动作=%@；命中特征=%@",
            FLEXingScoutTypeName(group.adType), (long)group.score,
-           FLEXingScoutActionName(group.action),
+           FLEXingScoutActionName(group.action, [self _adSkipFallbackEnabled]),
            [group.reasons componentsJoinedByString:@"、"] ?: @"类名特征"];
     if (group.negativeReasons.count > 0) {
         [note appendFormat:@"；负面证据=%@", [group.negativeReasons componentsJoinedByString:@"、"]];

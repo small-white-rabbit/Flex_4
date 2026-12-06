@@ -37,6 +37,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, strong) UISegmentedControl *stateControl;
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
+@property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 // 批量选择
 @property (nonatomic, strong) UIBarButtonItem *selectBarButton;
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
@@ -201,6 +202,12 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 - (void)stateControlChanged:(UISegmentedControl *)sender {
     [self updateStateControlAppearance];
     [self saveCurrentSettings];
+}
+
+- (void)adSkipFallbackSwitchChanged:(UISwitch *)sender {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleID.length == 0) return;
+    FLEXingSaveAdSkipFallbackOverride(bundleID, sender.isOn);
 }
 
 - (void)textViewDidEndEditing:(UITextView *)textView {
@@ -601,7 +608,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return 1;
-        case FLEXingAppSettingsSectionLaunch:  return 2;
+        case FLEXingAppSettingsSectionLaunch:  return 3;
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
@@ -621,6 +628,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FLEXingAppSettingsSectionControl) {
         return @"关闭：不加载 FLEX 面板；开启：面板随 App 加载，三指长按屏幕约 0.5 秒呼出；自动打开：进入 App 即自动显示面板。\n\n无论 FLEX 状态如何，已启用的去广告规则都会继续生效。";
+    }
+    if (section == FLEXingAppSettingsSectionLaunch) {
+        return @"备用跳过默认跟随「设置 → 启动广告备用跳过」总开关；在此按 App 单独覆盖。开启后，全局探索清扫启动/插屏广告会先尝试触发跳过控件，失败再隐藏（慢一层，仅本次生效，不常驻）。";
     }
     if (section == FLEXingAppSettingsSectionRules) {
         return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。";
@@ -672,10 +682,27 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.textLabel.text = @"Hook 引擎策略";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingHookEngineShortName(FLEXingGetHookEngine(bundleID))
                                                        actions:[self hookEngineActions]];
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"FLEX UI 加载时机";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetExplorerLoadTrigger(bundleID))
                                                        actions:[self loadTriggerActions]];
+        } else {
+            NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleID);
+            cell.textLabel.text = @"启动广告备用跳过";
+            cell.detailTextLabel.text = override
+                ? [NSString stringWithFormat:@"本 App 覆盖：%@（点开关切换；跟随全局可在探索页里选）",
+                   override.boolValue ? @"开启" : @"关闭"]
+                : [NSString stringWithFormat:@"跟随全局默认：%@",
+                   FLEXingGetAdSkipFallbackEnabled() ? @"开启" : @"关闭"];
+            cell.detailTextLabel.numberOfLines = 2;
+            if (!self.adSkipFallbackSwitch) {
+                self.adSkipFallbackSwitch = [[UISwitch alloc] init];
+                [self.adSkipFallbackSwitch addTarget:self
+                                              action:@selector(adSkipFallbackSwitchChanged:)
+                                    forControlEvents:UIControlEventValueChanged];
+            }
+            self.adSkipFallbackSwitch.on = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
+            cell.accessoryView = self.adSkipFallbackSwitch;
         }
         return cell;
     }

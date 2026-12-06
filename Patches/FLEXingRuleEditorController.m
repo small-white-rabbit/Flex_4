@@ -26,12 +26,14 @@ static NSString *FLEXingHitAgeText(NSTimeInterval lastHitTime) {
     return [NSString stringWithFormat:@"%ld 天前", (long)(delta / 86400)];
 }
 
-// 这三个动作都复用 adFilterKeys 字段：FilterAdItems 是 KVC 键，
-// AutoCleanAdSubviews 是类名关键词，BlockAdHosts 是域名关键词。
+// 这四个动作都复用 adFilterKeys 字段：FilterAdItems 是 KVC 键，
+// AutoCleanAdSubviews 是类名关键词，BlockAdHosts 是域名关键词，
+// HideWebAd 是 WKWebView DOM 广告的精确 CSS 选择器。
 static BOOL FLEXingActionUsesAdKeys(FLEXingRuleAction action) {
     return (action == FLEXingRuleActionFilterAdItems ||
             action == FLEXingRuleActionAutoCleanAdSubviews ||
-            action == FLEXingRuleActionBlockAdHosts);
+            action == FLEXingRuleActionBlockAdHosts ||
+            action == FLEXingRuleActionHideWebAd);
 }
 
 // 只有方法级动作支持"带判断"拦截（条件不满足时调用原实现）。
@@ -948,6 +950,9 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             } else if (_rule.action == FLEXingRuleActionBlockAdHosts) {
                 title = @"域名关键词（逗号分隔，留空=内置）";
                 placeholder = @"doubleclick.net,gdt.qq.com,csjplatform.com";
+            } else if (_rule.action == FLEXingRuleActionHideWebAd) {
+                title = @"CSS 选择器（逗号分隔）";
+                placeholder = @"#bottom-ad, div.ad-float:nth-of-type(2)";
             }
             NSString *current = _rule.adFilterKeys.length > 0 ? _rule.adFilterKeys : placeholder;
             [self _promptEditText:title current:current handler:^(NSString *text) {
@@ -1051,8 +1056,9 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @[@(FLEXingRuleActionSkipAdInsertion),      @"拦截广告插入点", @"在 insert/atIndex 处条件跳过，广告 model 根本不进列表", @"信息流"],
         @[@(FLEXingRuleActionAutoCleanAdSubviews),  @"自动清扫广告子视图", @"布局后按类名关键词清扫子视图，适合广告 SDK 模板视图", @"信息流"],
         @[@(FLEXingRuleActionCollapseAdCell),       @"广告 Cell 受控坍陷", @"把已确认的广告 cell 高度收到 0；要求置信度≥80 且可恢复", @"信息流"],
-        // ── 网络层 ──
-        @[@(FLEXingRuleActionBlockAdHosts),         @"拦截广告域名", @"按域名拦广告请求 + H5 注入；实验性，影响全局", @"网络"],
+        // ── 网络层 / 网页 DOM ──
+        @[@(FLEXingRuleActionBlockAdHosts),         @"拦截广告域名", @"按域名拦广告请求；实验性、影响全局，不会自动开启", @"网络"],
+        @[@(FLEXingRuleActionHideWebAd),            @"隐藏网页广告元素", @"WKWebView DOM 广告；adFilterKeys 填精确 CSS 选择器，只隐藏不拦域名", @"网页"],
         // ── 视图层（L2）：作用在 UIView 实例 ──
         @[@(FLEXingRuleActionHidden),               @"隐藏元素", @"hidden=YES 并回收占位，最常用；顺带去掉广告留下的空白", @"视图"],
         @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏", @"类级 layoutSubviews 钩子，抗 cell 复用，适合独立广告视图", @"视图"],
@@ -1078,6 +1084,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                          act == FLEXingRuleActionFilterAdItems ||
                          act == FLEXingRuleActionAutoCleanAdSubviews ||
                          act == FLEXingRuleActionBlockAdHosts ||
+                         act == FLEXingRuleActionHideWebAd ||
                          act == FLEXingRuleActionSkipAdInsertion ||
                          act == FLEXingRuleActionInvokeAdFinish);
     BOOL viewAction = !methodAction;
@@ -1180,6 +1187,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         case FLEXingRuleActionFilterAdItems:
         case FLEXingRuleActionAutoCleanAdSubviews:
         case FLEXingRuleActionBlockAdHosts:
+        case FLEXingRuleActionHideWebAd:
         case FLEXingRuleActionSkipAdInsertion:
         case FLEXingRuleActionInvokeAdFinish:
             _rule.layer = FLEXingRuleLayerL1;

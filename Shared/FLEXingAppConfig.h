@@ -50,6 +50,18 @@ FLEXingExplorerLoadTrigger FLEXingGetExplorerLoadTrigger(NSString *bundleIdentif
 FLEXingHookEngine FLEXingGetDefaultHookEngine(void);
 FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void);
 
+/// 启动/插屏广告「备用跳过」总开关（默认 NO）：开启后，全局探索清扫启动/插屏广告时
+/// 先尝试调用广告对象关闭方法 / 触发跳过控件，失败再隐藏遮罩；关闭时直接隐藏（更快更稳）。
+/// 这是 AdSkip 式「识别到可跳过才触发跳过」的慢一层备用方案，不会落盘成常驻规则。
+BOOL FLEXingGetAdSkipFallbackEnabled(void);
+BOOL FLEXingSaveAdSkipFallbackEnabled(BOOL enabled);
+
+/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
+NSNumber * _Nullable FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier);
+BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled);
+BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier);
+BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier);
+
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);

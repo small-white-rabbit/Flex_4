@@ -172,7 +172,7 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
         @{@"action": @15, @"name": @"PersistentHidden", @"displayName": @"持久隐藏", @"layer": @2,
           @"requires": @"selector 必须为 layoutSubviews；仅独立广告类；className 在 viewTree", @"risk": @"low"},
         @{@"action": @16, @"name": @"BlockAdHosts", @"displayName": @"拦截广告域名", @"layer": @1,
-          @"requires": @"网络层按域名拦截 + WKWebView 注入 CSS；adFilterKeys 为域名关键词；是 WKWebView/DOM 广告唯一可用动作；使用虚拟类 FLEXingAdHostBlocker，无法通过 AI 导入校验，需在插件内手动开启；影响全局", @"risk": @"high"},
+          @"requires": @"仅 NSURLProtocol 按域名拦截请求；adFilterKeys 为域名关键词；与 WKWebView DOM 广告无关，也不注入 H5 CSS；使用虚拟类 FLEXingAdHostBlocker，无法通过 AI 导入校验；影响全局、有误拦业务域名风险，需手动开启", @"risk": @"high"},
         @{@"action": @17, @"name": @"SkipAdInsertion", @"displayName": @"拦截广告插入点", @"layer": @1,
           @"requires": @"插入点方法应带参数；条件跳过后广告 model 不进列表", @"risk": @"medium"},
         @{@"action": @18, @"name": @"InvokeAdFinish", @"displayName": @"触发结束/跳过", @"layer": @1,
@@ -210,7 +210,7 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
             @"candidateSelectors 中 usableForInvokeAdFinish=true 的条目可直接作为 action=18 的 value，且规则 className 必须与该条目一致、selector 为 0 参数 void 方法；source=existingRules 的条目先看 existingAction/existingEnabled，判断结束路径是否已被 Skip 堵死。",
             @"adCandidates 是当前页面疑似广告位节点索引，ruleSummary 是已有规则分布；先查重再新增，避免把已生效规则改成 Skip。",
             @"信息流广告与正常内容常共用同一个 Cell 类，靠数据里的广告身份字段区分：先在 candidateSelectors 找 adFlagGetter / adFlagSetter / adFlagRuleFromExistingRule 及其 suggestedAdFilterKey，优先对「取数组」的数据源用 action=13 FilterAdItems 或广告插入点用 action=17 SkipAdInsertion；只对 adIdentityLabel 这类 getter/setter 用 Skip 只会隐藏「广告」标签，不会让广告条目消失。",
-            @"WKCompositingView / WKContentView 以下的广告是 DOM 元素，不是 UIView，FLEX 视图选择器与原生视图树都无法选择具体广告元素；禁止对这类广告生成 L2/L3 视图规则（action=4/5/6/7/10/11/12/15/19）。先读 webViews：若 blockAdHostsEnabled=false 或 visibleWebContentCount=0，不要硬凑规则，输出 [] 并在 note 里提示用户手动开启「广告域名拦截（网络层 / H5）」或在广告真实显示的页面重新采集；action=16 使用虚拟类，无法通过 AI 导入校验，不要输出该动作的 AI 规则。"
+            @"WKCompositingView / WKContentView 以下的广告是 DOM 元素，不是 UIView，FLEX 视图选择器与原生视图树都无法选择具体广告元素；禁止对这类广告生成 L2/L3 视图规则（action=4/5/6/7/10/11/12/15/19）。先读 webViews：若 webAdRuleEnabled=false 或 visibleWebContentCount=0，不要硬凑规则，输出 [] 并在 note 里提示用户在插件内「探测网页广告 → 存为规则」生成 action=20 HideWebAd 规则，或在广告真实显示的页面重新采集；action=20 与 action=16 都使用虚拟类，无法通过 AI 导入校验，不要输出这两个动作的 AI 规则，也不要建议开启域名拦截。"
         ],
         @"requiredBaseFields": @[
             @"schemaVersion", @"ruleUUID", @"bundleIdentifier", @"enabled", @"layer", @"action", @"valueType", @"source",

@@ -97,6 +97,7 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
         case FLEXingRuleActionFilterAdItems:       return @"过滤广告条目";
         case FLEXingRuleActionAutoCleanAdSubviews: return @"自动清扫";
         case FLEXingRuleActionBlockAdHosts:        return @"域名拦截";
+        case FLEXingRuleActionHideWebAd:           return @"网页广告隐藏";
         default:                                   return @"处理";
     }
 }

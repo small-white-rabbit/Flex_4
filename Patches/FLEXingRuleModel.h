@@ -48,6 +48,7 @@ typedef NS_ENUM(NSInteger, FLEXingRuleAction) {
     FLEXingRuleActionSkipAdInsertion,       // L1·拦截广告插入点条件跳过（F0）
     FLEXingRuleActionInvokeAdFinish,        // L1·调用原实现后触发已验证的结束/跳过 selector（S2）
     FLEXingRuleActionCollapseAdCell,        // L2·已确认广告 cell 的受控高度坍陷（F5）
+    FLEXingRuleActionHideWebAd,             // L1·按 CSS 选择器隐藏 WKWebView DOM 广告（虚拟类，插件内手动创建）
 };
 
 // L1 值类型（returnValue / setArgument 时使用）
@@ -219,7 +220,8 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 @property (nonatomic) NSInteger argumentIndex;           // setArgument 专用
 /// FilterAdItems 专用：用于识别广告条目的 KVC 键（逗号分隔，支持 a.b 路径）。
 /// 默认 "isAd,isAdvertisement,isAdv,isAdvertising,adType,adFlag,adInfo"。
-/// AutoCleanAdSubviews 复用它作为"额外类名关键词"；BlockAdHosts 复用它作为域名关键词。
+/// AutoCleanAdSubviews 复用它作为"额外类名关键词"；BlockAdHosts 复用它作为域名关键词；
+/// HideWebAd 复用它作为 WKWebView DOM 广告的精确 CSS 选择器（逗号分隔）。
 @property (nonatomic, copy, nullable) NSString *adFilterKeys;
 /// 条件拦截（Flex3 做不到的带判断 Hook）：对 self（取不到时回退第 1 个对象参数）
 /// 做 KVC 取值，满足条件才执行动作，否则调用原实现。

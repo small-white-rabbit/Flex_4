@@ -409,6 +409,7 @@ FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action) {
         case FLEXingRuleActionBlockAdHosts:
         case FLEXingRuleActionSkipAdInsertion:
         case FLEXingRuleActionInvokeAdFinish:
+        case FLEXingRuleActionHideWebAd:
             return FLEXingRuleCategoryMethod;
 
         case FLEXingRuleActionHidden:
@@ -466,6 +467,7 @@ NSString *FLEXingRuleActionDisplayName(FLEXingRuleAction action) {
         case FLEXingRuleActionAutoCleanAdSubviews: return @"自动清扫广告子视图";
         case FLEXingRuleActionPersistentHidden:    return @"持久隐藏";
         case FLEXingRuleActionBlockAdHosts:        return @"拦截广告域名";
+        case FLEXingRuleActionHideWebAd:           return @"隐藏网页广告元素";
         case FLEXingRuleActionSkipAdInsertion:      return @"拦截广告插入点";
         case FLEXingRuleActionInvokeAdFinish:       return @"触发已验证的结束/跳过";
         case FLEXingRuleActionCollapseAdCell:       return @"广告 Cell 受控坍陷";

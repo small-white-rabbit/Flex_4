@@ -19,10 +19,13 @@
 #import "FLEXingRuleModel.h"
 
 static NSString * const kFLEXingAdBlockHandledKey = @"FLEXingAdBlockHandled";
-static NSString * const kCustomSelectorsKey = @"FLEXingAdBlockCustomSelectors";
+/// 旧版探测把选择器藏在 NSUserDefaults 里（规则库看不到），现已废弃，仅用于一次性清理。
+static NSString * const kLegacyCustomSelectorsKey = @"FLEXingAdBlockCustomSelectors";
 /// 旧版探测写入的域名关键词（现已废弃，仅用于一次性清理）。
 static NSString * const kLegacyCustomHostsKey = @"FLEXingAdBlockCustomHosts";
-static NSString * const kLegacyProbeCleanupKey = @"FLEXingAdProbeCleanupDone";
+/// V2：上一轮清理只摘了域名、没停用探测自动建/启用的域名规则；
+/// 换 key 保证升级到本版时一定再跑一次，把那条规则也停掉。
+static NSString * const kLegacyProbeCleanupKey = @"FLEXingAdProbeCleanupV2Done";
 
 // 高置信广告域名：命中即中断请求。刻意保持保守，避免误伤正常业务接口。
 // 注意：WKWebView 的子资源请求走独立网络进程，NSURLProtocol 覆盖不到；
@@ -56,12 +59,19 @@ static NSLock *FLEXingAdBlockLock(void) {
 
 static NSArray<NSString *> *gFLEXingAdHostKeywords;
 static BOOL gFLEXingAdBlockEnabled = NO;
+/// WKWebView CSS 注入开关与选择器：唯一权威来源是规则库里的 HideWebAd 规则，
+/// 由 FLEXingRuleInstaller 在每次 reloadRules 时传进来。
+static NSArray<NSString *> *gFLEXingWebAdSelectors;
+static BOOL gFLEXingH5InjectionEnabled = NO;
 /// 本次进程内需要忽略的旧探测域名：即使规则文件还没刷新，也绝不拿它们拦请求。
 static NSMutableSet<NSString *> *gLegacyBadHosts;
 
-/// 旧版「探测网页广告」把页面里所有第三方域名写进了 customHosts / adFilterKeys，
-/// 其中常包含 App 自己的 API / CDN 域名，NSURLProtocol 拦掉后 App 会闪退。
-/// 升级后一次性把这段污染从持久化配置和规则里摘掉（不改用户手动填写的其它关键词）。
+/// 旧版「探测网页广告」有两个遗留问题，升级后一次性清理：
+///  ① 把页面里所有第三方域名（含 App 自己的 API/CDN）写进 customHosts / adFilterKeys，
+///     NSURLProtocol 拦掉后 App 闪退；
+///  ② 探测后自动创建并启用 action=16 域名拦截规则，导致「还是会自动域名拦截」。
+/// 清理动作：移除污染域名、停用由探测自动创建的域名规则、丢弃 NSUserDefaults 里
+/// 看不见的选择器缓存（新实现以规则库为唯一权威）。用户手动填的其它关键词保留。
 static void FLEXingCleanupLegacyProbeHostsIfNeeded(void) {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     if ([ud boolForKey:kLegacyProbeCleanupKey]) return;
@@ -72,34 +82,39 @@ static void FLEXingCleanupLegacyProbeHostsIfNeeded(void) {
             [bad addObject:[(NSString *)h lowercaseString]];
         }
     }
-    if (bad.count > 0) {
-        gLegacyBadHosts = [bad mutableCopy];
-        FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
-        NSArray<FLEXingRule *> *rules = [store allLocalRules];
-        NSMutableArray<FLEXingRule *> *updated = [NSMutableArray arrayWithArray:rules];
-        BOOL changed = NO;
-        for (NSUInteger i = 0; i < rules.count; i++) {
-            FLEXingRule *rule = rules[i];
-            if (rule.action != FLEXingRuleActionBlockAdHosts ||
-                rule.adFilterKeys.length == 0) continue;
-            NSMutableArray<NSString *> *keys = [NSMutableArray array];
-            BOOL thisChanged = NO;
-            for (NSString *part in [rule.adFilterKeys componentsSeparatedByString:@","]) {
-                NSString *t = [part stringByTrimmingCharactersInSet:
-                               NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                if (t.length == 0) continue;
-                if ([bad containsObject:[t lowercaseString]]) { thisChanged = YES; continue; }
-                [keys addObject:t];
-            }
-            if (!thisChanged) continue;
-            FLEXingRule *copy = [rule copy];
-            copy.adFilterKeys = [keys componentsJoinedByString:@", "];
-            [updated replaceObjectAtIndex:i withObject:copy];
-            changed = YES;
+    if (bad.count > 0) gLegacyBadHosts = [bad mutableCopy];
+
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    NSArray<FLEXingRule *> *rules = [store allLocalRules];
+    NSMutableArray<FLEXingRule *> *updated = [NSMutableArray arrayWithArray:rules];
+    BOOL changed = NO;
+    for (NSUInteger i = 0; i < rules.count; i++) {
+        FLEXingRule *rule = rules[i];
+        if (rule.action != FLEXingRuleActionBlockAdHosts) continue;
+        BOOL thisChanged = NO;
+        NSMutableArray<NSString *> *keys = [NSMutableArray array];
+        for (NSString *part in [rule.adFilterKeys componentsSeparatedByString:@","]) {
+            NSString *t = [part stringByTrimmingCharactersInSet:
+                           NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (t.length == 0) continue;
+            if ([bad containsObject:[t lowercaseString]]) { thisChanged = YES; continue; }
+            [keys addObject:t];
         }
-        if (changed) [store saveLocalRules:updated error:nil];
+        // 两版探测自动建/启用的规则各带一种 note；用户手动开的规则不带，别误伤。
+        BOOL autoCreatedByProbe =
+            [rule.note containsString:@"由「探测网页广告」自动生成/更新"] ||
+            [rule.note containsString:@"由网页广告探测自动创建"];
+        if (!thisChanged && !(autoCreatedByProbe && rule.enabled)) continue;
+        FLEXingRule *copy = [rule copy];
+        copy.adFilterKeys = keys.count > 0 ? [keys componentsJoinedByString:@", "] : nil;
+        if (autoCreatedByProbe) copy.enabled = NO;
+        [updated replaceObjectAtIndex:i withObject:copy];
+        changed = YES;
     }
+    if (changed) [store saveLocalRules:updated error:nil];
+
     [ud removeObjectForKey:kLegacyCustomHostsKey];
+    [ud removeObjectForKey:kLegacyCustomSelectorsKey];
     [ud setBool:YES forKey:kLegacyProbeCleanupKey];
     [ud synchronize];
 }
@@ -150,16 +165,20 @@ static void FLEXingCleanupLegacyProbeHostsIfNeeded(void) {
 
 // ─── 自定义精确选择器（DOM 探针结果持久化） ───────────────────────────────────
 
-static NSArray<NSString *> *FLEXingCustomSelectorList(void) {
-    NSArray *list = [NSUserDefaults.standardUserDefaults arrayForKey:kCustomSelectorsKey];
-    return [list isKindOfClass:NSArray.class] ? list : @[];
+/// 选择器来自规则库（HideWebAd 规则），不是 NSUserDefaults 缓存。
+static NSArray<NSString *> *FLEXingWebAdSelectorList(void) {
+    NSArray *list;
+    [FLEXingAdBlockLock() lock];
+    list = gFLEXingWebAdSelectors ?: @[];
+    [FLEXingAdBlockLock() unlock];
+    return list;
 }
 
-/// 生成注入脚本的前缀：把探测到的精确选择器作为 JS 变量 EXTRA 带进去。
+/// 生成注入脚本的前缀：把规则里的精确选择器作为 JS 变量 EXTRA 带进去。
 /// 选择器里可能出现的单引号/换行会剔除，避免破坏 JS 字符串字面量。
 static NSString *FLEXingCustomSelectorsJS(void) {
     NSMutableArray<NSString *> *clean = [NSMutableArray array];
-    for (NSString *raw in FLEXingCustomSelectorList()) {
+    for (NSString *raw in FLEXingWebAdSelectorList()) {
         if (![raw isKindOfClass:NSString.class]) continue;
         NSString *s = [[raw stringByReplacingOccurrencesOfString:@"'" withString:@""]
                           stringByReplacingOccurrencesOfString:@"\n" withString:@""];
@@ -338,7 +357,7 @@ static void FLEXingInjectUserScriptsIntoConfiguration(WKWebViewConfiguration *co
 /// 对已经存在的 WKWebView 补注入（配置阶段没 hook 到、或自定义选择器刚更新）。
 /// 持久化脚本仍 add 一次；每次都 evaluateJavaScript 最新脚本，保证 EXTRA 立即生效。
 static void FLEXingPrepareWebView(WKWebView *webView) {
-    if (!webView || !gFLEXingAdBlockEnabled) return;
+    if (!webView || !gFLEXingH5InjectionEnabled) return;
     if (!objc_getAssociatedObject(webView, kFLEXingWebViewInjectedKey)) {
         objc_setAssociatedObject(webView, kFLEXingWebViewInjectedKey, @YES,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -379,7 +398,7 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
         FLEXingSwizzleWKMethod(@selector(initWithFrame:configuration:),
             ^id(id self, CGRect frame, WKWebViewConfiguration *configuration) {
                 WKWebViewConfiguration *config = configuration ?: [WKWebViewConfiguration new];
-                if (gFLEXingAdBlockEnabled) FLEXingInjectUserScriptsIntoConfiguration(config);
+                if (gFLEXingH5InjectionEnabled) FLEXingInjectUserScriptsIntoConfiguration(config);
                 if (gFLEXingOrigInitWithFrameConfiguration) {
                     return ((id (*)(id, SEL, CGRect, id))gFLEXingOrigInitWithFrameConfiguration)(
                         self, @selector(initWithFrame:configuration:), frame, config);
@@ -433,15 +452,29 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     return gFLEXingAdBlockEnabled;
 }
 
-+ (NSArray<NSString *> *)customSelectors {
-    return FLEXingCustomSelectorList();
++ (NSArray<NSString *> *)webAdSelectors {
+    return FLEXingWebAdSelectorList();
 }
 
++ (BOOL)isWebAdInjectionEnabled {
+    return gFLEXingH5InjectionEnabled;
+}
+
+/// 开关 A：NSURLProtocol 域名拦截。只由「手动创建并启用的 BlockAdHosts 规则」驱动，
+/// 探测与网页广告隐藏规则永远不会打开它，也不会碰 WKWebView 注入。
 + (void)setEnabled:(BOOL)enabled hostKeywords:(NSArray<NSString *> *)keywords {
+    // 架构保险：即使某一轮 installer 拿的是旧 snapshot（历史规则还没被清理），
+    // 只要规则库里当前没有启用中的 BlockAdHosts 规则，就绝不开拦截。
+    if (enabled) {
+        BOOL hasEnabledRule = NO;
+        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        for (FLEXingRule *r in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
+            if (r.enabled && r.action == FLEXingRuleActionBlockAdHosts) { hasEnabledRule = YES; break; }
+        }
+        if (!hasEnabledRule) enabled = NO;
+    }
     NSArray<NSString *> *effective = keywords.count > 0
         ? [keywords copy] : FLEXingDefaultAdHostKeywords();
-    // 不再合并任何探测域名：探测只写 CSS 选择器，域名拦截永远只认内置列表
-    // 或规则里用户手动填写的关键词。
     // 同一启动里规则文件可能还是旧的，这里再按旧探测域名黑名单过滤一次。
     if (gLegacyBadHosts.count > 0 && effective.count > 0) {
         NSMutableArray<NSString *> *safe = [NSMutableArray array];
@@ -458,29 +491,47 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     gFLEXingAdBlockEnabled = enabled;
     [FLEXingAdBlockLock() unlock];
 
-    if (enabled) {
-        if (!wasEnabled) {
-            [NSURLProtocol registerClass:[FLEXingAdBlockURLProtocol class]];
-            NSLog(@"[FlexPatch] 已启用广告域名拦截：%lu 条关键词",
-                  (unsigned long)effective.count);
-        }
-        FLEXingInstallWKWebViewHookIfNeeded();
-        [self reapplyToVisibleWebViews];
-        // constructor 阶段 WebKit 可能尚未加载；延迟到下一个主线程 runloop 重试安装，
-        // 避免「规则是 persistent 但重启后 hook 没装上」。
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!gFLEXingAdBlockEnabled) return;
-            FLEXingInstallWKWebViewHookIfNeeded();
-            [FLEXingNetworkAdBlocker reapplyToVisibleWebViews];
-        });
-    } else if (wasEnabled) {
+    if (enabled && !wasEnabled) {
+        [NSURLProtocol registerClass:[FLEXingAdBlockURLProtocol class]];
+        NSLog(@"[FlexPatch] 已启用广告域名拦截：%lu 条关键词",
+              (unsigned long)effective.count);
+    } else if (!enabled && wasEnabled) {
         [NSURLProtocol unregisterClass:[FLEXingAdBlockURLProtocol class]];
         NSLog(@"[FlexPatch] 已关闭广告域名拦截");
     }
 }
 
+/// 开关 B：WKWebView CSS 注入。选择器来自规则库里启用中的 HideWebAd 规则，
+/// 由 FLEXingRuleInstaller 每次 reloadRules 传入；不注册 NSURLProtocol、不拦任何请求。
++ (void)setWebAdSelectors:(NSArray<NSString *> *)selectors {
+    NSMutableArray<NSString *> *clean = [NSMutableArray array];
+    for (NSString *raw in selectors) {
+        if (![raw isKindOfClass:NSString.class]) continue;
+        NSString *s = [[[[raw stringByTrimmingCharactersInSet:
+                            NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                        stringByReplacingOccurrencesOfString:@"'" withString:@""]
+                        stringByReplacingOccurrencesOfString:@"\n" withString:@""]
+                        stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+        if (s.length > 0 && s.length < 200 && clean.count < 30) [clean addObject:s];
+    }
+    [FLEXingAdBlockLock() lock];
+    gFLEXingWebAdSelectors = [clean copy];
+    gFLEXingH5InjectionEnabled = (clean.count > 0);
+    [FLEXingAdBlockLock() unlock];
+
+    if (!gFLEXingH5InjectionEnabled) return;
+    FLEXingInstallWKWebViewHookIfNeeded();
+    [self reapplyToVisibleWebViews];
+    // constructor 阶段 WebKit 可能尚未加载；延迟到下一个主线程 runloop 重试安装。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gFLEXingH5InjectionEnabled) return;
+        FLEXingInstallWKWebViewHookIfNeeded();
+        [FLEXingNetworkAdBlocker reapplyToVisibleWebViews];
+    });
+}
+
 + (void)reapplyToVisibleWebViews {
-    if (!gFLEXingAdBlockEnabled) return;
+    if (!gFLEXingH5InjectionEnabled) return;
     FLEXingInstallWKWebViewHookIfNeeded();
     for (WKWebView *webView in FLEXingVisibleWebViews()) {
         // 补上持久化 userScript（配置阶段没 hook 到时），并立即用最新脚本
@@ -550,29 +601,6 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     // WKWebView 回调可能永不返回（页面被销毁），3 秒兜底保证 completion 一定触发。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-}
-
-+ (void)applyProbeSelectors:(NSArray<NSString *> *)selectors {
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    NSMutableArray<NSString *> *clean = [NSMutableArray array];
-    for (NSString *raw in selectors) {
-        if (![raw isKindOfClass:NSString.class]) continue;
-        NSString *s = [raw stringByTrimmingCharactersInSet:
-                       NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (s.length > 0 && s.length < 200 && clean.count < 30) [clean addObject:s];
-    }
-    // 空结果不覆盖已有选择器，避免「一次没探到就抹掉之前精确的代价」；
-    // 真正清空请使用 resetCustomProbeResult。
-    if (clean.count > 0) [ud setObject:clean forKey:kCustomSelectorsKey];
-    [ud synchronize];
-    [self reapplyToVisibleWebViews];
-}
-
-+ (void)resetCustomProbeResult {
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    [ud removeObjectForKey:kCustomSelectorsKey];
-    [ud synchronize];
-    [self reapplyToVisibleWebViews];
 }
 
 @end

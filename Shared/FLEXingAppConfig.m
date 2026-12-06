@@ -17,6 +17,8 @@ static NSString * const kExplorerLoadTrigger   = @"ExplorerLoadTrigger";
 static NSString * const kApplicationsKey       = @"Applications";
 static NSString * const kDefaultHookEngine     = @"DefaultHookEngine";
 static NSString * const kDefaultLoadTrigger    = @"DefaultExplorerLoadTrigger";
+// 启动广告备用跳过：root 级总开关 + Applications[bundleID] 级覆盖。默认 NO（直接隐藏更快）。
+static NSString * const kAdSkipFallback         = @"AdSkipFallbackEnabled";
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────────
 
@@ -126,6 +128,28 @@ FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void) {
         ? (FLEXingExplorerLoadTrigger)value.integerValue : FLEXingExplorerLoadTriggerWindowReady;
 }
 
+// ─── 启动广告备用跳过（跨进程共享）───────────────────────────────────────────
+// 默认关闭：我们识别到广告直接隐藏（主动、快）；AdSkip 式「等出现跳过控件再触发」
+// 慢一层，只作为可选备用路径，且绝不落盘成常驻规则。
+
+BOOL FLEXingGetAdSkipFallbackEnabled(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *value = preferences[kAdSkipFallback];
+    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : NO;
+}
+
+NSNumber *FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    id value = _appDict(bundleIdentifier)[kAdSkipFallback];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
+    NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleIdentifier);
+    if (override) return override.boolValue;
+    return FLEXingGetAdSkipFallbackEnabled();
+}
+
 // ─── 写入 ─────────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled) {
@@ -150,6 +174,40 @@ BOOL FLEXingSaveDefaultHookEngine(FLEXingHookEngine engine) {
 
 BOOL FLEXingSaveDefaultExplorerLoadTrigger(FLEXingExplorerLoadTrigger trigger) {
     return _saveRootKey(kDefaultLoadTrigger, @(trigger));
+}
+
+BOOL FLEXingSaveAdSkipFallbackEnabled(BOOL enabled) {
+    return _saveRootKey(kAdSkipFallback, @(enabled));
+}
+
+BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled) {
+    if (bundleIdentifier.length == 0) return NO;
+    return _saveBundleKey(bundleIdentifier, kAdSkipFallback, @(enabled));
+}
+
+BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *apps = prefs[kApplicationsKey];
+    if (![apps isKindOfClass:NSDictionary.class]) return YES; // 本就没有覆盖
+    NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
+    if (!app || ![app objectForKey:kAdSkipFallback]) return YES;
+    [app removeObjectForKey:kAdSkipFallback];
+    NSMutableDictionary *mutableApps = [apps mutableCopy];
+    mutableApps[bundleIdentifier] = app;
+    prefs[kApplicationsKey] = mutableApps;
+
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0 error:&err];
+    if (!data) return NO;
+    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (ok) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
+    }
+    return ok;
 }
 
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────

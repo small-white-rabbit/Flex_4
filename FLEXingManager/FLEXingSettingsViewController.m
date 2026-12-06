@@ -7,6 +7,7 @@
 #import "FLEXingUsageViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
+#import <UIKit/UIKit.h>
 #import "../Patches/FLEXingRuleStore.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/stat.h>
@@ -324,6 +325,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 @interface FLEXingSettingsViewController ()
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
+@property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -416,6 +418,11 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (void)systemAppsSwitchChanged:(UISwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"FLEXingPrefsShowSystemApps"];
+}
+
+- (void)adSkipFallbackSwitchChanged:(UISwitch *)sender {
+    // 走共享 plist + Darwin 通知：目标 App 里的全局探索页下次读取即生效。
+    FLEXingSaveAdSkipFallbackEnabled(sender.isOn);
 }
 
 - (void)persistPreferences:(NSMutableDictionary *)preferences {
@@ -532,7 +539,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 2;
+        case 0: return 3;
         case 1: return 3;
         case 2: return 6;
         case 3: return 3;
@@ -561,10 +568,22 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             cell.textLabel.text = @"Hook 引擎策略";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingHookEngineShortName(FLEXingGetDefaultHookEngine())
                                                        actions:[self hookEngineActions]];
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"FLEX UI 加载时机";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetDefaultExplorerLoadTrigger())
                                                        actions:[self loadTriggerActions]];
+        } else {
+            cell.textLabel.text = @"启动广告备用跳过";
+            cell.detailTextLabel.text = @"默认关：识别即隐藏（更快）；开：先试跳过控件再隐藏（慢一层）";
+            cell.detailTextLabel.numberOfLines = 2;
+            if (!self.adSkipFallbackSwitch) {
+                self.adSkipFallbackSwitch = [[UISwitch alloc] init];
+                [self.adSkipFallbackSwitch addTarget:self
+                                              action:@selector(adSkipFallbackSwitchChanged:)
+                                    forControlEvents:UIControlEventValueChanged];
+            }
+            self.adSkipFallbackSwitch.on = FLEXingGetAdSkipFallbackEnabled();
+            cell.accessoryView = self.adSkipFallbackSwitch;
         }
         return cell;
     }
