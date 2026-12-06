@@ -51,6 +51,13 @@ NSString *FLEXingLaunchTracePath(void);
 void FLEXingTraceLaunch(NSString *event, NSString *detail);
 NSString *FLEXingLaunchTraceContents(void);
 BOOL FLEXingClearLaunchTrace(void);
+/// 诊断页专用：逐条列出 trace 候选路径的「存在 / 可写 / errno」。
+/// 让「一条 trace 都没写成功」与「tweak 根本没注入」两种情况能被区分开。
+NSString *FLEXingLaunchTraceWriteTestReport(void);
+/// 本进程启动至今的秒数（基于 mach_absolute_time 单调时钟，dylib 加载时取基准）。
+/// 注意：绝不能用 NSProcessInfo.systemUptime 代替——那是「设备开机时长」，
+/// 设备开机超过 10 秒后恒大于任何启动窗口阈值，会让冷启动窗口判定永远失败。
+NSTimeInterval FLEXingProcessElapsedSinceLaunch(void);
 NSMutableDictionary *FLEXingLoadMutablePreferences(void);
 NSDictionary *FLEXingSettingsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingHasSettingsForBundle(NSString *bundleIdentifier);

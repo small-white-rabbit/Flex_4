@@ -35,23 +35,39 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 // 可疑视图入窗事件钩子（窗口结束即解除），命中一次即永久停止；命中后由探索页
 // 触发链走合成触摸 / 关闭方法 / WKWebView JS / Vision OCR / IOKit HID 系统级点击。
 // 不做常驻轮询、不改视图层状态，误触与性能风险都锁在启动窗口里。
+// watcher 启动时刻（单调时钟），文件级 static 供 33 个延迟 block 共用。
+static NSTimeInterval gFLEXingLaunchSkipWatcherMark = 0;
 static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
     if (bundleID.length == 0) return;
-    if (!FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)) return;
+    BOOL enabled = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
+    // 无论是否启动都落一条 trace：过去无从区分「开关没读到」与「扫描没跑」，
+    // 现在诊断页能直接看到这两个 App 有没有被判定为开启。
+    FLEXingTraceLaunch(enabled ? @"adskip.config.enabled" : @"adskip.config.disabled",
+        [NSString stringWithFormat:@"%@ processElapsed=%.2f", bundleID,
+         FLEXingProcessElapsedSinceLaunch()]);
+    if (!enabled) return;
 
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // 33 次 dispatch_after 从 watcher 启动时刻起排程 0.3~9.9 秒，这里再记一次
+        // 单调时钟基准做兜底门禁：主线程卡顿导致任务延后时自动停，但不再依赖进程加载时机。
+        gFLEXingLaunchSkipWatcherMark = FLEXingProcessElapsedSinceLaunch();
         // 除定时扫描外，同时武装 AdSkip 式事件钩子：UILabel/UIButton 文字一设置、
         // 可疑视图一入窗就即时拦截，补上 0.3 秒扫描抓不到的短命跳过按钮。
         FLEXingScoutArmLaunchSkipHooks();
-        FLEXingTraceLaunch(@"adskip.watcher.start", bundleID);
+        FLEXingTraceLaunch(@"adskip.watcher.start",
+            [NSString stringWithFormat:@"%@ processElapsed=%.2f", bundleID,
+             gFLEXingLaunchSkipWatcherMark]);
         for (NSInteger pass = 1; pass <= 33; pass++) {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pass * 0.3 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
                 if (pass == 33) FLEXingScoutDisarmLaunchSkipHooks();
                 if (FLEXingScoutLaunchSkipDidFire()) return;
-                if (NSProcessInfo.processInfo.systemUptime > 10.0) return;
+                // 用 watcher 启动时的单调时钟基准。此前误用 systemUptime（设备开机
+                // 时长），开机超过 10 秒后恒 >10，导致 33 次扫描全部在扫描前 return、
+                // 功能完全空转——这是连续五轮「没用」的真正根因。
+                if (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipWatcherMark > 10.5) return;
                 if (FLEXingScoutTrySkipVisibleLaunchAd()) {
                     FLEXingScoutMarkLaunchSkipFired();
                     FLEXingTraceLaunch(@"adskip.triggered", bundleID);
@@ -116,6 +132,11 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     self.currentBundleID = bundleID;
     FLEXingTraceLaunch(@"install.begin", bundleID);
 
+    // 冷启动备用跳过：真正与规则安装解耦。必须放在 PatchesEnabled 门禁之前，
+    // 否则用户只为某 App 打开「备用跳过」而关掉规则时，watcher 永远不会被启动。
+    // 内部 dispatch_once，ctor 里两个调用点重复触发也不会重复武装。
+    FLEXingStartLaunchSkipWatcher(bundleID);
+
     // ── 序 1：补丁开关判断（与 FLEX UI 启用状态无关）─────────────────────────
     // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。
     if (!FLEXingIsPatchesEnabled(bundleID)) {
@@ -126,9 +147,6 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [self _registerDarwinListener];
         return;
     }
-
-    // 冷启动备用跳过：仅显式开启时启动有界观察器，与规则安装解耦。
-    FLEXingStartLaunchSkipWatcher(bundleID);
 
     // ── 启动守卫检查 ───────────────────────────────────────────────────────────
     FLEXingLaunchGuard *guard = [FLEXingLaunchGuard sharedGuard];

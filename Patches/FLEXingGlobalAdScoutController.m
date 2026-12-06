@@ -700,9 +700,10 @@ static NSString *FLEXingScoutWebSkipScript(void) {
 }
 
 /// 内嵌 WKWebView 广告（内购页 / H5 开屏）的跳过文案由 JS 渲染，原生视图树读不到。
-/// 复用 AdSkip 脚本，命中返回坐标串即视为触发成功。启动 3 秒内一律跳过。
+/// 复用 AdSkip 脚本，命中返回坐标串即视为触发成功。进程启动 3 秒内一律跳过
+/// （WebKit evaluateJavaScript 在启动期重入会崩溃，这是已验证的防护）。
 static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
-    if (NSProcessInfo.processInfo.systemUptime <= 3.0) return NO;
+    if (FLEXingProcessElapsedSinceLaunch() <= 3.0) return NO;
     NSArray<WKWebView *> *webViews = nil;
     @try {
         NSMutableArray *found = [NSMutableArray array];
@@ -1002,6 +1003,9 @@ BOOL FLEXingScoutLaunchSkipDidFire(void) { return gFLEXingLaunchSkipFired; }
 void FLEXingScoutMarkLaunchSkipFired(void) { gFLEXingLaunchSkipFired = YES; }
 
 static BOOL gFLEXingLaunchSkipArmed = NO;
+// 钩子武装时刻（单调时钟）。窗口从「武装」而非「dylib 加载」算起，否则 tweak
+// 加载早、installForCurrentBundle 晚时钩子一开始就是失效的。
+static NSTimeInterval gFLEXingLaunchSkipArmedAt = 0;
 static IMP gOrigLabelSetText = NULL;
 static IMP gOrigLabelSetAttributedText = NULL;
 static IMP gOrigButtonSetTitle = NULL;
@@ -1009,7 +1013,7 @@ static IMP gOrigDidMoveToWindow = NULL;
 
 static BOOL FLEXingScoutHooksActive(void) {
     return gFLEXingLaunchSkipArmed && !gFLEXingLaunchSkipFired &&
-           NSProcessInfo.processInfo.systemUptime <= 10.0;
+           (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipArmedAt) <= 10.0;
 }
 
 /// 文字刚被设置、或视图刚入窗时的即时命中。与定时扫描共用触发/关闭通道，
@@ -1022,6 +1026,7 @@ static BOOL FLEXingScoutTrySkipHookedView(UIView *view, NSString *text) {
     if (!FLEXingScoutTextContainsAdSkipWord(text)) return NO;
 
     // 同一帧内可能连续设置文字（倒计时刷新），限流到 20Hz。
+    // 这里只取单调时钟的「差值」，systemUptime 作差值是正确的，无需换基准。
     static NSTimeInterval lastAttempt = 0;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (now - lastAttempt < 0.05) return NO;
@@ -1114,6 +1119,7 @@ static void FLEXingScoutInstallLaunchSkipHooks(void) {
 
 void FLEXingScoutArmLaunchSkipHooks(void) {
     FLEXingScoutInstallLaunchSkipHooks();
+    gFLEXingLaunchSkipArmedAt = FLEXingProcessElapsedSinceLaunch();
     gFLEXingLaunchSkipArmed = YES;
 }
 

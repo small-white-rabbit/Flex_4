@@ -9,6 +9,32 @@
 #import <fcntl.h>
 #import <unistd.h>
 #import <string.h>
+#import <errno.h>
+#import <mach/mach_time.h>
+
+// ─── 进程启动计时（冷启动窗口判定）──────────────────────────────────────────
+// 2026-12-07 血泪：NSProcessInfo.systemUptime 是「设备开机时长」，不是进程启动
+// 时长。此前备用跳过用它做 `> 10.0` / `<= 10.0` 判定，设备开机几分钟后这些条件
+// 就恒为真/假，导致 33 次扫描全部在调用扫描函数前 return、事件钩子永不激活——
+// 功能完全空转。这里用 mach_absolute_time 单调时钟，基准在 dylib 加载（constructor）
+// 时取一次，得到真正的「本进程启动至今」秒数。
+static uint64_t gFLEXingProcessStartMachTime = 0;
+static mach_timebase_info_data_t gFLEXingMachTimebase;
+
+__attribute__((constructor))
+static void FLEXingProcessStartMarker(void) {
+    gFLEXingProcessStartMachTime = mach_absolute_time();
+    mach_timebase_info(&gFLEXingMachTimebase);
+}
+
+NSTimeInterval FLEXingProcessElapsedSinceLaunch(void) {
+    if (gFLEXingProcessStartMachTime == 0) return 0.0;
+    uint64_t elapsed = mach_absolute_time() - gFLEXingProcessStartMachTime;
+    if (gFLEXingMachTimebase.denom == 0) return 0.0;
+    // numer/denom 把 mach tick 转纳秒，再转秒。
+    return (NSTimeInterval)elapsed * (NSTimeInterval)gFLEXingMachTimebase.numer
+           / (NSTimeInterval)gFLEXingMachTimebase.denom / 1e9;
+}
 
 // The tweak and the Settings pane resolve the same preference file through this
 // helper. ROOT_PATH_NS maps to jbroot() on roothide and to
@@ -42,8 +68,16 @@ NSString *FLEXingPreferencesPath(void) {
 // ─── 启动链路追踪（注入诊断）──────────────────────────────────────────────
 // 核心约束：日志必须在 tweak 生命周期的最早期、且完全不依赖 FLEX / plist 写入 /
 // 主线程 UI 就能落盘。用 POSIX open(O_APPEND) + write 单行追加，多进程并发不会
-// 互相覆盖（不像共享 plist 的 read-modify-write）。同时写一份到 /tmp，规避
-// roothide 下「jbroot() 对不存在的文件返回真实路径」导致管理 App 读不到的情况。
+// 互相覆盖（不像共享 plist 的 read-modify-write）。
+//
+// 2026-12-07 修复「注入诊断页整页空白」：原实现只写两个路径，两个在注入进程里
+// 都必然失败，且失败被静默吞掉，导致诊断页永远空白、四轮排查全部失去依据：
+//   ① jbroot 路径：trace 文件首次不存在时 jbroot() 原样返回真实 /var/mobile/...，
+//      注入进程是沙盒，写共享 Preferences 目录被拒 → open() 返回 -1；
+//   ② /tmp 路径：注入 App 里的 /tmp 是它自己沙盒内的 tmp，管理 App 根本读不到。
+// 现改为「多候选全部尝试」：优先写本进程容器（沙盒内一定可写，与 FLEXingRuleStore
+// 的容器镜像同一思路），再补沙盒 tmp / jbroot / 真实 /tmp；并新增路径自检报告，
+// 让诊断页即使在写不进去时也能显示每条路径的 errno，而不是一片空白。
 static NSString * const FLEXingLaunchTraceFileName = @"com.github.devnoname120.flexing.launchtrace.log";
 
 NSString *FLEXingLaunchTracePath(void) {
@@ -53,6 +87,35 @@ NSString *FLEXingLaunchTracePath(void) {
 
 static NSString *FLEXingLaunchTraceTmpPath(void) {
     return [@"/tmp" stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+}
+
+// 本进程沙盒容器内的 trace 路径：注入进程唯一保证可写的位置。
+// 独立 App 有 no-sandbox 权限，可以反过来扫描各 App 容器把它读出来。
+static NSString *FLEXingLaunchTraceContainerPath(void) {
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+    if (library.length == 0) return nil;
+    NSString *preferences = [library stringByAppendingPathComponent:@"Preferences"];
+    return [preferences stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+}
+
+// 本进程沙盒 tmp：容器目录不可用时的第二道兜底。
+static NSString *FLEXingLaunchTraceSandboxTmpPath(void) {
+    NSString *tmp = NSTemporaryDirectory();
+    if (tmp.length == 0) return nil;
+    return [tmp stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+}
+
+// 注入侧写入候选：全部尝试，只要有一条成功即可（沙盒决定了只有前两条现实可用）。
+static NSArray<NSString *> *FLEXingLaunchTraceWritePaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    void (^add)(NSString *) = ^(NSString *path) {
+        if (path.length && ![paths containsObject:path]) [paths addObject:path];
+    };
+    add(FLEXingLaunchTraceContainerPath());
+    add(FLEXingLaunchTraceSandboxTmpPath());
+    add(FLEXingLaunchTracePath());
+    add(FLEXingLaunchTraceTmpPath());
+    return paths;
 }
 
 static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
@@ -66,17 +129,37 @@ static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
     return formatter;
 }
 
-static void FLEXingAppendLaunchTraceLine(NSString *path, NSString *line) {
+// 返回是否真的写成功；失败原因（errno）由调用方按需记录，绝不再静默吞掉。
+static BOOL FLEXingAppendLaunchTraceLine(NSString *path, NSString *line, int *outErrno) {
+    if (outErrno) *outErrno = 0;
+    if (path.length == 0) {
+        if (outErrno) *outErrno = ENOENT;
+        return NO;
+    }
     const char *fsPath = path.fileSystemRepresentation;
-    if (!fsPath) return;
+    if (!fsPath) {
+        if (outErrno) *outErrno = EINVAL;
+        return NO;
+    }
     int fd = open(fsPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) return;
+    if (fd < 0) {
+        if (outErrno) *outErrno = errno;
+        return NO;
+    }
     const char *bytes = line.UTF8String;
+    BOOL ok = YES;
     if (bytes) {
         size_t length = strlen(bytes);
-        if (length) (void)write(fd, bytes, length);
+        if (length) {
+            ssize_t written = write(fd, bytes, length);
+            if (written < 0) {
+                ok = NO;
+                if (outErrno) *outErrno = errno;
+            }
+        }
     }
     close(fd);
+    return ok;
 }
 
 void FLEXingTraceLaunch(NSString *event, NSString *detail) {
@@ -89,8 +172,23 @@ void FLEXingTraceLaunch(NSString *event, NSString *detail) {
                       NSBundle.mainBundle.bundleIdentifier ?: @"(none)",
                       NSProcessInfo.processInfo.processName ?: @"(none)",
                       cleanEvent, cleanDetail];
-    FLEXingAppendLaunchTraceLine(FLEXingLaunchTracePath(), line);
-    FLEXingAppendLaunchTraceLine(FLEXingLaunchTraceTmpPath(), line);
+
+    // 全部候选都写：容器路径保证沙盒内可写，其余作为跨进程可见性的补充。
+    // 任何一条成功即可，全部失败时把 errno 落到 NSLog，至少系统日志里还有痕迹。
+    BOOL anySucceeded = NO;
+    for (NSString *path in FLEXingLaunchTraceWritePaths()) {
+        int failure = 0;
+        if (FLEXingAppendLaunchTraceLine(path, line, &failure)) {
+            anySucceeded = YES;
+        } else if (!anySucceeded) {
+            NSLog(@"[FLEXing] launch trace write failed: %@ errno=%d (%s) event=%@",
+                  path, failure, strerror(failure), cleanEvent);
+        }
+    }
+    if (!anySucceeded) {
+        NSLog(@"[FLEXing] launch trace could not be persisted anywhere. event=%@ detail=%@",
+              cleanEvent, cleanDetail);
+    }
 }
 
 static NSArray<NSString *> *FLEXingLaunchTraceCandidatePaths(void) {
@@ -99,11 +197,29 @@ static NSArray<NSString *> *FLEXingLaunchTraceCandidatePaths(void) {
         if (path.length && ![paths containsObject:path]) [paths addObject:path];
     };
     add(FLEXingLaunchTracePath());
+    add(FLEXingLaunchTraceContainerPath());
+    add(FLEXingLaunchTraceSandboxTmpPath());
 #ifdef FLEXING_MANAGER_APP
     NSString *relative = [@"/var/mobile/Library/Preferences"
                           stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
     for (NSString *prefix in FLEXingRootPrefixCandidates()) {
         add([prefix stringByAppendingString:relative]);
+    }
+    // 注入进程写不了共享目录，trace 现在落在各 App 自己的数据容器里（沙盒内一定
+    // 可写）。独立 App 有 no-sandbox 权限，扫描全部数据容器把它读出来——这与
+    // FLEXingRuleStore 的容器镜像读取是同一套已验证机制。
+    NSString *containerRelative =
+        [@"Library/Preferences" stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSArray<NSString *> *containerRoots = @[@"/var/mobile/Containers/Data/Application",
+                                           @"/private/var/mobile/Containers/Data/Application"];
+    for (NSString *root in containerRoots) {
+        NSArray<NSString *> *children = [fileManager contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *child in children) {
+            NSString *candidate = [[root stringByAppendingPathComponent:child]
+                                   stringByAppendingPathComponent:containerRelative];
+            if ([fileManager fileExistsAtPath:candidate]) add(candidate);
+        }
     }
 #endif
     add(FLEXingLaunchTraceTmpPath());
@@ -133,6 +249,49 @@ BOOL FLEXingClearLaunchTrace(void) {
         }
     }
     return removed;
+}
+
+// 诊断页专用：逐条列出候选路径的「是否存在 / 能否写 / errno」。
+// 有了它，即使注入侧一条 trace 都没写成功，诊断页也能直接显示失败原因
+// （例如共享目录 EPERM、沙盒 tmp 不可达），而不是只显示一片空白让人误判成
+// 「tweak 没被注入」。
+NSString *FLEXingLaunchTraceWriteTestReport(void) {
+    NSMutableString *report = [NSMutableString string];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *probe = @"[FLEXing] launch trace write probe\n";
+
+    [report appendFormat:@"当前进程：%@ (pid=%d)\n",
+     NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid()];
+
+    for (NSString *path in FLEXingLaunchTraceWritePaths()) {
+        if (path.length == 0) {
+            [report appendString:@"· (路径解析为空)\n"];
+            continue;
+        }
+        BOOL exists = [fileManager fileExistsAtPath:path];
+        NSError *readError = nil;
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&readError];
+        int failure = 0;
+        BOOL writable = FLEXingAppendLaunchTraceLine(path, probe, &failure);
+        [report appendFormat:@"· %@\n    存在=%@ 现有字节=%lu 可写=%@",
+         path, exists ? @"YES" : @"NO", (unsigned long)data.length,
+         writable ? @"YES" : @"NO"];
+        if (!writable) {
+            [report appendFormat:@" errno=%d (%s)", failure, strerror(failure)];
+        }
+        if (readError) {
+            [report appendFormat:@" 读错误=%@", readError.localizedDescription];
+        }
+        [report appendString:@"\n"];
+    }
+
+    // 读侧候选：确认管理 App 到底能从哪里读到内容。
+    [report appendString:@"\n读侧候选：\n"];
+    for (NSString *path in FLEXingLaunchTraceCandidatePaths()) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        [report appendFormat:@"· %@ → %lu bytes\n", path, (unsigned long)data.length];
+    }
+    return report;
 }
 
 NSDictionary *FLEXingLoadPreferences(void) {

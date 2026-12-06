@@ -48,8 +48,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
     if (order.count == 0) {
         return @"（暂无任何启动记录）\n"
-               @"如果目标 App 刚刚冷启动过却仍没有记录，说明 tweak 根本没进入该进程。\n"
-               @"最常见原因：roothide 里对该 App 关闭了 tweak 注入（勾选了禁用 / 排除），"
+               @"注意：先看上方「写入路径自检」。若各路径均为可写=NO，说明是 trace 落盘\n"
+               @"失败（沙盒拒绝写共享目录），并不代表 tweak 没进进程。\n"
+               @"若自检显示可写=YES 却仍无记录，才考虑注入器层被拒：\n"
+               @"最常见原因是 roothide 里对该 App 关闭了 tweak 注入（勾选了禁用 / 排除），"
                @"请取消勾选后重新打开 App；其次才考虑反注入或 __RESTRICT。\n";
     }
 
@@ -117,6 +119,11 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     [text appendString:@"ctor.reached  = tweak 已被注入器加载进进程（这是最关键的一条）\n"];
     [text appendString:@"skip.*        = %ctor 主动退出，后面写明原因\n"];
     [text appendString:@"ctor.done     = 走完 %ctor，initialized=YES 才算 FLEX 可用\n"];
+    [text appendString:@"adskip.*      = 备用跳过链路：watcher.start / scan.* / skiptext / triggered\n"];
+    [text appendString:@"\n=== 写入路径自检（关键：先看这里）===\n"];
+    [text appendString:@"若下面每条都是「可写=NO」，说明是 trace 落盘失败，不是 tweak 没注入；\n"];
+    [text appendString:@"此时请把 errno 一并复制发出来。\n\n"];
+    [text appendString:FLEXingLaunchTraceWriteTestReport() ?: @"（自检不可用）\n"];
     [text appendString:@"\n=== 按 App 汇总 ===\n"];
     [text appendString:[FLEXingInjectionDiagnosticsViewController summaryForRawTrace:raw]];
     [text appendString:@"\n=== 原始日志 ===\n"];
