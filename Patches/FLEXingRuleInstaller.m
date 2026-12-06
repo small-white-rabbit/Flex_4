@@ -385,6 +385,9 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
     [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
     [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+    // 只卸运行态，不清用户配置：下次 reloadRules 会按 plist 恢复。
+    [FLEXingNetworkAdBlocker setCustomBlockedHosts:@[] enabled:NO];
+    [FLEXingNetworkAdBlocker stopDomainProbe];
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
@@ -423,6 +426,9 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 没有启用的 BlockAdHosts 规则时关闭拦截，恢复 App 原始网络行为。
     [FLEXingNetworkAdBlocker setEnabled:blockEnabled
                            hostKeywords:keywords.count > 0 ? keywords : nil];
+    // 自定义名单是独立来源：PreferencesChanged 通知也会走到这里，运行时开关即时生效。
+    [FLEXingNetworkAdBlocker setCustomBlockedHosts:FLEXingCustomBlockedHosts()
+                                           enabled:FLEXingIsCustomDomainBlockEnabled()];
     FLEXingTraceLaunch(@"install.network.flags.done", @"ok");
 }
 

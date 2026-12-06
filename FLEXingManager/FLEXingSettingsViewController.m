@@ -321,6 +321,134 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 @end
 
+#pragma mark - 自定义域名拦截页
+
+// 与注入侧共用 FLEXingAppConfig 的 plist 字段；这里只管理用户显式填写的名单，
+// 不碰规则 schema，也不会被任何探测自动写入。
+@interface FLEXingCustomDomainViewController : UITableViewController
+@property (nonatomic, strong) UISwitch *enableSwitch;
+@end
+
+@implementation FLEXingCustomDomainViewController
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleGrouped];
+    if (self) self.title = @"自定义域名拦截";
+    return self;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (void)enableSwitchChanged:(UISwitch *)sender {
+    FLEXingSaveCustomDomainBlockEnabled(sender.isOn);
+    [self.tableView reloadData];
+}
+
+- (void)addHost {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"添加域名"
+        message:@"只接受纯域名，如 ulogs.umeng.com。名单对所有已注入 App 生效。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"ulogs.umeng.com";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.keyboardType = UIKeyboardTypeURL;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *host = FLEXingNormalizeBlockedHost(alert.textFields.firstObject.text ?: @"");
+        if (!host) {
+            UIAlertController *bad = [UIAlertController alertControllerWithTitle:@"格式不对"
+                message:@"请输入形如 example.com 的纯域名，不要带 http:// 或路径。"
+                preferredStyle:UIAlertControllerStyleAlert];
+            [bad addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:bad animated:YES completion:nil];
+            return;
+        }
+        NSMutableArray *hosts = [FLEXingCustomBlockedHosts() mutableCopy];
+        if (![hosts containsObject:host]) [hosts addObject:host];
+        FLEXingSaveCustomBlockedHosts(hosts);
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                             target:self action:@selector(addHost)];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"默认关闭。开启后，名单里的域名会在已注入 App 的 NSURLSession / NSURLConnection / UIWebView 请求层被拦截；WKWebView 子资源走独立网络进程，覆盖不到，需要 DNS 层拦截。";
+    }
+    return @"探测结果不会自动写入这里，只能在目标 App 的「网络域名探测」页手动加入。";
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 1;
+    NSUInteger count = FLEXingCustomBlockedHosts().count;
+    return count > 0 ? count : 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CustomDomainCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"CustomDomainCell"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+    if (indexPath.section == 0) {
+        cell.textLabel.text = @"启用自定义域名拦截";
+        cell.detailTextLabel.text = @"需显式打开；名单为空时不注册拦截";
+        if (!self.enableSwitch) {
+            self.enableSwitch = [[UISwitch alloc] init];
+            [self.enableSwitch addTarget:self
+                                  action:@selector(enableSwitchChanged:)
+                        forControlEvents:UIControlEventValueChanged];
+        }
+        self.enableSwitch.on = FLEXingIsCustomDomainBlockEnabled();
+        cell.accessoryView = self.enableSwitch;
+        return cell;
+    }
+
+    NSArray<NSString *> *hosts = FLEXingCustomBlockedHosts();
+    if (hosts.count == 0) {
+        cell.textLabel.text = @"名单为空，点右上角 ＋ 添加";
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        return cell;
+    }
+    cell.textLabel.text = hosts[indexPath.row];
+    cell.textLabel.textColor = UIColor.labelColor;
+    return cell;
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath.section == 1 && FLEXingCustomBlockedHosts().count > 0;
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle != UITableViewCellEditingStyleDelete) return;
+    NSMutableArray *hosts = [FLEXingCustomBlockedHosts() mutableCopy];
+    if (indexPath.row >= hosts.count) return;
+    [hosts removeObjectAtIndex:indexPath.row];
+    FLEXingSaveCustomBlockedHosts(hosts);
+    [self.tableView reloadData];
+}
+
+@end
+
 #pragma mark - 设置页
 
 @interface FLEXingSettingsViewController ()
@@ -539,7 +667,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 3;
+        case 0: return 4;
         case 1: return 3;
         case 2: return 6;
         case 3: return 3;
@@ -572,7 +700,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             cell.textLabel.text = @"FLEX UI 加载时机";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetDefaultExplorerLoadTrigger())
                                                        actions:[self loadTriggerActions]];
-        } else {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"启动广告备用跳过";
             cell.detailTextLabel.text = @"默认关：识别即隐藏（更快）；开：先试跳过控件再隐藏（慢一层）";
             cell.detailTextLabel.numberOfLines = 2;
@@ -584,6 +712,17 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             }
             self.adSkipFallbackSwitch.on = FLEXingGetAdSkipFallbackEnabled();
             cell.accessoryView = self.adSkipFallbackSwitch;
+        } else {
+            cell.textLabel.text = @"自定义域名拦截";
+            NSUInteger count = FLEXingCustomBlockedHosts().count;
+            cell.detailTextLabel.text = count > 0
+                ? [NSString stringWithFormat:@"%lu 个域名 · %@",
+                    (unsigned long)count,
+                    FLEXingIsCustomDomainBlockEnabled() ? @"已启用" : @"未启用"]
+                : @"手动添加域名，探测不会自动写入";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
         return cell;
     }
@@ -682,6 +821,14 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 3) {
+            [self.navigationController pushViewController:
+                [[FLEXingCustomDomainViewController alloc] init] animated:YES];
+        }
+        return;
+    }
 
     if (indexPath.section == 1) {
         if (indexPath.row == 1) [self promptToAddApplication];

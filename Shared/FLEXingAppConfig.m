@@ -19,6 +19,9 @@ static NSString * const kDefaultHookEngine     = @"DefaultHookEngine";
 static NSString * const kDefaultLoadTrigger    = @"DefaultExplorerLoadTrigger";
 // 启动广告备用跳过：root 级总开关 + Applications[bundleID] 级覆盖。默认 NO（直接隐藏更快）。
 static NSString * const kAdSkipFallback         = @"AdSkipFallbackEnabled";
+// 自定义域名拦截：root 级名单 + 总开关。默认空名单、关闭。
+static NSString * const kCustomBlockedHosts     = @"CustomBlockedHosts";
+static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────────
 
@@ -148,6 +151,74 @@ BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
     NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleIdentifier);
     if (override) return override.boolValue;
     return FLEXingGetAdSkipFallbackEnabled();
+}
+
+// ─── 自定义域名拦截名单 ───────────────────────────────────────────────────────
+
+NSString *FLEXingNormalizeBlockedHost(NSString *raw) {
+    if (![raw isKindOfClass:NSString.class]) return nil;
+    NSString *s = [raw stringByTrimmingCharactersInSet:
+                   NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    if (s.length == 0 || s.length > 120) return nil;
+    // 允许直接粘贴 https://example.com/path，但只取 host 部分。
+    NSRange scheme = [s rangeOfString:@"://"];
+    if (scheme.location != NSNotFound) s = [s substringFromIndex:NSMaxRange(scheme)];
+    NSRange slash = [s rangeOfString:@"/"];
+    if (slash.location != NSNotFound) s = [s substringToIndex:slash.location];
+    NSRange question = [s rangeOfString:@"?"];
+    if (question.location != NSNotFound) s = [s substringToIndex:question.location];
+    NSRange colon = [s rangeOfString:@":"]; // 端口不参与匹配
+    if (colon.location != NSNotFound) s = [s substringToIndex:colon.location];
+    if (s.length < 4 || s.length > 120) return nil;
+    if ([s rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location != NSNotFound) return nil;
+    if ([s rangeOfString:@"*"].location != NSNotFound) return nil;
+    NSArray<NSString *> *labels = [s componentsSeparatedByString:@"."];
+    if (labels.count < 2) return nil;
+    for (NSString *label in labels) {
+        if (label.length == 0 || label.length > 63) return nil;
+        if ([label rangeOfCharacterFromSet:
+             [[NSCharacterSet alphanumericCharacterSet] invertedSet]].location != NSNotFound) return nil;
+    }
+    NSString *suffix = labels.lastObject;
+    if (suffix.length < 2) return nil;
+    return s;
+}
+
+NSArray<NSString *> *FLEXingCustomBlockedHosts(void) {
+    id value = FLEXingLoadPreferences()[kCustomBlockedHosts];
+    if (![value isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id item in (NSArray *)value) {
+        NSString *host = FLEXingNormalizeBlockedHost(item);
+        if (!host || [seen containsObject:host]) continue;
+        [seen addObject:host];
+        [out addObject:host];
+        if (out.count >= 50) break;
+    }
+    return out.copy;
+}
+
+BOOL FLEXingSaveCustomBlockedHosts(NSArray<NSString *> *hosts) {
+    NSMutableArray<NSString *> *clean = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id item in (hosts ?: @[])) {
+        NSString *host = FLEXingNormalizeBlockedHost(item);
+        if (!host || [seen containsObject:host]) continue;
+        [seen addObject:host];
+        [clean addObject:host];
+        if (clean.count >= 50) break;
+    }
+    return _saveRootKey(kCustomBlockedHosts, clean.copy);
+}
+
+BOOL FLEXingIsCustomDomainBlockEnabled(void) {
+    id value = FLEXingLoadPreferences()[kCustomDomainBlock];
+    return [value isKindOfClass:NSNumber.class] ? [value boolValue] : NO;
+}
+
+BOOL FLEXingSaveCustomDomainBlockEnabled(BOOL enabled) {
+    return _saveRootKey(kCustomDomainBlock, @(enabled));
 }
 
 // ─── 写入 ─────────────────────────────────────────────────────────────────────

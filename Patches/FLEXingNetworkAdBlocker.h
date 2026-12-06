@@ -2,10 +2,11 @@
 //  FLEXingNetworkAdBlocker.h
 //  FlexPatch — 网络层广告拦截 + WKWebView 内 H5 广告隐藏
 //
-//  两个互不触发的开关：
+//  三个互不自动触发的开关：
 //   · setEnabled:hostKeywords:  → NSURLProtocol 域名拦截，只由手动启用的 BlockAdHosts 规则驱动；
-//   · setWebAdSelectors:        → WKWebView CSS 注入，只由规则库里启用中的 HideWebAd 规则驱动。
-//  「探测网页广告」只产出 CSS 选择器并写回 HideWebAd 规则，绝不打开域名拦截。
+//   · setCustomBlockedHosts:    → 用户显式填写的自定义域名名单，与规则来源并列；
+//   · setWebAdSelectors:        → WKWebView CSS 注入，只由启用中的 HideWebAd 规则驱动。
+//  两种探测（DOM 元素 / 网络域名）都只展示结果，绝不自动打开域名拦截或写入名单。
 //
 
 #import <Foundation/Foundation.h>
@@ -30,6 +31,28 @@ typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
 + (void)setWebAdSelectors:(NSArray<NSString *> *)selectors;
 + (NSArray<NSString *> *)webAdSelectors;
 + (BOOL)isWebAdInjectionEnabled;
+
+/// 开关 C：自定义域名拦截名单（用户显式填写，探测不会自动写入）。
+/// 与 BlockAdHosts 规则并列生效；任一开启即注册 NSURLProtocol。
++ (void)setCustomBlockedHosts:(NSArray<NSString *> *)hosts enabled:(BOOL)enabled;
++ (NSArray<NSString *> *)customBlockedHosts;
++ (BOOL)isCustomDomainBlockEnabled;
+/// 仅供用户手动操作调用（UI 里的「加入拦截名单」/「移除」）。
++ (void)addCustomBlockedHost:(NSString *)host;
++ (void)removeCustomBlockedHost:(NSString *)host;
+
+/// 只读网络域名探测：45 秒内 passively 记录 App 自身 NSURLSession/NSURLConnection
+/// 发起的 host（只记域名与次数，不记 URL、参数，也不改写任何请求）。
+/// 探测结果绝不自动进入拦截名单，必须用户手动点「加入拦截名单」。
+/// 注意：WKWebView 的子资源请求走独立网络进程，本探测看不到；那部分请用
+/// 隐私报告的「App 网络活动」或 DNS 层工具核对。
++ (void)startDomainProbe;
++ (void)stopDomainProbe;
++ (BOOL)isDomainProbeRunning;
++ (NSArray<NSDictionary *> *)domainProbeSnapshot;
++ (void)clearDomainProbe;
+/// 在目标 App 的 FLEX 面板里呈现探测/名单管理页。
++ (void)presentDomainProbeFromHost:(UIViewController *)host;
 
 /// 对「用户当前在屏幕上点选的位置」做只读 DOM 命中探测。
 /// WKCompositingView 以下是 DOM、不是 UIView，FLEX 选不到广告本身；

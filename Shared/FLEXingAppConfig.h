@@ -62,6 +62,17 @@ BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled)
 BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier);
 
+// ─── 自定义域名拦截名单（跨进程共享）────────────────────────────────────────────
+// 与规则里的 BlockAdHosts 完全独立：必须用户显式开启并显式添加域名才生效。
+// 探测功能只展示域名，绝不调用这里的写入函数。
+NSArray<NSString *> *FLEXingCustomBlockedHosts(void);
+BOOL FLEXingSaveCustomBlockedHosts(NSArray<NSString *> *hosts);
+BOOL FLEXingIsCustomDomainBlockEnabled(void);
+BOOL FLEXingSaveCustomDomainBlockEnabled(BOOL enabled);
+/// 把用户输入整理成可匹配的 host 关键词；非法输入返回 nil。
+/// 只接受形如 example.com / sub.example.com 的纯域名，不接受 URL、路径、通配符。
+NSString * _Nullable FLEXingNormalizeBlockedHost(NSString *raw);
+
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);
