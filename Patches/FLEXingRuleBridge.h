@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)sharedBridge;
 
+/// FLEX 视图选择手势最近一次点选的屏幕坐标（UIWindow 坐标系）。
+/// WKCompositingView 以下的广告是 DOM，只能靠这个点做 elementFromPoint 命中；
+/// 初始值为 (-1,-1)，表示尚未记录。
+@property (nonatomic) CGPoint lastSelectionScreenPoint;
+
 /// 将「规则编辑器」入口注册到 FLEX 全局菜单（需在 FLEXManager 加载后调用）
 - (void)registerFLEXEntryIfNeeded:(id)flexManager;
 

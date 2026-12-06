@@ -1195,9 +1195,29 @@ static NSDictionary *FLEXingAIWebContentRows(NSArray *windowNodes,
     for (NSDictionary *node in flat) {
         if (order.count >= limit) break;
         NSString *cn = node[@"className"] ?: @"";
-        if (![cn isEqualToString:@"WKWebView"]) continue;
         NSString *nid = node[@"nodeId"] ?: @"";
         if (nid.length == 0) continue;
+        // 虎扑内容页用的是 WKWebView 子类 HoopCommonWebView（导出名带模块前缀），
+        // 只匹配字面 "WKWebView" 会漏掉真正在屏的 WebView，误报「目标页面未被采集」。
+        Class wkClass = NSClassFromString(@"WKWebView");
+        Class nodeClass = NSClassFromString(cn);
+        BOOL isWKWebView = (wkClass && nodeClass && [nodeClass isSubclassOfClass:wkClass]);
+        if (!isWKWebView) {
+            // 导出名可能不可被 NSClassFromString 解析；用「类名含 WebView 且
+            // 子树直接挂 WKScrollView/WKContentView」兜底，仍然不访问运行时对象。
+            if ([cn rangeOfString:@"WebView"].location == NSNotFound) continue;
+            __block BOOL hasWKChild = NO;
+            for (NSDictionary *child in flat) {
+                NSString *pid = child[@"parentNodeId"];
+                if (![pid isKindOfClass:NSString.class] || ![pid isEqualToString:nid]) continue;
+                NSString *cc = child[@"className"] ?: @"";
+                if ([cc isEqualToString:@"WKScrollView"] || [cc isEqualToString:@"WKContentView"]) {
+                    hasWKChild = YES;
+                    break;
+                }
+            }
+            if (!hasWKChild) continue;
+        }
         NSDictionary *f = [node[@"frame"] isKindOfClass:NSDictionary.class] ? node[@"frame"] : nil;
         CGFloat x = (CGFloat)[f[@"x"] doubleValue], y = (CGFloat)[f[@"y"] doubleValue];
         CGFloat w = (CGFloat)[f[@"width"] doubleValue], h = (CGFloat)[f[@"height"] doubleValue];

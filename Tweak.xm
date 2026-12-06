@@ -1637,9 +1637,17 @@ static void FLEXingHandleSelectionTapHook(id self, SEL _cmd, UITapGestureRecogni
     UIViewController *host = (UIViewController *)self;
     UIButton *button = objc_getAssociatedObject(self, FLEXingQuickAddButtonKey);
 
-    if (button && !button.hidden && tapGR.state == UIGestureRecognizerStateRecognized) {
+    if (tapGR.state == UIGestureRecognizerStateRecognized) {
         CGPoint point = [tapGR locationInView:[host view]];
-        if (CGRectContainsPoint(button.frame, point)) {
+        BOOL onQuickAddButton = (button && !button.hidden && CGRectContainsPoint(button.frame, point));
+        if (!onQuickAddButton) {
+            // 记录用户点选视图的屏幕位置：WKCompositingView 以下的广告是 DOM，
+            // 后续「探测网页广告」靠这个坐标做 elementFromPoint 才能命中真实广告元素。
+            CGPoint screenPoint = [[host view] convertPoint:point toView:nil];
+            if (screenPoint.x >= 0 && screenPoint.y >= 0) {
+                [FLEXingRuleBridge sharedBridge].lastSelectionScreenPoint = screenPoint;
+            }
+        } else {
             UIView *selectedView = FLEXingExplorerSelectedView(self);
             if (selectedView) {
                 [[FLEXingRuleBridge sharedBridge] presentQuickAddForView:selectedView host:host];

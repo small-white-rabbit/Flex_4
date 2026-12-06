@@ -4,13 +4,15 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 探测结果：candidates 为疑似底部/固定浮层广告元素（含精确 CSS 选择器与 rect），
-/// hosts 为页面里出现的第三方资源域名。completion 一定会在主线程回调（最长 3 秒兜底）。
+/// 探测结果：candidates 为用户点选位置命中的网页元素及其祖先（含精确 CSS 选择器、
+/// rect、outerHTML 片段）。completion 一定在主线程回调（最长 3 秒兜底）。
+/// 注意：探测结果只包含 CSS 选择器，不再返回/写入任何域名 —— 域名拦截只使用
+/// 内置高置信列表和规则里用户手动填写的 adFilterKeys。
 typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
-                                         NSArray<NSString *> *hosts,
                                          NSError * _Nullable error);
 
 @interface FLEXingNetworkAdBlocker : NSObject
@@ -24,20 +26,20 @@ typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
 /// 内置广告域名关键词（便于 UI 展示）。
 + (NSArray<NSString *> *)defaultHostKeywords;
 
-/// 对当前在屏 WKWebView 执行只读 DOM 探针，找出底部/固定浮层广告元素与第三方域名。
-/// 这是「WKCompositingView 以下选不到」的替代定位手段：不靠猜 CSS 选择器。
-+ (void)probeAdsWithCompletion:(FLEXingAdProbeCompletion)completion;
+/// 对「用户当前在屏幕上点选的位置」做只读 DOM 命中探测。
+/// WKCompositingView 以下是 DOM、不是 UIView，FLEX 选不到广告本身；
+/// 用 document.elementFromPoint 命中该精确坐标即可拿到真实广告元素（含 iframe）。
+/// point 为屏幕坐标（UIWindow 坐标系）。completion 主线程回调。
++ (void)probeAdAtScreenPoint:(CGPoint)point
+                  completion:(FLEXingAdProbeCompletion)completion;
 
-/// 把探测到的精确 CSS 选择器与域名写入持久化配置，并立即对在屏 WebView 重新注入。
-/// selectors 形如 @"#bottom-ad", @"div.ad-float:nth-of-type(2)"；hosts 会追加到域名关键词。
-+ (void)applyProbeSelectors:(NSArray<NSString *> *)selectors
-                      hosts:(NSArray<NSString *> *)hosts;
+/// 把探测到的精确 CSS 选择器写入持久化配置，并立即对在屏 WebView 重新注入。
++ (void)applyProbeSelectors:(NSArray<NSString *> *)selectors;
 
-/// 已保存的自定义选择器 / 域名关键词（供 UI 展示）。
+/// 已保存的自定义选择器（供 UI 展示）。
 + (NSArray<NSString *> *)customSelectors;
-+ (NSArray<NSString *> *)customHosts;
 
-/// 清空自定义选择器与域名关键词并撤销注入（回到纯内置规则）。
+/// 清空自定义选择器并撤销注入（回到纯内置规则）。
 + (void)resetCustomProbeResult;
 
 /// 对当前在屏 WKWebView 重新注入最新脚本（自定义选择器变更后立即生效）。

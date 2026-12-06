@@ -4,19 +4,25 @@
 //
 //  针对「内容页底部 WKCompositingView 广告」：
 //  WKCompositingView 以下是 WebCore 渲染的 DOM，不是 UIView，FLEX 视图选择器与
-//  原生视图树都钻不进去，L2/L3 视图动作物理上无效。唯一可行路径是在 WKWebView
-//  内部处理，且不能靠猜 CSS 选择器 —— 因此这里提供只读 DOM 探针，让用户点一下
-//  就能拿到真实广告元素的精确选择器与资源域名，自动写回注入脚本。
+//  原生视图树都钻不进去，L2/L3 动作物理上无效。这里用「用户在广告上点选的坐标」
+//  做 document.elementFromPoint，拿到真实元素并只写回 CSS 隐藏选择器。
+//
+//  安全红线：探测结果绝不进入域名拦截列表。域名拦截只认内置高置信列表，以及
+//  用户在规则里手动填写的 adFilterKeys（不经过探测自动写入）。
 //
 
 #import "FLEXingNetworkAdBlocker.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <WebKit/WebKit.h>
+#import "FLEXingRuleStore.h"
+#import "FLEXingRuleModel.h"
 
 static NSString * const kFLEXingAdBlockHandledKey = @"FLEXingAdBlockHandled";
 static NSString * const kCustomSelectorsKey = @"FLEXingAdBlockCustomSelectors";
-static NSString * const kCustomHostsKey = @"FLEXingAdBlockCustomHosts";
+/// 旧版探测写入的域名关键词（现已废弃，仅用于一次性清理）。
+static NSString * const kLegacyCustomHostsKey = @"FLEXingAdBlockCustomHosts";
+static NSString * const kLegacyProbeCleanupKey = @"FLEXingAdProbeCleanupDone";
 
 // 高置信广告域名：命中即中断请求。刻意保持保守，避免误伤正常业务接口。
 // 注意：WKWebView 的子资源请求走独立网络进程，NSURLProtocol 覆盖不到；
@@ -50,6 +56,53 @@ static NSLock *FLEXingAdBlockLock(void) {
 
 static NSArray<NSString *> *gFLEXingAdHostKeywords;
 static BOOL gFLEXingAdBlockEnabled = NO;
+/// 本次进程内需要忽略的旧探测域名：即使规则文件还没刷新，也绝不拿它们拦请求。
+static NSMutableSet<NSString *> *gLegacyBadHosts;
+
+/// 旧版「探测网页广告」把页面里所有第三方域名写进了 customHosts / adFilterKeys，
+/// 其中常包含 App 自己的 API / CDN 域名，NSURLProtocol 拦掉后 App 会闪退。
+/// 升级后一次性把这段污染从持久化配置和规则里摘掉（不改用户手动填写的其它关键词）。
+static void FLEXingCleanupLegacyProbeHostsIfNeeded(void) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if ([ud boolForKey:kLegacyProbeCleanupKey]) return;
+    NSArray *legacy = [ud arrayForKey:kLegacyCustomHostsKey];
+    NSMutableSet<NSString *> *bad = [NSMutableSet set];
+    for (id h in (legacy ?: @[])) {
+        if ([h isKindOfClass:NSString.class] && ((NSString *)h).length > 0) {
+            [bad addObject:[(NSString *)h lowercaseString]];
+        }
+    }
+    if (bad.count > 0) {
+        gLegacyBadHosts = [bad mutableCopy];
+        FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+        NSArray<FLEXingRule *> *rules = [store allLocalRules];
+        NSMutableArray<FLEXingRule *> *updated = [NSMutableArray arrayWithArray:rules];
+        BOOL changed = NO;
+        for (NSUInteger i = 0; i < rules.count; i++) {
+            FLEXingRule *rule = rules[i];
+            if (rule.action != FLEXingRuleActionBlockAdHosts ||
+                rule.adFilterKeys.length == 0) continue;
+            NSMutableArray<NSString *> *keys = [NSMutableArray array];
+            BOOL thisChanged = NO;
+            for (NSString *part in [rule.adFilterKeys componentsSeparatedByString:@","]) {
+                NSString *t = [part stringByTrimmingCharactersInSet:
+                               NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (t.length == 0) continue;
+                if ([bad containsObject:[t lowercaseString]]) { thisChanged = YES; continue; }
+                [keys addObject:t];
+            }
+            if (!thisChanged) continue;
+            FLEXingRule *copy = [rule copy];
+            copy.adFilterKeys = [keys componentsJoinedByString:@", "];
+            [updated replaceObjectAtIndex:i withObject:copy];
+            changed = YES;
+        }
+        if (changed) [store saveLocalRules:updated error:nil];
+    }
+    [ud removeObjectForKey:kLegacyCustomHostsKey];
+    [ud setBool:YES forKey:kLegacyProbeCleanupKey];
+    [ud synchronize];
+}
 
 // ─── NSURLProtocol：按域名拦截主进程请求 ─────────────────────────────────────
 
@@ -99,11 +152,6 @@ static BOOL gFLEXingAdBlockEnabled = NO;
 
 static NSArray<NSString *> *FLEXingCustomSelectorList(void) {
     NSArray *list = [NSUserDefaults.standardUserDefaults arrayForKey:kCustomSelectorsKey];
-    return [list isKindOfClass:NSArray.class] ? list : @[];
-}
-
-static NSArray<NSString *> *FLEXingCustomHostList(void) {
-    NSArray *list = [NSUserDefaults.standardUserDefaults arrayForKey:kCustomHostsKey];
     return [list isKindOfClass:NSArray.class] ? list : @[];
 }
 
@@ -187,83 +235,49 @@ static NSString *FLEXingAdBlockScriptSource(void) {
     return [FLEXingCustomSelectorsJS() stringByAppendingString:FLEXingAdBlockBaseScript()];
 }
 
-/// 只读 DOM 探针：找出「底部 / 固定浮层 / 含 iframe / 命中广告词」的元素，
-/// 返回可直接用于 CSS 的精确选择器，以及页面里出现的第三方资源域名。
-/// 不含反斜杠，避免 ObjC 字符串转义；元素与域名数量均有硬上限。
-static NSString *FLEXingAdProbeScriptSource(void) {
-    return @"(function(){"
-           @"try{"
-           @"var out={candidates:[],hosts:[],pageHost:location.host||'',"
-           @"url:(location.href||'').slice(0,200),count:0};"
-           @"var W=/ad|advert|sponsor|promot|guanggao|banner|tuiguang/i;"
-           @"var hs={};"
-           @"function hostOf(v){"
-           @"if(!v||typeof v!=='string')return '';"
-           @"var p=v.indexOf('://');if(p<0)return '';"
-           @"var s=v.slice(p+3);var e=s.length;"
-           @"for(var i=0;i<s.length;i++){var c=s.charAt(i);"
-           @"if(c==='/'||c==='?'||c==='#'||c===':'){e=i;break}}"
-           @"return s.slice(0,e).toLowerCase();"
-           @"}"
-           @"function grab(sel,attr){"
-           @"var ns=document.querySelectorAll(sel);"
-           @"for(var i=0;i<ns.length&&i<300;i++){"
-           @"var v=ns[i].getAttribute?ns[i].getAttribute(attr):'';"
-           @"var h=hostOf(v);if(h&&h!==out.pageHost)hs[h]=1;"
-           @"}"
-           @"}"
-           @"grab('script[src]','src');grab('iframe[src]','src');"
-           @"grab('img[src]','src');grab('a[href]','href');"
-           @"out.hosts=Object.keys(hs).slice(0,40);"
-           @"function clean(s){"
-           @"var r='';"
-           @"for(var i=0;i<s.length;i++){var c=s.charAt(i);"
-           @"if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==='-'||c==='_')r+=c}"
-           @"return r;"
-           @"}"
-           @"function path(e){"
-           @"if(e.id)return '#'+clean(e.id);"
-           @"var s=e.tagName.toLowerCase();"
-           @"var cn=(typeof e.className==='string'?e.className:'').trim().split(' ');"
-           @"var used=0;"
-           @"for(var i=0;i<cn.length&&used<2;i++){var c=clean(cn[i]);"
-           @"if(c.length>0){s+='.'+c;used++}}"
-           @"var p=e.parentElement;"
-           @"if(p){var same=0,idx=0;"
-           @"for(var j=0;j<p.children.length;j++){"
-           @"if(p.children[j].tagName===e.tagName){same++;if(p.children[j]===e)idx=same}}"
-           @"if(same>1&&idx>0)s+=':nth-of-type('+idx+')'}"
-           @"return s;"
-           @"}"
-           @"var all=document.body?document.body.querySelectorAll('*'):[];"
-           @"out.count=all.length;"
-           @"var lim=all.length>3000?3000:all.length;"
-           @"var vh=window.innerHeight||800;"
-           @"for(var i=0;i<lim;i++){"
-           @"var e=all[i];if(e.nodeType!==1)continue;"
-           @"var r;try{r=e.getBoundingClientRect()}catch(x){continue}"
-           @"if(!r||r.width<180||r.height<40||r.height>500)continue;"
-           @"if(r.bottom<vh-200&&r.top<vh*0.55)continue;"
-           @"var marker=(e.id||'')+' '+(typeof e.className==='string'?e.className:'')+' '+e.tagName;"
-           @"var hit=W.test(marker);"
-           @"var iframe=e.querySelector?e.querySelector('iframe'):null;"
-           @"var cs;try{cs=window.getComputedStyle(e)}catch(x){continue}"
-           @"var fixed=cs&&(cs.position==='fixed'||cs.position==='sticky');"
-           @"if(!hit&&!iframe&&!fixed)continue;"
-           @"if(out.candidates.length>=12)break;"
-           @"out.candidates.push({"
-           @"selector:path(e),tag:e.tagName.toLowerCase(),id:e.id||'',"
-           @"cls:(typeof e.className==='string'?e.className:'').slice(0,80),"
-           @"rect:{x:Math.round(r.left),y:Math.round(r.top),"
-           @"w:Math.round(r.width),h:Math.round(r.height)},"
-           @"position:fixed?(cs?cs.position:''):'',zIndex:cs?cs.zIndex:'',"
-           @"adWordHit:hit,hasIframe:!!iframe,"
-           @"html:(e.outerHTML||'').slice(0,160)"
-           @"});"
-           @"}"
-           @"return out;"
-           @"}catch(e){return {error:String(e),candidates:[],hosts:[]}}"
-           @"})();";
+/// 坐标命中探针：对用户在屏幕上点选的位置执行 document.elementFromPoint，
+/// 返回命中元素与最多 4 层祖先的精确 CSS 选择器、rect、outerHTML 片段。
+/// 只做读取，不修改 DOM，不收集域名。x/y 由 ObjC 以数字注入，无字符串拼接风险。
+static NSString *FLEXingAdProbeScriptSource(CGFloat x, CGFloat y) {
+    return [NSString stringWithFormat:
+        @"(function(){"
+        @"try{"
+        @"var e=document.elementFromPoint(%.1f,%.1f);"
+        @"if(!e||e.nodeType!==1)return {candidates:[],error:'该坐标没有命中网页元素'};"
+        @"function clean(s){var r='';for(var i=0;i<s.length;i++){var c=s.charAt(i);"
+        @"if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==='-'||c==='_')r+=c}"
+        @"return r}"
+        @"function path(el){"
+        @"if(!el||el.nodeType!==1)return '';"
+        @"if(el.id){var id=clean(el.id);if(id)return '#'+id}"
+        @"var parts=[],node=el;"
+        @"for(var d=0;d<4&&node&&node.nodeType===1;d++){"
+        @"var seg=node.tagName.toLowerCase();"
+        @"var cn=(typeof node.className==='string'?node.className:'').trim().split(/\\s+/);"
+        @"for(var i=0;i<cn.length&&i<2;i++){var c=clean(cn[i]);if(c)seg+='.'+c}"
+        @"if(node.parentElement){var p=node.parentElement,same=0,idx=0;"
+        @"for(var j=0;j<p.children.length;j++){"
+        @"if(p.children[j].tagName===node.tagName){same++;if(p.children[j]===node)idx=same}}"
+        @"if(same>1&&idx>0)seg+=':nth-of-type('+idx+')'}"
+        @"parts.unshift(seg);"
+        @"if(node.id){var nid=clean(node.id);if(nid){parts[0]='#'+nid;break}}"
+        @"node=node.parentElement;"
+        @"if(node&&(node===document.body||node===document.documentElement))break}"
+        @"return parts.join(' ')}"
+        @"var out=[],cur=e;"
+        @"for(var k=0;k<4&&cur&&cur.nodeType===1;k++){"
+        @"var r=cur.getBoundingClientRect();"
+        @"if(r.width>=20&&r.height>=10){"
+        @"var cs;try{cs=window.getComputedStyle(cur)}catch(x){}"
+        @"out.push({selector:path(cur),tag:cur.tagName.toLowerCase(),"
+        @"id:cur.id||'',cls:(typeof cur.className==='string'?cur.className:'').slice(0,80),"
+        @"rect:{x:Math.round(r.left),y:Math.round(r.top),"
+        @"w:Math.round(r.width),h:Math.round(r.height)},"
+        @"position:cs?cs.position:'',zIndex:cs?cs.zIndex:'',"
+        @"html:(cur.outerHTML||'').slice(0,160)})} cur=cur.parentElement}"
+        @"return {candidates:out,url:(location.href||'').slice(0,200)}"
+        @"}catch(err){return {error:String(err),candidates:[]}}"
+        @"})();", x, y];
 }
 
 // ─── 视图树里找「在屏」WKWebView ─────────────────────────────────────────────
@@ -407,6 +421,10 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
 
 @implementation FLEXingNetworkAdBlocker
 
++ (void)initialize {
+    if (self == FLEXingNetworkAdBlocker.class) FLEXingCleanupLegacyProbeHostsIfNeeded();
+}
+
 + (NSArray<NSString *> *)defaultHostKeywords {
     return FLEXingDefaultAdHostKeywords();
 }
@@ -419,17 +437,21 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     return FLEXingCustomSelectorList();
 }
 
-+ (NSArray<NSString *> *)customHosts {
-    return FLEXingCustomHostList();
-}
-
 + (void)setEnabled:(BOOL)enabled hostKeywords:(NSArray<NSString *> *)keywords {
     NSArray<NSString *> *effective = keywords.count > 0
         ? [keywords copy] : FLEXingDefaultAdHostKeywords();
-    // 探测到的域名也纳入关键词（即使规则里没写 adFilterKeys）。
-    NSArray<NSString *> *probeHosts = [self customHosts];
-    if (probeHosts.count > 0) effective = [effective arrayByAddingObjectsFromArray:probeHosts];
-
+    // 不再合并任何探测域名：探测只写 CSS 选择器，域名拦截永远只认内置列表
+    // 或规则里用户手动填写的关键词。
+    // 同一启动里规则文件可能还是旧的，这里再按旧探测域名黑名单过滤一次。
+    if (gLegacyBadHosts.count > 0 && effective.count > 0) {
+        NSMutableArray<NSString *> *safe = [NSMutableArray array];
+        for (NSString *keyword in effective) {
+            if ([keyword isKindOfClass:NSString.class] &&
+                [gLegacyBadHosts containsObject:[keyword lowercaseString]]) continue;
+            [safe addObject:keyword];
+        }
+        effective = safe;
+    }
     [FLEXingAdBlockLock() lock];
     gFLEXingAdHostKeywords = effective;
     BOOL wasEnabled = gFLEXingAdBlockEnabled;
@@ -467,40 +489,43 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     }
 }
 
-+ (void)probeAdsWithCompletion:(FLEXingAdProbeCompletion)completion {
-    // 探测时 WKWebView 必然已加载，顺带补齐可能漏装的 hook。
++ (void)probeAdAtScreenPoint:(CGPoint)point
+                  completion:(FLEXingAdProbeCompletion)completion {
     FLEXingInstallWKWebViewHookIfNeeded();
-    NSArray<WKWebView *> *webViews = FLEXingVisibleWebViews();
-    if (webViews.count == 0) {
+    NSMutableArray<WKWebView *> *targets = [NSMutableArray array];
+    for (WKWebView *webView in FLEXingVisibleWebViews()) {
+        CGPoint local = [webView convertPoint:point fromView:nil];
+        if (CGRectContainsPoint(webView.bounds, local)) [targets addObject:webView];
+    }
+    if (targets.count == 0) {
         NSError *e = [NSError errorWithDomain:@"FLEXingAdProbe" code:1
             userInfo:@{NSLocalizedDescriptionKey:
-                @"当前屏幕没有在屏 WKWebView。请先打开广告真实显示的内容页，等广告渲染出来后再探测。"}];
-        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], @[], e); });
+                @"点选位置不在当前在屏 WKWebView 内。请先在广告上点一下选中它，再点「＋ 添加到规则 → 探测网页广告」；原生广告请改用视图选择器。"}];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], e); });
         return;
     }
 
-    __block NSUInteger remaining = webViews.count;
+    __block NSUInteger remaining = targets.count;
     __block BOOL done = NO;
     NSMutableArray *allCandidates = [NSMutableArray array];
-    NSMutableSet *allHosts = [NSMutableSet set];
     NSMutableArray *errors = [NSMutableArray array];
-    NSString *script = FLEXingAdProbeScriptSource();
 
     void (^finish)(void) = ^{
         if (done) return;
         done = YES;
         NSError *err = nil;
-        if (errors.count > 0 && allCandidates.count == 0 && allHosts.count == 0) {
+        if (errors.count > 0 && allCandidates.count == 0) {
             err = [NSError errorWithDomain:@"FLEXingAdProbe" code:2
                 userInfo:@{NSLocalizedDescriptionKey:[errors componentsJoinedByString:@"; "]}];
         }
         if (completion) {
-            completion([allCandidates copy],
-                       [[allHosts allObjects] sortedArrayUsingSelector:@selector(compare:)], err);
+            completion([allCandidates copy], err);
         }
     };
 
-    for (WKWebView *webView in webViews) {
+    for (WKWebView *webView in targets) {
+        CGPoint local = [webView convertPoint:point fromView:nil];
+        NSString *script = FLEXingAdProbeScriptSource(local.x, local.y);
         @try {
             [webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -509,8 +534,6 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
                         NSDictionary *d = result;
                         NSArray *c = d[@"candidates"];
                         if ([c isKindOfClass:NSArray.class]) [allCandidates addObjectsFromArray:c];
-                        NSArray *h = d[@"hosts"];
-                        if ([h isKindOfClass:NSArray.class]) [allHosts addObjectsFromArray:h];
                         NSString *jsErr = d[@"error"];
                         if ([jsErr isKindOfClass:NSString.class] && jsErr.length) [errors addObject:jsErr];
                     }
@@ -521,6 +544,7 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
         } @catch (NSException *exception) {
             [errors addObject:exception.reason ?: @"探测异常"];
             if (remaining > 0) remaining--;
+            if (remaining == 0) finish();
         }
     }
     // WKWebView 回调可能永不返回（页面被销毁），3 秒兜底保证 completion 一定触发。
@@ -528,7 +552,7 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
                    dispatch_get_main_queue(), finish);
 }
 
-+ (void)applyProbeSelectors:(NSArray<NSString *> *)selectors hosts:(NSArray<NSString *> *)hosts {
++ (void)applyProbeSelectors:(NSArray<NSString *> *)selectors {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSMutableArray<NSString *> *clean = [NSMutableArray array];
     for (NSString *raw in selectors) {
@@ -540,17 +564,6 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
     // 空结果不覆盖已有选择器，避免「一次没探到就抹掉之前精确的代价」；
     // 真正清空请使用 resetCustomProbeResult。
     if (clean.count > 0) [ud setObject:clean forKey:kCustomSelectorsKey];
-
-    NSMutableArray<NSString *> *merged = [NSMutableArray arrayWithArray:[self customHosts]];
-    for (NSString *raw in hosts) {
-        if (![raw isKindOfClass:NSString.class]) continue;
-        NSString *h = [[raw stringByTrimmingCharactersInSet:
-                        NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-        if (h.length > 0 && h.length < 120 && ![merged containsObject:h] && merged.count < 60) {
-            [merged addObject:h];
-        }
-    }
-    [ud setObject:merged forKey:kCustomHostsKey];
     [ud synchronize];
     [self reapplyToVisibleWebViews];
 }
@@ -558,7 +571,6 @@ static void FLEXingInstallWKWebViewHookIfNeeded(void) {
 + (void)resetCustomProbeResult {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud removeObjectForKey:kCustomSelectorsKey];
-    [ud removeObjectForKey:kCustomHostsKey];
     [ud synchronize];
     [self reapplyToVisibleWebViews];
 }

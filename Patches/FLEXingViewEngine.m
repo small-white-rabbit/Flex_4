@@ -37,6 +37,14 @@ static void FLEXingRestoreCollapsedSpace(UIView *view);
 @property (nonatomic, assign) IMP originalIMP;
 @property (nonatomic, assign) BOOL addedMethod;
 @property (nonatomic, strong) NSMutableSet<NSString *> *ruleUUIDs;
+/// 仅 F5（CollapseAdCell）使用：规则 className 指向的是 Cell 内部的广告子视图时，
+/// 记录这些「锚点类名」。类级 Hook 装在 Cell 类上，只有当前 contentView 子树里
+/// 确实出现锚点类才坍陷，普通行复用时自动还原，比按类名模糊判断更精确。
+/// 为空表示老行为：规则 className 本身就是广告 Cell 类，仍走宽泛子树判断。
+@property (nonatomic, strong) NSMutableSet<NSString *> *anchorClassNames;
+/// 同一 Cell 类上若还有「老路径」F5 规则（className 就是 Cell 类，无锚点），
+/// 置 YES：判据在锚点精确匹配之外再并上宽泛子树判断，保证老规则语义不被新规则改写。
+@property (nonatomic, assign) BOOL wideAdSignal;
 @end
 
 @implementation FLEXingPersistentHideRecord
@@ -70,8 +78,11 @@ static NSMutableDictionary<NSString *, FLEXingPersistentHideRecord *> *FLEXingCo
 
 /// 在给定视图子树里查找广告相关类名（最多 2 层）。F5 是类级钩子，只有
 /// 当前这个 cell 确实含有广告 SDK 视图时才坍陷，避免同一 cell 类被普通行复用时误伤。
+/// 这是 F5 的「老路径」：规则 className 本身就是广告 Cell 类时用它做内容复核。
 static BOOL FLEXingViewSubtreeLooksAdRelated(UIView *view, NSInteger depth) {
     if (!view || depth > 2) return NO;
+    // 复用成普通行时 App 常把广告子视图隐藏而不是移除；隐藏子树不再算广告信号。
+    if (depth > 0 && (view.hidden || view.alpha <= 0.01)) return NO;
     if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass(view.class)]) {
         return YES;
     }
@@ -79,6 +90,71 @@ static BOOL FLEXingViewSubtreeLooksAdRelated(UIView *view, NSInteger depth) {
         if (FLEXingViewSubtreeLooksAdRelated(subview, depth + 1)) return YES;
     }
     return NO;
+}
+
+/// 找到「自身带 contentView 的可折叠容器」：优先 view 自己，否则沿父链向上找
+/// 最近的一个（最多 12 层）。F5 只坍陷这个容器的 contentView，绝不碰容器本身——
+/// 容器是可复用 Cell，直接写 hidden / alpha / frame 会随复用污染普通行。
+static UIView *FLEXingEnclosingContentViewHost(UIView *view) {
+    UIView *cursor = view;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 12) {
+        if ([cursor respondsToSelector:@selector(contentView)] &&
+            [(id)cursor contentView]) return cursor;
+        cursor = cursor.superview;
+    }
+    return nil;
+}
+
+/// 在 contentView 子树里精确查找「锚点类名」（即 F5 规则 className 指向的广告
+/// 子视图类）。layoutSubviews 每帧都会跑，必须有硬预算：≤4 层、≤60 节点，
+/// 且只做类名字符串比较，不跑 CamelCase 分词，避免列表滚动时掉帧。
+/// 锚点匹配允许「自身类 → 最多两层父类」：覆盖 App 自定义子类与 KVO 动态子类
+/// （NSKVONotifying_XXX），否则规则里记的类名会因为这些包装类而永远匹配不上。
+static BOOL FLEXingViewClassMatchesAnchors(UIView *view, NSSet<NSString *> *anchors) {
+    if (anchors.count == 0) return NO;
+    Class cls = view.class;
+    NSInteger guard = 0;
+    while (cls && guard++ < 3) {
+        if ([anchors containsObject:NSStringFromClass(cls)]) return YES;
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
+static BOOL FLEXingContentViewHasAnchorDepth(UIView *view, NSInteger depth,
+                                             NSSet<NSString *> *anchors,
+                                             NSInteger *visited) {
+    if (!view || depth > 4 || *visited >= 60) return NO;
+    (*visited)++;
+    // 复用成普通行时 App 常把广告子视图隐藏而非移除；隐藏的子树不该再算广告信号，
+    // 否则这一行的 contentView 会被继续压成零高度（空白行）。
+    if (depth > 0 && (view.hidden || view.alpha <= 0.01)) return NO;
+    if (FLEXingViewClassMatchesAnchors(view, anchors)) return YES;
+    for (UIView *subview in view.subviews) {
+        if (FLEXingContentViewHasAnchorDepth(subview, depth + 1, anchors, visited)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingContentViewHasAnchor(UIView *contentView, NSSet<NSString *> *anchors) {
+    if (!contentView || anchors.count == 0) return NO;
+    NSInteger visited = 0;
+    return FLEXingContentViewHasAnchorDepth(contentView, 0, anchors, &visited);
+}
+
+/// F5 的内容判据：有锚点走精确匹配（新路径），无锚点退回宽泛子树判断（老路径）。
+/// 钩子与安装时的即时坍陷必须共用同一个判据，否则会出现「先坍陷、下一帧又还原」闪烁。
+static BOOL FLEXingContentViewHasAdSignal(UIView *contentView,
+                                          NSSet<NSString *> *anchors,
+                                          BOOL wide) {
+    if (!contentView) return NO;
+    if (anchors.count > 0) {
+        if (FLEXingContentViewHasAnchor(contentView, anchors)) return YES;
+        // 纯锚点规则不做宽泛判断：精确匹配已够用，宽泛反而可能误伤普通行。
+        if (!wide) return NO;
+    }
+    return FLEXingViewSubtreeLooksAdRelated(contentView, 0);
 }
 
 static void FLEXingPersistentCollapseCellLayoutSubviews(id self, SEL _cmd) {
@@ -94,30 +170,45 @@ static void FLEXingPersistentCollapseCellLayoutSubviews(id self, SEL _cmd) {
     if (matched.originalIMP) {
         ((void (*)(id, SEL))matched.originalIMP)(self, _cmd);
     }
+    if (![self isKindOfClass:[UIView class]]) return;
 
-    // 只坍陷 contentView，绝不直接对 cell/reusable view 本身调用坍陷逻辑——
-    // 那条路径已经被 FLEXingIsProtectedSpaceView 挡住，这里也不去绕过它。
+    // self 现在是 contentView 的宿主（Cell），不是广告子视图：F5 的类级 Hook
+    // 安装在宿主类上，坍陷目标始终是它的 contentView。
+    UIView *host = (UIView *)self;
     UIView *contentView = nil;
-    if ([self respondsToSelector:@selector(contentView)]) {
-        contentView = [(id)self contentView];
+    if ([host respondsToSelector:@selector(contentView)]) {
+        contentView = [(id)host contentView];
     }
-    if (contentView) {
-        BOOL adRelated = FLEXingViewSubtreeLooksAdRelated(contentView, 0);
-        BOOL collapsed = objc_getAssociatedObject(contentView, kFLEXingCollapseAppliedKey) != nil;
-        if (adRelated) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                FLEXingCollapseSpaceForViewDepth(contentView, 0);
-            });
-        } else if (collapsed) {
+    if (!contentView) return;
+
+    NSSet<NSString *> *anchors = [matched.anchorClassNames copy];
+    BOOL wide = matched.wideAdSignal;
+    BOOL hasSignal = FLEXingContentViewHasAdSignal(contentView, anchors, wide);
+    BOOL collapsed = objc_getAssociatedObject(contentView, kFLEXingCollapseAppliedKey) != nil;
+    // 已坍陷且仍是广告行 / 未坍陷且不是广告行：都无需动作，直接返回，避免
+    // 每帧 layoutSubviews 都往主队列塞一个 block。
+    if (hasSignal == collapsed) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // 异步执行时该 cell 可能已被复用成普通行，必须重新判定，不能沿用
+        // layoutSubviews 当时的结论，否则会把普通行压成空白。
+        UIView *cv = nil;
+        if ([host respondsToSelector:@selector(contentView)]) {
+            cv = [(id)host contentView];
+        }
+        if (!cv) return;
+        BOOL nowSignal = FLEXingContentViewHasAdSignal(cv, anchors, wide);
+        BOOL nowCollapsed = objc_getAssociatedObject(cv, kFLEXingCollapseAppliedKey) != nil;
+        if (nowSignal && !nowCollapsed) {
+            FLEXingCollapseSpaceForViewDepth(cv, 0);
+        } else if (!nowSignal && nowCollapsed) {
             // cell 被复用为普通行时，把上一次广告行留下的坍陷约束还原，
             // 否则普通行会继承零高度、整行消失。
-            dispatch_async(dispatch_get_main_queue(), ^{
-                FLEXingRestoreCollapsedSpace(contentView);
-                [contentView.superview setNeedsLayout];
-                [contentView.superview layoutIfNeeded];
-            });
+            FLEXingRestoreCollapsedSpace(cv);
+            [cv.superview setNeedsLayout];
+            [cv.superview layoutIfNeeded];
         }
-    }
+    });
 }
 
 static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
@@ -765,18 +856,23 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         // 与现有 PersistentHidden 一致的已知限制：类级 layoutSubviews 钩子本身
         // 不在这里卸载（需要 uninstallAllPersistentRules 整体卸载），单条规则
         // revert 只能恢复“已经发生过坍陷的那个具体 contentView 实例”。
-        case FLEXingRuleActionCollapseAdCell:
-            if (view && [view respondsToSelector:@selector(contentView)]) {
-                UIView *contentView = [(id)view contentView];
-                if (contentView) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        FLEXingRestoreCollapsedSpace(contentView);
-                        [contentView.superview setNeedsLayout];
-                        [contentView.superview layoutIfNeeded];
-                    });
-                }
+        case FLEXingRuleActionCollapseAdCell: {
+            // 撤销时传进来的可能是广告子视图（规则 className 指向子视图的场景），
+            // 也可能是 Cell 本身。统一向上找到 contentView 宿主再还原，不能只认 view 自己。
+            UIView *host = FLEXingEnclosingContentViewHost(view);
+            UIView *contentView = nil;
+            if (host && [host respondsToSelector:@selector(contentView)]) {
+                contentView = [(id)host contentView];
+            }
+            if (contentView) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    FLEXingRestoreCollapsedSpace(contentView);
+                    [contentView.superview setNeedsLayout];
+                    [contentView.superview layoutIfNeeded];
+                });
             }
             break;
+        }
         default:
             break;
     }
@@ -847,12 +943,20 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 // _installPersistentHiddenForView:rule: 完全平行，但写入独立的
 // FLEXingCollapseCellMap，钩子函数是 FLEXingPersistentCollapseCellLayoutSubviews，
 // 且安装时不设置 view.hidden（坍陷发生在 contentView 上，由钩子函数内部触发）。
+//
+// 关键修正（根治「规则 className 指向广告子视图时静默失效」）：
+// 全局探索按类名聚合视图，信息流广告命中的常常是 Cell 内部的广告子视图类
+// （GDTNativeAdView / XXAdCardView…），而不是 Cell 类本身。老逻辑把 Hook 装在
+// 子视图类上，可子视图没有 contentView，钩子里的坍陷分支永远进不去，规则外表
+// 显示「已生效」、实际什么都不做。现在：
+//   1) 沿父链找到真正带 contentView 的宿主（Cell），把类级 Hook 装在宿主类上；
+//   2) 把规则 className 记为「锚点类名」，钩子只对 contentView 子树里确实含
+//      锚点类的那一行坍陷，普通行复用时自动还原（误杀范围不扩大）；
+//   3) 规则 className 本身就是广告 Cell 类时保持老行为（无锚点、宽泛判断）。
+// 宿主若是系统类（UITableViewCell / _UICollection…）一律拒绝 Hook，避免拖慢全局列表。
 - (BOOL)_installCollapseAdCellForView:(UIView *)view rule:(FLEXingRule *)rule {
-    Class cls = view.class;
-    if (!cls) return NO;
-    NSString *className = NSStringFromClass(cls);
-    if (className.length == 0) return NO;
-    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"]) return NO;
+    NSString *anchorClassName = NSStringFromClass(view.class);
+    if (anchorClassName.length == 0) return NO;
     // 安装期硬门禁与 FLEXingRuleModel.validationError 保持一致：编辑器保存路径
     // 有校验，但手工拼装/订阅导入的 JSON 可能绕过，这里必须再核一次。
     if (rule.layer != FLEXingRuleLayerL2) {
@@ -867,15 +971,33 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         rule.installStatus = @"广告 Cell 受控坍陷必须标记为可恢复（recoverable=YES）";
         return NO;
     }
-    // F5 是类级钩子：一旦安装，该类所有 cell 实例都会被坍陷。为避免误伤正常行，
-    // 只允许作用于类名本身带有广告语义的 cell（AdCell / FeedAdCell / SplashAdCell…）。
-    if (![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:className]) {
-        rule.installStatus = @"F5 仅允许作用于广告相关类名的 cell；"
+    // 规则 className 必须带广告语义，防止拿一个普通类名把整类列表装成可坍陷。
+    if (![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:anchorClassName]) {
+        rule.installStatus = @"F5 仅允许作用于广告相关类名；"
                               @"当前类名不含广告特征，拒绝坍陷以免误伤正常行";
         return NO;
     }
-    // 必须真的有 contentView 可坍陷，否则这条规则什么都做不了。
-    if (![view respondsToSelector:@selector(contentView)]) return NO;
+
+    // 定位真正要坍陷的 contentView 宿主。view 自身有 contentView 时就是老路径。
+    UIView *host = FLEXingEnclosingContentViewHost(view);
+    if (!host) {
+        rule.installStatus = @"未找到带 contentView 的 Cell 容器，F5 无法坍陷；"
+                              @"该广告更适合用持久隐藏 / 数据层规则处理";
+        return NO;
+    }
+    Class cls = host.class;
+    if (!cls) return NO;
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return NO;
+    // 不碰系统类：UITableViewCell / _UICollection… 的 layoutSubviews 被改会影响整个 App。
+    if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"]) {
+        rule.installStatus = @"广告子视图所在的 Cell 是系统类，拒绝 Hook 系统类以免拖慢全局列表；"
+                              @"请改用数据层 / 插入点规则";
+        return NO;
+    }
+    // host == view ⇒ 规则 className 就是 Cell 类（老行为，无锚点）；
+    // host != view ⇒ 规则 className 是 Cell 内的广告子视图（新行为，精确锚点）。
+    NSString *anchor = (host == view) ? nil : anchorClassName;
 
     [_lock lock];
     FLEXingPersistentHideRecord *record = FLEXingCollapseCellMap()[className];
@@ -883,6 +1005,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         record = [FLEXingPersistentHideRecord new];
         record.cls = cls;
         record.ruleUUIDs = [NSMutableSet set];
+        record.anchorClassNames = [NSMutableSet set];
 
         Method ownMethod = NULL;
         unsigned int count = 0;
@@ -914,13 +1037,23 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         }
         FLEXingCollapseCellMap()[className] = record;
     }
+    if (!record.anchorClassNames) record.anchorClassNames = [NSMutableSet set];
+    if (anchor.length > 0) {
+        [record.anchorClassNames addObject:anchor];
+    } else {
+        // 老路径规则（className 即 Cell 类）：保留宽泛子树判断的语义。
+        record.wideAdSignal = YES;
+    }
     [record.ruleUUIDs addObject:rule.ruleUUID ?: @""];
+    NSSet<NSString *> *anchors = [record.anchorClassNames copy];
+    BOOL wide = record.wideAdSignal;
     [_lock unlock];
 
-    UIView *contentView = [(id)view contentView];
     // 当前瞬间可能还没加载出广告子视图；钩子已经装好，后续排版会再次判断，
-    // 因此这里不提前失败，只在确实识别到广告视图时先坍陷一次。
-    if (contentView && FLEXingViewSubtreeLooksAdRelated(contentView, 0)) {
+    // 因此这里不提前失败，只在确实识别到广告信号时先坍陷一次。
+    // 判据必须与钩子内 FLEXingContentViewHasAdSignal 完全一致，否则会先坍陷再还原闪烁。
+    UIView *contentView = [(id)host contentView];
+    if (contentView && FLEXingContentViewHasAdSignal(contentView, anchors, wide)) {
         dispatch_async(dispatch_get_main_queue(), ^{
             FLEXingCollapseSpaceForViewDepth(contentView, 0);
         });
