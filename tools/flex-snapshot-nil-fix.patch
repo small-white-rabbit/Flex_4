@@ -1,8 +1,8 @@
 diff --git a/Classes/ViewHierarchy/FLEXHierarchyViewController.m b/Classes/ViewHierarchy/FLEXHierarchyViewController.m
-index eb47b53..354005c 100644
+index eb47b53..332965b 100644
 --- a/Classes/ViewHierarchy/FLEXHierarchyViewController.m
 +++ b/Classes/ViewHierarchy/FLEXHierarchyViewController.m
-@@ -131,9 +131,14 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyViewMode) {
+@@ -131,9 +131,20 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyViewMode) {
                  self.treeViewController.selectedView = self.selectedView;
                  break;
              case FLEXHierarchyViewMode3DSnapshot:
@@ -10,15 +10,32 @@ index eb47b53..354005c 100644
 -                self.toolbarHidden = NO;
 -                self.snapshotViewController.selectedView = self.selectedView;
 +                // 视图已被移出窗口时 snapshotViewController 可能为 nil，不能 push nil。
++                // 也绝不能把 _mode 改成 3D：selectedView getter 会转向这个 nil 的
++                // 快照控制器返回 nil，随后 Done / 切回 Tree 会把
++                // treeViewController.selectedView 清成 nil，表现为「视图树不再
++                // 定位选中层、所有行都没有深色选中背景」。因此这里直接返回，
++                // 保持 Tree 模式与当前选中视图不变。
 +                if (self.snapshotViewController) {
 +                    [self pushViewController:self.snapshotViewController animated:NO];
 +                    self.toolbarHidden = NO;
 +                    self.snapshotViewController.selectedView = self.selectedView;
 +                } else {
 +                    self.toolbarHidden = YES;
++                    return;
 +                }
                  break;
          }
+ 
+@@ -147,7 +158,9 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyViewMode) {
+         case FLEXHierarchyViewModeTree:
+             return self.treeViewController.selectedView;
+         case FLEXHierarchyViewMode3DSnapshot:
+-            return self.snapshotViewController.selectedView;
++            // 快照控制器可能因视图已移出窗口而不存在；此时必须回退到树视图的
++            // 选中视图，否则一次 3D 模式切换就会把选中状态永久丢掉。
++            return self.snapshotViewController.selectedView ?: self.treeViewController.selectedView;
+     }
+ }
  
 diff --git a/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m b/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
 index 5e9b08d..da0981b 100644
@@ -74,3 +91,100 @@ index 6fbc933..d28adbc 100644
  
      self = [super init];
      if (self) {
+diff --git a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m
+index f2c60db..8b6dda1 100644
+--- a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m
++++ b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m
+@@ -44,6 +44,24 @@
+         self.textLabel.font = UIFont.flex_defaultTableCellFont;
+         self.detailTextLabel.font = UIFont.flex_defaultTableCellFont;
+         self.accessoryType = UITableViewCellAccessoryDetailButton;
++
++        // 选中层的「深色背景」必须显式给：系统默认选中背景会跟随外观/主题，
++        // 在浅色主题下几乎与行背景同色，看起来就是「全部空白、没定位到选中层」。
++        // 放在 cell 而不是 contentView 上，避免被 setSelected: 清成 clearColor。
++        self.selectionStyle = UITableViewCellSelectionStyleDefault;
++        UIColor *selectionColor = nil;
++        if (@available(iOS 13.0, *)) {
++            selectionColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
++                return traits.userInterfaceStyle == UIUserInterfaceStyleDark
++                    ? [UIColor colorWithWhite:0.30 alpha:1.0]
++                    : [UIColor colorWithWhite:0.74 alpha:1.0];
++            }];
++        } else {
++            selectionColor = [UIColor colorWithWhite:0.74 alpha:1.0];
++        }
++        UIView *selectionBackground = [UIView new];
++        selectionBackground.backgroundColor = selectionColor;
++        self.selectedBackgroundView = selectionBackground;
+         
+         // Use a pattern-based color to simplify application of the checker pattern
+         static UIColor *checkerPatternColor = nil;
+diff --git a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m
+index 7ccf043..d41154a 100644
+--- a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m
++++ b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m
+@@ -97,6 +97,9 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyScope) {
+ - (void)viewWillAppear:(BOOL)animated {
+     [super viewWillAppear:animated];
+     
++    // Preserve selection between presentations：appearance 期间可能被系统重置，
++    // 每次即将显示时再保险地关掉自动清除，否则选中行会在返回本页时变空白。
++    self.clearsSelectionOnViewWillAppear = NO;
+     [self disableToolbar];
+ }
+ 
+@@ -104,6 +107,12 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyScope) {
+     [super viewDidAppear:animated];
+     
+     [self trySelectCellForSelectedView];
++    // 表格常在 appearance 之后才真正完成 reloadData / 布局，下一 runloop 再兜底
++    // 定位一次，避免「打开视图树却没有自动滚动到选中层」。
++    __weak typeof(self) weakSelf = self;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [weakSelf trySelectCellForSelectedView];
++    });
+ }
+ 
+ 
+@@ -147,11 +156,37 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyScope) {
+ #pragma mark Selection and Filtering Helpers
+ 
+ - (void)trySelectCellForSelectedView {
+-    NSUInteger selectedViewIndex = [self.displayedViews indexOfObject:self.selectedView];
++    UIView *selected = self.selectedView;
++    if (!selected) return;
++
++    NSUInteger selectedViewIndex = [self.displayedViews indexOfObjectIdenticalTo:selected];
++
++    // 选中视图可能来自「Full Hierarchy」（不在点击处的视图链里），或搜索框里
++    // 还残留着上次的关键词。这两种情况下 displayedViews 都不包含它，原生实现
++    // 会直接放弃定位。这里直接改 searchBar 属性，不走 selectedScope setter，
++    // 避免触发 updateSearchResults: → trySelectCellForSelectedView 递归。
++    if (selectedViewIndex == NSNotFound && self.showScopeBar &&
++        self.selectedScope == FLEXHierarchyScopeViewsAtTap) {
++        self.searchController.searchBar.selectedScopeButtonIndex = FLEXHierarchyScopeFullHierarchy;
++        [self updateDisplayedViews];
++        selectedViewIndex = [self.displayedViews indexOfObjectIdenticalTo:selected];
++    }
++    if (selectedViewIndex == NSNotFound && self.searchText.length) {
++        self.searchController.searchBar.text = nil;
++        [self updateDisplayedViews];
++        selectedViewIndex = [self.displayedViews indexOfObjectIdenticalTo:selected];
++    }
++
+     if (selectedViewIndex != NSNotFound) {
+-        UITableViewScrollPosition scrollPosition = UITableViewScrollPositionMiddle;
+         NSIndexPath *selectedViewIndexPath = [NSIndexPath indexPathForRow:selectedViewIndex inSection:0];
+-        [self.tableView selectRowAtIndexPath:selectedViewIndexPath animated:YES scrollPosition:scrollPosition];
++        // 先滚动再选中；animated:NO 更可靠，转场动画会打断 animated:YES 的滚动。
++        [self.tableView scrollToRowAtIndexPath:selectedViewIndexPath
++                              atScrollPosition:UITableViewScrollPositionMiddle
++                                      animated:NO];
++        [self.tableView selectRowAtIndexPath:selectedViewIndexPath
++                                    animated:NO
++                              scrollPosition:UITableViewScrollPositionNone];
++        [[self.tableView cellForRowAtIndexPath:selectedViewIndexPath] setSelected:YES animated:NO];
+     }
+ }
+ 

@@ -59,6 +59,9 @@
 
 #import "FLEXingGlobalAdScoutController.h"
 #import "FLEXingElementPriors.h"
+#import "FLEXingElementScorer.h"
+#import "FLEXingAdEvidenceModel.h"
+#import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingAdSDKPresets.h"
 #import "FLEXingSmartReport.h"
 #import "FLEXingAdControlHeuristics.h"
@@ -98,6 +101,29 @@ static const NSInteger kScoutTextDepth         = 3;
 static const NSInteger kScoutTextNodesPerView  = 40;
 static const NSInteger kScoutTextBudget        = 32000;
 static const NSTimeInterval kScoutTimeout      = 10.0;
+
+// 精准度：区分「容器本身就是广告」与「容器内嵌了一个广告位」。
+// 主窗口里占比 >= 55% 且类名无明显广告证据的视图视为内容宿主，不整类屏蔽；
+// 同类名重复出现 / 同父兄弟同类视为通用复用模板，同样不整类屏蔽；
+// 只把目标下钻到子树里占比 <= 45% 的最小充分广告子视图。
+static const NSInteger kScoutMaxPreciseAnchors   = 24;
+static const CGFloat   kScoutBroadHostCoverage   = 0.55;
+static const CGFloat   kScoutAnchorMaxCoverage   = 0.45;
+static const NSInteger kScoutGenericInstanceMin  = 3;
+static const NSInteger kScoutMinContentNodes     = 3;
+
+// 多维证据（设计文档 §十 / §十一 的可行子集）：标准广告位、系统控件高度、
+// 内部元素配方采样、子树形态阈值、D14 硬钳制分数。
+// 全部只影响探索侧画像，不改 FLEXingElementScorer 的总分契约与下游阈值。
+static const CGFloat   kScoutAdSizeTolerance       = 4.0;
+static const NSInteger kScoutTemplateMaxDepth      = 2;
+static const NSInteger kScoutShallowSubtreeDepth   = 3;
+static const NSInteger kScoutShallowSubtreeNodes   = 12;
+static const NSInteger kScoutDeepSubtreeNodes      = 30;
+static const NSInteger kScoutSiblingTemplateMin    = 3;
+static const NSInteger kScoutAncestorScanDepth     = 4;
+static const NSInteger FLEXingScoutProtectedClamp  = 15;
+static const NSInteger FLEXingScoutBusinessClamp   = 40;
 
 // SDK 集成证据与「全局方法控制点」都是纯 runtime 类表分析，与当前界面无关。
 // 这两步要遍历进程内全部 Objective-C 类，是打开探索页时最重的一段同步工作；
@@ -230,24 +256,11 @@ static NSArray<NSString *> *FLEXingScoutCloseSymbols(void) {
 
 /// 逆向 com.mg.adskip 1.3.1 得到的广告容器 / SDK 类名指纹（小写，子串命中）。
 /// 只作为「这是广告对象」的旁证，不单独构成屏蔽依据。
+/// 统一词表已迁入 FLEXingAdEvidenceModel 的 FLEXingAdClassFingerprints，
+/// 此处只取 Scout 来源子集（内容与旧表逐项一致，既有判断结果零漂移），
+/// 解决设计文档 P7「两份独立名单导致启动场景能识别、全局探索漏判」。
 static NSArray<NSString *> *FLEXingScoutAdClassTokens(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"launchad", @"launch_ad", @"adsplash", @"ad_splash", @"splashad",
-                 @"adview", @"adcontainer", @"advert", @"shakead", @"shake_ad",
-                 @"shakeview", @"yaoyao", @"yao_yao", @"adlogo", @"adtag", @"adflag",
-                 @"popad", @"adpop", @"insertad", @"screenad", @"feedad",
-                 @"fullscreenad", @"interstitialad", @"rewardedad", @"halfdl",
-                 @"expressfeed", @"nativeexpress", @"unifiednative", @"templatead",
-                 @"gdt", @"udk", @"buad", @"csj", @"pag", @"mtg", @"ksad",
-                 @"baidumobad", @"abu", @"atad", @"windmill", @"sigmob", @"tanx",
-                 @"admob", @"applovin", @"unityads", @"vungle", @"ironsource",
-                 @"mintegral", @"bytedancead", @"qqad", @"bunative", @"busplash",
-                 @"buinterstitial", @"buexpress", @"bufullscreen", @"burewarded",
-                 @"ksinterstitial", @"pangolin"];
-    });
-    return list;
+    return [FLEXingAdClassFingerprints tokensForSource:FLEXingAdClassFingerprintSourceScout];
 }
 
 /// 广告对象自带的结束/关闭方法白名单（精确匹配、无参）。
@@ -1954,6 +1967,42 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
 @property (nonatomic) NSInteger negativeTextHits;
 @property (nonatomic, weak, nullable) UIView *skipTarget;
 @property (nonatomic, copy, nullable) NSString *cellSignature;
+// ── 精准度：内容构成 / 同类重复 / 混合容器 / 下钻锚点 ──
+@property (nonatomic) NSInteger subtreeNodeCount;
+@property (nonatomic) NSInteger contentTextNodes;
+@property (nonatomic) NSInteger contentImageNodes;
+@property (nonatomic) NSInteger businessControlHits;
+@property (nonatomic) NSInteger adBranchCount;
+@property (nonatomic) NSInteger contentBranchCount;
+@property (nonatomic, strong, nullable) UIView *preciseAdAnchor;
+@property (nonatomic) CGFloat preciseAnchorCoverage;
+@property (nonatomic) NSInteger preciseAnchorDepth;
+@property (nonatomic) NSInteger sameClassInstances;
+@property (nonatomic) NSInteger sameClassMaxSiblings;
+@property (nonatomic) BOOL mixedContent;
+@property (nonatomic) BOOL genericContainer;
+@property (nonatomic) BOOL broadContentHost;
+@property (nonatomic) BOOL preciseTarget;
+@property (nonatomic, copy, nullable) NSString *preciseFromClass;
+// ── 多维证据：D1 祖先 / D2 配方 / D3 尺寸 / D4 窗口 / D5 形态 / D6 兄弟 /
+//    D9 同帧复现 / D12 交互 / D14 业务正向闸门 ──
+@property (nonatomic) BOOL standardAdSlot;
+@property (nonatomic) BOOL systemUIHeight;
+@property (nonatomic) BOOL ancestorAdSignal;
+@property (nonatomic) BOOL independentWindowEvidence;
+@property (nonatomic) BOOL shallowWideSubtree;
+@property (nonatomic) BOOL deepSubtree;
+@property (nonatomic) BOOL inProtectedScroll;
+@property (nonatomic) BOOL jumpOrCloseAction;
+@property (nonatomic) BOOL businessPositive;
+@property (nonatomic) BOOL crossHostRecurrence;
+@property (nonatomic) BOOL templateLargeImageBadge;
+@property (nonatomic) BOOL templateCountdownClose;
+@property (nonatomic) BOOL templateSingleWebView;
+@property (nonatomic) BOOL templateBareImageSlot;
+@property (nonatomic) NSInteger subtreeMaxDepth;
+@property (nonatomic) NSInteger sameClassSiblings;
+@property (nonatomic, copy, nullable) NSString *hostVCClassName;
 // 评估结果
 @property (nonatomic) NSInteger score;
 @property (nonatomic) FLEXingAdType adType;
@@ -1967,60 +2016,343 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
 @implementation FLEXingScoutProfile
 @end
 
+#pragma mark - 多维证据（D1~D6 / D10~D12 / D14 的可行子集）
+
+/// D3：IAB 常见广告位尺寸 ±4pt 容差，外加按当前屏幕换算的全屏 / 半屏启动位。
+/// 只识别尺寸，不代表「是广告」；_evaluate 里必须联合其它证据才补分。
+static BOOL FLEXingScoutIsStandardAdSlot(CGSize size) {
+    CGFloat w = size.width, h = size.height;
+    if (w <= 0 || h <= 0) return NO;
+    static const CGFloat slots[][2] = {
+        {320, 50}, {300, 250}, {320, 480}, {300, 50}, {728, 90}, {468, 60},
+    };
+    CGFloat tol = kScoutAdSizeTolerance;
+    for (NSUInteger i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+        if (w >= slots[i][0] - tol && w <= slots[i][0] + tol &&
+            h >= slots[i][1] - tol && h <= slots[i][1] + tol) return YES;
+    }
+    CGSize screen = UIScreen.mainScreen.bounds.size;
+    if (screen.width > 0 && screen.height > 0 &&
+        w >= screen.width - tol && w <= screen.width + tol) {
+        if (h >= screen.height - tol && h <= screen.height + tol) return YES;
+        CGFloat half = screen.height * 0.5;
+        if (h >= half - tol && h <= half + tol) return YES;
+    }
+    return NO;
+}
+
+/// D3 负面：导航栏 / TabBar / 状态栏等系统 UI 的常见高度，防止和系统控件撞车。
+/// 与标准广告位互斥取高（320×50 的 Banner 高度也是 50，不能被误降权）。
+static BOOL FLEXingScoutIsSystemUIHeight(CGFloat height) {
+    static const CGFloat heights[] = {20, 44, 47, 49, 50, 59, 64, 83, 88, 96};
+    for (NSUInteger i = 0; i < sizeof(heights) / sizeof(heights[0]); i++) {
+        if (height >= heights[i] - 2.0 && height <= heights[i] + 2.0) return YES;
+    }
+    return NO;
+}
+
+/// D1：祖先链前 4 层里的 SDK / 广告类名证据。很多广告容器把可疑类名放在父容器
+/// （GDTUnifiedBannerView 外包一层通用 UIView），只看自身会整类漏判。
+static BOOL FLEXingScoutAncestorHasAdSignal(UIView *view) {
+    UIView *cursor = view.superview;
+    NSInteger depth = 0;
+    while (cursor && depth < kScoutAncestorScanDepth) {
+        NSString *name = NSStringFromClass(cursor.class);
+        BOOL system = [name hasPrefix:@"UI"] || [name hasPrefix:@"_UI"] ||
+                      [name hasPrefix:@"NS"]  || [name hasPrefix:@"WK"]  ||
+                      [name hasPrefix:@"FLEX"];
+        if (!system) {
+            if ([FLEXingAdSDKPresets sdkNameForClassName:name].length > 0) return YES;
+            if ([FLEXingElementPriors isSuspiciousClassName:name]) return YES;
+        }
+        cursor = cursor.superview;
+        depth++;
+    }
+    return NO;
+}
+
+/// D9 弱近似：沿 nextResponder 找宿主 VC 类名。只用于「同帧是否出现在多个
+/// 不同宿主 VC 分支」，绝不等于文档 D9 的跨页面时间序列证据。
+static NSString *FLEXingScoutHostVCClassName(UIView *view) {
+    UIResponder *responder = view.nextResponder;
+    NSInteger depth = 0;
+    while (responder && depth < 8) {
+        if ([responder isKindOfClass:UIViewController.class]) {
+            NSString *name = NSStringFromClass(responder.class);
+            if ([name hasPrefix:@"UI"] || [name hasPrefix:@"_UI"] ||
+                [name hasPrefix:@"FLEX"] || [name hasPrefix:@"FLEXing"]) return nil;
+            return name;
+        }
+        responder = responder.nextResponder;
+        depth++;
+    }
+    return nil;
+}
+
+/// 祖先链签名：只拼类名，供缓存复用。同一父容器下的大量子视图共享同一条链，
+/// 候选筛选是单帧同步执行的，不做这层缓存会退化成逐视图 4 层类名分词（卡顿源）。
+static NSString *FLEXingScoutAncestorChainKey(UIView *view) {
+    UIView *cursor = view.superview;
+    NSInteger depth = 0;
+    NSMutableString *key = [NSMutableString string];
+    while (cursor && depth < kScoutAncestorScanDepth) {
+        [key appendString:NSStringFromClass(cursor.class) ?: @"?"];
+        [key appendString:@"|"];
+        cursor = cursor.superview;
+        depth++;
+    }
+    return key;
+}
+
+/// D5：是否位于滚动 / 列表 / StackView 的保护子树内。业务列表内容不该用
+/// 「浅宽子树」这条广告形态证据加分。
+static BOOL FLEXingScoutIsInProtectedScrollContainer(UIView *view) {
+    UIView *cursor = view.superview;
+    NSInteger depth = 0;
+    while (cursor && depth < 6) {
+        if ([cursor isKindOfClass:UIScrollView.class] ||
+            [cursor isKindOfClass:UIStackView.class]) return YES;
+        cursor = cursor.superview;
+        depth++;
+    }
+    return NO;
+}
+
+/// D12：只读反射 UIControl 的 target/action 名字，命中跳转 / 关闭类命名即记证据。
+/// 不模拟点击、不触发任何方法、不 hook；纯手势或 block-based 控件返回 NO（未采集）。
+static BOOL FLEXingScoutControlHasJumpOrCloseAction(UIView *view) {
+    if (![view isKindOfClass:UIControl.class]) return NO;
+    @try {
+        UIControl *control = (UIControl *)view;
+        static NSArray<NSString *> *tokens;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            tokens = @[@"openurl", @"appstore", @"itunes", @"landing", @"jump",
+                       @"adclick", @"clickad", @"close", @"dismiss", @"skip"];
+        });
+        for (id target in control.allTargets) {
+            NSArray<NSString *> *actions =
+                [control actionsForTarget:target forControlEvent:UIControlEventTouchUpInside];
+            for (NSString *action in actions) {
+                NSString *lower = action.lowercaseString;
+                for (NSString *token in tokens) {
+                    if ([lower containsString:token]) return YES;
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
+    return NO;
+}
+
+/// D14：业务正向类名（导航 / 输入 / 播放器控制 / 评论 / 支付等）。
+/// 只产出「不是广告」的证据，不反向用来找广告。
+static BOOL FLEXingScoutClassNameIsBusinessPositive(NSString *name) {
+    if (name.length == 0) return NO;
+    NSString *lower = name.lowercaseString;
+    for (NSString *token in FLEXingScoutBusinessClassTokens()) {
+        if ([lower containsString:token]) return YES;
+    }
+    return NO;
+}
+
+/// 本次判定是否真的用上了新增维度（页头统计用，不参与打分）。
+static BOOL FLEXingScoutProfileUsedMultiEvidence(FLEXingScoutProfile *p) {
+    return p.standardAdSlot || p.systemUIHeight || p.ancestorAdSignal ||
+           p.independentWindowEvidence || p.shallowWideSubtree || p.deepSubtree ||
+           p.jumpOrCloseAction || p.businessPositive || p.crossHostRecurrence ||
+           p.templateLargeImageBadge || p.templateCountdownClose ||
+           p.templateSingleWebView || p.templateBareImageSlot ||
+           p.sameClassSiblings >= kScoutSiblingTemplateMin;
+}
+
 /// 「大概率是广告」准入：只有建议屏蔽档（>=80）、无证据冲突、且能落盘为规则的画像
 /// 才进入清单。观察 / 可疑 / 冲突 / 共用 Cell 的数据层建议都不列入，避免误伤。
+/// 精准度加固：混合内容容器 / 通用复用容器 / 主窗口大面积内容宿主一律不进清单——
+/// 它们子树里确实有广告，但整类隐藏会连正常内容一起抹掉。
 static BOOL FLEXingScoutProfileAdmits(FLEXingScoutProfile *p) {
     if (!p) return NO;
     if (p.tier < FLEXingScoutTierRecommend) return NO;
     if (p.conflicted) return NO;
+    if (p.mixedContent || p.genericContainer || p.broadContentHost) return NO;
+    // D14 硬闸门：保护名单与业务正向类不进建议屏蔽档。分数侧还有 <=15 / <=40
+    // 钳制兜底，这里再拦一道，保证任何补分路径都无法绕过。
+    if (p.protectedView) return NO;
+    // 业务正向词命中但类名明确属于已集成广告 SDK 时，以实测 SDK 证据为准（§4.4）。
+    if (p.businessPositive && p.sdkName.length == 0 && !p.sdkIntegrated) return NO;
     if (p.action == FLEXingScoutActionTemporary ||
         p.action == FLEXingScoutActionDataLayerOnly) return NO;
     return YES;
 }
 
-/// 子树特征采集：一次 DFS 同时拿文本 / 跳过控件 / CTA / 大图 / 业务负面 / 可点特征。
+/// 只有自定义类名才能作为精确锚点落盘：系统 / FLEX 通用类与宿主同类都不行，
+/// 否则会生成一条命中全 App UILabel / UIImageView 的灾难性规则。
+static BOOL FLEXingScoutAnchorClassUsable(NSString *className, NSString *hostClassName) {
+    if (className.length == 0) return NO;
+    if ([className isEqualToString:hostClassName]) return NO;
+    return !FLEXingScoutClassExcluded(className);
+}
+
+/// 子树特征采集：一次 DFS 同时拿文本 / 跳过控件 / CTA / 大图 / 业务负面 / 可点特征，
+/// 以及「广告信号落在哪些直接子分支」「哪些分支是正常内容」，用来区分
+/// 「容器本身就是广告」与「容器里混了一个广告位」。
 /// 深度、单视图节点数、全局节点数三重硬预算，避免全树扫描卡死主线程。
 static void FLEXingScoutInspectSubtree(UIView *root, FLEXingScoutProfile *p, NSInteger *budget) {
+    if (!root || !p || *budget <= 0) return;
+    CGFloat screenW = MAX(1.0, CGRectGetWidth(UIScreen.mainScreen.bounds));
+    CGFloat screenH = MAX(1.0, CGRectGetHeight(UIScreen.mainScreen.bounds));
+    CGFloat hostCoverage = (CGRectGetWidth(root.bounds) / screenW) *
+                           (CGRectGetHeight(root.bounds) / screenH);
+    NSString *hostClass = NSStringFromClass(root.class);
+
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+    // branch = 属于 root 的哪个直接子视图；-1 表示 root 自身。
+    NSMutableArray<NSNumber *> *branches = [NSMutableArray arrayWithObject:@(-1)];
+    NSMutableSet<NSNumber *> *adBranches = [NSMutableSet set];
+    NSMutableSet<NSNumber *> *contentBranches = [NSMutableSet set];
     NSInteger used = 0;
+    // D2 配方采样（只在深度 <=2 内统计，复用同一次 DFS，不新增遍历）：
+    // 大图 + 角标 / 倒计时 + 右上关闭 / 单 WebView 子节点 / 纯图片标准位。
+    BOOL hasLargeImageChild = NO, hasBadgeText = NO, hasCountdown = NO, hasCornerClose = NO;
+    NSInteger webViewCount = 0;
+    p.subtreeMaxDepth = 0;
+    p.inProtectedScroll = FLEXingScoutIsInProtectedScrollContainer(root);
+
     while (stack.count > 0 && used < kScoutTextNodesPerView && *budget > 0) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         NSInteger d = depths.lastObject.integerValue;
         [depths removeLastObject];
+        NSInteger branch = branches.lastObject.integerValue;
+        [branches removeLastObject];
         used++;
         (*budget)--;
+        p.subtreeNodeCount++;
+        p.subtreeMaxDepth = MAX(p.subtreeMaxDepth, d);
 
+        NSString *cn = NSStringFromClass(v.class);
         NSString *text = FLEXingScoutTextFromView(v);
+        BOOL strongText = NO, cta = NO, skip = NO;
         if (text.length > 0) {
-            if (FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES)) p.strongTextHits++;
-            if (FLEXingScoutTextMatchesAny(text, FLEXingScoutCTATexts(), NO)) p.ctaHits++;
+            strongText = FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES);
+            cta = FLEXingScoutTextMatchesAny(text, FLEXingScoutCTATexts(), NO);
             // 倒计时剥离后的严格匹配补上「5s 跳过」这类真实跳过按钮；
             // 原有的宽松词表与倒计时形状判定保持不变。
-            BOOL strictSkip = FLEXingScoutTextMatchesStrictSkip(text);
-            BOOL skip = FLEXingScoutTextMatchesAny(text, FLEXingScoutSkipTexts(), NO) ||
-                        FLEXingScoutIsCountdownText(text) || strictSkip;
+            skip = FLEXingScoutTextMatchesAny(text, FLEXingScoutSkipTexts(), NO) ||
+                   FLEXingScoutIsCountdownText(text) ||
+                   FLEXingScoutTextMatchesStrictSkip(text);
+            if (strongText) p.strongTextHits++;
+            if (cta) p.ctaHits++;
             if (skip) p.skipHits++;
             // 关闭符号（× ✕ …）只用于定位目标，不推高分数，避免普通弹窗误入建议屏蔽档。
             if ((skip || FLEXingScoutTextLooksLikeSkipControl(text)) && !p.skipTarget) {
                 p.skipTarget = FLEXingScoutSkipTarget(v, root);
             }
             if (text.length > 60) p.negativeTextHits++;
+            // D2：角标短文案 / 倒计时 / 右上角小关闭按钮（符号本身只定位不计分）。
+            if (d <= kScoutTemplateMaxDepth) {
+                if (text.length <= 12 &&
+                    FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES)) {
+                    hasBadgeText = YES;
+                }
+                if (FLEXingScoutIsCountdownText(text)) hasCountdown = YES;
+                if (skip || FLEXingScoutTextLooksLikeSkipControl(text)) {
+                    CGFloat vw = CGRectGetWidth(v.bounds);
+                    CGFloat vh = CGRectGetHeight(v.bounds);
+                    if (vw > 0 && vw <= 32 && vh > 0 && vh <= 32) {
+                        CGRect inRoot = [v convertRect:v.bounds toView:root];
+                        CGFloat rootW = CGRectGetWidth(root.bounds);
+                        if (rootW > 0 &&
+                            CGRectGetMinX(inRoot) > rootW * 0.62 &&
+                            CGRectGetMinY(inRoot) < CGRectGetHeight(root.bounds) * 0.4) {
+                            hasCornerClose = YES;
+                        }
+                    }
+                }
+            }
+        }
+
+        BOOL classSignal = (v == root)
+            ? (p.sdkName.length > 0 || p.suspiciousClass)
+            : ([FLEXingAdSDKPresets sdkNameForClassName:cn].length > 0 ||
+               [FLEXingElementPriors isSuspiciousClassName:cn]);
+        BOOL adNode = strongText || skip || cta || classSignal;
+        if (adNode && branch >= 0) [adBranches addObject:@(branch)];
+
+        // 正常内容节点：有实质文本 / 图片 / 业务控件，且自身完全不带广告信号。
+        BOOL contentNode = NO;
+        if (text.length > 2 && !adNode) { p.contentTextNodes++; contentNode = YES; }
+        if ([v isKindOfClass:UIImageView.class] && CGRectGetWidth(v.bounds) > 40) {
+            p.contentImageNodes++;
+            contentNode = YES;
         }
         if ([v isKindOfClass:UIImageView.class] &&
             CGRectGetWidth(v.bounds) > 120 && CGRectGetHeight(v.bounds) > 120) {
             p.hasLargeImage = YES;
+            if (d > 0 && d <= kScoutTemplateMaxDepth) hasLargeImageChild = YES;
+        }
+        if (d > 0 && d <= kScoutTemplateMaxDepth &&
+            ([cn hasSuffix:@"WKWebView"] || [cn isEqualToString:@"UIWebView"])) {
+            webViewCount++;
+        }
+        // D12：只读 target/action 名字，不调用、不模拟点击。
+        if (d <= 1 && !p.jumpOrCloseAction &&
+            FLEXingScoutControlHasJumpOrCloseAction(v)) {
+            p.jumpOrCloseAction = YES;
         }
         if ([v isKindOfClass:UIControl.class] || v.gestureRecognizers.count > 0) p.tappable = YES;
-        if (FLEXingScoutIsHighValueBusinessView(v)) p.highValueBusiness = YES;
+        if (FLEXingScoutIsHighValueBusinessView(v)) {
+            p.highValueBusiness = YES;
+            p.businessControlHits++;
+            contentNode = YES;
+        }
+        if (contentNode && branch >= 0) [contentBranches addObject:@(branch)];
+
+        // 精确锚点：含广告信号、自定义类名、占比明显小于宿主的子视图。
+        // 优先取最浅的命中节点，同层取覆盖更大的，避免只隐藏「广告」两字的
+        // 小 label 而把广告素材留在屏幕上，也避免锚点自己又是一整屏。
+        if (adNode && v != root && FLEXingScoutAnchorClassUsable(cn, hostClass)) {
+            CGFloat cov = (CGRectGetWidth(v.bounds) / screenW) *
+                          (CGRectGetHeight(v.bounds) / screenH);
+            if (cov <= kScoutAnchorMaxCoverage && cov < hostCoverage * 0.6) {
+                BOOL better = !p.preciseAdAnchor || d < p.preciseAnchorDepth ||
+                              (d == p.preciseAnchorDepth && cov > p.preciseAnchorCoverage);
+                if (better) {
+                    p.preciseAdAnchor = v;
+                    p.preciseAnchorCoverage = cov;
+                    p.preciseAnchorDepth = d;
+                }
+            }
+        }
 
         if (d >= kScoutTextDepth) continue;
+        NSInteger idx = 0;
         for (UIView *sub in v.subviews) {
+            NSInteger childBranch = (v == root) ? idx : branch;
             [stack addObject:sub];
             [depths addObject:@(d + 1)];
+            [branches addObject:@(childBranch)];
+            idx++;
         }
     }
+    p.adBranchCount = (NSInteger)adBranches.count;
+    p.contentBranchCount = (NSInteger)contentBranches.count;
+    // 配方与形态只在「已扫描到的子树」上判定：DFS 被硬预算截断时按现有部分计分，
+    // 不因截断整体判负（对应设计文档 §3.5 的异常分支）。
+    p.templateLargeImageBadge = hasLargeImageChild && hasBadgeText;
+    p.templateCountdownClose = hasCountdown && hasCornerClose;
+    p.templateSingleWebView = (webViewCount == 1 && p.subviewCount <= 2 &&
+                               p.subtreeMaxDepth <= 2);
+    p.templateBareImageSlot = (p.standardAdSlot && p.subtreeMaxDepth <= 1 &&
+                               p.strongTextHits == 0);
+    p.shallowWideSubtree = (p.subtreeMaxDepth <= kScoutShallowSubtreeDepth &&
+                            p.subtreeNodeCount <= kScoutShallowSubtreeNodes &&
+                            !p.inProtectedScroll);
+    p.deepSubtree = (p.subtreeNodeCount >= kScoutDeepSubtreeNodes &&
+                     p.contentTextNodes >= kScoutMinContentNodes);
 }
 
 /// 是否值得做深挖（文本子树采集）。只挑有信号或处于关键层级的视图，控制成本。
@@ -2097,6 +2429,59 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
         [reasons addObject:@"贴边布局（顶部/底部通栏或边缘悬浮小窗）"];
     }
 
+    // ── 多维证据补分（设计文档 §十一，批次 4a′）──────────────────────────
+    // 上面所有既有正向分数保持不动；这里只做「必须有联合证据才生效」的有限补分。
+    // 刻意不设置 hasStrong：弱维度不改变冲突钳制 (<=59) 的判定基础。
+    BOOL hasBaseAdEvidence = (p.strongTextHits > 0 || p.skipHits > 0 || p.ctaHits > 0 ||
+                              p.sdkName.length > 0 || p.suspiciousClass || p.sdkIntegrated ||
+                              p.ancestorAdSignal || p.bannerShaped || p.floating ||
+                              p.fullScreen || p.templateLargeImageBadge || p.templateCountdownClose);
+    BOOL semanticOrSDK = (p.strongTextHits > 0 || p.skipHits > 0 || p.ctaHits > 0 ||
+                          p.sdkName.length > 0 || p.sdkIntegrated || p.suspiciousClass ||
+                          p.ancestorAdSignal);
+    BOOL compositionHit = (p.templateLargeImageBadge || p.templateCountdownClose);
+
+    if (p.standardAdSlot && hasBaseAdEvidence) {
+        score += 8;
+        [reasons addObject:@"尺寸命中标准广告位（±4pt）"];
+    }
+    if (compositionHit) {
+        score += 10;
+        [reasons addObject:@"内部元素组成命中广告模板配方（大图+角标 / 倒计时+右上关闭）"];
+    } else if (p.templateSingleWebView && semanticOrSDK) {
+        score += 4;
+        [reasons addObject:@"单 WebView 子节点配方（有语义 / SDK 旁证）"];
+    } else if (p.templateSingleWebView) {
+        // §4.4：单 WKWebView 无语义 / SDK 证据时降权 50%，只贡献观察档分数。
+        score += 2;
+        [reasons addObject:@"单 WebView 子节点（无语义旁证，证据已降权 50%）"];
+    } else if (p.templateBareImageSlot && hasBaseAdEvidence) {
+        score += 4;
+        [reasons addObject:@"纯图片占位 + 标准广告位尺寸"];
+    }
+    // D1 与 D11 互斥取高：自身已是 SDK 类时不再叠加祖先链信号，避免重复加权。
+    if (p.ancestorAdSignal && p.sdkName.length == 0 && !p.sdkIntegrated) {
+        score += 8;
+        [reasons addObject:@"祖先链命中广告 SDK / 广告命名"];
+    }
+    // D4：独立窗口不能单独成立（§8），必须 D1/D2/D10/D11 任一同时命中。
+    if (p.independentWindowEvidence && (semanticOrSDK || compositionHit)) {
+        score += 6;
+        [reasons addObject:@"独立 / 高层级窗口，且同时命中类名或语义证据"];
+    }
+    if (p.shallowWideSubtree && !p.inProtectedScroll && hasBaseAdEvidence) {
+        score += 4;
+        [reasons addObject:@"浅宽子树（≤3 层 / ≤12 节点），不在滚动列表内"];
+    }
+    if (p.jumpOrCloseAction) {
+        score += 6;
+        [reasons addObject:@"控件 target/action 指向跳转或关闭类方法（只读反射）"];
+    }
+    if (p.crossHostRecurrence && hasBaseAdEvidence) {
+        score += 5;
+        [reasons addObject:@"同帧出现于多个不同宿主 VC 分支（弱证据，非跨页面复现）"];
+    }
+
     // ── 负面证据 ──────────────────────────────────────────────────────────
     if (p.protectedView) {
         score -= 50;
@@ -2117,9 +2502,72 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
         [negatives addObject:@"疑似页面根视图（承载主业务交互）"];
     }
 
+    // ── 精准度：识别「子树里有广告、容器本身却承载正常内容」的混合容器 ──────
+    // 实测 NBContainerView：名称不含广告词、几乎占满全屏、前后上下同类名重复，
+    // 子树里确实有一个广告位。旧逻辑把子树信号全算到容器头上，直接生成整类
+    // 隐藏规则，正常内容一起被抹掉。这里从三个维度同时判定：
+    //   ① 名称证据弱（不是 SDK 类 / 不含广告词）  ② 主窗口内的大面积内容宿主
+    //   ③ 同类名重复 / 同父兄弟同类 + 广告与正常内容分布在不同分支
+    // 名称已有明确广告证据、或位于独立窗口 / 高层级的真开屏、插屏不受影响。
+    BOOL weakName = !(p.sdkName.length > 0 || p.sdkIntegrated || p.suspiciousClass);
+    BOOL mainHost = (p.areaRatio >= kScoutBroadHostCoverage &&
+                     !p.separateWindow && !p.highWindowLevel);
+    BOOL contentRich = (p.contentTextNodes >= kScoutMinContentNodes ||
+                        p.businessControlHits > 0 || p.contentImageNodes >= 3);
+    if (!p.preciseTarget) {
+        // 三条都要「确实承载了正常内容」才拒绝：纯广告素材的全屏遮罩、只有一个
+        // 图标的小 banner 不会因为占比大或类名重复就被误拒。
+        p.broadContentHost = weakName && mainHost && contentRich;
+        p.genericContainer = weakName && contentRich &&
+            (p.sameClassInstances >= kScoutGenericInstanceMin ||
+             p.sameClassMaxSiblings >= 2);
+        p.mixedContent = weakName && contentRich &&
+            ((p.adBranchCount >= 1 && p.contentBranchCount >= 2) ||
+             (p.broadContentHost && p.subtreeNodeCount >= 4));
+    }
+    if (p.broadContentHost) {
+        score -= 40;
+        [negatives addObject:@"主窗口内接近全屏的内容宿主，整类隐藏会带走正常内容"];
+    }
+    if (p.genericContainer) {
+        score -= 35;
+        [negatives addObject:[NSString stringWithFormat:
+            @"同类容器重复 %ld 次 / 同父兄弟 %ld 个，属通用或复用模板",
+            (long)p.sameClassInstances, (long)p.sameClassMaxSiblings]];
+    }
+    if (p.mixedContent) {
+        score -= 45;
+        [negatives addObject:@"广告与正常内容混排，只能屏蔽其中的广告子视图"];
+    }
+
+    // 多维证据的负面闸门：都放在 genericContainer 判定之后，避免与既有
+    // 「通用复用模板 -35」重复扣分。这是本轮防误杀的主要增益来源。
+    if (p.deepSubtree) {
+        score -= 12;
+        [negatives addObject:@"子树节点多且含多条正文，更像完整业务模块"];
+    }
+    // 名称证据弱才按「模板复用」降权：SDK 明确的多个同类广告位不能被误拒。
+    if (p.sameClassSiblings >= kScoutSiblingTemplateMin && !p.genericContainer &&
+        p.sdkName.length == 0 && !p.sdkIntegrated) {
+        score -= 15;
+        [negatives addObject:[NSString stringWithFormat:
+            @"同层同类兄弟 %ld 个，属模板复用组件", (long)p.sameClassSiblings]];
+    }
+    // 无强证据时才按系统控件高度降权：高度 88pt 的横幅广告不受影响。
+    if (p.systemUIHeight && !p.standardAdSlot && p.strongTextHits == 0 &&
+        p.skipHits == 0 && p.sdkName.length == 0) {
+        score -= 6;
+        [negatives addObject:@"高度接近系统导航栏 / TabBar / 状态栏"];
+    }
+
     BOOL conflicted = (hasStrong && negatives.count > 0);
     if (conflicted) score = MIN(score, 59);
     score = MAX(0, MIN(100, score));
+    // D14 硬闸门放在最后，不受任何补分或其它维度影响。
+    if (p.protectedView) score = MIN(score, FLEXingScoutProtectedClamp);
+    if (p.businessPositive && p.sdkName.length == 0 && !p.sdkIntegrated) {
+        score = MIN(score, FLEXingScoutBusinessClamp);
+    }
 
     // ── 类型分类 ──────────────────────────────────────────────────────────
     FLEXingAdType type = FLEXingAdTypeEmbedded;
@@ -2203,6 +2651,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) BOOL versionReview;
 @property (nonatomic) CGFloat screenCoverage;
 @property (nonatomic, weak, nullable) UIView *skipTarget;
+// 精准度：该组是混合内容宿主，还是从混合容器下钻得到的精确广告子视图。
+@property (nonatomic) BOOL broadHost;
+@property (nonatomic) BOOL preciseTarget;
+@property (nonatomic, copy, nullable) NSString *preciseFromClass;
 @end
 
 @implementation FLEXingGlobalAdGroup
@@ -2265,6 +2717,13 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger lastHeaderStage;
 /// 页面在扫描启动前就被关闭时，排队的那次 _startScan 必须放弃。
 @property (nonatomic) BOOL pageDismissed;
+/// D7/D8/D9 深度扫描观察窗：用户手动开启、45 秒有界、关闭页面即解除。
+@property (nonatomic, strong, nullable) FLEXingNavigationObservationSession *observationSession;
+@property (nonatomic, strong, nullable) UIBarButtonItem *deepScanItem;
+@property (nonatomic, copy, nullable) NSString *observationSummary;
+@property (nonatomic) NSInteger countBehaviorEvidence;
+/// 分组详情里的 14 维评分文案缓存（按类名），避免滚动时反复跑整树评分。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *dimensionScoreCache;
 
 // 扫描状态（分批让出主线程 + 可取消 + 超时自动停止）
 @property (nonatomic) BOOL scanning;
@@ -2285,6 +2744,17 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) NSMutableOrderedSet<NSString *> *scanListHostClasses;
 @property (nonatomic, strong) NSMutableSet<NSString *> *scanLaunchClassNames;
 @property (nonatomic, strong) NSMutableSet<NSString *> *scanLiveClassNames;
+// 精准度统计：同类名实例数、同一父视图下同类兄弟最大数、被拒的混合容器类名。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *scanClassInstanceCounts;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *scanClassSiblingMax;
+/// D9 弱近似：类名 → 同帧出现过的宿主 VC 类名集合（评估阶段只读，不跨页面）。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *scanClassHostVCs;
+/// 祖先链签名 → 是否含广告信号，避免单帧内重复做 4 层类名分词。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *scanAncestorSignalCache;
+@property (nonatomic, strong) NSMutableSet<NSString *> *scanRejectedHostClasses;
+@property (nonatomic, strong) NSMutableSet<NSString *> *scanPreciseClasses;
+@property (nonatomic) NSInteger scanPreciseCount;
+@property (nonatomic, copy) NSArray<NSString *> *staleHostRuleNames;
 @property (nonatomic, strong) NSSet<NSString *> *sdkIntegratedClasses;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *cellSignatureCounts;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *cellClassSignatures;
@@ -2301,6 +2771,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger countSuspect;
 @property (nonatomic) NSInteger countObserve;
 @property (nonatomic) NSInteger countConflict;
+@property (nonatomic) NSInteger countPrecise;
+@property (nonatomic) NSInteger countRejectedHost;
+/// 多维证据（批次 4a′）实际介入了几次候选判定，用于页头反馈。
+@property (nonatomic) NSInteger countMultiEvidence;
 @property (nonatomic) NSTimeInterval scanElapsed;
 
 - (void)_refreshAppliedState;
@@ -2357,6 +2831,14 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.countLaunch = self.countBanner = self.countFeed = 0;
     self.countInterstitial = self.countFloating = self.countEmbedded = 0;
     self.countRecommend = self.countSuspect = self.countObserve = self.countConflict = 0;
+    self.countPrecise = 0;
+    self.countRejectedHost = 0;
+    self.countMultiEvidence = 0;
+    self.countBehaviorEvidence = 0;
+    self.scanPreciseCount = 0;
+    self.staleHostRuleNames = @[];
+    // 观察窗会话刻意不清空：深度扫描完成后重扫时要把 D7/D8/D9 带进评分。
+    self.dimensionScoreCache = [NSMutableDictionary dictionary];
 
     self.scanStack = [NSMutableArray array];
     self.scanSeen = [NSHashTable hashTableWithOptions:
@@ -2368,6 +2850,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.scanListHostClasses = [NSMutableOrderedSet orderedSet];
     self.scanLaunchClassNames = [NSMutableSet set];
     self.scanLiveClassNames = [NSMutableSet set];
+    self.scanClassInstanceCounts = [NSMutableDictionary dictionary];
+    self.scanClassSiblingMax = [NSMutableDictionary dictionary];
+    self.scanClassHostVCs = [NSMutableDictionary dictionary];
+    self.scanAncestorSignalCache = [NSMutableDictionary dictionary];
+    self.scanRejectedHostClasses = [NSMutableSet set];
+    self.scanPreciseClasses = [NSMutableSet set];
     self.cellSignatureCounts = [NSMutableDictionary dictionary];
     self.cellClassSignatures = [NSMutableDictionary dictionary];
     self.scanGroupsByClass = [NSMutableDictionary dictionary];
@@ -2405,10 +2893,13 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         [self.scanStack addObject:window];
     }
 
-    // 必须把「备用跳过」一起放进数组：单独设 rightBarButtonItem 会被这里的
-    // rightBarButtonItems 整体覆盖，导致开关在探索页永远不显示。
-    self.navigationItem.rightBarButtonItems =
-        @[self.adSkipFallbackItem, self.selectAllItem, self.reportItem];
+    // 必须把「备用跳过」和「深度扫描」一起放进数组：单独设 rightBarButtonItem
+    // 会被这里的 rightBarButtonItems 整体覆盖，导致两个入口永远不显示。
+    NSMutableArray<UIBarButtonItem *> *rightItems = [NSMutableArray arrayWithObject:self.adSkipFallbackItem];
+    if (self.deepScanItem) [rightItems addObject:self.deepScanItem];
+    [rightItems addObject:self.selectAllItem];
+    [rightItems addObject:self.reportItem];
+    self.navigationItem.rightBarButtonItems = rightItems;
     self.reportItem.title = @"停止";
     self.selectAllItem.enabled = NO;
     self.cleanItem.enabled = NO;
@@ -2539,6 +3030,22 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
         NSString *className = NSStringFromClass(view.class);
         [self.scanLiveClassNames addObject:className];
+        self.scanClassInstanceCounts[className] =
+            @([self.scanClassInstanceCounts[className] integerValue] + 1);
+        // 「前后上下都是同一个名称」：同一父视图下出现多个同类子视图，是通用
+        // 布局容器 / 复用模板最直接的证据，不能按类名一刀切隐藏。
+        if (view.subviews.count >= 2) {
+            NSCountedSet *siblingNames = [NSCountedSet set];
+            for (UIView *sub in view.subviews) {
+                [siblingNames addObject:NSStringFromClass(sub.class)];
+            }
+            for (NSString *name in siblingNames) {
+                NSInteger count = [siblingNames countForObject:name];
+                if (count >= 2 && count > [self.scanClassSiblingMax[name] integerValue]) {
+                    self.scanClassSiblingMax[name] = @(count);
+                }
+            }
+        }
 
         // 信息流根节点：列表的 dataSource / delegate（类名通常不含广告词）。
         if ([view isKindOfClass:UITableView.class]) {
@@ -2588,14 +3095,21 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     p.sdkIntegrated = [self.sdkIntegratedClasses containsObject:className];
     p.suspiciousClass = [FLEXingElementPriors isSuspiciousClassName:className];
     p.protectedView = [FLEXingElementPriors isProtectedView:view];
+    // D14：类名命中业务正向词（导航 / 输入 / 播放控制 / 评论 / 支付…）。
+    p.businessPositive = FLEXingScoutClassNameIsBusinessPositive(className);
 
     UIWindow *window = [view isKindOfClass:UIWindow.class] ? (UIWindow *)view : view.window;
     p.highWindowLevel = (window.windowLevel > UIWindowLevelNormal + 0.5);
     // 不用已废弃的 UIApplication.keyWindow；广告遮罩常挂在独立的非 key window 上。
     p.separateWindow = (window && !window.isKeyWindow);
+    // D4：单独记下窗口层级信号，评分时必须联合其它证据才允许补分。
+    p.independentWindowEvidence = (p.separateWindow || p.highWindowLevel);
 
     CGFloat w = CGRectGetWidth(view.bounds);
     CGFloat h = CGRectGetHeight(view.bounds);
+    // D3：标准广告位 / 系统控件高度。两者互斥取高在评分处处理。
+    p.standardAdSlot = FLEXingScoutIsStandardAdSlot(CGSizeMake(w, h));
+    p.systemUIHeight = FLEXingScoutIsSystemUIHeight(h);
     p.wRatio = w / self.screenWidth;
     p.hRatio = h / self.screenHeight;
     p.areaRatio = p.wRatio * p.hRatio;
@@ -2622,6 +3136,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     while (cursor && p.depth < 6) { p.depth++; cursor = cursor.superview; }
     p.tappable = view.userInteractionEnabled &&
                  ([view isKindOfClass:UIControl.class] || view.gestureRecognizers.count > 0);
+    p.sameClassInstances = [self.scanClassInstanceCounts[className] integerValue];
+    p.sameClassMaxSiblings = [self.scanClassSiblingMax[className] integerValue];
     return p;
 }
 
@@ -2768,16 +3284,37 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     // 准备打分候选：先全量收集有信号的视图，再粗排并截断到硬上限。
     // 必须先排序后截断，否则高分候选可能因为排在视图树后面被丢掉。
     for (FLEXingScoutProfile *p in self.scanProfiles) {
-        if (FLEXingScoutProfileWorthDeepScan(p)) [self.scanCandidates addObject:p];
+        // 阶段 1 是分批的，轻量画像生成时同类名统计还没跑完整棵树；
+        // 这里在全树扫完后统一回填，重复度判据才准确。
+        p.sameClassInstances = [self.scanClassInstanceCounts[p.className] integerValue];
+        p.sameClassMaxSiblings = [self.scanClassSiblingMax[p.className] integerValue];
+        if (FLEXingScoutProfileWorthDeepScan(p)) {
+            [self.scanCandidates addObject:p];
+        } else {
+            // D1：自身类名干净、但父容器是广告 SDK 容器时才有的证据。若不在
+            // 候选筛选阶段就纳入，评估阶段根本走不到这些视图，祖先证据会永远采不到。
+            // 按祖先链签名缓存，单帧内同一父容器下的子视图只做一次类名分词。
+            NSString *chainKey = FLEXingScoutAncestorChainKey(p.view);
+            NSNumber *cached = self.scanAncestorSignalCache[chainKey];
+            BOOL hasAncestor = cached ? cached.boolValue :
+                               FLEXingScoutAncestorHasAdSignal(p.view);
+            self.scanAncestorSignalCache[chainKey] = @(hasAncestor);
+            if (hasAncestor) {
+                p.ancestorAdSignal = YES;
+                [self.scanCandidates addObject:p];
+            }
+        }
     }
     // 高分优先深挖：按轻量信号粗排，保证有限预算花在最可能是广告的视图上。
     [self.scanCandidates sortUsingComparator:^NSComparisonResult(FLEXingScoutProfile *a, FLEXingScoutProfile *b) {
         NSInteger sa = (a.sdkIntegrated ? 40 : 0) + (a.sdkName.length ? 22 : 0) +
                        (a.suspiciousClass ? 18 : 0) + (a.fullScreen ? 20 : 0) +
-                       (a.bannerShaped ? 16 : 0) + (a.inCell ? 12 : 0);
+                       (a.bannerShaped ? 16 : 0) + (a.inCell ? 12 : 0) +
+                       (a.ancestorAdSignal ? 8 : 0);
         NSInteger sb = (b.sdkIntegrated ? 40 : 0) + (b.sdkName.length ? 22 : 0) +
                        (b.suspiciousClass ? 18 : 0) + (b.fullScreen ? 20 : 0) +
-                       (b.bannerShaped ? 16 : 0) + (b.inCell ? 12 : 0);
+                       (b.bannerShaped ? 16 : 0) + (b.inCell ? 12 : 0) +
+                       (b.ancestorAdSignal ? 8 : 0);
         if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
         return [a.className compare:b.className];
     }];
@@ -2789,6 +3326,20 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         [self.scanCandidates removeObjectsInRange:
             NSMakeRange(keep, self.scanCandidates.count - keep)];
     }
+    // D9 弱近似：评估前一次性登记「同帧内同一类名出现在几个不同宿主 VC 分支」。
+    // 只遍历候选（<= kScoutMaxCandidates），评估阶段只读，不重扫整棵视图树。
+    for (FLEXingScoutProfile *p in self.scanCandidates) {
+        NSString *host = FLEXingScoutHostVCClassName(p.view);
+        p.hostVCClassName = host;
+        if (host.length == 0) continue;
+        NSMutableSet<NSString *> *hosts = self.scanClassHostVCs[p.className];
+        if (!hosts) {
+            hosts = [NSMutableSet set];
+            self.scanClassHostVCs[p.className] = hosts;
+        }
+        [hosts addObject:host];
+    }
+
     self.scanCursor = 0;
     self.scanStage = FLEXingScoutStageEvaluate;
 }
@@ -2801,17 +3352,90 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
            processed < kScoutEvaluateBatch && budget > 0) {
         FLEXingScoutProfile *p = self.scanCandidates[self.scanCursor++];
         processed++;
+        // 每候选一次的多维采集放在评估批次里：祖先链类名分词与兄弟关系分析
+        // 都不便宜，不能让 12000 个视图节点在树扫描阶段被逐个分词拖慢主线程。
+        if (!p.ancestorAdSignal) {
+            NSString *chainKey = FLEXingScoutAncestorChainKey(p.view);
+            NSNumber *cached = self.scanAncestorSignalCache[chainKey];
+            BOOL hit = cached ? cached.boolValue : FLEXingScoutAncestorHasAdSignal(p.view);
+            self.scanAncestorSignalCache[chainKey] = @(hit);
+            p.ancestorAdSignal = hit;
+        }
+        p.crossHostRecurrence = ([self.scanClassHostVCs[p.className] count] >= 2);
+        FLEXingSiblingRelation *relation =
+            [[FLEXingOcclusionAnalyzer sharedAnalyzer] analyzeSiblingsForView:p.view];
+        p.sameClassSiblings = relation.sameClassSiblingCount;
         FLEXingScoutInspectSubtree(p.view, p, &budget);
         FLEXingScoutEvaluateProfile(p, self.scanTotalCells,
                                     self.cellSignatureCounts, self.cellClassSignatures);
+        [self _applyDynamicEvidenceToProfile:p];
+        if (FLEXingScoutProfileUsedMultiEvidence(p)) self.countMultiEvidence++;
 
         // 只保留「大概率就是广告」的高置信项进入清单：观察档 / 可疑档 / 证据冲突
         // 一律不列入，避免低分误伤；进入清单的项默认勾选，可直接清扫落盘为规则。
-        if (FLEXingScoutProfileAdmits(p) == NO) continue;
-        [self _mergeProfileIntoGroups:p];
+        if (FLEXingScoutProfileAdmits(p)) {
+            [self _mergeProfileIntoGroups:p];
+            continue;
+        }
+
+        // 命中精准度门禁：容器里确实有广告，但整类隐藏会带走正常内容。
+        // 不列入清单，改为把目标下钻到子树里最小充分的广告子视图，
+        // 这样「精准」体现在只屏蔽广告本身，而不是屏蔽整个内容容器。
+        BOOL rejectedHost = (p.mixedContent || p.genericContainer || p.broadContentHost);
+        if (!rejectedHost) continue;
+        [self.scanRejectedHostClasses addObject:p.className];
+
+        UIView *anchor = p.preciseAdAnchor;
+        if (!anchor || self.scanPreciseCount >= kScoutMaxPreciseAnchors) continue;
+        NSString *anchorClass = NSStringFromClass(anchor.class);
+        if (!FLEXingScoutAnchorClassUsable(anchorClass, p.className)) continue;
+        if ([self.scanPreciseClasses containsObject:anchorClass]) continue;
+        [self.scanPreciseClasses addObject:anchorClass];
+        self.scanPreciseCount++;
+
+        FLEXingScoutProfile *ap = [self _lightProfileForView:anchor className:anchorClass];
+        if (!ap) continue;
+        ap.preciseTarget = YES;
+        ap.preciseFromClass = p.className;
+        // 下钻锚点同样走多维证据采集，避免「宿主被多维闸门拦下、锚点却缺证据」。
+        ap.ancestorAdSignal = FLEXingScoutAncestorHasAdSignal(anchor);
+        ap.crossHostRecurrence = ([self.scanClassHostVCs[anchorClass] count] >= 2);
+        FLEXingSiblingRelation *anchorRelation =
+            [[FLEXingOcclusionAnalyzer sharedAnalyzer] analyzeSiblingsForView:anchor];
+        ap.sameClassSiblings = anchorRelation.sameClassSiblingCount;
+        FLEXingScoutInspectSubtree(anchor, ap, &budget);
+        FLEXingScoutEvaluateProfile(ap, self.scanTotalCells,
+                                    self.cellSignatureCounts, self.cellClassSignatures);
+        // 锚点是从「已确认含广告信号的分支」里选出来的，给它一次精确定位补分：
+        // 只带一个「广告」标识、没有跳过控件和 CTA 的小广告位原本只有 40 分，
+        // 会落在观察档而永远下钻不出来。冲突钳制仍然保留，不放宽误杀防线。
+        if (!ap.conflicted && (ap.strongTextHits + ap.skipHits + ap.ctaHits) > 0) {
+            ap.score = MIN(100, ap.score + 22);
+            if (ap.score >= 80) {
+                ap.tier = FLEXingScoutTierRecommend;
+                if (ap.action == FLEXingScoutActionTemporary) {
+                    ap.action = FLEXingScoutActionPersistentHide;
+                }
+            }
+        }
+        // 锚点落在可复用 Cell 内时必须走 F5 折叠 contentView，不能整类 hidden：
+        // 类级 hidden 会随 Cell 复用把隐藏状态带到正常行。
+        if (ap.inCell || ap.reusableCell) {
+            ap.adType = FLEXingAdTypeFeed;
+            ap.action = FLEXingScoutActionCollapseCell;
+        }
+        [self _applyDynamicEvidenceToProfile:ap];
+        if (!FLEXingScoutProfileAdmits(ap)) continue;
+        ap.reasons = [@[[NSString stringWithFormat:
+                        @"已从混合容器 %@ 精确定位到广告子视图（未屏蔽容器本身）", p.className],
+                        @"广告信号集中在该子分支，故按锚点类而非宿主容器落盘"]
+                      arrayByAddingObjectsFromArray:ap.reasons];
+        [self _mergeProfileIntoGroups:ap];
+        self.countPrecise++;
     }
     self.scanTextBudget = budget;
     if (self.scanCursor >= (NSInteger)self.scanCandidates.count || budget <= 0) {
+        self.countRejectedHost = (NSInteger)self.scanRejectedHostClasses.count;
         self.groups = [self.scanGroupsByClass.allValues sortedArrayUsingComparator:
             ^NSComparisonResult(FLEXingGlobalAdGroup *a, FLEXingGlobalAdGroup *b) {
                 if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
@@ -2855,6 +3479,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         group.conflicted = p.conflicted;
         group.isReusableCell = p.reusableCell;
         group.screenCoverage = p.areaRatio;
+        group.broadHost = p.broadContentHost;
+        group.preciseTarget = p.preciseTarget;
+        group.preciseFromClass = p.preciseFromClass;
         // 只在更高分画像确实找到跳过控件时覆盖：否则会用 nil 抹掉低分画像
         // 已经找到的有效目标，导致清扫时的备用跳过静默失效。
         if (p.skipTarget) group.skipTarget = p.skipTarget;
@@ -2882,7 +3509,35 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.methodGroups = self.methodGroups ?: @[];
     self.staticGroups = self.staticGroups ?: @[];
 
+    // 旧规则复核：此前版本可能已经为混合容器生成了整类隐藏规则。新版不再生成，
+    // 但旧规则仍在生效，必须明确提示用户在管理 App 里删除，否则内容依旧被抹掉。
+    if (self.scanRejectedHostClasses.count > 0) {
+        // 取消 / 超时 / 预算耗尽时评估批次可能没有走到收尾分支，这里补齐统计。
+        if (self.countRejectedHost == 0) {
+            self.countRejectedHost = (NSInteger)self.scanRejectedHostClasses.count;
+        }
+        NSArray<FLEXingRule *> *rules =
+            [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID ?: @""];
+        NSMutableArray<NSString *> *stale = [NSMutableArray array];
+        for (FLEXingRule *rule in rules) {
+            if (!rule.enabled || rule.layer != FLEXingRuleLayerL2) continue;
+            if (![self.scanRejectedHostClasses containsObject:rule.className]) continue;
+            BOOL fromScout = [rule.note hasPrefix:kScoutRuleNotePrefix] ||
+                             [rule.name hasPrefix:@"全局广告清扫 ·"];
+            if (!fromScout) continue;
+            if (rule.action != FLEXingRuleActionPersistentHidden &&
+                rule.action != FLEXingRuleActionHidden) continue;
+            [stale addObject:rule.className];
+            if (stale.count >= 4) break;
+        }
+        self.staleHostRuleNames = stale;
+    }
+
     // 释放扫描中间态：避免强引用整个视图树。
+    self.scanClassInstanceCounts = nil;
+    self.scanClassSiblingMax = nil;
+    self.scanRejectedHostClasses = nil;
+    self.scanPreciseClasses = nil;
     self.scanStack = nil;
     self.scanSeen = nil;
     self.scanProfiles = nil;
@@ -2937,15 +3592,44 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 - (NSString *)_scanSummaryText {
     NSInteger total = (NSInteger)self.groups.count;
+    NSMutableString *precision = [NSMutableString string];
+    if (self.countRejectedHost > 0 || self.countPrecise > 0) {
+        [precision appendFormat:
+            @"\n精准度：排除 %ld 类混合/通用内容容器，下钻 %ld 个广告子视图（只屏蔽广告本身，不动宿主容器）。",
+            (long)self.countRejectedHost, (long)self.countPrecise];
+    }
+    if (self.staleHostRuleNames.count > 0) {
+        [precision appendFormat:
+            @"\n⚠️ 仍有 %lu 条旧版规则在隐藏混合容器（%@…），请在管理 App 删除后重新清扫。",
+            (unsigned long)self.staleHostRuleNames.count,
+            [self.staleHostRuleNames componentsJoinedByString:@"、"]];
+    }
+    if (self.countMultiEvidence > 0) {
+        [precision appendFormat:
+            @"\n多维证据：%ld 项候选已纳入 14 维组权重（标准广告位 / 内部元素配方 / 祖先签名 / "
+            @"窗口层级 / 子树形态 / 交互目标 / SDK 指纹 / 业务闸门 / 历史采纳率）。",
+            (long)self.countMultiEvidence];
+    }
+    if (self.observationSummary.length > 0) {
+        [precision appendFormat:@"\n%@", self.observationSummary];
+        if (self.countBehaviorEvidence > 0) {
+            [precision appendFormat:
+                @"\n行为证据已介入 %ld 项候选评分（D7 页面切换 / D8 生命周期时序 / D9 跨页面复现）。",
+                (long)self.countBehaviorEvidence];
+        }
+    } else {
+        [precision appendString:
+            @"\n行为证据未采集：点右上「深度扫描」并在 App 内切换 2 个以上不同页面即可补齐 D7/D8/D9。"];
+    }
     return [NSString stringWithFormat:
         @"扫描 %ld 个视图节点 · 识别 %ld 类高置信广告 · 耗时 %.2fs\n"
         @"启动 %ld · 横幅 %ld · 信息流 %ld · 插屏 %ld · 悬浮 %ld · 内嵌 %ld\n"
         @"清单仅收录大概率广告 %ld 项（默认全勾选，可直接清扫落盘）；"
-        @"低分 / 可疑 / 证据冲突项已过滤，不进入清单。",
+        @"低分 / 可疑 / 证据冲突与混合内容容器已过滤。%@",
         (long)self.scannedViewCount, (long)total, self.scanElapsed,
         (long)self.countLaunch, (long)self.countBanner, (long)self.countFeed,
         (long)self.countInterstitial, (long)self.countFloating, (long)self.countEmbedded,
-        (long)self.countRecommend];
+        (long)self.countRecommend, precision];
 }
 
 #pragma mark - 规则联动 / 默认勾选
@@ -3073,7 +3757,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.adSkipFallbackItem = [[UIBarButtonItem alloc]
         initWithTitle:@"备用跳过:关" style:UIBarButtonItemStylePlain
                target:self action:@selector(_adSkipFallbackTapped)];
-    self.navigationItem.rightBarButtonItem = self.adSkipFallbackItem;
+    // 深度扫描：45 秒有界观察窗，采集跨页面复现 / 页面切换重载 / 倒计时递减。
+    self.deepScanItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"深度扫描" style:UIBarButtonItemStylePlain
+               target:self action:@selector(_deepScanTapped)];
+    self.navigationItem.rightBarButtonItems = @[self.adSkipFallbackItem, self.deepScanItem];
 
     self.selectAllItem = [[UIBarButtonItem alloc]
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
@@ -3115,6 +3803,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         self.pageDismissed = YES;
         self.scanning = NO;
         self.scanCancelled = YES;
+        // 观察窗用 dispatch_after 链驱动，页面关闭必须立刻掐断，不留常驻采样。
+        [self.observationSession stop];
     }
 }
 
@@ -3313,6 +4003,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         [lines addObject:[NSString stringWithFormat:@"屏幕占比约 %.0f%%",
                           group.screenCoverage * 100]];
     }
+    if (group.preciseFromClass.length > 0) {
+        [lines addObject:[NSString stringWithFormat:
+                          @"◎ 由混合容器 %@ 精确定位到广告子视图，未屏蔽容器本身",
+                          group.preciseFromClass]];
+    }
     NSInteger shown = 0;
     for (NSString *reason in group.reasons) {
         if (shown >= 3) break;
@@ -3333,6 +4028,23 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         ? [NSString stringWithFormat:@"广告 SDK：%@", group.sdkName]
         : (isStatic ? @"运行时类表推断" : @"视图特征命中");
     [lines addObject:source];
+    // 14 维组权重评分：按类名缓存，滚动时不会对每个 cell 重复跑整树 DFS。
+    if (!self.dimensionScoreCache) self.dimensionScoreCache = [NSMutableDictionary dictionary];
+    NSString *dimensionLine = self.dimensionScoreCache[group.className];
+    if (!dimensionLine) {
+        UIView *probe = group.views.firstObject;
+        FLEXingElementScore *multiScore = probe
+            ? [[FLEXingElementScorer sharedScorer] scoreView:probe
+                                           behaviorSession:self.observationSession]
+            : nil;
+        dimensionLine = multiScore
+            ? [NSString stringWithFormat:@"14 维组权重评分：%.0f / 100%@",
+                multiScore.totalScore,
+                multiScore.behaviorEvidenceCollected ? @"（含深度扫描行为证据）" : @"（行为证据未采集）"]
+            : @"14 维组权重评分：当前界面未出现，无法取样";
+        self.dimensionScoreCache[group.className] = dimensionLine;
+    }
+    [lines addObject:dimensionLine];
     if (group.versionReview) {
         [lines addObject:@"⚠️ 规则创建时的 App 版本与当前不一致，建议重新探索后复核"];
     }
@@ -3363,7 +4075,119 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.pageDismissed = YES;
     self.scanning = NO;
     self.scanCancelled = YES;
+    [self.observationSession stop];
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+#pragma mark - 深度扫描观察窗（D7 / D8 / D9）
+
+/// 用户手动触发的 45 秒有界观察窗。不做全局 swizzle、不挂 NSTimer，
+/// 采样链随 stop / 超时立即断开；完成后自动重扫一次，把行为证据带进评分。
+- (void)_deepScanTapped {
+    if (self.observationSession.active) {
+        [self.observationSession stop];
+        self.deepScanItem.title = @"深度扫描";
+        return;
+    }
+    if (self.scanning) {
+        [self _showAlertWithTitle:@"请稍候"
+                          message:@"基础扫描结束后再开启深度观察窗，避免两个采样链叠加拖慢主线程。"
+                           onClose:NO];
+        return;
+    }
+
+    FLEXingNavigationObservationSession *session =
+        [[FLEXingNavigationObservationSession alloc] initWithDuration:45.0];
+    self.observationSession = session;
+    self.observationSummary = nil;
+    self.deepScanItem.title = @"停止观察";
+
+    __weak typeof(self) weakSelf = self;
+    [session startWithSampleInterval:0.5
+        tick:^(FLEXingNavigationObservationSession *running) {
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self || self.pageDismissed) { [running stop]; return; }
+            [self _setHeaderText:[NSString stringWithFormat:
+                @"深度观察中：第 %ld 轮 / 覆盖 %ld 个宿主页面 / %ld 种视图指纹\n"
+                @"请在 App 内切换 2 个以上不同页面，让跨页面复现证据被采集到。\n"
+                @"观察窗 45 秒后自动结束，也可随时点「停止观察」。",
+                (long)running.sampleCount, (long)[running observedHostPageCount],
+                (long)running.observedFingerprintCount]];
+        }
+        completion:^(FLEXingNavigationObservationSession *finished) {
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self) return;
+            self.deepScanItem.title = @"深度扫描";
+            self.observationSummary = [finished summaryText];
+            if (self.pageDismissed) return;
+            [self _setHeaderText:[NSString stringWithFormat:
+                @"%@\n\n观察完成，正在按行为证据与历史采纳率重新扫描…",
+                self.observationSummary]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.pageDismissed) return;
+                [self _startScan];
+            });
+        }];
+}
+
+/// D7/D8/D9 + D13：在 FLEXingScoutEvaluateProfile 之后叠加动态证据。
+/// 只改分数 / 分档 / 理由，不改动作决策与既有准入闸门；硬闸门在最后重新钳制。
+- (void)_applyDynamicEvidenceToProfile:(FLEXingScoutProfile *)p {
+    if (!p) return;
+    NSMutableArray<NSString *> *extra = [NSMutableArray array];
+    NSInteger delta = 0;
+
+    // D13 采纳率：样本 ≥2 才生效，单次操作不放大；±8 分封顶。
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    FLEXingElementScorer *scorer = [FLEXingElementScorer sharedScorer];
+    if (p.view) {
+        NSString *dedupKey = [scorer deduplicationKeyForView:p.view bundleID:self.bundleID ?: @""];
+        FLEXingRuleOutcomeSummary *outcome =
+            [store outcomeSummaryForDeduplicationKey:dedupKey bundleID:self.bundleID ?: @""];
+        if (outcome && outcome.hasEnoughSamples) {
+            delta += (NSInteger)((outcome.acceptanceRate - 0.5) * 16.0);
+            [extra addObject:[NSString stringWithFormat:@"D13 %@", outcome.summaryText]];
+        }
+    }
+
+    // D7/D8/D9：观察窗未覆盖 ≥2 个宿主页面时整组记「未采集」，不做任何加减分。
+    FLEXingNavigationObservationSession *session = self.observationSession;
+    if (session && session.completed && [session observedHostPageCount] >= 2 && p.view) {
+        NSString *fingerprint = FLEXingAdFingerprintForView(p.view, p.view.window);
+        NSInteger hosts = [session hostPageCountForFingerprint:fingerprint];
+        BOOL reappear = [session didDisappearAndReappearForFingerprint:fingerprint];
+        BOOL timing = [session didCountdownDecreaseForFingerprint:fingerprint] ||
+                      [session didAutoDisappearForFingerprint:fingerprint];
+        if (hosts >= 2) {
+            delta += 6;
+            [extra addObject:[NSString stringWithFormat:
+                @"D9 跨页面复现：该指纹出现于 %ld 个不同宿主页面", (long)hosts]];
+        }
+        if (reappear) {
+            delta += 5;
+            [extra addObject:@"D7 页面切换后重新加载（广告位重载模式）"];
+        }
+        if (timing) {
+            delta += 4;
+            [extra addObject:@"D8 倒计时递减 / 短时自动消失"];
+        }
+        // 只在单页面稳定出现且已覆盖多个页面 → 更像业务常驻 UI，弱降权。
+        if (hosts <= 1 && [session observedHostPageCount] >= 3) {
+            delta -= 6;
+            [extra addObject:@"D7 多页面观察中仅在同一页面稳定出现（更像常驻业务 UI）"];
+        }
+        self.countBehaviorEvidence++;
+    }
+
+    if (extra.count == 0) return;
+    NSInteger score = p.score + delta;
+    // D14 硬闸门重新钳制：任何动态补分都不许绕过保护名单与业务正向词。
+    if (p.protectedView) score = MIN(score, 15);
+    if (p.businessPositive && p.sdkName.length == 0 && !p.sdkIntegrated) score = MIN(score, 40);
+    p.score = MAX(0, MIN(100, score));
+    p.tier = p.score >= 80 ? FLEXingScoutTierRecommend
+           : p.score >= 60 ? FLEXingScoutTierSuspect : FLEXingScoutTierObserve;
+    p.reasons = [p.reasons arrayByAddingObjectsFromArray:extra];
 }
 
 - (void)_reportTapped {
@@ -3422,7 +4246,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     NSMutableArray<FLEXingGlobalAdMethodGroup *> *methodGroups = [NSMutableArray array];
     NSInteger viewCount = 0, methodCount = 0;
     NSInteger persistentCount = 0, collapseCount = 0, skipCount = 0;
-    NSInteger temporaryCount = 0, dataLayerCount = 0;
+    NSInteger temporaryCount = 0, dataLayerCount = 0, preciseCount = 0;
     for (NSIndexPath *indexPath in selected) {
         if ([self _isMethodSection:indexPath.section]) {
             FLEXingGlobalAdMethodGroup *group = self.methodGroups[indexPath.row];
@@ -3433,6 +4257,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
                 ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
             [viewGroups addObject:group];
             viewCount += group.views.count;
+            if (group.preciseFromClass.length > 0) preciseCount++;
             if (group.isStatic) { persistentCount++; continue; }
             switch (group.action) {
                 case FLEXingScoutActionPersistentHide: persistentCount++; break;
@@ -3455,10 +4280,23 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
                             "为避免复用误杀，不会生成类级隐藏规则；请勾选下方「全局方法/数据控制点」"
                             "里的数据层过滤 / 插入点拦截规则根治。", (long)dataLayerCount];
     }
+    if (preciseCount > 0) {
+        [risk appendFormat:@"\n◎ %ld 类为「从混合容器下钻得到的精确广告子视图」，"
+                            "只屏蔽广告本身，不会隐藏承载正常内容的宿主容器。", (long)preciseCount];
+    }
+    if (self.staleHostRuleNames.count > 0) {
+        [risk appendFormat:@"\n⚠️ 检测到 %lu 条旧版规则仍在隐藏混合容器（%@…），"
+                            "本页不会自动删除，请在独立管理 App 里手动删除。",
+                            (unsigned long)self.staleHostRuleNames.count,
+                            [self.staleHostRuleNames componentsJoinedByString:@"、"]];
+    }
     if (temporaryCount > 0 || self.countConflict > 0) {
         [risk appendFormat:@"\n⚠️ 已跳过 %ld 类低分 / 证据冲突项，未列入清单、未落盘。",
                             (long)temporaryCount];
     }
+    [risk appendString:
+        @"\n◎ 本次清扫会记入采纳样本：同一指纹累计 ≥2 次确认后，历史采纳率将参与后续评分；"
+        @"在管理 App 删除规则会自动记为误判样本。"];
 
     __weak typeof(self) weakSelf = self;
     UIAlertController *confirm = [UIAlertController
@@ -3502,6 +4340,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     // 正是「信息流广告不能一刀切 hidden」的原因。这里与 F5 的安装逻辑对齐：
     // 只对 contentView 做可恢复坍陷，由 F5 钩子在该实例被普通行复用时自动还原。
     for (FLEXingGlobalAdGroup *group in groups) {
+        // 精准度双保险：混合内容宿主绝不整块 hidden / 折叠，
+        // 即使清单数据来自旧缓存也不能把正常内容一起抹掉。
+        if (group.broadHost && !group.preciseTarget) continue;
         if (!group.isStatic) {
             for (UIView *view in group.views) {
                 if (!view) continue;
@@ -3602,6 +4443,20 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         }
     }
 
+    // D13：本次清扫是用户逐条确认「这些确实是广告」，批量写入采纳样本。
+    // 落在独立 outcome 文件，不改 deleted 事件格式、不触发规则热重载。
+    if (rulesToSave.count > 0) {
+        NSMutableArray<NSString *> *adoptedKeys = [NSMutableArray array];
+        for (FLEXingRule *rule in rulesToSave) {
+            NSString *key = [rule deduplicationKey] ?: @"";
+            if (key.length > 0) [adoptedKeys addObject:key];
+        }
+        [[FLEXingRuleStore sharedStore]
+            recordOutcomesForDeduplicationKeys:adoptedKeys
+                                      bundleID:bundleID
+                                         event:FLEXingRuleOutcomeEventConfirmAd];
+    }
+
     BOOL saved = YES;
     if (rulesToSave.count > 0) {
         NSError *error = nil;
@@ -3634,6 +4489,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 /// 按分档动作构造一条 L2 规则，并写入特征指纹（版本 / 置信度 / 命中理由 / 广告类型）。
 - (FLEXingRule *)_draftRuleForGroup:(FLEXingGlobalAdGroup *)group bundleID:(NSString *)bundleID {
+    // 精准度双保险：混合内容宿主绝不生成整类隐藏规则。
+    if (group.broadHost && !group.preciseTarget) return nil;
     FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID];
     rule.layer = FLEXingRuleLayerL2;
     rule.className = group.className;

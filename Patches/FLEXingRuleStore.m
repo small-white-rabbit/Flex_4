@@ -28,6 +28,26 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 }
 @end
 
+// ─── FLEXingRuleOutcomeSummary（D13 采纳率，自包含避免管理 App 反向依赖模型） ──
+
+@interface FLEXingRuleOutcomeSummary ()
+@property (nonatomic) NSInteger confirmCount;
+@property (nonatomic) NSInteger rejectCount;
+@property (nonatomic) CGFloat acceptanceRate;
+@property (nonatomic) BOOL hasEnoughSamples;
+@end
+
+@implementation FLEXingRuleOutcomeSummary
+- (NSString *)summaryText {
+    if (!self.hasEnoughSamples) {
+        return [NSString stringWithFormat:@"采纳率样本不足（确认 %ld / 误判 %ld，需 ≥2 次才计分）",
+                (long)self.confirmCount, (long)self.rejectCount];
+    }
+    return [NSString stringWithFormat:@"历史采纳率 %.0f%%（确认 %ld / 误判 %ld）",
+            self.acceptanceRate * 100, (long)self.confirmCount, (long)self.rejectCount];
+}
+@end
+
 // ─── FLEXingRuleStore ─────────────────────────────────────────────────────────
 
 @interface FLEXingRuleStore ()
@@ -37,8 +57,15 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 /// 删除留痕索引缓存（bundle|dedupKey → 1），按文件 mtime 失效。
 @property (nonatomic, strong) NSDictionary<NSString *, NSNumber *> *historyIndexCache;
 @property (nonatomic, strong) NSDate *historyIndexMTime;
+/// 采纳率事件索引缓存：key = bundle|dedupKey → [确认数, 误判数]，按所有候选文件最大 mtime 失效。
+@property (nonatomic, strong) NSDictionary<NSString *, NSArray<NSNumber *> *> *outcomeIndexCache;
+@property (nonatomic, strong) NSDate *outcomeIndexMTime;
+/// 扫描批次内节流：1 秒内复用索引，避免每个候选都 stat 全部容器路径（ads 卡顿成因）。
+@property (nonatomic) NSTimeInterval outcomeIndexCheckedAt;
 + (NSString *)processLocalRulesPath;
 + (NSString *)processDiagnosticPath;
++ (NSString *)processOutcomeHistoryPath;
++ (NSArray<NSString *> *)applicationContainerRulePaths;
 + (void)relaxProcessLocalRuleFilePermissions;
 + (void)appendProcessDiagnostic:(NSString *)text;
 + (NSString *)_describeCandidates:(NSArray<NSString *> *)candidates;
@@ -61,6 +88,10 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 - (BOOL)_removeProcessLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error;
 + (NSArray<NSDictionary *> *)_loadHistoryRecordsFromNewestCandidate;
 - (NSDictionary<NSString *, NSNumber *> *)_historyIndex;
+- (NSString *)_outcomeWritePath;
+- (NSArray<NSString *> *)_allOutcomeReadPaths;
+- (NSDictionary<NSString *, NSArray<NSNumber *> *> *)_outcomeIndex;
+- (void)_appendOutcomeRecords:(NSArray<NSDictionary *> *)records;
 @end
 
 @implementation FLEXingRuleStore
@@ -164,6 +195,58 @@ static NSArray<NSString *> *FLEXingRulePathCandidates(NSString *resolvedPath) {
     }
 #endif
     return candidates;
+}
+
+static NSString * const kFLEXingOutcomeHistoryFileName =
+    @"com.roothide.flexpatch.outcome-history.json";
+
++ (NSString *)outcomeHistoryPath {
+    // 必须传字面量：ROOT_PATH_NS 在部分越狱 SDK 里用 Objective-C 字符串拼接实现。
+    return FLEXING_ROOT_PATH_NS(
+        @"/var/mobile/Library/Preferences/com.roothide.flexpatch.outcome-history.json");
+}
+
++ (NSArray<NSString *> *)outcomeHistoryPathCandidates {
+    NSMutableArray<NSString *> *candidates =
+        [FLEXingRulePathCandidates([self outcomeHistoryPath]) mutableCopy];
+#ifndef FLEXING_MANAGER_APP
+    // 注入进程只写本进程容器；把它也列进读候选，保证同进程内立刻能读到刚写的事件。
+    NSString *local = [self processOutcomeHistoryPath];
+    if (local.length > 0 && ![candidates containsObject:local]) [candidates addObject:local];
+#endif
+    return candidates;
+}
+
+/// 本进程容器内的 outcome 文件（写入路径）。管理 App 不用它写入，但仍会作为读候选。
++ (NSString *)processOutcomeHistoryPath {
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+    if (library.length == 0) return @"";
+    return [[library stringByAppendingPathComponent:@"Preferences"]
+            stringByAppendingPathComponent:kFLEXingOutcomeHistoryFileName];
+}
+
+/// 复用 applicationContainerRulePaths 已实现的 LSApplicationWorkspace + 目录扫描，
+/// 把末尾规则文件名换成 outcome 文件名，不重复造一份容器枚举逻辑。
+/// 容器枚举（LSApplicationWorkspace + 目录扫描）很重，60 秒内复用缓存。
++ (NSArray<NSString *> *)applicationContainerOutcomePaths {
+    static NSArray<NSString *> *cachedPaths;
+    static NSDate *cachedAt;
+    @synchronized (self) {
+        if (cachedPaths && cachedAt && [cachedAt timeIntervalSinceNow] > -60.0) {
+            return cachedPaths;
+        }
+    }
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSString *rulePath in [self applicationContainerRulePaths]) {
+        NSString *directory = [rulePath stringByDeletingLastPathComponent];
+        NSString *outcome = [directory stringByAppendingPathComponent:kFLEXingOutcomeHistoryFileName];
+        if (![paths containsObject:outcome]) [paths addObject:outcome];
+    }
+    @synchronized (self) {
+        cachedPaths = [paths copy];
+        cachedAt = [NSDate date];
+    }
+    return cachedPaths;
 }
 
 // 注入进程写不了共享目录，只能把规则写进目标 App 自己的沙盒；独立 App 有
@@ -1347,6 +1430,23 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
         // 写入后让索引缓存立即失效。
         self.historyIndexCache = nil;
         self.historyIndexMTime = nil;
+
+        // D13：用户主动删除一条规则 = 确认「这条判断是误判」。批量补写 outcome
+        // 事件（只写本进程容器），deleted 事件的格式与读取逻辑完全不变。
+        NSMutableArray<NSDictionary *> *outcomeRecords = [NSMutableArray array];
+        for (FLEXingRule *rule in rules) {
+            if (!rule) continue;
+            NSString *key = [rule deduplicationKey] ?: @"";
+            if (key.length == 0) continue;
+            [outcomeRecords addObject:@{
+                @"schemaVersion": @1,
+                @"bundleIdentifier": rule.bundleIdentifier ?: @"",
+                @"deduplicationKey": key,
+                @"eventType": @(FLEXingRuleOutcomeEventConfirmFalsePositive),
+                @"timestamp": @(now),
+            }];
+        }
+        [self _appendOutcomeRecords:outcomeRecords];
     } @catch (NSException *exception) {
         NSLog(@"[FlexPatch] 写入删除留痕失败：%@", exception.reason ?: @"未知异常");
     }
@@ -1393,6 +1493,171 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
     self.historyIndexCache = index;
     self.historyIndexMTime = newestMTime;
     return index;
+}
+
+#pragma mark - 采纳率历史（D13 双事件）
+
+/// 注入进程只写本进程容器，绝不 read-modify-write 共享 plist；管理 App 写共享候选里
+/// 第一个父目录存在的路径。两侧文件互不覆盖，读取时统一扫描合并。
+- (NSString *)_outcomeWritePath {
+#ifdef FLEXING_MANAGER_APP
+    for (NSString *path in [FLEXingRuleStore outcomeHistoryPathCandidates]) {
+        NSString *directory = [path stringByDeletingLastPathComponent];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:directory]) return path;
+    }
+    return [FLEXingRuleStore outcomeHistoryPath];
+#else
+    return [FLEXingRuleStore processOutcomeHistoryPath];
+#endif
+}
+
+- (NSArray<NSString *> *)_allOutcomeReadPaths {
+    NSMutableArray<NSString *> *paths =
+        [[FLEXingRuleStore outcomeHistoryPathCandidates] mutableCopy] ?: [NSMutableArray array];
+    for (NSString *path in [FLEXingRuleStore applicationContainerOutcomePaths]) {
+        if (![paths containsObject:path]) [paths addObject:path];
+    }
+    return paths;
+}
+
+- (NSArray<NSDictionary *> *)_loadOutcomeRecords {
+    NSMutableArray<NSDictionary *> *all = [NSMutableArray array];
+    for (NSString *path in [self _allOutcomeReadPaths]) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) continue;
+        id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![object isKindOfClass:NSArray.class]) continue;
+        for (id item in (NSArray *)object) {
+            if ([item isKindOfClass:NSDictionary.class]) [all addObject:item];
+        }
+    }
+    return all;
+}
+
+/// 全库索引按所有候选文件的最大 mtime 失效：注入侧写自己容器后，管理 App 下次
+/// 读取时能立刻看到新事件，不依赖 Darwin 通知。
+- (NSDictionary<NSString *, NSArray<NSNumber *> *> *)_outcomeIndex {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    // 同一扫描批次里几百个候选会连续查询，1 秒内直接复用索引；
+    // 写入事件时缓存被清空，因此不会读到过期数据。
+    if (self.outcomeIndexCache && (now - self.outcomeIndexCheckedAt) < 1.0) {
+        return self.outcomeIndexCache;
+    }
+    self.outcomeIndexCheckedAt = now;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDate *newestMTime = nil;
+    for (NSString *path in [self _allOutcomeReadPaths]) {
+        NSDate *modified = [fm attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+        if (modified && (!newestMTime || [modified compare:newestMTime] == NSOrderedDescending)) {
+            newestMTime = modified;
+        }
+    }
+    if (!newestMTime) {
+        self.outcomeIndexCache = nil;
+        self.outcomeIndexMTime = nil;
+        return @{};
+    }
+    if (self.outcomeIndexCache && self.outcomeIndexMTime &&
+        [self.outcomeIndexMTime isEqualToDate:newestMTime]) {
+        return self.outcomeIndexCache;
+    }
+
+    NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *index = [NSMutableDictionary dictionary];
+    for (NSDictionary *record in [self _loadOutcomeRecords]) {
+        NSString *bundle = record[@"bundleIdentifier"] ?: @"";
+        NSString *key = record[@"deduplicationKey"] ?: @"";
+        NSNumber *event = record[@"eventType"];
+        if (key.length == 0 || ![event isKindOfClass:NSNumber.class]) continue;
+        NSString *indexKey = [NSString stringWithFormat:@"%@|%@", bundle, key];
+        NSArray<NSNumber *> *pair = index[indexKey] ?: @[@0, @0];
+        NSInteger confirm = pair[0].integerValue;
+        NSInteger reject = pair[1].integerValue;
+        if (event.integerValue == FLEXingRuleOutcomeEventConfirmAd) confirm++;
+        else if (event.integerValue == FLEXingRuleOutcomeEventConfirmFalsePositive) reject++;
+        index[indexKey] = @[@(confirm), @(reject)];
+    }
+    self.outcomeIndexCache = index;
+    self.outcomeIndexMTime = newestMTime;
+    return index;
+}
+
+- (void)_appendOutcomeRecords:(NSArray<NSDictionary *> *)records {
+    if (records.count == 0) return;
+    @try {
+        NSString *path = [self _outcomeWritePath];
+        if (path.length == 0) return;
+        NSString *directory = [path stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:directory
+                                 withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSMutableArray *all = [NSMutableArray array];
+        NSData *existing = [NSData dataWithContentsOfFile:path];
+        if (existing) {
+            id object = [NSJSONSerialization JSONObjectWithData:existing options:0 error:nil];
+            if ([object isKindOfClass:NSArray.class]) [all addObjectsFromArray:object];
+        }
+        [all addObjectsFromArray:records];
+        // 单文件上限 500 条：长期积累不让读取变成主线程负担。
+        if (all.count > 500) {
+            [all removeObjectsInRange:NSMakeRange(0, all.count - 500)];
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:all options:0 error:nil];
+        if (!data) return;
+        // 不发 FLEXingRulesChangedNotification：这不是规则数据，不能触发热重载。
+        [self _writeData:data toPath:path postNotification:NO error:nil];
+        self.outcomeIndexCache = nil;
+        self.outcomeIndexMTime = nil;
+        self.outcomeIndexCheckedAt = 0;
+    } @catch (NSException *exception) {
+        NSLog(@"[FlexPatch] 写入采纳率事件失败：%@", exception.reason ?: @"未知异常");
+    }
+}
+
+- (void)recordOutcomeForDeduplicationKey:(NSString *)deduplicationKey
+                                bundleID:(NSString *)bundleID
+                                   event:(FLEXingRuleOutcomeEvent)event {
+    if (deduplicationKey.length == 0) return;
+    [self recordOutcomesForDeduplicationKeys:@[deduplicationKey]
+                                    bundleID:bundleID event:event];
+}
+
+- (void)recordOutcomesForDeduplicationKeys:(NSArray<NSString *> *)deduplicationKeys
+                                  bundleID:(NSString *)bundleID
+                                     event:(FLEXingRuleOutcomeEvent)event {
+    if (deduplicationKeys.count == 0) return;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSMutableArray<NSDictionary *> *records = [NSMutableArray array];
+    for (NSString *key in deduplicationKeys) {
+        if (![key isKindOfClass:NSString.class] || key.length == 0) continue;
+        [records addObject:@{
+            @"schemaVersion": @1,
+            @"bundleIdentifier": bundleID ?: @"",
+            @"deduplicationKey": key,
+            @"eventType": @(event),
+            @"timestamp": @(now),
+        }];
+    }
+    [self _appendOutcomeRecords:records];
+}
+
+- (FLEXingRuleOutcomeSummary *)outcomeSummaryForDeduplicationKey:(NSString *)deduplicationKey
+                                                        bundleID:(NSString *)bundleID {
+    FLEXingRuleOutcomeSummary *summary = [FLEXingRuleOutcomeSummary new];
+    summary.acceptanceRate = 0.5;
+    if (deduplicationKey.length == 0) return summary;
+
+    NSString *indexKey = [NSString stringWithFormat:@"%@|%@",
+                          bundleID ?: @"", deduplicationKey];
+    NSArray<NSNumber *> *pair = [self _outcomeIndex][indexKey];
+    if (pair.count != 2) return summary;
+    summary.confirmCount = pair[0].integerValue;
+    summary.rejectCount = pair[1].integerValue;
+    NSInteger total = summary.confirmCount + summary.rejectCount;
+    if (total >= 2) {
+        summary.hasEnoughSamples = YES;
+        summary.acceptanceRate = (CGFloat)summary.confirmCount / (CGFloat)total;
+    }
+    return summary;
 }
 
 

@@ -1081,8 +1081,11 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     // 先分析选中元素本身：它就是"显性 UI 模块"时，直接给出可疑度结论。
     FLEXingElementScore *selfScore = [[FLEXingElementScorer sharedScorer] scoreView:view];
     NSString *selfReason = selfScore.reasons.firstObject;
-    NSMutableString *scoreLine = [NSMutableString stringWithFormat:@"当前元素评分：%.0f",
+    NSMutableString *scoreLine = [NSMutableString stringWithFormat:@"当前元素评分：%.0f（14 维组权重）",
                                   selfScore.totalScore];
+    if (selfScore.behaviorEvidenceCollected) {
+        [scoreLine appendString:@" · 已含深度扫描行为证据"];
+    }
     if (selfScore.isProtected) {
         [scoreLine appendString:@"（系统保护）"];
     } else if (selfReason.length > 0) {

@@ -626,9 +626,11 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     } else if (row == 1) {
         FLEXingElementScore *score = report.selfScore;
         NSString *reason = score.reasons.firstObject;
-        cell.textLabel.text = [NSString stringWithFormat:@"自身评分：%.0f / 100%@",
-                               score.totalScore, score.isProtected ? @"（系统保护）" : @""];
-        cell.detailTextLabel.text = reason.length > 0 ? reason : @"按文本 / 类型 / 面积 / 交互 / 历史五维评分";
+        cell.textLabel.text = [NSString stringWithFormat:@"自身评分：%.0f / 100%@%@",
+                               score.totalScore, score.isProtected ? @"（系统保护）" : @"",
+                               score.behaviorEvidenceCollected ? @" · 含深度扫描行为证据" : @""];
+        cell.detailTextLabel.text = reason.length > 0 ? reason
+            : @"按 14 维组权重综合评分（结构 / 行为 / 语义 / 交互 / 历史）";
     } else if (row == 2) {
         FLEXingSiblingRelation *relation = report.siblingRelation;
         cell.textLabel.text = @"兄弟关系";

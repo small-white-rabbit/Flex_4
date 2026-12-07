@@ -8,6 +8,7 @@
 #import "FLEXingLaunchLifecycleAnalyzer.h"
 #import "FLEXingFeedStructureAnalyzer.h"
 #import "FLEXingElementScorer.h"
+#import "FLEXingAdEvidenceModel.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingMethodAnalyzer.h"
 #import "FLEXingAdSDKPresets.h"
@@ -399,7 +400,9 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
         }
     }
 
-    node.isKeyPoint = (score.totalScore >= 60.0 || score.isProtected ||
+    // 总分改用 14 维组权重后，关键点门槛由旧的 60 对齐到 §4.2
+    // 「60~79 较高概率」起点（数值不变，语义改为显式分档常量）。
+    node.isKeyPoint = (score.totalScore >= FLEXingAdScoreThresholdKeyPoint || score.isProtected ||
                        node.hasRule || node.sdkName.length > 0);
     return node;
 }

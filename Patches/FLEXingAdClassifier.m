@@ -6,6 +6,7 @@
 #import "FLEXingAdClassifier.h"
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingElementScorer.h"
+#import "FLEXingAdEvidenceModel.h"
 #import "FLEXingSmartReport.h"   // FLEXingSDKPresence / FLEXingSDKConfidence
 
 @implementation FLEXingAdClassifier
@@ -89,7 +90,7 @@
                                            weight:12]];
     }
 
-    // E3 弱证据 / E4 负面证据：复用元素评分器（五维打分 + 保护名单判定）。
+    // E3 弱证据 / E4 负面证据：复用元素评分器（14 维组权重 + 保护名单判定）。
     if (selfScore) {
         if (selfScore.isProtected) {
             [candidate addEvidence:
@@ -97,8 +98,10 @@
                                             sourceTag:@"Negative"
                                                  text:@"元素评分器判定为系统/保护名单对象"
                                                weight:-32]];
-        } else if (selfScore.totalScore >= 40) {
-            NSString *reason = selfScore.reasons.firstObject ?: @"文本/类型/面积/交互/历史综合打分较高";
+        } else if (selfScore.totalScore >= FLEXingAdScoreThresholdSuspect) {
+            // 总分改按 14 维组权重后，弱证据门槛由旧的 40 对齐到新分档
+            // 「30~59 疑似，继续观察」起点，语义保持「非证据不足即补一条弱证据」。
+            NSString *reason = selfScore.reasons.firstObject ?: @"多维综合打分达到「疑似」档";
             [candidate addEvidence:
                 [FLEXingAdEvidence evidenceWithLevel:FLEXingAdEvidenceLevelWeak
                                             sourceTag:@"Priors"
