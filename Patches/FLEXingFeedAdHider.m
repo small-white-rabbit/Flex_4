@@ -271,7 +271,7 @@ static NSArray<NSString *> *FLEXingFeedAdCollectClassNames(void) {
             Class parent = class_getSuperclass(cls);
             if (parent &&
                 (FLEXingFeedAdClassLooksLikeAd(parent) ||
-                 [FLEXingAdMemoryIsKnownAdClass(gFeedAdBundleID, NSStringFromClass(parent))])) {
+                 FLEXingAdMemoryIsKnownAdClass(gFeedAdBundleID, NSStringFromClass(parent)))) {
                 continue;
             }
             [result addObject:name];
