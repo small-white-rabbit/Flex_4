@@ -324,6 +324,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
+@property (nonatomic, strong) UISwitch *shakeJumpGuardSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -423,6 +424,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     // 占位自愈：广告藏起来之后那块空白由尺寸层收掉（table 自适应行高 /
     // collection self-sizing / IGListKit 都覆盖）。默认开，可通过这里关闭。
     FLEXingSavePlaceholderHealEnabled(sender.isOn);
+}
+
+- (void)shakeJumpGuardSwitchChanged:(UISwitch *)sender {
+    // 摇一摇跳转拦截：把广告专属的摇一摇/传感器类的启动方法换成空实现。
+    // 关闭后需重启目标 App 才彻底恢复（钩子已在方法表里）。
+    FLEXingSaveShakeJumpGuardEnabled(sender.isOn);
 }
 
 - (void)confirmClearLearnedPoints {
@@ -555,7 +562,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 5;   // 第 4 行：清除已学习的跳过位置；第 5 行：列表占位自愈
+        case 0: return 6;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈；6：摇一摇跳转拦截
         case 1: return 3;
         case 2: return 6;
         case 3: return 3;
@@ -618,6 +625,18 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             }
             self.placeholderHealSwitch.on = FLEXingGetPlaceholderHealEnabled();
             cell.accessoryView = self.placeholderHealSwitch;
+        } else if (indexPath.row == 5) {
+            cell.textLabel.text = @"摇一摇跳转拦截";
+            cell.detailTextLabel.text = @"默认开：把广告专属的摇一摇/传感器视图控制器的启动方法换成空实现，晃动手机不再跳转 App Store 或别的 App；App 自己的摇动功能不受影响。关闭后需重启目标 App 才彻底恢复";
+            cell.detailTextLabel.numberOfLines = 3;
+            if (!self.shakeJumpGuardSwitch) {
+                self.shakeJumpGuardSwitch = [[UISwitch alloc] init];
+                [self.shakeJumpGuardSwitch addTarget:self
+                                              action:@selector(shakeJumpGuardSwitchChanged:)
+                                    forControlEvents:UIControlEventValueChanged];
+            }
+            self.shakeJumpGuardSwitch.on = FLEXingGetShakeJumpGuardEnabled();
+            cell.accessoryView = self.shakeJumpGuardSwitch;
         }
         return cell;
     }

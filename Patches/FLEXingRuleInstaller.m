@@ -10,6 +10,7 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingPlaceholderHealer.h"
 #import "FLEXingPullPosterGuard.h"
+#import "FLEXingShakeJumpGuard.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingLazyLoadController.h"
 #import "FLEXingNetworkAdBlocker.h"
@@ -168,6 +169,11 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 否则用户只为某 App 打开「备用跳过」而关掉规则时，watcher 永远不会被启动。
     // 内部 dispatch_once，ctor 里两个调用点重复触发也不会重复武装。
     FLEXingStartLaunchSkipWatcher(bundleID);
+
+    // 摇一摇跳转拦截：与规则解耦，只看自己的开关（ShakeJumpGuardEnabled）。
+    // 放在 PatchesEnabled 门禁之前：用户可能只想关规则、但继续拦摇一摇广告。
+    // 内部自带开关判断与幂等保护，重复调用无副作用。
+    [[FLEXingShakeJumpGuard sharedGuard] startForBundle:bundleID];
 
     // ── 序 1：补丁开关判断（与 FLEX UI 启用状态无关）─────────────────────────
     // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。

@@ -26,6 +26,8 @@ static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
 static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
 // 列表占位自愈（F6）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
 static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
+// 摇一摇跳转拦截：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
+static NSString * const kShakeJumpGuard         = @"ShakeJumpGuardEnabled";
 static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
 static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
@@ -632,6 +634,62 @@ BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier) {
     NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
     if (!app || ![app objectForKey:kPlaceholderHeal]) return YES;
     [app removeObjectForKey:kPlaceholderHeal];
+    NSMutableDictionary *mutableApps = [apps mutableCopy];
+    mutableApps[bundleIdentifier] = app;
+    prefs[kApplicationsKey] = mutableApps;
+
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0 error:&err];
+    if (!data) return NO;
+    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (ok) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
+    }
+    return ok;
+}
+
+// ─── 摇一摇跳转拦截 ─────────────────────────────────────────────────────────
+// 与「启动广告备用跳过」/「列表占位自愈」同一套开关形态：root 总开关 + 单 App 覆盖，
+// 默认开启（广告传感器不启动，App 自己的摇动功能不受影响）。
+
+BOOL FLEXingGetShakeJumpGuardEnabled(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *value = preferences[kShakeJumpGuard];
+    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : YES;
+}
+
+NSNumber *FLEXingGetShakeJumpGuardOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    id value = _appDict(bundleIdentifier)[kShakeJumpGuard];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+BOOL FLEXingIsShakeJumpGuardEnabledForBundle(NSString *bundleIdentifier) {
+    NSNumber *override = FLEXingGetShakeJumpGuardOverride(bundleIdentifier);
+    if (override) return override.boolValue;
+    return FLEXingGetShakeJumpGuardEnabled();
+}
+
+BOOL FLEXingSaveShakeJumpGuardEnabled(BOOL enabled) {
+    return _saveRootKey(kShakeJumpGuard, @(enabled));
+}
+
+BOOL FLEXingSaveShakeJumpGuardOverride(NSString *bundleIdentifier, BOOL enabled) {
+    if (bundleIdentifier.length == 0) return NO;
+    return _saveBundleKey(bundleIdentifier, kShakeJumpGuard, @(enabled));
+}
+
+BOOL FLEXingClearShakeJumpGuardOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *apps = prefs[kApplicationsKey];
+    if (![apps isKindOfClass:NSDictionary.class]) return YES; // 本就没有覆盖
+    NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
+    if (!app || ![app objectForKey:kShakeJumpGuard]) return YES;
+    [app removeObjectForKey:kShakeJumpGuard];
     NSMutableDictionary *mutableApps = [apps mutableCopy];
     mutableApps[bundleIdentifier] = app;
     prefs[kApplicationsKey] = mutableApps;
