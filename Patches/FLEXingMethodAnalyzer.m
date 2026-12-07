@@ -15,6 +15,21 @@ static void FLEXingInvalidateCaseKnowledgeCache(void);
 // 全局类扫描结果缓存（按进程 + bundleID）。
 static NSArray<FLEXingMethodCandidate *> *gFLEXingGlobalCache;
 static NSString *gFLEXingGlobalCacheBundleID;
+/// 案例库指纹：只有案例库内容变化才需要作废上面的扫描结果。
+static NSString *gFLEXingGlobalCacheCaseFingerprint;
+
+/// 分词与 NSMethodSignature 都是纯函数，而同一个 selector、同一份 typeEncoding
+/// 会在成千上万个类里反复出现。进程内缓存后全军深度扫描只需真正计算一次，
+/// 其余全部命中缓存（NSCache 自带线程安全与容量淘汰）。
+static NSCache *FLEXingAnalysisCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 30000;
+    });
+    return cache;
+}
 
 @interface FLEXingMethodAnalyzer ()
 + (BOOL)_isSystemClass:(Class)cls;
@@ -173,25 +188,53 @@ static NSSet<NSString *> *FLEXingDangerSelectors(void) {
 /// 避免把 LoadView、ShadowView、AddressView 里的字母 "ad" 误判成广告。
 /// 注意要按标准 camelCase 规则拆：连续大写（ADBanner、GADBanner）不能被拆成
 /// 单字母，否则 ADView 里的 "ad" 会漏掉。
-static NSSet<NSString *> *FLEXingTokensInSelector(NSString *selector) {
-    NSMutableString *spaced = [NSMutableString stringWithCapacity:selector.length * 2];
-    NSCharacterSet *uppercase = [NSCharacterSet uppercaseLetterCharacterSet];
-    NSCharacterSet *lowercase = [NSCharacterSet lowercaseLetterCharacterSet];
+/// ASCII 走直接比较，避开每个字符多次 characterIsMember: 消息发送；非 ASCII
+/// 仍回退到 NSCharacterSet，保证与原实现完全等价。
+static inline BOOL FLEXingUnicharIsUpper(unichar ch) {
+    if (ch <= 127) return (ch >= 'A' && ch <= 'Z');
+    return [[NSCharacterSet uppercaseLetterCharacterSet] characterIsMember:ch];
+}
+static inline BOOL FLEXingUnicharIsLower(unichar ch) {
+    if (ch <= 127) return (ch >= 'a' && ch <= 'z');
+    return [[NSCharacterSet lowercaseLetterCharacterSet] characterIsMember:ch];
+}
 
-    for (NSUInteger i = 0; i < selector.length; i++) {
-        unichar ch = [selector characterAtIndex:i];
-        if (i > 0 && [uppercase characterIsMember:ch]) {
-            unichar prev = [selector characterAtIndex:i - 1];
-            BOOL prevIsLowerOrDigit = [lowercase characterIsMember:prev] ||
+static NSSet<NSString *> *FLEXingTokensInSelector(NSString *selector) {
+    NSUInteger length = selector.length;
+    if (length == 0) return [NSSet set];
+
+    NSString *cacheKey = [@"T|" stringByAppendingString:selector];
+    NSCache *cache = FLEXingAnalysisCache();
+    NSSet<NSString *> *cached = [cache objectForKey:cacheKey];
+    if (cached) return cached;
+
+    // 原实现逐字符 appendFormat:@"%C"，几十万个方法 × 几十字符会产生数百万次
+    // 字符串格式化。改为一次性取 UTF-16 缓冲 + 单次 initWithCharacters: 构造。
+    unichar *src = (unichar *)malloc(length * sizeof(unichar));
+    unichar *dst = (unichar *)malloc((length * 2 + 1) * sizeof(unichar));
+    if (!src || !dst) {
+        free(src); free(dst);
+        return [NSSet set];
+    }
+    [selector getCharacters:src range:NSMakeRange(0, length)];
+
+    NSUInteger out = 0;
+    for (NSUInteger i = 0; i < length; i++) {
+        unichar ch = src[i];
+        if (i > 0 && FLEXingUnicharIsUpper(ch)) {
+            unichar prev = src[i - 1];
+            BOOL prevIsLowerOrDigit = FLEXingUnicharIsLower(prev) ||
                                       (prev >= '0' && prev <= '9');
-            BOOL nextIsLower = (i + 1 < selector.length) &&
-                               [lowercase characterIsMember:[selector characterAtIndex:i + 1]];
-            if (prevIsLowerOrDigit || ([uppercase characterIsMember:prev] && nextIsLower)) {
-                [spaced appendString:@" "];
+            BOOL nextIsLower = (i + 1 < length) && FLEXingUnicharIsLower(src[i + 1]);
+            if (prevIsLowerOrDigit || (FLEXingUnicharIsUpper(prev) && nextIsLower)) {
+                dst[out++] = ' ';
             }
         }
-        [spaced appendFormat:@"%C", ch];
+        dst[out++] = ch;
     }
+    NSString *spaced = [[NSString alloc] initWithCharacters:dst length:out];
+    free(src);
+    free(dst);
 
     NSArray<NSString *> *parts = [[spaced lowercaseString]
         componentsSeparatedByCharactersInSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]];
@@ -199,7 +242,9 @@ static NSSet<NSString *> *FLEXingTokensInSelector(NSString *selector) {
     for (NSString *part in parts) {
         if (part.length > 0) [tokens addObject:part];
     }
-    return tokens;
+    NSSet<NSString *> *result = [tokens copy];
+    [cache setObject:result forKey:cacheKey];
+    return result;
 }
 
 static BOOL FLEXingSelectorIsSetter(NSString *selector, NSUInteger parameterCount) {
@@ -218,11 +263,22 @@ static NSMethodSignature *FLEXingSafeMethodSignature(const char *encoding) {
     if (strchr(encoding, '(') || strchr(encoding, '^') || strchr(encoding, '[')) {
         return nil;
     }
+    // 同一份 typeEncoding 在几千个类里重复出现；解析签名（含 @try）比做一次
+    // 字典查找贵得多，失败结果也缓存成 NSNull，避免反复抛异常。
+    NSString *cacheKey = [NSString stringWithFormat:@"S|%s", encoding];
+    if (!cacheKey) return nil;
+    NSCache *cache = FLEXingAnalysisCache();
+    id cached = [cache objectForKey:cacheKey];
+    if (cached) return [cached isKindOfClass:NSNull.class] ? nil : (NSMethodSignature *)cached;
+
+    NSMethodSignature *signature = nil;
     @try {
-        return [NSMethodSignature signatureWithObjCTypes:encoding];
+        signature = [NSMethodSignature signatureWithObjCTypes:encoding];
     } @catch (NSException *exception) {
-        return nil;
+        signature = nil;
     }
+    [cache setObject:(signature ?: (id)[NSNull null]) forKey:cacheKey];
+    return signature;
 }
 
 typedef NS_ENUM(NSInteger, FLEXingMethodReturnKind) {
@@ -678,12 +734,44 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
 // Flex3 里大量有效补丁打在非视图类上（广告管理器、开关配置、启动流程）。
 // 这里只扫主 App 二进制内的类，避免系统类和 tweak 自身混进来。
 
+/// 案例库指纹（数量 + 最新验证时间 + 最后一条 caseID）：足以识别新增 / 更新，
+/// 且只需读一次内存副本，比重新扫描几万个类便宜几个数量级。
+static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
+    NSArray<FLEXingAdCase *> *cases = [[FLEXingAdCaseStore sharedStore] casesForBundle:bundleID];
+    NSTimeInterval newest = 0;
+    NSString *lastID = @"";
+    for (FLEXingAdCase *adCase in cases) {
+        if (adCase.lastVerifiedAt > newest) newest = adCase.lastVerifiedAt;
+        if (adCase.caseID.length > 0) lastID = adCase.caseID;
+    }
+    return [NSString stringWithFormat:@"%@|%lu|%.0f|%@", bundleID,
+            (unsigned long)cases.count, newest, lastID];
+}
+
 + (void)invalidateGlobalClassCache {
     @synchronized (self) {
         gFLEXingGlobalCache = nil;
         gFLEXingGlobalCacheBundleID = nil;
+        gFLEXingGlobalCacheCaseFingerprint = nil;
     }
     // 案例库更新后，知识库索引也要一起失效，避免继续用旧分数。
+    FLEXingInvalidateCaseKnowledgeCache();
+}
+
++ (void)invalidateGlobalClassCacheIfCaseLibraryChanged {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSString *fingerprint = FLEXingCaseLibraryFingerprint(bundleID);
+    @synchronized (self) {
+        // 案例库没变就保留扫描结果：重复打开页面直接命中缓存，无需再跑一遍全类分析。
+        if (gFLEXingGlobalCache &&
+            [gFLEXingGlobalCacheBundleID isEqualToString:bundleID] &&
+            [gFLEXingGlobalCacheCaseFingerprint isEqualToString:fingerprint]) {
+            return;
+        }
+        gFLEXingGlobalCache = nil;
+        gFLEXingGlobalCacheBundleID = nil;
+        gFLEXingGlobalCacheCaseFingerprint = fingerprint;
+    }
     FLEXingInvalidateCaseKnowledgeCache();
 }
 
@@ -716,6 +804,9 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
         @synchronized (self) {
             gFLEXingGlobalCache = cached;
             gFLEXingGlobalCacheBundleID = bundleID;
+            if (gFLEXingGlobalCacheCaseFingerprint.length == 0) {
+                gFLEXingGlobalCacheCaseFingerprint = FLEXingCaseLibraryFingerprint(bundleID);
+            }
         }
     }
     if (maxCount > 0 && cached.count > (NSUInteger)maxCount) {
@@ -832,7 +923,9 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
             }
         }
 
-        if (progress && (i % 500 == 0 || i == classCount - 1)) {
+        // 进度回调需要拷贝一份候选快照给主线程，频率过高会拖慢扫描本身。
+        // 每 1500 个类或最后一批才上报，UI 进度仍足够平滑。
+        if (progress && (i % 1500 == 0 || i == classCount - 1)) {
             progress((NSUInteger)(i + 1), (NSUInteger)classCount, [candidates copy]);
         }
     }
@@ -867,6 +960,19 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
     unsigned int methodCount = 0;
     Method *methods = class_copyMethodList(methodOwner, &methodCount);
     if (!methods) return;
+
+    // 类级不变量只算一次。原实现在「每个方法」里都重复分词类名、查角色、
+    // 读案例库索引、算 groupTitle —— 一个类几十个方法就是几十倍浪费，
+    // 乘以几万个类正是全军深度扫描最耗时的地方。
+    NSSet<NSString *> *ownerClassTokens = FLEXingTokensInSelector(className);
+    FLEXingAdControlRole role = [FLEXingAdControlHeuristics roleForClassName:className];
+    BOOL classAdRelated = [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:className] ||
+                          classStrong != nil || classWeak != nil || sdkName.length > 0;
+    NSString *caseBundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSDictionary<NSString *, NSDictionary *> *caseIndex = FLEXingCaseKnowledgeForBundle(caseBundleID);
+    NSString *lowerClassName = className.lowercaseString;
+    NSString *classCaseKey = [NSString stringWithFormat:@"%@|*", lowerClassName];
+    NSString *groupTitle = [self _groupTitleForImagePath:imagePath sdkName:sdkName];
 
     for (unsigned int j = 0; j < methodCount; j++) {
         Method method = methods[j];
@@ -941,12 +1047,8 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
             ([FLEXingWeakRemoveTokens() containsObject:removeKeyword] || containerHeuristic);
 
         BOOL adMarkerGetter = FLEXingSelectorIsAdMarkerGetter(selector);
-        NSSet<NSString *> *ownerClassTokens = FLEXingTokensInSelector(className);
-        FLEXingAdControlRole role = [FLEXingAdControlHeuristics roleForClassName:className];
-        BOOL classAdRelated = [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:className] ||
-                              classStrong != nil || classWeak != nil || sdkName.length > 0;
-
         // 多维评分：方法语义 + 类语义/角色 + 行为签名 + 一致性约束 + 负向 + 案例库知识。
+        // ownerClassTokens / role / classAdRelated / caseIndex / groupTitle 均复用类级结果。
         CGFloat score = 6;
         NSMutableArray<NSString *> *dimensions = [NSMutableArray array];
 
@@ -1033,13 +1135,9 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
             [dimensions addObject:@"layout -15"];
         }
 
-        // 案例库作为知识库：同 bundle 下验证通过的案例优先。
-        NSString *caseBundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-        NSDictionary<NSString *, NSDictionary *> *caseIndex =
-            FLEXingCaseKnowledgeForBundle(caseBundleID);
+        // 案例库作为知识库：同 bundle 下验证通过的案例优先（索引已在类级建好）。
         NSString *exactCaseKey = [NSString stringWithFormat:@"%@|%@",
-                                  className.lowercaseString, selector.lowercaseString];
-        NSString *classCaseKey = [NSString stringWithFormat:@"%@|*", className.lowercaseString];
+                                  lowerClassName, selector.lowercaseString];
         NSDictionary *caseHit = caseIndex[exactCaseKey] ?: caseIndex[classCaseKey];
         NSString *historyPurpose = nil;
         if (caseHit) {
@@ -1084,7 +1182,7 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
         candidate.isClassMethod = classMeta;
         candidate.imagePath = imagePath;
         candidate.sdkName = sdkName;
-        candidate.groupTitle = [self _groupTitleForImagePath:imagePath sdkName:sdkName];
+        candidate.groupTitle = groupTitle;
         NSString *purpose = historyPurpose ?: FLEXingPurposeForCandidate(className, ownerClassTokens, tokens, role,
                                                         adMarkerGetter, feedDataGetter,
                                                         spaceKeyword != nil, removeKeyword != nil,

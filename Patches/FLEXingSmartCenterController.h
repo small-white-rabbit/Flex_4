@@ -19,6 +19,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onQuickAdd)(UIView *view);
 /// 打开完整的 METHODS 智能分析选择器。
 @property (nonatomic, copy, nullable) void (^onPresentMethodPicker)(UIView *view);
+/// 「查看全部方法候选」：直接传首页那份已排序的完整候选，必须与前 8 条同源同序。
+/// 旧实现会另跑一次 rankCandidatesForView（深度/上限/环境类都不同），导致完整列表
+/// 里根本找不到首页显示的那几条，看起来像一组固定条目。
+@property (nonatomic, copy, nullable) void (^onPresentAllMethodCandidates)(NSArray<FLEXingMethodCandidate *> *candidates);
 /// 打开分组 / 搜索 / 分页的全局类选择器。
 @property (nonatomic, copy, nullable) void (^onPresentGlobalClasses)(void);
 /// 打开现有 SDK 预设页（查看全部预设）。

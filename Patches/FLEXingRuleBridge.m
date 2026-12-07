@@ -48,6 +48,10 @@
                              host:(UIViewController *)host;
 - (void)_presentSmartMethodPickerForView:(UIView *)view
                                     host:(UIViewController *)host;
+- (void)_presentMethodCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
+                         forView:(UIView *)view
+                            host:(UIViewController *)host
+                           title:(NSString *)title;
 - (void)_commitMethodCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
                            host:(UIViewController *)host;
 - (FLEXingRule *)draftL1RuleFromClass:(NSString *)className
@@ -425,7 +429,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                              target:self action:@selector(_cancel)];
 
     UILabel *header = [[UILabel alloc] init];
-    header.text = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；isAd 这类广告标记 getter 会建议返回 NO（条目不再被当成广告）；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter；过滤广告条目用于信息流数据数组（按 isAd/adType 识别）。";
+    NSString *base = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；isAd 这类广告标记 getter 会建议返回 NO（条目不再被当成广告）；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter；过滤广告条目用于信息流数据数组（按 isAd/adType 识别）。";
+    NSString *prefix = self.customTitle.length > 0
+        ? [NSString stringWithFormat:
+            @"共 %lu 条候选，与智能识别中心「方法候选」同源同序，前 8 条就是首页展示的那几条。\n\n",
+            (unsigned long)self.candidates.count]
+        : [NSString stringWithFormat:@"共 %lu 条候选，按相关度降序排列。\n\n",
+            (unsigned long)self.candidates.count];
+    header.text = [prefix stringByAppendingString:base];
     header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     header.textColor = UIColor.secondaryLabelColor;
     header.numberOfLines = 0;
@@ -967,6 +978,17 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         __strong typeof(weakCenter) strongCenter = weakCenter;
         if (!strongSelf || !strongCenter || !picked) return;
         [strongSelf _presentSmartMethodPickerForView:picked host:strongCenter];
+    };
+    // 「查看全部方法候选」直接复用智能识别中心已算好的那份完整候选，
+    // 保证列表开头就是首页展示的前 8 条，顺序、分数、规则联动完全一致。
+    center.onPresentAllMethodCandidates = ^(NSArray<FLEXingMethodCandidate *> *allCandidates) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong typeof(weakCenter) strongCenter = weakCenter;
+        if (!strongSelf || !strongCenter) return;
+        [strongSelf _presentMethodCandidates:allCandidates
+                                    forView:view
+                                       host:strongCenter
+                                      title:@"智能识别 · 全部方法候选"];
     };
     center.onPresentGlobalClasses = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1643,13 +1665,24 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 // ─── METHODS 智能分析：入口与批量落盘 ────────────────────────────────────────
 
 - (void)_presentSmartMethodPickerForView:(UIView *)view host:(UIViewController *)host {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     NSArray<FLEXingMethodCandidate *> *candidates =
         [FLEXingMethodAnalyzer rankCandidatesForView:view maxSuperclassDepth:3 maxCount:80];
+    [self _presentMethodCandidates:candidates forView:view host:host title:nil];
+}
 
+/// 方法候选列表的统一呈现：调用方直接给出候选数组。
+/// 智能识别中心的「查看全部」会把它自己那份 report.methodCandidates 原样传进来，
+/// 不再另跑一次 rankCandidatesForView —— 两次分析参数（深度 5/3、上限 120/80、
+/// 是否合并环境关键类）不同，结果自然对不上，旧版看起来就像一组固定条目。
+- (void)_presentMethodCandidates:(NSArray<FLEXingMethodCandidate *> *)candidates
+                         forView:(UIView *)view
+                            host:(UIViewController *)host
+                           title:(NSString *)title {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     FLEXingSmartMethodPickerController *picker =
         [[FLEXingSmartMethodPickerController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    picker.candidates = candidates;
+    picker.candidates = candidates ?: @[];
+    picker.customTitle = title;
 
     __weak typeof(self) weakSelf = self;
     picker.onConfirm = ^(NSArray<FLEXingMethodCandidate *> *selected) {
@@ -1665,26 +1698,28 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
     // 分析结果可能漏掉一些方法（例如方法定义在非视图类上）。提供跳转到 FLEX
     // 原生完整方法列表的兜底入口，避免"找不到就没办法"。
-    __weak typeof(picker) weakPicker = picker;
-    __weak typeof(navigationController) weakNavigation = navigationController;
-    picker.onRequestAllMethods = ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        __strong typeof(weakPicker) strongPicker = weakPicker;
-        __strong typeof(weakNavigation) strongNavigation = weakNavigation;
-        if (!strongSelf || !strongPicker) return;
+    if (view) {
+        __weak typeof(picker) weakPicker = picker;
+        __weak typeof(navigationController) weakNavigation = navigationController;
+        picker.onRequestAllMethods = ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            __strong typeof(weakPicker) strongPicker = weakPicker;
+            __strong typeof(weakNavigation) strongNavigation = weakNavigation;
+            if (!strongSelf || !strongPicker) return;
 
-        Class listClass = NSClassFromString(@"FLEXingMethodListController");
-        SEL initSelector = NSSelectorFromString(@"initWithClass:bundleID:");
-        if (!listClass || ![listClass instancesRespondToSelector:initSelector] || !strongNavigation) {
-            [strongSelf _showAlert:@"当前版本无法打开完整方法列表" host:strongPicker];
-            return;
-        }
-        id list = ((id (*)(id, SEL, Class, id))objc_msgSend)([listClass alloc], initSelector,
-                                                            view.class, bundleID);
-        if ([list isKindOfClass:UIViewController.class]) {
-            [strongNavigation pushViewController:list animated:YES];
-        }
-    };
+            Class listClass = NSClassFromString(@"FLEXingMethodListController");
+            SEL initSelector = NSSelectorFromString(@"initWithClass:bundleID:");
+            if (!listClass || ![listClass instancesRespondToSelector:initSelector] || !strongNavigation) {
+                [strongSelf _showAlert:@"当前版本无法打开完整方法列表" host:strongPicker];
+                return;
+            }
+            id list = ((id (*)(id, SEL, Class, id))objc_msgSend)([listClass alloc], initSelector,
+                                                                view.class, bundleID);
+            if ([list isKindOfClass:UIViewController.class]) {
+                [strongNavigation pushViewController:list animated:YES];
+            }
+        };
+    }
 
     navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
     [self _presentSafely:navigationController onHost:host];

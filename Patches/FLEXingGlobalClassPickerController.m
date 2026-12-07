@@ -43,6 +43,15 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
 @property (nonatomic, assign) BOOL lastAllSelected;
 
+/// 分组结果缓存：_visibleSections 原先在 numberOfSections / titleForHeader /
+/// numberOfRows / cellForRow 里各算一次，每次都遍历全部候选并重建分组字典，
+/// 候选上万时是 O(行数 × 候选数)。数据源不变时只算一次。
+@property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *cachedVisibleCandidates;
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *cachedVisibleSections;
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *cachedGroupTotalCounts;
+@property (nonatomic) NSUInteger cachedHiddenLowScoreCount;
+@property (nonatomic) BOOL sectionsDirty;
+
 @end
 
 @implementation FLEXingGlobalClassPickerController
@@ -55,6 +64,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
         _filteredCandidates = @[];
         _showAllLowScores = NO;
         _progressText = @"";
+        _sectionsDirty = YES;
     }
     return self;
 }
@@ -121,8 +131,9 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 // ─── 扫描 ────────────────────────────────────────────────────────────────────
 
 - (void)_startScan {
-    // 每次打开/重扫都丢弃旧缓存，让新写入的案例库立即参与多维评分。
-    [FLEXingMethodAnalyzer invalidateGlobalClassCache];
+    // 案例库是影响评分的唯一外部输入：内容没变就复用上次扫描结果（秒开），
+    // 只有案例库确实变化时才作废缓存重新全类分析。
+    [FLEXingMethodAnalyzer invalidateGlobalClassCacheIfCaseLibraryChanged];
     self.scanning = YES;
     self.cancelled = NO;
     self.scannedCount = 0;
@@ -166,6 +177,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     self.scanning = NO;
     [self _applyRuleLinkage:candidates];
     self.allCandidates = candidates ?: @[];
+    [self _invalidateSections];
     // 扫描期间用户可能已经在搜索框里输入了关键词，这里必须沿用当前关键词重新过滤，
     // 否则扫描结束会把筛选结果重置成全量，看起来就像搜索没生效。
     [self updateSearchResultsForSearchController:self.searchController];
@@ -220,43 +232,52 @@ static NSInteger FLEXingGroupRank(NSString *title) {
 
 // ─── 分组 / 分页 ─────────────────────────────────────────────────────────────
 
+/// 数据 / 筛选 / 展开状态变化后标记失效，下一次读取时统一重算一次。
+- (void)_invalidateSections {
+    self.sectionsDirty = YES;
+}
+
 - (NSArray<FLEXingMethodCandidate *> *)_visibleCandidates {
-    if (self.filteredCandidates.count == 0) return @[];
-    NSMutableArray<FLEXingMethodCandidate *> *visible =
-        [NSMutableArray arrayWithCapacity:self.filteredCandidates.count];
-    NSUInteger lowScoreShown = 0;
-    for (FLEXingMethodCandidate *candidate in self.filteredCandidates) {
-        if (candidate.score >= FLEXingGlobalHighScoreThreshold) {
-            [visible addObject:candidate];
-            continue;
-        }
-        if (self.showAllLowScores || lowScoreShown < FLEXingGlobalLowScoreDefaultLimit) {
-            [visible addObject:candidate];
-            lowScoreShown++;
-        }
-    }
-    return visible;
+    if (self.sectionsDirty || !self.cachedVisibleSections) [self _visibleSections];
+    return self.cachedVisibleCandidates ?: @[];
 }
 
 - (NSUInteger)_hiddenLowScoreCount {
-    if (self.showAllLowScores) return 0;
-    NSUInteger lowScoreTotal = 0;
-    for (FLEXingMethodCandidate *candidate in self.filteredCandidates) {
-        if (candidate.score < FLEXingGlobalHighScoreThreshold) lowScoreTotal++;
-    }
-    return lowScoreTotal > FLEXingGlobalLowScoreDefaultLimit
-        ? lowScoreTotal - FLEXingGlobalLowScoreDefaultLimit : 0;
+    if (self.sectionsDirty || !self.cachedVisibleSections) [self _visibleSections];
+    return self.cachedHiddenLowScoreCount;
 }
 
+/// 一次遍历同时产出：可见候选、分组、各组总数、被折叠的低分数量。
+/// 结果缓存后所有 tableView 数据源方法都是 O(1) 读取，不再逐行重算全量候选。
 - (NSArray<NSDictionary<NSString *, id> *> *)_visibleSections {
-    if (self.filteredCandidates.count == 0) return @[];
+    if (!self.sectionsDirty && self.cachedVisibleSections) return self.cachedVisibleSections;
 
-    NSArray<FLEXingMethodCandidate *> *visible = [self _visibleCandidates];
-
+    NSArray<FLEXingMethodCandidate *> *source = self.filteredCandidates ?: @[];
+    NSMutableArray<FLEXingMethodCandidate *> *visible =
+        [NSMutableArray arrayWithCapacity:source.count];
     NSMutableDictionary<NSString *, NSMutableArray<FLEXingMethodCandidate *> *> *grouped =
         [NSMutableDictionary dictionary];
-    for (FLEXingMethodCandidate *candidate in visible) {
-        NSString *title = candidate.groupTitle.length > 0 ? candidate.groupTitle : FLEXingGlobalGroupMain;
+    NSMutableDictionary<NSString *, NSNumber *> *groupTotals = [NSMutableDictionary dictionary];
+    NSUInteger lowScoreShown = 0;
+    NSUInteger lowScoreTotal = 0;
+
+    for (FLEXingMethodCandidate *candidate in source) {
+        NSString *title = candidate.groupTitle.length > 0
+            ? candidate.groupTitle : FLEXingGlobalGroupMain;
+        groupTotals[title] = @([groupTotals[title] unsignedIntegerValue] + 1);
+
+        BOOL include = NO;
+        if (candidate.score >= FLEXingGlobalHighScoreThreshold) {
+            include = YES;
+        } else {
+            lowScoreTotal++;
+            if (self.showAllLowScores || lowScoreShown < FLEXingGlobalLowScoreDefaultLimit) {
+                include = YES;
+                lowScoreShown++;
+            }
+        }
+        if (!include) continue;
+        [visible addObject:candidate];
         if (!grouped[title]) grouped[title] = [NSMutableArray array];
         [grouped[title] addObject:candidate];
     }
@@ -273,17 +294,20 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     for (NSString *title in titles) {
         [sections addObject:@{@"title": title, @"candidates": grouped[title]}];
     }
-    return sections;
+
+    self.cachedVisibleCandidates = [visible copy];
+    self.cachedVisibleSections = [sections copy];
+    self.cachedGroupTotalCounts = [groupTotals copy];
+    self.cachedHiddenLowScoreCount =
+        (self.showAllLowScores || lowScoreTotal <= FLEXingGlobalLowScoreDefaultLimit)
+            ? 0 : lowScoreTotal - FLEXingGlobalLowScoreDefaultLimit;
+    self.sectionsDirty = NO;
+    return self.cachedVisibleSections;
 }
 
 - (NSUInteger)_totalCountForGroupTitle:(NSString *)title {
-    NSUInteger count = 0;
-    for (FLEXingMethodCandidate *candidate in self.filteredCandidates) {
-        NSString *candidateTitle = candidate.groupTitle.length > 0
-            ? candidate.groupTitle : FLEXingGlobalGroupMain;
-        if ([candidateTitle isEqualToString:title]) count++;
-    }
-    return count;
+    if (self.sectionsDirty || !self.cachedVisibleSections) [self _visibleSections];
+    return [self.cachedGroupTotalCounts[title] unsignedIntegerValue];
 }
 
 - (void)_reloadAll {
@@ -421,6 +445,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     if (isLast && hasMore && indexPath.row >= (NSInteger)candidates.count) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
         self.showAllLowScores = YES;
+        [self _invalidateSections];
         [self _reloadAll];
         return;
     }
@@ -591,6 +616,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
         }
         [self _updateBatchState];
     }
+    [self _invalidateSections];
     [self _reloadAll];
 }
 

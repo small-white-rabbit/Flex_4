@@ -527,7 +527,9 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         return @"点击行可为该元素添加规则；右侧 ⓘ 展开 / 折叠子节点。";
     }
     if (section == FLEXingSmartCenterSectionMethods && self.report) {
-        return @"只展示相关度最高的前 8 条；「查看全部」可打开完整批量选择。";
+        return [NSString stringWithFormat:
+            @"按相关度排序，只展示前 8 条；「查看全部」是同一份完整候选（共 %lu 条），前 8 条排在最前。",
+            (unsigned long)self.report.methodCandidates.count];
     }
     return nil;
 }
@@ -750,8 +752,9 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     NSInteger shown = (NSInteger)MIN((NSUInteger)8, candidates.count);
 
     if (row >= shown) {
-        cell.textLabel.text = @"查看全部方法候选…";
-        cell.detailTextLabel.text = @"打开完整 METHODS 选择器（批量选择 / 全部方法列表）";
+        cell.textLabel.text = [NSString stringWithFormat:
+            @"查看全部方法候选（%lu 条）…", (unsigned long)candidates.count];
+        cell.detailTextLabel.text = @"与上方同源同序，前 8 条排在最前 · 支持批量选择添加";
         cell.textLabel.textColor = UIColor.linkColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return;
@@ -1043,13 +1046,26 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     });
 }
 
+/// 「查看全部方法候选」统一走这里：传的是 report.methodCandidates 原数组，
+/// 不再重新分析一次，保证完整列表的前 8 条就是首页看到的那 8 条。
+- (void)_presentAllMethodCandidates {
+    NSArray<FLEXingMethodCandidate *> *all = self.report.methodCandidates ?: @[];
+    if (all.count == 0) return;
+    if (self.onPresentAllMethodCandidates) {
+        self.onPresentAllMethodCandidates(all);
+        return;
+    }
+    // 兼容未接新回调的旧调用方。
+    if (self.onPresentMethodPicker && self.targetView) {
+        self.onPresentMethodPicker(self.targetView);
+    }
+}
+
 - (void)_handleMethodSelectionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingMethodCandidate *> *candidates = self.report.methodCandidates;
     NSInteger shown = (NSInteger)MIN((NSUInteger)8, candidates.count);
     if (indexPath.row >= shown) {
-        if (self.onPresentMethodPicker && self.targetView) {
-            self.onPresentMethodPicker(self.targetView);
-        }
+        [self _presentAllMethodCandidates];
         return;
     }
 
@@ -1073,9 +1089,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf.onPresentMethodPicker && strongSelf.targetView) {
-            strongSelf.onPresentMethodPicker(strongSelf.targetView);
-        }
+        [strongSelf _presentAllMethodCandidates];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 

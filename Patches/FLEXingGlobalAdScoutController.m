@@ -99,6 +99,14 @@ static const NSInteger kScoutTextNodesPerView  = 40;
 static const NSInteger kScoutTextBudget        = 32000;
 static const NSTimeInterval kScoutTimeout      = 10.0;
 
+// SDK 集成证据与「全局方法控制点」都是纯 runtime 类表分析，与当前界面无关。
+// 这两步要遍历进程内全部 Objective-C 类，是打开探索页时最重的一段同步工作；
+// 进程内按 bundleID 缓存一次，重复打开秒进，也避免每次都长时间占住主线程。
+static NSSet<NSString *> *gFLEXingScoutIntegratedClassesCache;
+static NSString *gFLEXingScoutIntegratedClassesBundleID;
+static NSArray<FLEXingAdControlSuggestion *> *gFLEXingScoutGlobalSuggestionsCache;
+static NSString *gFLEXingScoutGlobalSuggestionsBundleID;
+
 /// 规则备注统一前缀：用于「一键清空本 App 探索规则」按前缀识别，避免误删用户手工规则。
 static NSString * const kScoutRuleNotePrefix    = @"[全局广告探索]";
 
@@ -2246,6 +2254,17 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) UIBarButtonItem *adSkipFallbackItem;
 @property (nonatomic, strong) UILabel *headerLabel;
 @property (nonatomic, copy) NSString *headerText;
+/// header 布局幂等状态：记录上一次真正应用过的宽度 / 文本 / 高度。
+/// viewDidLayoutSubviews 与 tableHeaderView 赋值会互相触发布局，缺少这层判断会
+/// 形成主线程布局反馈死循环（表现为点开 ads 后整个界面卡死、按钮无响应）。
+@property (nonatomic) CGFloat lastHeaderWidth;
+@property (nonatomic) CGFloat lastHeaderHeight;
+@property (nonatomic, copy) NSString *lastAppliedHeaderText;
+/// 进度文案按时间节流，避免每一批扫描都重排 tableView。
+@property (nonatomic) NSTimeInterval lastHeaderRefresh;
+@property (nonatomic) NSInteger lastHeaderStage;
+/// 页面在扫描启动前就被关闭时，排队的那次 _startScan 必须放弃。
+@property (nonatomic) BOOL pageDismissed;
 
 // 扫描状态（分批让出主线程 + 可取消 + 超时自动停止）
 @property (nonatomic) BOOL scanning;
@@ -2325,9 +2344,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
     self.scanning = YES;
     self.scanCancelled = NO;
+    self.pageDismissed = NO;
     self.scanStage = FLEXingScoutStageTree;
     self.scanStart = [NSDate date].timeIntervalSince1970;
     self.scanCursor = 0;
+    self.lastHeaderRefresh = 0;
+    self.lastHeaderStage = -1;
     self.scanTextBudget = kScoutTextBudget;
     self.scanTotalCells = 0;
     self.scannedViewCount = 0;
@@ -2351,13 +2373,29 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.scanGroupsByClass = [NSMutableDictionary dictionary];
 
     // SDK 集成证据：只认「真实集成 + 至少 Medium」的类，作为最高权重加分项。
-    NSMutableSet<NSString *> *integrated = [NSMutableSet set];
-    for (FLEXingSDKPresence *presence in
-         [FLEXingAdSDKPresets detectPresencesForBundle:self.bundleID]) {
-        if (!presence.isIntegrated) continue;
-        if (presence.confidence < FLEXingSDKConfidenceMedium) continue;
-        for (NSString *name in presence.matchedClasses) {
-            if (name.length > 0) [integrated addObject:name];
+    // detectPresencesForBundle: 首次会枚举全部运行时类，结果只与二进制有关，按进程缓存。
+    NSString *cacheBundleID = self.bundleID ?: @"";
+    NSSet<NSString *> *integrated = nil;
+    @synchronized (FLEXingGlobalAdScoutController.class) {
+        if (gFLEXingScoutIntegratedClassesCache &&
+            [gFLEXingScoutIntegratedClassesBundleID isEqualToString:cacheBundleID]) {
+            integrated = gFLEXingScoutIntegratedClassesCache;
+        }
+    }
+    if (!integrated) {
+        NSMutableSet<NSString *> *collected = [NSMutableSet set];
+        for (FLEXingSDKPresence *presence in
+             [FLEXingAdSDKPresets detectPresencesForBundle:cacheBundleID]) {
+            if (!presence.isIntegrated) continue;
+            if (presence.confidence < FLEXingSDKConfidenceMedium) continue;
+            for (NSString *name in presence.matchedClasses) {
+                if (name.length > 0) [collected addObject:name];
+            }
+        }
+        integrated = [collected copy];
+        @synchronized (FLEXingGlobalAdScoutController.class) {
+            gFLEXingScoutIntegratedClassesCache = integrated;
+            gFLEXingScoutIntegratedClassesBundleID = cacheBundleID;
         }
     }
     self.sdkIntegratedClasses = integrated;
@@ -2383,7 +2421,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 /// 这里缓存文本，先定宽度再 sizeThatFits 算高度，并在 viewDidLayoutSubviews 里按真实
 /// 宽度重排，彻底解决初次载入错位。
 - (void)_setHeaderText:(NSString *)text {
-    self.headerText = text ?: @"";
+    NSString *next = text ?: @"";
+    // 文本没变就不碰布局：扫描状态机每批都会生成进度文案，绝大多数内容相同。
+    if ([next isEqualToString:self.headerText ?: @""]) return;
+    self.headerText = next;
     [self _layoutHeaderForWidth:CGRectGetWidth(self.tableView.bounds)];
 }
 
@@ -2393,14 +2434,31 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     if (!label || !container) return;
     CGFloat safeWidth = width > 0 ? width : CGRectGetWidth(self.tableView.bounds);
     if (safeWidth <= 0) return;
-    CGFloat textWidth = safeWidth - 32.0;
-    label.text = self.headerText;
-    // 先在固定宽度下算真实高度，再设置 frame（顺序不能反）。
+    CGFloat textWidth = MAX(1.0, safeWidth - 32.0);
+    NSString *text = self.headerText ?: @"";
+
+    // 必须先在固定宽度下把文本设好，再 sizeThatFits 算高度（顺序不能反）。
+    if (![label.text isEqualToString:text]) label.text = text;
     CGSize fit = [label sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)];
     CGFloat labelHeight = MAX(24.0, ceil(fit.height));
+
+    // 幂等闸门：宽度 / 文本 / 高度都没变时绝不再次赋值 tableHeaderView。
+    // tableView 的 setTableHeaderView: 会触发一次完整布局 → viewDidLayoutSubviews
+    // → 本方法 → 再次 setTableHeaderView:，无条件赋值就是主线程无限布局循环。
+    BOOL widthChanged  = fabs(safeWidth - self.lastHeaderWidth) > 0.5;
+    BOOL textChanged   = ![text isEqualToString:self.lastAppliedHeaderText ?: @""];
+    BOOL heightChanged = fabs(labelHeight - self.lastHeaderHeight) > 0.5;
+    if (!widthChanged && !textChanged && !heightChanged) return;
+
+    // 状态必须先落地：个别 UIKit 版本在 setTableHeaderView: 内部会同步跑一次
+    // layout → viewDidLayoutSubviews → 本方法。写在赋值之后会形成递归重入。
+    self.lastHeaderWidth = safeWidth;
+    self.lastHeaderHeight = labelHeight;
+    self.lastAppliedHeaderText = text;
+
     label.frame = CGRectMake(16, 10, textWidth, labelHeight);
     container.frame = CGRectMake(0, 0, safeWidth, labelHeight + 20.0);
-    // 重新赋值以触发 tableView 重新计算 tableHeaderView 高度。
+    // 只有确实变化时才重新赋值，触发 tableView 重算 header 高度。
     self.tableView.tableHeaderView = container;
 }
 
@@ -2411,9 +2469,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 }
 
 - (void)_advanceScan {
-    if (!self.scanning) return;
+    if (!self.scanning || self.pageDismissed) return;
     if (self.scanCancelled) { [self _finishScanWithReason:@"已取消扫描"]; return; }
-    NSTimeInterval elapsed = [NSDate date].timeIntervalSince1970 - self.scanStart;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval elapsed = now - self.scanStart;
     if (elapsed > kScoutTimeout) { [self _finishScanWithReason:@"扫描超时，已自动停止（保留已得到的结果）"]; return; }
 
     switch (self.scanStage) {
@@ -2425,11 +2484,18 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         case FLEXingScoutStageDone:          [self _finishScanWithReason:nil]; return;
     }
 
-    NSString *stageText = [self _stageProgressText];
-    [self _setHeaderText:stageText];
+    // 进度文案按 0.2s 节流（阶段切换时立即刷新）。文案里带耗时，每批都不同，
+    // 若每批都 _setHeaderText 会让 tableView 每批重排一次 header + 全部 cell。
+    if (self.scanStage != self.lastHeaderStage || now - self.lastHeaderRefresh >= 0.2) {
+        [self _setHeaderText:[self _stageProgressText]];
+        self.lastHeaderRefresh = now;
+        self.lastHeaderStage = self.scanStage;
+    }
 
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.001 * NSEC_PER_SEC)),
+    // 一帧一批：原 1ms 自旋几乎不留时间给主线程处理触摸事件，扫描期间
+    // 「停止 / 关闭」按钮点了没反应，观感就是整个页面卡死。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.016 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [weakSelf _advanceScan];
     });
@@ -2584,8 +2650,23 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 /// 阶段 3：全局方法 / 数据控制点（沿用原有能力，加上信息流插入点与启动结束点）。
 - (void)_scanStageMethodPoints {
-    NSArray<FLEXingAdControlSuggestion *> *globalSuggestions =
-        [FLEXingAdControlHeuristics scanGlobalControlSuggestionsWithLimit:120];
+    // 全类扫描（objc_copyClassList + 逐类枚举方法）是阶段 3 的主要耗时，且结果
+    // 只取决于已加载的类表。进程内按 bundleID 缓存，重复打开不再长时间占主线程。
+    NSString *suggestionBundleID = self.bundleID ?: @"";
+    NSArray<FLEXingAdControlSuggestion *> *globalSuggestions = nil;
+    @synchronized (FLEXingGlobalAdScoutController.class) {
+        if (gFLEXingScoutGlobalSuggestionsCache &&
+            [gFLEXingScoutGlobalSuggestionsBundleID isEqualToString:suggestionBundleID]) {
+            globalSuggestions = gFLEXingScoutGlobalSuggestionsCache;
+        }
+    }
+    if (!globalSuggestions) {
+        globalSuggestions = [FLEXingAdControlHeuristics scanGlobalControlSuggestionsWithLimit:120];
+        @synchronized (FLEXingGlobalAdScoutController.class) {
+            gFLEXingScoutGlobalSuggestionsCache = globalSuggestions;
+            gFLEXingScoutGlobalSuggestionsBundleID = suggestionBundleID;
+        }
+    }
     NSMutableArray<FLEXingAdControlSuggestion *> *suggestions = [globalSuggestions mutableCopy];
     NSMutableSet<NSString *> *suggestionKeys = [NSMutableSet set];
     for (FLEXingAdControlSuggestion *s in globalSuggestions) {
@@ -3010,12 +3091,31 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.toolbarItems = @[space, self.cleanItem, space];
     [self.navigationController setToolbarHidden:NO animated:NO];
 
-    [self _startScan];
+    // 不要在 viewDidLoad 里同步开扫：SDK 检测 + 第一批视图树采集是同步重活，
+    // 会把 present 动画和首个触摸事件一起堵死，观感就是「点 ads 之后卡住」。
+    // 让页面先完成呈现（进度文案、停止 / 关闭按钮立即可用），下一 runloop 再开扫。
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.pageDismissed) return;
+        [strongSelf _startScan];
+    });
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     // 空结果提示已移到扫描完成时（_finishScanWithReason:），这里不再重复判断。
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    // 手势下滑关闭 formSheet 时不经过 _closeTapped，这里同样要掐掉排队中的扫描，
+    // 否则状态机会在页面已经不可见后继续跑满超时。
+    if (self.isBeingDismissed || self.navigationController.isBeingDismissed) {
+        self.pageDismissed = YES;
+        self.scanning = NO;
+        self.scanCancelled = YES;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -3260,6 +3360,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 - (void)_closeTapped {
     // 直接停止扫描状态机，避免页面已关闭后还有排队的 dispatch_after 回来刷新 tableView。
+    self.pageDismissed = YES;
     self.scanning = NO;
     self.scanCancelled = YES;
     [self dismissViewControllerAnimated:YES completion:nil];
