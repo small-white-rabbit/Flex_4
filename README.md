@@ -64,6 +64,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **全局广告探索（ads）**：一次性扫描全部窗口的视图树，按 14 维组权重评分，只把高置信项列入清单，一键清扫并落盘为按 App 隔离的持久规则；详见 [全局广告探索](#全局广告探索)。
 - **启动 / 插屏备用跳过**：默认关闭的可选开关，冷启动 10 秒窗口内以事件钩子 + 有界扫描识别并触发跳过控件，成功后记住坐标供下次抢跑；详见 [启动广告备用跳过与位置记忆](#启动广告备用跳过与位置记忆)。
 - **信息流广告**：广告标记 getter 覆盖（`isAd` / `isAdvertisement` / `isPromoted` 等）、数据层广告数组过滤（`FilterAdItems`，Swift 模型不支持 KVC 时按模型类名兜底）、共用 Cell 场景只坍陷 `contentView` 而不写 `hidden` / `alpha`，避免复用带走状态。
+- **信息流广告数据层过滤**：比隐藏更彻底的一层——直接把「喂给列表的数组」里的广告条目剔掉，列表根本不会为它建行（也就没有空白占位、没有隐藏后被复用的时序问题）。不认具体 App 的类名，启动时在后台枚举运行时类，接管几类「返回数组」的列表数据出口：`IGListBindingSectionController` 的 `sectionController:viewModelsForObject:`（item 级）、`IGListAdapterDataSource` 的 `objectsForListAdapter:`（section 级）、以及业务列表适配器的 `generate*ListViewData:`（虎扑 `HPADBaseRowViewModelAdapter`）。判据只认硬证据：驼峰边界上的 `AD` 整词（`HCMainListADViewModel` / `GDTNativeAd`）与广告 SDK 前缀（`HCAD` / `GDT` / `BUAD` / `CSJ` / `Pangle` / `Noah` / `Sigmob` …），**刻意不用 `recommend` / `banner` / `sponsor` 这类宽松词**——那一层是「选锚点」，判错只影响一条规则；这里删对象，判宽了会把正常推荐条目整屏删光。返回非数组（或数组里没有广告）一律原样返回，保持对象身份。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
 - **信息流广告视图兜底隐藏**：规则锚点只能覆盖「采样到的那一种广告样式类」，同一广告位换个素材类型（大图 / 竖图 / 图集 / 视频）就换一个子类渲染，规则随之失效——表现为「大多数时候能屏蔽，偶尔又冒出来一个」。本模块不认具体类，启动时在后台枚举运行时类，只挑「类名带广告语义」且不是 Cell 的 `UIView` 子类族根，给 `didMoveToSuperview` 装类级钩子：这类视图一旦进入某个带 `contentView` 的 Cell 子树就 hidden 掉自己，行高由 F6 在尺寸层收掉（内容回来自动还原）。广告 Cell 类一律跳过（共用 Cell 被 `hidden` 后复用到普通行会整行消失，那是 F5 受控坍陷的职责）；全屏广告视图挂不到 Cell 上，不归本模块管。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
 - **列表占位自愈（F6）**：广告藏起来之后那块空白由它在**尺寸层**收掉——不识别广告、也不依赖规则，只看「整行确实什么都看不到却仍占高度」。三条尺寸通道：`preferredLayoutAttributesFittingAttributes:`（collection self-sizing）、`systemLayoutSizeFitting:`（UITableView 自适应行高）、`collectionView:layout:sizeForItemAtIndexPath:`（IGListKit `IGListCollectionViewLayout` / 固定尺寸 FlowLayout 这类**根本不问 cell 要尺寸**的布局）。最后这条按列表实例 + indexPath 记账，确认后返回 0 高并主动让布局重排，数据快照变化时立刻作废记录，宁可短暂还原也不误收真实内容。**隐藏即收**：规则 / 兜底隐藏亲手藏掉某行内容的瞬间，会直接把这一行登记成「已确认空白」（扫描只看可见 cell，被藏掉的行走完 3 次确认要 1.8s，滚过去就先看到一块空白），下一帧布局高度就归零。绝不压 `contentView`；连续判空才收紧、内容一出现立刻还原，可重新播放/滚动不闪烁；启动后先按 0.3s 连扫 4 轮压缩首屏空窗；扫描按容器去抖、列表容器带弱引用缓存（不再每 0.6s 重走整棵视图树），重排请求也按列表去抖并延到下一 runloop，避免信息流滚动掉帧。默认开启，总开关在「设置 → 默认规则」，单 App 可在应用设置里覆盖。
 - **下拉海报广告拦截**：下拉刷新越过阈值后弹出的全屏海报广告（虎扑推荐页 `HCADManager.HCPullPosterADV2ViewController`，自带「摇一摇」跳转）会被直接拦掉——刷新保留，广告不展示。两层拦截：类级把 `showFromViewWithSourceView:` 变成空实现，另有 `presentViewController:animated:completion:` 兜底，类还没加载也拦得住；拦下后调用广告自己的 `closeClosure`，让下拉头 / 刷新态正常复原。跟随「去广告 / Hook 规则」总开关，关掉补丁就不拦。
@@ -294,7 +295,7 @@ Flex_4/
 ├── SpringBoard.xm               # SpringBoard 相关注入
 ├── Interfaces.h                 # 私有接口声明
 ├── FLEXing.plist                # 构建期由 tools/flex4-autoflex-option-a.py 生成
-├── control                      # Debian 包信息（版本号单一来源，当前 1.7.15）
+├── control                      # Debian 包信息（版本号单一来源，当前 1.7.16）
 ├── Makefile                     # tweak + FLEXingManager 双目标构建
 ├── Patches/                     # 规则引擎、安装器、命中统计、广告探索与评分
 │   ├── FLEXingGlobalAdScoutController.m   # 全局广告探索（扫描 / 清单 / 清扫 / 深度扫描）

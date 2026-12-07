@@ -10,6 +10,7 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingPlaceholderHealer.h"
 #import "FLEXingFeedAdHider.h"
+#import "FLEXingFeedAdDataFilter.h"
 #import "FLEXingPullPosterGuard.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingLazyLoadController.h"
@@ -178,6 +179,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [FLEXingHitReporter stop];
         // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
         [[FLEXingFeedAdHider sharedHider] stop];
+        [[FLEXingFeedAdDataFilter sharedFilter] stop];
         [self _registerDarwinListener];
         return;
     }
@@ -195,6 +197,11 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 规则锚点只覆盖采样到的那一种广告样式类，这里按「广告类族」整族覆盖，
     // 解决「同一广告位换素材后偶尔又冒出来」的问题。
     [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
+
+    // 数据层过滤：直接把「列表数据出口」返回数组里的广告条目剔掉，列表根本不会
+    // 为它建行 —— 不给 F6 留收行高的活，也不会有隐藏后又复用的时序问题。
+    // 与视图层互补：视图层管不带广告语义、或数据层没覆盖到的样式。
+    [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
 
     // 下拉海报广告拦截：虎扑推荐页下拉越过阈值会弹全屏海报广告（HCPullPosterADV2ViewController），
     // 广告自带「摇一摇」跳转，摇一下就跳去别的 App。刷新本身要保留，广告要拦掉。
@@ -363,6 +370,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
         [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
         [[FLEXingFeedAdHider sharedHider] stop];
+        [[FLEXingFeedAdDataFilter sharedFilter] stop];
         [FLEXingHitReporter stop];
         // 补丁开关关闭后，排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
         @synchronized (self) {
@@ -427,6 +435,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
     [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
+    [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
     [self _applyNetworkAdBlockRules:adHostRules];
     [FLEXingHitReporter startForBundle:bundleID];
 
@@ -498,6 +507,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [FLEXingNetworkAdBlocker setCustomBlockedHosts:@[] enabled:NO];
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
     [[FLEXingFeedAdHider sharedHider] stop];
+    [[FLEXingFeedAdDataFilter sharedFilter] stop];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }
