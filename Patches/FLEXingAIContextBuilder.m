@@ -34,7 +34,10 @@ static const NSUInteger kFLEXingAIMaxResponderRows      = 16;
 static const NSUInteger kFLEXingAIMaxIvarRows           = 40;
 static const NSUInteger kFLEXingAIMaxStringLength       = 500;
 static const NSUInteger kFLEXingAIMaxObjects            = 300;
-static const NSUInteger kFLEXingAIMaxDetailedClasses    = 400;
+// 详细类上限：广告链路类（信息流广告的整族样式视图 + 自营广告 SDK 模块）动辄四五百个，
+// 400 会把它们全部挤出去，导出包里只剩「当前页采样到的那几个视图类」，数据层
+// （ViewModel / SectionController / Adapter）一个都拿不到，等于无法定位广告插入点。
+static const NSUInteger kFLEXingAIMaxDetailedClasses    = 900;
 static const NSUInteger kFLEXingAIMaxSystemEvidence     = 120;
 static const NSUInteger kFLEXingAIMaxMethodRows         = 2000;
 static const NSUInteger kFLEXingAIMaxPropertyRows       = 120;
@@ -42,6 +45,12 @@ static const NSUInteger kFLEXingAIMaxIvarMetaRows       = 120;
 static const NSUInteger kFLEXingAIMaxProtocolRows       = 60;
 static const NSUInteger kFLEXingAIViewBatchSize         = 40;
 static const NSUInteger kFLEXingAIClassBatchSize        = 20;
+/// 单个「广告模块」最多补多少个类：自营广告 SDK 的模块体量通常 300~600 个类
+/// （虎扑 HCADManager 是 459 个），留这个上限只防极端 App 把整个模块塞进来。
+static const NSUInteger kFLEXingAIMaxAdChainClasses     = 600;
+
+/// 定义在文件后部（自诊断一节），这里先声明，供类索引阶段挑选广告链路类使用。
+static BOOL FLEXingAILooksLikeAdClass(NSString *name);
 
 #pragma mark - 基础工具
 
@@ -372,6 +381,7 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *loadedClassIndex;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *classObjects;
 @property (nonatomic, copy) NSArray<NSString *> *detailedNames;
+@property (nonatomic, copy) NSArray<NSString *> *adChainNames;
 @property (nonatomic, copy) NSArray<NSString *> *systemEvidenceNames;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *detailedClasses;
 @property (nonatomic) NSUInteger detailedHead;
@@ -416,6 +426,7 @@ static NSMutableSet *gFLEXingAIActiveSessions;
         _classObjects = [NSMutableDictionary dictionary];
         _detailedClasses = [NSMutableArray array];
         _detailedNames = @[];
+        _adChainNames = @[];
         _systemEvidenceNames = @[];
 
         _dateFormatter = [[NSDateFormatter alloc] init];
@@ -880,6 +891,103 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 
 #pragma mark - 阶段 2：运行时类索引
 
+/// Swift 类的 ObjC 名带模块前缀（HCADManager.HCMainListADBaseView），
+/// ObjC 类只有叶子名。取叶子名做语义判定，避免模块名把整模块都判成广告。
+static NSString *FLEXingAILeafClassName(NSString *className) {
+    if (className.length == 0) return @"";
+    NSRange dot = [className rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location == NSNotFound) return className;
+    return [className substringFromIndex:NSMaxRange(dot)] ?: className;
+}
+
+/// 广告链路类：一条信息流广告横跨「请求 → ViewModel → SectionController → 视图样式子类」。
+/// 只导出「关注类」的话，包里往往只有当下采样到的那一种样式视图，族里其它样式和数据层
+/// 一个都没有，于是既改不了插入点、也覆盖不了换素材后冒出来的同族类。这里按两条线索补齐：
+///   1) 族：从关注类向上爬到「仍带广告语义」的最高祖先，再把它全部后代纳入
+///      （HCMainListADBaseView 一族的所有样式子类，大小图 / 视频 / 图集 / 各渠道）；
+///   2) 模块：关注类所在的广告模块（名字本身带广告语义，如 HCADManager）整体纳入，
+///      自营广告 SDK 的 ViewModel / SectionController / Adapter / Presenter 都在这里。
+static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *index,
+                                                       NSArray<NSString *> *focusNames,
+                                                       NSUInteger limit) {
+    if (index.count == 0 || focusNames.count == 0 || limit == 0) return @[];
+
+    NSMutableDictionary<NSString *, NSString *> *superByName =
+        [NSMutableDictionary dictionaryWithCapacity:index.count];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *childrenByParent =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in index) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = entry[@"className"];
+        if (name.length == 0) continue;
+        NSString *parent = entry[@"superclassName"];
+        superByName[name] = parent ?: @"";
+        if (parent.length == 0) continue;
+        NSMutableArray<NSString *> *children = childrenByParent[parent];
+        if (!children) {
+            children = [NSMutableArray array];
+            childrenByParent[parent] = children;
+        }
+        [children addObject:name];
+    }
+
+    NSMutableOrderedSet<NSString *> *result = [NSMutableOrderedSet orderedSet];
+    NSMutableSet<NSString *> *adModules = [NSMutableSet set];
+
+    for (NSString *focus in focusNames) {
+        if (![focus isKindOfClass:NSString.class] || focus.length == 0) continue;
+        NSRange dot = [focus rangeOfString:@"."];
+        if (dot.location != NSNotFound) {
+            NSString *module = [focus substringToIndex:dot.location];
+            if (module.length > 0 && FLEXingAILooksLikeAdClass(module)) {
+                [adModules addObject:module];
+            }
+        }
+        if (!FLEXingAILooksLikeAdClass(focus)) continue;
+
+        // 族根：向上找仍然带广告语义的最高祖先。
+        NSString *root = focus;
+        NSString *cursor = superByName[focus];
+        NSInteger guard = 0;
+        while (cursor.length > 0 && guard++ < 16) {
+            if (!FLEXingAILooksLikeAdClass(cursor)) break;
+            root = cursor;
+            cursor = superByName[cursor];
+        }
+
+        // 整族广度优先展开（含族根本身）。
+        NSMutableArray<NSString *> *queue = [NSMutableArray arrayWithObject:root];
+        NSUInteger head = 0;
+        while (head < queue.count && result.count < limit) {
+            NSString *name = queue[head++];
+            if (name.length == 0 || [result containsObject:name]) continue;
+            [result addObject:name];
+            for (NSString *child in childrenByParent[name] ?: @[]) {
+                if (![result containsObject:child]) [queue addObject:child];
+            }
+        }
+    }
+
+    // 模块补全：广告模块整体纳入，按类名顺序（loadedClassIndex 已排序）截断。
+    if (adModules.count > 0) {
+        NSUInteger moduleQuota = MIN(kFLEXingAIMaxAdChainClasses,
+                                     limit > result.count ? limit - result.count : 0);
+        for (NSDictionary *entry in index) {
+            if (moduleQuota == 0 || result.count >= limit) break;
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *name = entry[@"className"];
+            if (name.length == 0) continue;
+            NSRange dot = [name rangeOfString:@"."];
+            if (dot.location == NSNotFound) continue;
+            if (![adModules containsObject:[name substringToIndex:dot.location]]) continue;
+            if ([result containsObject:name]) continue;
+            [result addObject:name];
+            moduleQuota--;
+        }
+    }
+    return result.array;
+}
+
 - (void)buildClassIndex {
     unsigned int loadedClassCount = 0;
     Class *loadedClasses = objc_copyClassList(&loadedClassCount);
@@ -911,6 +1019,18 @@ static NSMutableSet *gFLEXingAIActiveSessions;
     for (NSString *name in self.intent.focusClassNames) {
         if (name.length > 0) [names addObject:name];
     }
+    // 广告链路类：关注类的整族样式视图 + 自营广告模块的数据层类。
+    // 这些类不一定会出现在当前视图树里（换素材类型才用得上），但一旦缺失，
+    // 导出包就无法回答「广告是在哪一层被插进列表的」。
+    NSArray<NSString *> *adChain =
+        FLEXingAIAdChainClassNames(self.loadedClassIndex,
+                                   self.intent.focusClassNames,
+                                   MIN(kFLEXingAIMaxDetailedClasses, names.count + kFLEXingAIMaxAdChainClasses));
+    for (NSString *name in adChain) {
+        if (names.count >= kFLEXingAIMaxDetailedClasses) break;
+        [names addObject:name];
+    }
+    self.adChainNames = adChain;
     NSArray<NSString *> *sortedReferenced = [self.referencedClasses.allObjects sortedArrayUsingSelector:@selector(compare:)];
     for (NSString *name in sortedReferenced) {
         if (names.count >= kFLEXingAIMaxDetailedClasses) break;
@@ -940,6 +1060,15 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 
     for (NSMutableDictionary *entry in self.loadedClassIndex) {
         entry[@"hasDetailedMetadata"] = @([names containsObject:entry[@"className"]]);
+    }
+    // 只给广告链路类打稀疏标记：让分析方一眼看出「这批类是为了追广告链路补进来的」，
+    // 也方便核对整族 / 整模块是否真的导全了。其余类不加字段，避免类索引膨胀。
+    if (self.adChainNames.count > 0) {
+        NSSet<NSString *> *adSet = [NSSet setWithArray:self.adChainNames];
+        for (NSMutableDictionary *entry in self.loadedClassIndex) {
+            NSString *name = entry[@"className"];
+            if (name.length > 0 && [adSet containsObject:name]) entry[@"inAdChain"] = @YES;
+        }
     }
     [self reportDone:self.loadedClassIndex.count total:MAX(self.loadedClassIndex.count, 1)
              message:[NSString stringWithFormat:@"类索引：%lu 个已加载类", (unsigned long)self.loadedClassIndex.count]];
@@ -1747,7 +1876,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         @"ruleSchemaVersion": @1,
         @"capabilities": @[@"focusCoverageDiagnostics", @"candidateSelectors",
                            @"structuredTruncation", @"ruleSummary", @"adCandidateIndex",
-                           @"webContentIndex", @"adIdentityGetters"],
+                           @"webContentIndex", @"adIdentityGetters", @"adChainClassIndex"],
         @"hint": @"本包是只读运行时快照；所有结论必须基于 viewTree / runtime / existingRules 中的真实证据。"
     };
     root[@"capture"] = @{
