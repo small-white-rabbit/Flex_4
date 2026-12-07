@@ -22,6 +22,7 @@
 #import "FLEXingGlobalAdScoutController.h"
 #import "FLEXingAICaptureViewController.h"
 #import "FLEXingAdDiagnostics.h"
+#import "FLEXingRuleAudit.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -961,6 +962,33 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         };
         ((void(*)(id,SEL,NSString*,FLEXActionBlock))
          [flexManager methodForSelector:oldSel])(flexManager, oldSel, @"FlexPatch — 识别诊断", diagAction);
+    }
+
+    // 第五个并列入口：规则检查（命中 ≠ 有效）。
+    // 回答「这条规则到底让广告消失了吗，还是只留了一块空白」——
+    // 用户批量加的一堆功能不明规则，靠这一页自己就能看清。
+    if ([flexManager respondsToSelector:newSel]) {
+        typedef UIViewController * (^FLEXViewControllerBlock)(void);
+        FLEXViewControllerBlock auditBlock = ^UIViewController * {
+            return [[FLEXingRuleAuditViewController alloc] initForCurrentBundle];
+        };
+        ((void(*)(id,SEL,NSString*,FLEXViewControllerBlock))
+         [flexManager methodForSelector:newSel])(flexManager, newSel, @"FlexPatch — 规则检查", auditBlock);
+        NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 规则检查」");
+    } else if ([flexManager respondsToSelector:oldSel]) {
+        typedef void (^FLEXActionBlock)(__kindof UITableViewController *host);
+        FLEXActionBlock auditAction = ^(__kindof UITableViewController *host) {
+            FLEXingRuleAuditViewController *vc =
+                [[FLEXingRuleAuditViewController alloc] initForCurrentBundle];
+            if (host.navigationController) {
+                [host.navigationController pushViewController:vc animated:YES];
+            } else {
+                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
+            }
+        };
+        ((void(*)(id,SEL,NSString*,FLEXActionBlock))
+         [flexManager methodForSelector:oldSel])(flexManager, oldSel, @"FlexPatch — 规则检查", auditAction);
     }
 
     // setSkippedViewPredicate: 让 FLEX 视图选择器跳过 FlexPatch 自身覆盖层

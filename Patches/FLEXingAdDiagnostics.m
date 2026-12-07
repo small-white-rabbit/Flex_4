@@ -8,6 +8,7 @@
 #import "FLEXingFeedAdDataFilter.h"
 #import "FLEXingPlaceholderHealer.h"
 #import "FLEXingAdMemory.h"
+#import "FLEXingRuleAudit.h"
 #import "FLEXingUIStyle.h"
 #import "FLEXingShareCenter.h"
 #import <objc/runtime.h>
@@ -163,12 +164,15 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         @"feedAdHider": hider,
         @"feedAdDataFilter": dataFilter,
         @"placeholderHealer": healer,
+        @"ruleAudit": FLEXingAdDiagnosticsJSONSafeDict(
+            [FLEXingRuleAudit diagnosticsForBundle:bundleID]),
     };
     report[@"symptoms"] = symptoms;
     report[@"reading"] = @[
         @"取消认：symptoms 里 kind=uncategorized-ad 是被隐藏、但类名不含广告语义的类 —— 换个 App 就是词表缺口的候选。",
         @"看漏没漏：modules.feedAdDataFilter.droppedTotal 为 0 而 hookCount > 0，说明出口接管了但一条没剔，广告可能走别的出口。",
         @"看空白：modules.placeholderHealer 里 lockedCellClasses 越多，说明这个 App 越依赖尺寸层坍陷。",
+        @"看规则有效性：modules.ruleAudit.blank > 0 说明有规则只藏了视图、行还占高；ineffective > 0 说明命中后仍看得见。",
     ];
     return report;
 }

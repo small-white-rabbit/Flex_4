@@ -114,6 +114,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingFeedAdDataFilter.m \
 	Patches/FLEXingAdDiagnostics.m \
+	Patches/FLEXingRuleAudit.m \
 	Patches/FLEXingPullPosterGuard.m \
 	Patches/FLEXingLaunchGuard.m \
 	Patches/FLEXingRuleInstaller.m \
@@ -186,6 +187,7 @@ FLEXingManager_FILES = \
 	Patches/FLEXingRuleStore.m \
 	Patches/FLEXingSubscriptionManager.m \
 	Patches/FLEXingHitStats.m \
+	Patches/FLEXingRuleAudit.m \
 	Patches/FLEXingRuleEditorController.m \
 	Patches/FLEXingMethodPickerController.m
 # CoreImage：FLEXingCIContextGuard 需要 kCIContextUseSoftwareRenderer 常量与

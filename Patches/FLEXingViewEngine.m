@@ -8,6 +8,7 @@
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingAdDiagnostics.h"
 #import "FLEXingPlaceholderHealer.h"
+#import "FLEXingRuleAudit.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -598,6 +599,9 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     if (result == FLEXingViewApplyResultSuccess ||
         result == FLEXingViewApplyResultUnrecoverable) {
         [self _tickRuleHit:rule];
+        // 「命中 ≠ 有效」：命中只说明动作执行了，用户看不看得见要过一会儿再看。
+        // 只登记观察，不改变任何视图状态（见 FLEXingRuleAudit.h）。
+        [[FLEXingRuleAudit sharedAudit] auditRule:rule appliedToView:view];
     }
     return result;
 }

@@ -11,6 +11,7 @@
 #import "../Shared/FLEXingShareCenter.h"
 #import <UIKit/UIKit.h>
 #import "../Patches/FLEXingRuleStore.h"
+#import "../Patches/FLEXingRuleAudit.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/stat.h>
 
@@ -559,7 +560,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     switch (section) {
         case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
         case 1: return 3;
-        case 2: return 6;
+        case 2: return 7;
         case 3: return 3;
         default: return 0;
     }
@@ -691,6 +692,13 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
+            case 6:
+                cell.textLabel.text = @"规则检查";
+                cell.detailTextLabel.text = @"看每条规则命中后广告是不是真的消失了 · 空白 / 无效优先显示";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
             default:
                 break;
         }
@@ -740,6 +748,11 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         else if (indexPath.row == 4) [self copyPath:FLEXingPreferencesPath()];
         else if (indexPath.row == 5) {
             [self.navigationController pushViewController:[[FLEXingInjectionDiagnosticsViewController alloc] init]
+                                                 animated:YES];
+        }
+        else if (indexPath.row == 6) {
+            [self.navigationController pushViewController:
+                [[FLEXingRuleAuditViewController alloc] initWithBundleIdentifier:nil]
                                                  animated:YES];
         }
         return;
