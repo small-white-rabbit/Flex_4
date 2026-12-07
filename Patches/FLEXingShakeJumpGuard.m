@@ -6,7 +6,9 @@
 #import "FLEXingShakeJumpGuard.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <string.h>
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
 #import "FLEXingAppConfig.h"
 
 #pragma mark - 类名白名单
@@ -24,34 +26,41 @@
 ///
 /// 刻意不收：HCMotionDetector、HCShakeView、HCMotionParam、CSJMotionManager 之外的通用
 /// 传感器类 —— 这些可能被 App 自己的「摇一摇」功能（签到、反馈）复用，拦了会误伤。
-static NSArray<NSString *> *FLEXingSJClassPatterns(void) {
-    static NSArray<NSString *> *patterns;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        patterns = @[
-            @"shakemotionplugin",          // HCADShakeMotionPlugin / HCADVerFullScreenShakeMotionPlugin
-            @"shakejumptip",               // HCADShakeJumpTipView / HCVerFullScreenShakeJumpTipView
-            @"interstitialshakeview",      // HCInterstitialShakeView
-            @"nativeshakeview",            // HCNativeShakeView
-            @"shaketriggermanager",        // CSJShakeTriggerManager / UgenShakeTriggerManager
-            @"accelerometermotionmanager", // CSJAccelerometerMotionManager
-            @"shakecomponentview",         // CSJSplashShakeComponentView
-            @"dynamicshakedecorator",      // CSJDynamicShakeDecorator / CSJDynamicInteractionShake2_3Decorator
-            @"gdtshakemanager",            // GDTShakeManager
-            @"gdtdevicesensor",            // GDTDeviceSensor / GDTDeviceSensorOpt
-            @"gdtmotioncontroller",        // GDTMotionController
-            @"nasplashmotionmanager",      // NASplashMotionManager
-            @"nawebmotionmanager",         // NAWebMotionManager
-        ];
-    });
-    return patterns;
+static const char * const kFLEXingSJClassPatterns[] = {
+    "shakemotionplugin",          // HCADShakeMotionPlugin / HCADVerFullScreenShakeMotionPlugin
+    "shakejumptip",               // HCADShakeJumpTipView / HCVerFullScreenShakeJumpTipView
+    "interstitialshakeview",      // HCInterstitialShakeView
+    "nativeshakeview",            // HCNativeShakeView
+    "shaketriggermanager",        // CSJShakeTriggerManager / UgenShakeTriggerManager
+    "accelerometermotionmanager", // CSJAccelerometerMotionManager
+    "shakecomponentview",         // CSJSplashShakeComponentView
+    "dynamicshakedecorator",      // CSJDynamicShakeDecorator / CSJDynamicInteractionShake2_3Decorator
+    "gdtshakemanager",            // GDTShakeManager
+    "gdtdevicesensor",            // GDTDeviceSensor / GDTDeviceSensorOpt
+    "gdtmotioncontroller",        // GDTMotionController
+    "nasplashmotionmanager",      // NASplashMotionManager
+    "nawebmotionmanager",         // NAWebMotionManager
+};
+static const size_t kFLEXingSJClassPatternCount =
+    sizeof(kFLEXingSJClassPatterns) / sizeof(kFLEXingSJClassPatterns[0]);
+
+/// 大小写不敏感的子串查找，纯 C 实现。
+/// 原来对每个类做 NSStringFromClass + lowercaseString + 13 次 containsString ——
+/// 虎扑这种几万个类的进程，一轮全表扫描就是几十万次 NSString 分配，
+/// 放在主线程上每秒一次会直接拖出可见卡顿。
+static BOOL FLEXingSJContainsCI(const char *haystack, const char *needle) {
+    if (!haystack || !needle || needle[0] == '\0') return NO;
+    size_t length = strlen(needle);
+    for (const char *cursor = haystack; *cursor; cursor++) {
+        if (strncasecmp(cursor, needle, length) == 0) return YES;
+    }
+    return NO;
 }
 
-static BOOL FLEXingSJClassNameIsTarget(NSString *className) {
-    if (className.length == 0) return NO;
-    NSString *lower = [className lowercaseString];
-    for (NSString *pattern in FLEXingSJClassPatterns()) {
-        if ([lower containsString:pattern]) return YES;
+static BOOL FLEXingSJClassNameIsTarget(const char *className) {
+    if (!className || className[0] == '\0') return NO;
+    for (size_t i = 0; i < kFLEXingSJClassPatternCount; i++) {
+        if (FLEXingSJContainsCI(className, kFLEXingSJClassPatterns[i])) return YES;
     }
     return NO;
 }
@@ -161,6 +170,7 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
 - (NSUInteger)resolveOnce;
 - (NSUInteger)_installNoopHooksForClass:(Class)cls;
 - (void)startResolveRetry;
+- (void)_scheduleScan;
 - (void)_resolveTick:(NSTimer *)timer;
 - (void)revertAllHooks;
 @end
@@ -223,6 +233,9 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
 
 #pragma mark 解析 / 安装
 
+/// 这一轮里对所有已加载类做一次白名单筛查并装 hook。
+/// 调用方保证在专用串行队列上执行（见 _scheduleScan），内部再持 self 锁，
+/// 与主线程的 revertAllHooks / diagnostics 互斥。
 - (NSUInteger)resolveOnce {
     if (!self.enabled) return 0;
 
@@ -236,9 +249,13 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
     for (int i = 0; i < count; i++) {
         Class cls = classes[i];
         if (!cls) continue;
-        NSString *className = NSStringFromClass(cls);
-        if (!FLEXingSJClassNameIsTarget(className)) continue;
-        if (self.hookedClassNames && [self.hookedClassNames containsObject:className]) continue;
+        // 先做纯 C 匹配，只有命中白名单的极少数类才付出 NSString 的代价。
+        const char *name = class_getName(cls);
+        if (!FLEXingSJClassNameIsTarget(name)) continue;
+
+        NSString *className = [NSString stringWithUTF8String:name];
+        if (className.length == 0) continue;
+        if ([self.hookedClassNames containsObject:className]) continue;
 
         NSUInteger installed = [self _installNoopHooksForClass:cls];
         if (installed > 0) {
@@ -292,9 +309,9 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
 
 - (void)startResolveRetry {
     if (self.resolveTimer) return;
-    [self resolveOnce];   // 类已加载时立刻生效，不等第一次定时器
     self.resolveAttempts = 0;
-    NSTimer *timer = [NSTimer timerWithTimeInterval:1.0
+    [self _scheduleScan];   // 类已加载时立刻生效，不等第一次定时器（后台执行）
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1.5
                                              target:self
                                            selector:@selector(_resolveTick:)
                                            userInfo:nil
@@ -305,23 +322,45 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
 
 - (void)_resolveTick:(NSTimer *)timer {
     self.resolveAttempts++;
-    [self resolveOnce];
-    // 20 秒还没等到：广告 SDK 这个 App 里没启用，收工。
-    if (self.resolveAttempts >= 20) {
+    [self _scheduleScan];
+    // 15 秒还没等到：广告 SDK 这个 App 里没启用，收工。
+    if (self.resolveAttempts >= 10) {
         [timer invalidate];
         if (self.resolveTimer == timer) self.resolveTimer = nil;
     }
 }
 
+/// 全表扫描必须离开主线程。
+/// objc_getClassList 取的是全进程类表，虎扑这类 App 有几万个类；哪怕匹配已经优化成
+/// 纯 C 子串查找，一轮也要遍历整张表。放在主线程的 1s 定时器里跑，会形成
+/// 「每秒卡一下、持续 20 秒」的观感 —— 现在改为串行后台队列，主线程零占用。
+- (void)_scheduleScan {
+    if (!self.enabled) return;
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.flexing.shakeguard.scan", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        @synchronized (self) {
+            if (!self.enabled) return;
+            [self resolveOnce];
+        }
+    });
+}
+
 #pragma mark 还原
 
 - (void)revertAllHooks {
-    for (FLEXingSJHookRecord *record in gSJRecords) {
-        Method own = FLEXingSJOwnMethod(record.cls, record.sel);
-        if (own && record.original) method_setImplementation(own, record.original);
+    // 后台扫描也可能正在改这两张表，还原必须与它互斥。
+    @synchronized (self) {
+        for (FLEXingSJHookRecord *record in gSJRecords) {
+            Method own = FLEXingSJOwnMethod(record.cls, record.sel);
+            if (own && record.original) method_setImplementation(own, record.original);
+        }
+        [gSJRecords removeAllObjects];
+        [self.hookedClassNames removeAllObjects];
     }
-    [gSJRecords removeAllObjects];
-    [self.hookedClassNames removeAllObjects];
 }
 
 #pragma mark 诊断
@@ -340,8 +379,10 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
     info[@"enabled"] = @(self.enabled);
     info[@"bundle"] = self.bundleIdentifier ?: @"";
     info[@"suppressedCount"] = @(gSJSuppressedCount);
-    info[@"hookedClasses"] = [[self.hookedClassNames allObjects] copy];
-    info[@"hookedMethods"] = [self hookedMethodDescriptions];
+    @synchronized (self) {
+        info[@"hookedClasses"] = [[self.hookedClassNames allObjects] copy] ?: @[];
+        info[@"hookedMethods"] = [self hookedMethodDescriptions];
+    }
     return info;
 }
 

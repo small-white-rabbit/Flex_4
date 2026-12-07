@@ -54,9 +54,11 @@ static const CGFloat   kHealerMinHeight         = 24.0;  // 低于这个高度�
 static const NSInteger kHealerConfirmTicks      = 3;     // 连续几次判空才锁定
 static const NSTimeInterval kHealerTickInterval = 0.6;   // 扫描周期
 // 启动后的快速扫描：目标是「打开页面那一瞬间的空白」不要被看见。
-// 12 轮 × 0.2s ≈ 2.4s 内的空白能在第一两轮就被收掉，之后回到 0.6s 省电。
-static const NSTimeInterval kHealerFastTickInterval = 0.2;
-static const NSUInteger   kHealerFastTickCount    = 12;
+// 只在前 4 轮 × 0.3s ≈ 1.2s 内加速，之后回到 0.6s。
+// 早期版本用了 12 轮 × 0.2s：每 0.2s 就要把整棵视图树（深度 30、预算 900）走一遍，
+// 在信息流页面会直接把主线程占满 —— 表现为滚动掉帧、页面卡顿。
+static const NSTimeInterval kHealerFastTickInterval = 0.3;
+static const NSUInteger   kHealerFastTickCount    = 4;
 // 确认标记有效期必须**大于最长扫描间隔**（降频后是 3 × 0.6 = 1.8s），
 // 否则标记会在两次扫描之间过期，表现为「收掉 → 还原 → 再收掉」的周期闪烁。
 static const NSTimeInterval kHealerConfirmTTL   = 3.0;
@@ -120,6 +122,9 @@ static NSLock *gStateLock;                  // 保护 gSizeSourceRecords / gCont
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *itemCounts;
 @property (nonatomic, assign) BOOL sizeSourceHooked;
 @property (nonatomic, assign) CFAbsoluteTime lastValidated;
+/// 上次让布局重排的时刻。IGListCollectionViewLayout 的 -invalidateLayout 会整表重算，
+/// 同一列表每帧被要求重排时必须去抖，否则滚动直接掉帧。
+@property (nonatomic, assign) CFAbsoluteTime lastInvalidate;
 @end
 
 @implementation FLEXingHealerContainerState
@@ -424,33 +429,9 @@ static BOOL FLEXingHealerCellLooksEmpty(id cell) {
     return FLEXingHealerCellContentInvisible(cell);
 }
 
-/// contentView 子树里是否存在「被隐藏 / 全透明的、类名像广告」的子视图。
-/// 这是「这块空白是我们自己藏广告藏出来的」的确定性信号：隐藏动作就发生在几帧前，
-/// 不需要再用 3 轮扫描去确认。打开页面时那块一闪而过的空白，长度基本就等于确认期。
-static BOOL FLEXingHealerContentHasHiddenAdSignal(UIView *view, NSInteger depth, NSInteger *visited) {
-    if (!view) return NO;
-    if (depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
-    (*visited)++;
-    for (UIView *subview in view.subviews) {
-        if (subview.hidden || subview.alpha <= 0.01) {
-            if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass([subview class])]) {
-                return YES;
-            }
-        }
-        if (FLEXingHealerContentHasHiddenAdSignal(subview, depth + 1, visited)) return YES;
-    }
-    return NO;
-}
-
-static BOOL FLEXingHealerCellHasHiddenAdSignal(id cell) {
-    if (![cell isKindOfClass:[UIView class]]) return NO;
-    UIView *view = (UIView *)cell;
-    if (![view respondsToSelector:@selector(contentView)]) return NO;
-    UIView *contentView = [(id)view contentView];
-    if (!contentView) return NO;
-    NSInteger visited = 0;
-    return FLEXingHealerContentHasHiddenAdSignal(contentView, 0, &visited);
-}
+/// 注意：这里曾经有一条「contentView 里有被隐藏的广告类子视图 → 跳过确认期」的快捷判定。
+/// 它已被移除：类级钩子一旦装上就是全类共享，单帧的「藏着广告」并不等于「整行确实空白」，
+/// 用它提前锁定类会让仍在布局中的真实行被收成 0.01 高。现在统一走连续确认次数。
 
 /// 钩子期判据：实例必须「已被扫描确认」且「当前内容仍不可见」。
 /// 未经确认的实例只在「这个类已被接管」且内容整块不可见时才生效 ——
@@ -579,6 +560,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 @property (nonatomic, assign) NSUInteger installedHookClasses;
 /// 通道 3 里装过钩子的类名（诊断用）
 @property (nonatomic, strong) NSMutableSet<NSString *> *sizeSourceClasses;
+/// 最近一轮找到的列表容器（弱引用，销毁自动出表）。整棵视图树的遍历是扫描里最贵的一步，
+/// 不能每 0.6s 重来一次。
+@property (nonatomic, strong) NSHashTable<UIScrollView *> *containerCache;
 
 // 私有方法原型：ObjC 对「先调用后定义」的实例方法会假定返回 id，
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
@@ -592,6 +576,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (BOOL)_sizeSourceCoversCollectionView:(UICollectionView *)collectionView;
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView;
 - (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UICollectionView *)collectionView;
+- (void)_requestInvalidate:(UICollectionView *)collectionView minInterval:(NSTimeInterval)interval;
+- (NSArray<UIScrollView *> *)_liveCachedContainers;
 - (void)_revertAllHooks;
 @end
 
@@ -711,14 +697,32 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 长时间停留时也不持续占用主线程。
     if (self.tickCount > 60 && self.tickCount % 3 != 0) return;
 
-    NSArray<UIWindow *> *windows = FLEXingHealerCandidateWindows();
-    if (windows.count == 0) return;
+    // 容器收集是整轮扫描里最贵的一步（要走完整棵视图树）。找到列表后缓存起来
+    // （弱引用，销毁自动出表），之后每轮直接复用：
+    //   * 冷启动前 8 轮每轮重建 —— 新页面/新列表能立刻被看到；
+    //   * 稳态每 3 轮（约 1.8s）重建一次 —— 既不漏新列表，也不每 0.6s 走一遍全树。
+    NSArray<UIScrollView *> *containers = nil;
+    BOOL refreshCache = (self.containerCache.count == 0) ||
+                        (self.tickCount <= 8) ||
+                        (self.tickCount % 3 == 0);
+    if (!refreshCache) containers = [self _liveCachedContainers];
 
-    NSMutableArray<UIScrollView *> *containers = [NSMutableArray array];
-    NSInteger visited = 0;
-    for (UIWindow *window in windows) {
-        if (containers.count >= kHealerMaxContainers || visited >= kHealerMaxViewVisit) break;
-        FLEXingHealerCollectContainers(window, containers, 0, &visited);
+    if (containers.count == 0) {
+        NSArray<UIWindow *> *windows = FLEXingHealerCandidateWindows();
+        if (windows.count == 0) return;
+
+        NSMutableArray<UIScrollView *> *found = [NSMutableArray array];
+        NSInteger visited = 0;
+        for (UIWindow *window in windows) {
+            if (found.count >= kHealerMaxContainers || visited >= kHealerMaxViewVisit) break;
+            FLEXingHealerCollectContainers(window, found, 0, &visited);
+        }
+        if (found.count == 0) return;
+
+        if (!self.containerCache) self.containerCache = [NSHashTable weakObjectsHashTable];
+        else [self.containerCache removeAllObjects];
+        for (UIScrollView *container in found) [self.containerCache addObject:container];
+        containers = found;
     }
     if (containers.count == 0) return;
 
@@ -787,7 +791,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
                 [gStateLock unlock];
 
                 if (dropped > 0) {
-                    [collectionView.collectionViewLayout invalidateLayout];
+                    [self _requestInvalidate:collectionView minInterval:0.35];
                     NSLog(@"[FlexPatch] 占位自愈：%@ 数据快照变化，清掉 %lu 条不可信的行记录",
                           NSStringFromClass([collectionView class]), (unsigned long)dropped);
                 }
@@ -840,11 +844,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
 
     NSInteger count = [self.probeCounts[className] integerValue] + 1;
-    // 藏掉的是广告类子视图：确定性信号，直接当「已确认」处理，第一轮就收掉。
-    // 这条分支专门消掉「打开页面先空白一下再收回」的可见空窗。
-    if (count < kHealerConfirmTicks && FLEXingHealerCellHasHiddenAdSignal(cell)) {
-        count = kHealerConfirmTicks;
-    }
+    // 注意：这里刻意不再用「藏着广告子视图」当免确认信号。
+    // 该类钩子一旦装上是**类级**的，会被这个类的所有实例共用；用一条不确定的
+    // 单帧信号把类提前锁定，会让仍在布局中的真实行被误收成 0.01 高，
+    // 表现为「信息流内容错位 / 广告又冒出来」。恢复成连续 kHealerConfirmTicks 次判空。
     self.probeCounts[className] = @(count);
 
     // 实例级确认标记：钩子只在标记新鲜且当前仍判空时坍陷。
@@ -908,8 +911,6 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
     NSString *className = NSStringFromClass([view class]);
     BOOL knownClass = [gKnownBlankClasses containsObject:className];
-    // 在锁外读：判据要遍历子树，可能触发 App 的懒加载/布局；持锁期间绝不碰 UIKit。
-    BOOL hiddenAdSignal = FLEXingHealerCellHasHiddenAdSignal(cell);
 
     BOOL reachedThreshold = NO;
     BOOL needsHook = NO;
@@ -927,14 +928,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     FLEXingHealerBlankRow *row = state.rows[key];
     if (!row) {
         row = [FLEXingHealerBlankRow new];
-        // 藏掉的是广告类子视图：确定性信号，直接到阈值，第一轮就收掉这一行。
-        // 否则（内容还没加载、骨架屏、纯空壳）仍按确认次数走，避免误收真实内容。
-        if (hiddenAdSignal) {
-            row.confirms = kHealerConfirmTicks;
-        } else {
-            // 已知空白类：上次已经确认过，这次 2 次就够，减少「数据刷新后空白重现」的空窗。
-            row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
-        }
+        // 已知空白类：上次已经确认过，这次 2 次就够，减少「数据刷新后空白重现」的空窗。
+        // 这里不再接受「藏着广告子视图」这种单帧强信号（见 _probeCell 的说明）。
+        row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
         state.rows[key] = row;
     } else {
         row.confirms += 1;
@@ -978,7 +974,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
     }
     if (needsInvalidate) {
-        [collectionView.collectionViewLayout invalidateLayout];
+        [self _requestInvalidate:collectionView minInterval:0.35];
     }
 }
 
@@ -999,10 +995,42 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     [gStateLock unlock];
     // 只有「已经被收掉」的行撤销时才需要重排；观察中的行删了不影响布局。
     if (removed && wasConfirmed) {
-        if ([collectionView.collectionViewLayout respondsToSelector:@selector(invalidateLayout)]) {
-            [collectionView.collectionViewLayout invalidateLayout];
-        }
+        [self _requestInvalidate:collectionView minInterval:0.2];
     }
+}
+
+/// 统一的重排入口：按列表实例去抖，并延后到下一个 runloop 执行。
+/// 直接在扫描 / 尺寸回调里调用 invalidateLayout 会同步触发一次完整布局计算，
+/// IGListCollectionViewLayout 更是整表重算 —— 一帧里被要求几次就是肉眼可见的卡顿。
+- (void)_requestInvalidate:(UICollectionView *)collectionView minInterval:(NSTimeInterval)interval {
+    if (!collectionView) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
+    BOOL allow = YES;
+    if (state && interval > 0 && now - state.lastInvalidate < interval) allow = NO;
+    if (state && allow) state.lastInvalidate = now;
+    [gStateLock unlock];
+    if (!allow) return;
+
+    UICollectionViewLayout *layout = collectionView.collectionViewLayout;
+    if (!layout || ![layout respondsToSelector:@selector(invalidateLayout)]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [layout invalidateLayout];
+    });
+}
+
+/// 缓存里仍在某个窗口上的容器。页面被 pop 掉的列表 window 会变 nil，直接跳过，
+/// 让下一轮重建把它们清出去。
+- (NSArray<UIScrollView *> *)_liveCachedContainers {
+    if (!self.containerCache) return @[];
+    NSMutableArray<UIScrollView *> *live = [NSMutableArray array];
+    for (UIScrollView *container in self.containerCache.allObjects) {
+        if (!container || container.window == nil) continue;
+        [live addObject:container];
+        if (live.count >= kHealerMaxContainers) break;
+    }
+    return live;
 }
 
 /// 这个列表当前的 delegate / datasource 是否已经在我们的尺寸钩子里。

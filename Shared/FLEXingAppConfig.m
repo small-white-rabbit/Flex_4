@@ -60,7 +60,27 @@ static NSDictionary *_appDict(NSString *bundleID) {
     return [app isKindOfClass:NSDictionary.class] ? app : @{};
 }
 
+/// 写入前的损坏检查。
+/// 所有写入都是「读全量 → 改一个键 → 写全量」；如果 plist 已经损坏，读回来的是空字典，
+/// 写回就等于把用户所有配置（规则开关、占位自愈、摇一摇名单…）一次清空。
+/// 出现这种情况先把坏文件备份改名，再让写入继续 —— 有备份可回滚，也不会静默丢配置。
+static void FLEXingBackupCorruptedPreferencesIfNeeded(void) {
+    NSString *path = FLEXingPreferencesPath();
+    if (path.length == 0) return;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:path];
+    if ([existing isKindOfClass:NSDictionary.class]) return;
+
+    NSString *backup = [path stringByAppendingFormat:@".corrupt-%lld",
+                        (long long)[NSDate date].timeIntervalSince1970];
+    NSError *error = nil;
+    BOOL moved = [[NSFileManager defaultManager] moveItemAtPath:path toPath:backup error:&error];
+    NSLog(@"[FlexPatch] AppConfig 检测到配置文件损坏，已%@：%@",
+          moved ? @"备份为" : @"尝试备份失败（继续写入）", moved ? backup : error.localizedDescription);
+}
+
 static BOOL _saveBundleKey(NSString *bundleID, NSString *key, id value) {
+    FLEXingBackupCorruptedPreferencesIfNeeded();
     NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
     NSMutableDictionary *apps  = prefs[kApplicationsKey];
     if (![apps isKindOfClass:NSMutableDictionary.class]) {
@@ -92,6 +112,7 @@ static BOOL _saveBundleKey(NSString *bundleID, NSString *key, id value) {
 }
 
 static BOOL _saveRootKey(NSString *key, id value) {
+    FLEXingBackupCorruptedPreferencesIfNeeded();
     NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
     prefs[key] = value;
 
