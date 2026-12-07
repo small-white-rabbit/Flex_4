@@ -157,6 +157,7 @@ APPLICATION_NAME = FLEXingManager
 FLEXingManager_FILES = \
 	FLEXingManager/main.m \
 	FLEXingManager/FLEXingAppDelegate.m \
+	FLEXingManager/FLEXingCIContextGuard.m \
 	FLEXingManager/FLEXingTabBarController.m \
 	FLEXingManager/FLEXingHomeViewController.m \
 	FLEXingManager/FLEXingAppIconLoader.m \
@@ -183,7 +184,9 @@ FLEXingManager_FILES = \
 	Patches/FLEXingHitStats.m \
 	Patches/FLEXingRuleEditorController.m \
 	Patches/FLEXingMethodPickerController.m
-FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation
+# CoreImage：FLEXingCIContextGuard 需要 kCIContextUseSoftwareRenderer 常量与
+# CIContext 类符号（分享面板「更多」闪退修复）。系统公共框架，全机型可用。
+FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation CoreImage
 FLEXingManager_CFLAGS += -DFLEXING_MANAGER_APP=1 -fobjc-arc -w -IShared -IPatches -IFLEXingManager
 FLEXingManager_INSTALL_PATH = /Applications
 FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources

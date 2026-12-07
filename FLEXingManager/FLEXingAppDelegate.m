@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import "FLEXingTabBarController.h"
+#import "FLEXingCIContextGuard.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
@@ -49,6 +50,13 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     NSSetUncaughtExceptionHandler(&FLEXingManagerUncaughtExceptionHandler);
+
+    // 分享面板「更多」闪退的定点修复：本进程拿不到 Metal 设备（IOServiceOpen
+    // 开 IOAccelDevice 返回 kIOReturnNotPermitted → CoreImage 回退 EAGL →
+    // CI::GLContext 里调空指针）时，让 CIContext 改走软件渲染。
+    // 必须在任何 CoreImage / MobileIcons 图标合成之前装好，故放在建窗口之前。
+    FLEXingInstallCIContextGuard();
+
     FLEXingTraceLaunch(@"manager.launch",
                        [NSString stringWithFormat:@"bundle=%@ version=%@",
                         NSBundle.mainBundle.bundleIdentifier ?: @"",
