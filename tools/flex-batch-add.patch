@@ -1,13 +1,14 @@
 diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-index d94ada0..e045fc1 100644
+index d94ada0..f258c55 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
-@@ -26,15 +26,31 @@
+@@ -26,15 +26,32 @@
  #import "FLEXShortcutsSection.h"
  #import "NSUserDefaults+FLEX.h"
  #import <objc/runtime.h>
 +// FlexPatch：批量添加到规则
 +#import "FLEXingRuleBridge.h"
++#import "FLEXingUIStyle.h"
 +#import "FLEXShortcutsSection.h"
  
  #pragma mark - Private properties
@@ -35,7 +36,7 @@ index d94ada0..e045fc1 100644
  @end
  
  @implementation FLEXObjectExplorerViewController
-@@ -110,6 +126,9 @@
+@@ -110,6 +127,9 @@
          flex_itemWithImage:FLEXResources.moreIcon target:self action:@selector(moreButtonPressed:)
      ]]];
  
@@ -45,7 +46,7 @@ index d94ada0..e045fc1 100644
      // Swipe gestures to swipe between classes in the hierarchy
      UISwipeGestureRecognizer *leftSwipe = [[UISwipeGestureRecognizer alloc]
          initWithTarget:self action:@selector(handleSwipeGesture:)
-@@ -138,6 +157,10 @@
+@@ -138,6 +158,10 @@
      }
  }
  
@@ -56,7 +57,7 @@ index d94ada0..e045fc1 100644
  - (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView {
      [self.navigationController setToolbarHidden:NO animated:YES];
      return YES;
-@@ -291,7 +314,7 @@
+@@ -291,7 +315,7 @@
      if ([self.carousel hitTest:location withEvent:nil]) {
          return NO;
      }
@@ -65,7 +66,7 @@ index d94ada0..e045fc1 100644
      return YES;
  }
      
-@@ -390,4 +413,250 @@
+@@ -390,4 +414,257 @@
      }
  }
  
@@ -80,7 +81,8 @@ index d94ada0..e045fc1 100644
 +    self.flexpatchSelectButton = [[UIBarButtonItem alloc]
 +        initWithTitle:@"+ 规则" style:UIBarButtonItemStylePlain
 +               target:self action:@selector(flexpatchEnterSelectMode)];
-+    self.flexpatchSelectButton.tintColor = UIColor.systemGreenColor;
++    // 统一字体/颜色：宿主 App 的 UIAppearance 会把这些按钮变成透明或自定义字体。
++    FLEXingStyleBarButtonItem(self.flexpatchSelectButton, FLEXingUISuccessColor());
 +
 +    self.flexpatchDoneButton = [[UIBarButtonItem alloc]
 +        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
@@ -89,6 +91,8 @@ index d94ada0..e045fc1 100644
 +        initWithTitle:@"添加到规则" style:UIBarButtonItemStyleDone
 +               target:self action:@selector(flexpatchAddSelected)];
 +    self.flexpatchAddButton.enabled = NO;
++    FLEXingStyleBarButtonItem(self.flexpatchDoneButton, nil);
++    FLEXingStyleBarButtonItem(self.flexpatchAddButton, nil);
 +
 +    // 把"+ 规则"加到现有右侧 bar items 末尾
 +    NSMutableArray *items = [self.navigationItem.rightBarButtonItems mutableCopy] ?: [NSMutableArray array];
@@ -99,9 +103,13 @@ index d94ada0..e045fc1 100644
 +    self.flexpatchSelectAllButton = [[UIBarButtonItem alloc]
 +        initWithTitle:@"全选" style:UIBarButtonItemStylePlain
 +               target:self action:@selector(flexpatchToggleSelectAll)];
++    FLEXingStyleBarButtonItem(self.flexpatchSelectAllButton, nil);
++    FLEXingStyleNavigationItem(self.navigationItem);
 +
 +    // FLEX 会在 viewWillAppear 重建 navigation toolbar，多选操作条挂在导航层的固定视图上。
 +    self.flexpatchBatchToolbar = [[UIToolbar alloc] init];
++    // 固定不透明底色 + 独立 appearance，避免宿主 App 的透明工具栏让文字消失。
++    FLEXingStyleToolbarView(self.flexpatchBatchToolbar);
 +    self.flexpatchBatchToolbar.translatesAutoresizingMaskIntoConstraints = NO;
 +    self.flexpatchBatchToolbar.hidden = YES;
 +    [self.flexpatchBatchToolbar setItems:@[

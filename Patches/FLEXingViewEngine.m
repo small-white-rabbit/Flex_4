@@ -122,6 +122,26 @@ static BOOL FLEXingViewClassMatchesAnchors(UIView *view, NSSet<NSString *> *anch
     return NO;
 }
 
+/// F5 安装期的「广告语义」门禁：锚点类自身，或它运行时父类链（至多 3 层）里
+/// 任意一级是广告相关类名，即认为该锚点确实属于广告视图体系。
+/// 为什么要看父类链：信息流广告常把广告语义放在 SDK 基类
+/// （CQNativeAdView / GDTNativeAdView…），而 App/SDK 实际使用的是具体样式子类
+/// （CQNativeViewStyle103），子类名本身不再带 ad token。只查自身会把这类合法
+/// 锚点误判成普通视图、静默拒绝安装；完全去掉门禁又会让任意普通类名可装 Hook。
+/// 与钩子期 FLEXingViewClassMatchesAnchors 的「自身 → 父类」思路保持一致，
+/// 且系统 UIView 父类链（UIView / UIResponder / NSObject）不含广告特征，
+/// 普通视图仍会被拒绝，防误伤语义不变。
+static BOOL FLEXingAnchorClassIsAdRelated(Class cls) {
+    NSInteger guard = 0;
+    while (cls && guard++ < 4) {   // 自身 + 至多 3 层父类
+        NSString *name = NSStringFromClass(cls);
+        if (name.length > 0 &&
+            [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:name]) return YES;
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
 static BOOL FLEXingContentViewHasAnchorDepth(UIView *view, NSInteger depth,
                                              NSSet<NSString *> *anchors,
                                              NSInteger *visited) {
@@ -972,9 +992,11 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         return NO;
     }
     // 规则 className 必须带广告语义，防止拿一个普通类名把整类列表装成可坍陷。
-    if (![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:anchorClassName]) {
+    // 具体样式子类（CQNativeViewStyle103 等）自身不含 ad token、广告语义在 SDK
+    // 基类（CQNativeAdView）上：自身不命中时沿运行时父类链向上再查至多 3 层。
+    if (!FLEXingAnchorClassIsAdRelated(view.class)) {
         rule.installStatus = @"F5 仅允许作用于广告相关类名；"
-                              @"当前类名不含广告特征，拒绝坍陷以免误伤正常行";
+                              @"当前类名及其父类链（≤3 层）均不含广告特征，拒绝坍陷以免误伤正常行";
         return NO;
     }
 

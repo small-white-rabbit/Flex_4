@@ -58,6 +58,7 @@
 //
 
 #import "FLEXingGlobalAdScoutController.h"
+#import "../Shared/FLEXingUIStyle.h"
 #import "FLEXingElementPriors.h"
 #import "FLEXingElementScorer.h"
 #import "FLEXingAdEvidenceModel.h"
@@ -2900,6 +2901,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     [rightItems addObject:self.selectAllItem];
     [rightItems addObject:self.reportItem];
     self.navigationItem.rightBarButtonItems = rightItems;
+    // _startScan 会整体重建右侧按钮数组，重建后再刷一次统一样式。
+    FLEXingStyleNavigationItem(self.navigationItem);
+    FLEXingStyleBarButtonItems(self.toolbarItems);
     self.reportItem.title = @"停止";
     self.selectAllItem.enabled = NO;
     self.cleanItem.enabled = NO;
@@ -3779,6 +3783,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.toolbarItems = @[space, self.cleanItem, space];
     [self.navigationController setToolbarHidden:NO animated:NO];
 
+    // 「备用跳过 / 深度扫描 / 全选 / 停止 / 清扫选中」统一字体与颜色。
+    FLEXingApplyUniformAppearance(self);
+
     // 不要在 viewDidLoad 里同步开扫：SDK 检测 + 第一批视图树采集是同步重活，
     // 会把 present 动画和首个触摸事件一起堵死，观感就是「点 ads 之后卡住」。
     // 让页面先完成呈现（进度文案、停止 / 关闭按钮立即可用），下一 runloop 再开扫。
@@ -3812,6 +3819,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     [super viewWillAppear:animated];
     [self.navigationController setToolbarHidden:NO animated:animated];
     [self _refreshAdSkipFallbackItem];
+    FLEXingApplyUniformAppearance(self);
 }
 
 /// 导航栏按钮标题反映当前 App 的有效状态；同时提供「跟随全局默认 / 开启 / 关闭」三选。
@@ -3822,7 +3830,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         ? (enabled ? @"开(本App)" : @"关(本App)")
         : (enabled ? @"开(全局)" : @"关");
     self.adSkipFallbackItem.title = [NSString stringWithFormat:@"备用跳过:%@", suffix];
-    self.adSkipFallbackItem.tintColor = enabled ? UIColor.systemOrangeColor : nil;
+    // 语义色保留（开=橙 / 关=蓝），但字体与前景色仍走统一外观，不受宿主 App 影响。
+    FLEXingStyleBarButtonItem(self.adSkipFallbackItem,
+                              enabled ? FLEXingUIWarningColor() : FLEXingUIAccentColor());
 }
 
 - (void)_adSkipFallbackTapped {

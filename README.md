@@ -3,12 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.1.54-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.4-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
+
+当前版本 **1.7.4**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -17,14 +19,21 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 ## 目录
 
 - [功能特性](#功能特性)
+- [注入侧入口地图](#注入侧入口地图)
 - [规则引擎](#规则引擎)
+- [全局广告探索](#全局广告探索)
+- [启动广告备用跳过与位置记忆](#启动广告备用跳过与位置记忆)
+- [AI 分析包与规则回导](#ai-分析包与规则回导)
+- [网页广告](#网页广告)
+- [规则同步与全站搜索](#规则同步与全站搜索)
+- [独立管理 App「FLEXing」](#独立管理-appflexing)
 - [环境要求](#环境要求)
 - [安装](#安装)
 - [快速上手](#快速上手)
 - [从源码构建](#从源码构建)
 - [项目结构](#项目结构)
 - [持续集成](#持续集成)
-- [常见问题](#常见问题)
+- [诊断与常见问题](#诊断与常见问题)
 - [贡献](#贡献)
 - [许可证与致谢](#许可证与致谢)
 
@@ -34,35 +43,124 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
 ### FLEX UI 集成
 
-- 内置 FLEX4（基于 [FLEXTool/FLEX](https://github.com/FLEXTool/FLEX)），按 App 决定是否加载。
+- 内置 FLEX4（基于 [FLEXTool/FLEX](https://github.com/FLEXTool/FLEX)），按 App 决定是否加载，支持窗口就绪 / 首次手势两种 UI 加载时机。
 - 三指长按屏幕约 0.5 秒呼出 FLEX 面板；也可以配置为进入 App 自动打开。
-- 可直接在 FLEX 面板中查看视图层级、选取元素、创建规则。
+- 可直接在 FLEX 面板中查看视图层级、选取元素、创建规则；视图树选中高亮与快照空窗口崩溃修复由构建期补丁提供。
+- FLEX Globals 里并列注册三个入口：`FlexPatch 规则`、`FlexPatch — 导出AI分析包`、`FlexPatch — 对当前视图创建规则`；FLEX 底部工具栏新增 `ads` 按钮进入全局广告探索。
+- **统一外观（与宿主 App 解耦）**：FLEX 是注入进目标 App 的，宿主进程里的 `UIAppearance` 全局设置（`UILabel` 字体、`UIBarButtonItem` 前景色、全局 `tintColor`、透明导航栏 appearance）会把 FLEX 面板里的文字换成 App 的自定义字体，甚至让「全选 / 批量 / 全部 / 添加所选」这类按钮变成透明。现在这些按钮统一为固定系统字体（普通 15 medium / Done 15 semibold）+ 统一色板（与 `FLEXColor` 一致的系统蓝 / labelColor），并显式写死 normal / highlighted / disabled 等全状态 `titleTextAttributes`；导航栏与工具栏使用独立的 iOS 13+ `UINavigationBarAppearance` / `UIToolbarAppearance`（明确不透明底色），FLEX 窗口内文本再做字体族归一与透明色兜底，宿主 App 自身的 UI 一律不改动。实现集中在 `Shared/FLEXingUIStyle.h`（纯 `static inline` 头文件，零编译单元 / 零链接符号）；新增按钮时调用 `FLEXingStyleBarButtonItem(item, nil)`，新增页面时在 `viewDidLoad` / `viewWillAppear` 调用 `FLEXingApplyUniformAppearance(self)`。
 
 ### 规则引擎
 
 - **L1 方法层**：跳过方法、覆盖返回值、修改参数、先调用原实现再覆盖返回值。
-- **L2 视图层**：隐藏、透明、禁用交互、移出视图树、倒计时归零、触发跳过控件。
+- **L2 视图层**：隐藏、透明、禁用交互、移出视图树、倒计时归零、触发跳过控件、持久隐藏（抗 cell 复用）、坍陷信息流广告 cell 的 `contentView`（F5）。
 - **L3 布局层**：约束归零、frame 归零、列表行高归零。
 - **条件拦截**：通过 `conditionKeyPath` / `conditionValue` 只在指定条件下生效，避免误伤。
-- **规则管理**：启用/停用、置顶、搜索筛选、批量删除、批量设置动作、单条详情编辑。
+- **规则管理**：启用/停用、置顶、搜索筛选、批量删除、批量设置动作、单条详情编辑、安装状态回显。
 
 ### 去广告
 
-- 广告标记 getter 覆盖（`isAd`、`isAdvertisement`、`isPromoted` 等）。
-- 数据层广告数组过滤（`FilterAdItems`）。
-- 视图层广告自动清扫与持久隐藏（抗 cell 复用）。
-- 网络层按域名拦截广告请求，实验性 H5 注入。
-- 常见广告 SDK 一键预设。
-- 信息流随机插入广告的条件拦截与自动清扫。
+- **全局广告探索（ads）**：一次性扫描全部窗口的视图树，按 14 维组权重评分，只把高置信项列入清单，一键清扫并落盘为按 App 隔离的持久规则；详见 [全局广告探索](#全局广告探索)。
+- **启动 / 插屏备用跳过**：默认关闭的可选开关，冷启动 10 秒窗口内以事件钩子 + 有界扫描识别并触发跳过控件，成功后记住坐标供下次抢跑；详见 [启动广告备用跳过与位置记忆](#启动广告备用跳过与位置记忆)。
+- **信息流广告**：广告标记 getter 覆盖（`isAd` / `isAdvertisement` / `isPromoted` 等）、数据层广告数组过滤（`FilterAdItems`）、共用 Cell 场景只坍陷 `contentView` 而不写 `hidden` / `alpha`，避免复用带走状态。
+- **网页广告**：WKWebView DOM 坐标探测生成精确 CSS 选择器 + document-start UserScript / evaluate 双路径隐藏；**进程启动 3 秒内绝不调用 `evaluateJavaScript:`**（已验证的崩溃防护）。域名拦截动作与自定义域名设置入口已下线，只为兼容旧规则保留枚举与 API，不再注册任何拦截；详见 [网页广告](#网页广告)。
+- **常见广告 SDK 一键预设**、按 App 归类规则与命中统计。
 
-### 规则同步与统计
+### AI 分析包
 
-- 规则保存在共享目录，注入侧与管理 App 双向同步。
-- 跨进程命中统计：规则列表展示「命中 N 次 · 多久之前」或「本次未命中」。
-- 导入合并去重；支持导出为文件分享到微信 / QQ / AirDrop。
-- 订阅源拉取与缓存。
+- FLEX 全局菜单【FlexPatch — 导出AI分析包】：导出**单个树形 JSON**，包含完整视图树、全部已加载类索引、关注类的完整方法与成员、ViewController 内部对象、规则规范 / 枚举 / 正反示例。
+- 采集页只保留「关注目标 / 一句话描述 / 截图开关 / 脱敏开关」，分阶段采集、带进度 / 耗时 / 取消 / 超时，不联网、不上传。
+- 规则回导与 `FLEXingRules-*.json` 同构（顶层数组、数值枚举、schema=1）；导入时校验类 / 方法 / typeEncoding / 视图树节点，规则默认禁用、高风险动作逐条二次确认；详见 [AI 分析包与规则回导](#ai-分析包与规则回导)。
 
-### 搜索语法（全站统一）
+### 诊断与稳定性
+
+- **注入诊断**：`%ctor` 在启动链各退出点写 trace，管理 App 扫全部 App 数据容器读取；页面先给「写入路径自检」，再按 `ctor.reached` / `skip.*` / `adskip.*` 判定，避免把「日志写不进去」误判成「tweak 没注入」。
+- **路径诊断**：查看规则 / 偏好文件的实际落盘路径、容器规则文件自检、从目标 App 容器导入规则、清理或重建诊断文件。
+- trace、规则、学习坐标都由注入进程写**本进程容器** `Library/Preferences/`，管理 App 扫描全部容器读取；不会 read-modify-write 共享 plist 覆盖管理 App 刚写的配置。
+- 启动窗口统一使用 `FLEXingProcessElapsedSinceLaunch()`（`mach_absolute_time` + constructor 基准），不使用 `NSProcessInfo.systemUptime`（设备开机时长）。
+
+### 独立管理 App「FLEXing」
+
+固定四页：**首页 / 测试台 / 导入导出 / 设置**，订阅与规则导入导出只在第三页。
+
+- **首页**：运行状态、应用统计、已添加应用列表（真实图标、名称、总开关），右上角「+」进入应用选择/搜索。
+- **应用设置**：FLEX 状态、自动打开 FLEX、Hook 引擎策略、FLEX UI 加载时机、单 App 备用跳过开关与「清除本 App 跳过位置」、该应用全部规则、备注；右上角「+」直接启动目标 App。
+- **测试台**：顶部 App 图标滚轮只列出有规则的 App，默认停在最近添加规则的 App；**正中间的图标才是选中项**，App 多时首尾相接循环滚动，少时整组居中对称平铺；再点一次已选中的图标直接启动该 App。滚轮下方有可收起的 FLEX 快速开关（与首页的 FLEX 状态共用配置）。下方只显示该 App 的规则，默认展开；导航栏搜索框常驻且只在当前选中 App 的规则内检索，切换 App 会清空关键词。
+- **导入导出**：HTTPS 订阅源管理、从剪贴板 / 文件 / Flex3 补丁 plist / 目标 App 沙盒导入，导出为文件或复制 JSON 到剪贴板。
+- **设置**：默认规则（Hook 引擎、FLEX UI 加载时机、启动广告备用跳过、清除已学习的跳过位置）、应用列表、数据与诊断（规则数量、从目标 App 导入、路径诊断、本地规则 / 偏好文件路径、注入诊断）、关于（版本、GitHub、使用说明）。
+
+---
+
+## 注入侧入口地图
+
+| 入口 | 位置 | 用途 |
+| --- | --- | --- |
+| `FlexPatch 规则` | FLEX → Globals | 当前 App 的规则编辑器 |
+| `FlexPatch — 导出AI分析包` | FLEX → Globals（与规则入口并列） | 导出分析树 / 导入 AI 规则 |
+| `FlexPatch — 对当前视图创建规则` | FLEX → Globals | 抓取前台视图直接起草规则 |
+| `ads` | FLEX 底部工具栏（views 之后） | 全局广告探索 |
+| 智能识别中心 | 选中元素后 | 概览 / 元素地图 / 方法候选 / 全局类 / 广告 SDK 一站式识别 |
+| 启动广告备用跳过 | 探索页右上 / 管理 App 两个设置页 | 无需手动操作，冷启动自动生效 |
+
+---
+
+## 规则引擎
+
+| 层级 | 作用对象 | 常用动作 |
+| --- | --- | --- |
+| L1 | Objective-C 方法 | 跳过方法、覆盖返回值、修改参数、先调用原实现再覆盖、数组广告过滤、自动清扫广告子视图、持久隐藏、WKWebView CSS 隐藏（虚拟类 `FLEXingWebAdHider`） |
+| L2 | UIView | 隐藏、透明、禁用交互、从视图树移除、倒计时归零、触发原生跳过控件、坍陷 `contentView`（F5） |
+| L3 | Auto Layout / frame / 行高 | 约束归零、frame 归零、列表行高归零 |
+
+L1 规则需要填写类名、selector、是否类方法，以及返回值类型（BOOL / 整数 / 小数 / 字符串 / 对象 / nil）。带条件的规则在不满足条件时会走原实现，适合「只处理某一种数据」的去广告场景。
+
+> `FLEXingRuleActionBlockAdHosts`（域名拦截）与自定义域名名单入口已下线：installer 每次都传空名单 + NO，保留 API 只为兼容旧规则 / 旧配置。**不要再向用户承诺域名拦截可用。**
+
+---
+
+## 全局广告探索
+
+入口固定为 FLEX 底部工具栏 `ads` → `FLEXingRuleBridge` → `FLEXingGlobalAdScoutController`。
+
+- **两块分区**：视图控制点 / 全局方法·数据控制点；「潜在广告类」静态分区已停用。
+- **14 维组权重评分**（`Patches/FLEXingAdEvidenceModel.h/.m`）：类名与 SDK 指纹、祖先链、内部元素配方、标准广告位尺寸、窗口层级、子树形态、兄弟复现、页面切换 / 生命周期时序、跨页面复现、文本、交互反射、采纳率历史，加 D14 保护闸门。分档阈值统一为 `FLEXingAdScoreThresholdSuspect/KeyPoint/Recommend` = **30 / 60 / 80**；业务正向词钳制 ≤40、保护名单精确类钳制 ≤15。
+- **深度扫描**：右上角手动开启 45 秒有界观察窗（0.5 秒采样），采集宿主 VC 切换、生灭重载、倒计时递减、自动消失；关闭页面 / 手势下滑 / 点「停止观察」立即掐断，不常驻、不 swizzle。未覆盖 ≥2 个宿主页面时整组记「未采集」，绝不反向扣分。
+- **防误杀**：宽内容宿主 / 通用容器 / 混合容器不进清单、不生成类级规则，改为下钻到最浅的广告子视图锚点重新打分；Cell 内锚点强制走 F5 折叠 `contentView`。共用 Cell 类不生成类级规则。
+- **清单准入**：只收 ≥80（Recommend）、非冲突、非 Temporary / DataLayerOnly 的高置信项，默认全勾选；观察 / 可疑 / 冲突项不进清单。点「清扫选中」即时处理并落盘为按 bundleID 隔离的持久规则，备注 `[全局广告探索]`、名称前缀 `全局广告清扫 ·`。**撤销能力已移除**，需要回退请到管理 App 删除对应规则。
+- 清扫采纳与删除规则会写入独立的 `outcome-history.json`（注入侧只写本进程容器，管理 App 扫容器合并），同一指纹样本 ≥2 次才参与后续评分。
+
+---
+
+## 启动广告备用跳过与位置记忆
+
+- 开关 `AdSkipFallbackEnabled`（root 总开关 + `Applications[bundleID]` 覆盖，App > 全局 > NO）；**默认关闭**，且不改落盘规则动作（启动 / 插屏仍是 `PersistentHidden`）。三个入口：探索页右上角「备用跳过」、管理 App「设置 → 默认规则」、单 App 设置「Hook 与加载」。只开此开关而关掉 FLEX / 规则时，`%ctor` 也会单独调度 installer，不加载 FLEX UI、不装规则。
+- 冷启动 10 秒内：UILabel / UIButton 文字 setter 与 UIView `didMoveToWindow` 事件钩子（`method_setImplementation`，延迟到下一 runloop 等视图入窗）即时触发，另有每 0.3 秒一次的有界扫描兜底；文本采集覆盖 UIKit 属性、自定义组件 KVC、`CATextLayer.string`、accessibility 文案四条通道。触发手段包括合成触摸、WKWebView JS、Vision OCR（dlopen）、IOKit HID，均带进程内次数上限。
+- 命中后进入 pending 验证：下一轮复核锚点是否真的消失，确认成功才收尾并换族重试，打偏一次不会永久停掉后续识别。**WKWebView 启动 3 秒内绝不 `evaluateJavaScript:`**，这段窗口靠 OCR + HID 覆盖。
+- **位置记忆 = 记忆抢跑 + 识别保底 + 成功自动校准**：只有验证成功后才把坐标写入目标 App 容器（归一化坐标 + 屏幕尺寸 + 方向），打偏坐标永不固化；下次冷启动在广告刚出现时按记忆精确坐标抢跑点一次（3 秒窗口 / 最多 2 次 / 尺寸方向校验 / 命中视图须右上角小按钮或含跳过词），识别通道仍全程兜底，成功后自动校准，位置变化可自愈。
+- 位置变动后可在全局设置「清除已学习的跳过位置」或单 App 设置「清除本 App 跳过位置」重置；清除用时间戳令牌实现，不跨容器删文件、不依赖注入进程读共享配置。诊断页 `adskip.learned.*` trace 可核对 tap / save / stale / miss。
+
+---
+
+## AI 分析包与规则回导
+
+- 采集页字段固定为：关注目标（可选取当前页面 UI 或搜索添加类，写入 `focus.viewNodes`）、一句话描述、截图开关、文本脱敏开关。**不要再加其它字段**。
+- 输出为单个树形 JSON（`FlexPatchAIAnalysisTree`），不是 ZIP；采集硬预算 + 分阶段可取消：绝不 `object_getIvar` 解引用任意 ivar、ivar 只声明式读取、集合递归有界、视图树分批让出主线程、JSON 紧凑序列化。
+- 回导入口在采集页右上「导入规则」，必须基于本页刚导出的分析树；AI 输出与 `FLEXingRules-*.json` 同构：顶层数组、数值枚举、`FLEXingRule -toDictionary` 固定字段、schema=1，**禁止旧 envelope / 字符串枚举 / methodRef / targetRef / evidence / confidence / risk**。
+- `FLEXingAIRuleValidator` 运行时重校验类 / 方法 / typeEncoding / 视图树节点 / 规则字段；AI 规则一律默认禁用、高风险动作逐条二次确认，需真机验证后手动启用。普通规则导出保持原 JSON 与系统分享交互，不改成 ZIP。
+
+---
+
+## 网页广告
+
+- 解决方案：在 FLEX 里点选屏幕坐标 → `probeAdAtScreenPoint:` 只读 DOM 命中探测（返回精确 CSS 选择器、rect、outerHTML 片段，最长 3 秒兜底）→ 生成 `HideWebAd` 规则 → WKWebView CSS 注入隐藏。
+- 稳定期保存 / 修改规则近乎即时生效；核心隐藏靠 `evaluateJavaScript:`，新 WebView 另挂 document-start UserScript。**启动 3 秒窗口内只登记延迟任务、窗口后才注入**；绝不全局 swizzle WKWebView 的 `initWithFrame:configuration:` / `loadRequest:` / `loadHTMLString:` / `loadFileURL:`。
+- 域名探测与自定义拦截（`FLEXingDomainProbeURLProtocol` / `CustomBlockedHosts` / `CustomDomainBlockEnabled`）已从 Manager 设置与规则动作下线，installer 恒传 NO / 空名单，探测**绝不自动写名单或自动开拦截**。WKWebView 子资源本身也看不到主机名。
+
+---
+
+## 规则同步与全站搜索
+
+- 规则保存在各 App 数据容器 + 共享目录，注入侧与管理 App 通过容器镜像双向同步；跨进程命中统计在规则列表展示「命中 N 次 · 多久之前」或「本次未命中」。
+- 导入合并去重（同 UUID 或同目标），保留本地启停与置顶状态；支持导出为文件分享到微信 / QQ / AirDrop；HTTPS 订阅源拉取与缓存。
 
 所有 FLEXing 自研搜索框（测试台、应用选择、导出范围、类/方法选择器、全局类扫描、AI 关注目标）共用 `Shared/FLEXingPathSearch`：
 
@@ -71,30 +169,9 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - `>` 同样视为分隔符，可直接粘贴 `ancestorSignature` 的 `A>B>C` 路径来搜。
 - 大小写不敏感；只输入一个词时与原来的子串搜索完全一致。
 - 各页层级定义：规则 = 窗口 → 祖先链各级 → 类 → 方法 → 名称 / 备注 / 动作；应用 = 名称 → Bundle ID → 可执行文件名；AI 关注目标 = 视图树祖先链 → 当前类。
-- 并列字段较多的「全局类扫描」额外保留「不限顺序的 AND」兜底，避免按界面文字顺序输入被字段排列卡住。
-- 测试台搜索仍严格限定在**当前选中 App 已添加的规则**内，切换 App 会自动清空关键词。
+- 并列字段较多的「全局类扫描」额外保留「不限顺序的 AND」兜底；测试台搜索严格限定在**当前选中 App 已添加的规则**内，切换 App 会自动清空关键词。
 
 > `libflex/FLEX` 是 vendored 上游库，其自带浏览器（对象/网络/文件等）的搜索未接入本匹配器。
-
-### 独立管理 App「FLEXing」
-
-- **首页**：运行状态、应用统计、已添加应用列表（真实图标、名称、总开关），右上角「+」进入应用选择/搜索。
-- **应用设置**：FLEX 状态、自动打开 FLEX、Hook 引擎策略、FLEX UI 加载时机、该应用全部规则（开关 / 删除 / 置顶 / 详情）、备注；右上角「+」直接启动目标 App。
-- **测试台**：顶部 App 图标滚轮只列出有规则的 App，默认停在最近添加规则的 App；**正中间的图标才是选中项**，左右两侧始终有图标、以选中项为中心对称。App 数量足以占满一屏时首尾相接循环滚动、永远滚不到头；数量不足以占满一屏时不循环（避免同屏重复），改为整组水平居中、左右留白相等的对称平铺，点选即切换；**再点一次当前已选中的图标直接启动该 App**，滑选本身不会误触。滚轮下方有可收起的 **FLEX 快速开关**，切换 App 自动同步，状态与「首页 → 点 App → 基本控制」的三段式 FLEX 状态共用配置、双向联动。下方只显示该 App 的规则（应用名 + 已启用/总数 + 箭头），默认展开不收纳。导航栏搜索框常驻且**只在当前选中 App 已添加的规则内检索**（支持空格分层的「祖先 → 类 → 方法」匹配），切换 App 会清空关键词；支持置顶、多选批量操作、命中统计。滚轮图标改为后台加载、可见 cell 局部刷新，重复刷新不再整组重排。
-- **导入导出**：订阅源管理，规则从剪贴板 / 文件 / 目标 App 沙盒导入，导出为文件、复制 JSON 到剪贴板。
-- **设置页**：默认 Hook 引擎、应用列表管理、数据与诊断（路径诊断、清理/重建）、使用说明文档。
-
----
-
-## 规则引擎
-
-| 层级 | 作用对象 | 常用动作 |
-| --- | --- | --- |
-| L1 | Objective-C 方法 | 跳过方法、覆盖返回值、修改参数、先调用原实现再覆盖、数组广告过滤、自动清扫广告子视图、持久隐藏、域名拦截 |
-| L2 | UIView | 隐藏、透明、禁用交互、从视图树移除、倒计时归零、触发原生跳过控件 |
-| L3 | Auto Layout / frame / 行高 | 约束归零、frame 归零、列表行高归零 |
-
-L1 规则需要填写类名、selector、是否类方法，以及返回值类型（BOOL / 整数 / 小数 / 字符串 / 对象 / nil）。带条件的规则在不满足条件时会走原实现，适合「只处理某一种数据」的去广告场景。
 
 ---
 
@@ -109,8 +186,8 @@ L1 规则需要填写类名、selector、是否类方法，以及返回值类型
 **构建**
 
 - [Theos](https://github.com/theos/theos)（roothide 用户建议使用 [roothide/theos](https://github.com/roothide/theos)）。
-- macOS + Xcode clang（推荐）；Linux 下可使用 Theos 自带的 clang 11 工具链。
-- Python 3（构建时会自动应用 `tools/` 下的兼容补丁）。
+- macOS + Xcode clang：roothide CI 固定用 Intel macOS runner，因为 Xcode clang 产出的 versioned ptrauth arm64e ABI 才能通过校验；Linux 的 clang 11 工具链会产出旧 ABI 并失败。
+- Python 3（构建时会自动运行 `tools/` 下的兼容补丁脚本）。
 - Git 子模块：[FLEX](https://github.com/FLEXTool/FLEX)、[Reflex](https://github.com/FLEXTool/Reflex)。
 
 ---
@@ -128,6 +205,7 @@ L1 规则需要填写类名、selector、是否类方法，以及返回值类型
 2. 安装完成后 respring。
 3. 打开桌面上的 **FLEXing** App，在首页右上角「+」添加需要加载 FLEX 的应用。
 4. **从后台彻底退出目标 App** 再重新打开（仅切后台不会重新加载插件）。
+5. 可选：在「设置 → 默认规则」打开「启动广告备用跳过」（默认关闭）；它独立于 FLEX 与规则开关。
 
 > 安装前建议使用 Release 中的 `SHA256SUMS` 校验文件。
 
@@ -138,9 +216,10 @@ L1 规则需要填写类名、selector、是否类方法，以及返回值类型
 1. **添加应用**：首页右上角「+」→ 搜索或点击应用。
 2. **启用 FLEX**：进入应用设置，打开「FLEX 状态」；需要进入即弹面板时再打开「自动打开 FLEX」。
 3. **呼出面板**：在目标 App 中三指长按约 0.5 秒。
-4. **创建规则**：在 FLEX 面板中选取元素，按提示添加到规则；也可以从测试台右上角「+」进入应用选择后，在目标 App 内选取。
-5. **验证效果**：彻底退出并重开目标 App；规则列表会显示命中次数与最近命中时间。
-6. **维护规则**：支持行内开关、左滑删除、左滑置顶、点击进入详情；置顶规则会排在列表最前。
+4. **创建规则**：在 FLEX 面板中选取元素，用智能识别中心或快捷添加；也可以从 FLEX Globals 的 `FlexPatch 规则` 进入编辑器。
+5. **一键探广告（推荐）**：点 FLEX 底部工具栏 `ads` → 等基础扫描结束 → 需要时开「深度扫描」观察 45 秒 → 核对清单 → 「清扫选中」落盘为持久规则。
+6. **验证效果**：彻底退出并重开目标 App；规则列表会显示命中次数与最近命中时间。
+7. **维护规则**：支持行内开关、左滑删除、左滑置顶、点击进入详情；置顶规则排在列表最前。
 
 ---
 
@@ -167,11 +246,18 @@ make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64
 make clean package SIMULATOR=1
 ```
 
-产物位于 `packages/`。
+产物位于 `packages/`。Makefile 同时构建 tweak 与 `FLEXingManager` 两个目标，并在构建期自动：
 
-构建过程中 Makefile 会自动对 FLEX 子模块应用本地补丁（批量选取、快照空窗口崩溃修复等），无需手动处理。
+- 对 FLEX 子模块应用三个文本补丁：`tools/flex-batch-add.patch`（批量选取）、`tools/flex-snapshot-nil-fix.patch`（快照空窗口 / 视图树选中高亮）、`tools/flex-global-ad-scout.patch`（底部工具栏 `ads` 入口）；
+- 运行 `tools/flex4-*.py` 等兼容脚本，**由 `tools/flex4-autoflex-option-a.py` 覆盖生成 `FLEXing.plist`**（Filter 保持 `Bundles: UIKit / UIKitCore`）。
 
-版本号以 [control](control) 为单一来源，打包时会同步写入 `FLEXingManager/Resources/Info.plist`。
+维护约定（踩过坑，改代码前请先看）：
+
+- **改 `FLEXing.plist` 必须同步改构建脚本里的 `plist_text`**，否则下次 `make` 会被覆盖回去。
+- **改 `libflex/FLEX` 源文件必须同步重生成对应 patch**：CI 拉的是干净子模块，本地 gitlink 改动不会进 CI，靠 `git apply` 三个 patch 复现。
+- **新增 `.m` 必须加进 Makefile 对应编译清单**：tweak 用 `$(TWEAK_NAME)_FILES`（`TWEAK_NAME = FLEXing`），管理 App 用 `FLEXingManager_FILES`；新增文件还要显式 `git add`（`git add -u` 不含未跟踪文件），否则 CI 链接失败。
+- **版本号只改 `control`**，打包时会同步写入 `FLEXingManager/Resources/Info.plist`。
+- 所有「启动后 N 秒」判定用 `FLEXingProcessElapsedSinceLaunch()` 或自记武装时刻的差值，绝不用 `NSProcessInfo.systemUptime`。
 
 ---
 
@@ -179,19 +265,31 @@ make clean package SIMULATOR=1
 
 ```text
 Flex_4/
-├── Tweak.xm                     # 注入侧主逻辑
+├── Tweak.xm                     # 注入侧主逻辑（%ctor 门禁、启动链、诊断埋点）
 ├── SpringBoard.xm               # SpringBoard 相关注入
 ├── Interfaces.h                 # 私有接口声明
-├── control                      # Debian 包信息（版本号单一来源）
-├── Makefile                     # tweak + App 双目标构建
-├── Patches/                     # 规则引擎、安装器、命中统计、网络拦截等
-├── Shared/                      # tweak 与管理 App 共用配置/枚举
+├── FLEXing.plist                # 构建期由 tools/flex4-autoflex-option-a.py 生成
+├── control                      # Debian 包信息（版本号单一来源，当前 1.7.4）
+├── Makefile                     # tweak + FLEXingManager 双目标构建
+├── Patches/                     # 规则引擎、安装器、命中统计、广告探索与评分
+│   ├── FLEXingGlobalAdScoutController.m   # 全局广告探索（扫描 / 清单 / 清扫 / 深度扫描）
+│   ├── FLEXingAdEvidenceModel.h/.m        # 14 维组权重评分、观察窗、采纳率历史
+│   ├── FLEXingRuleBridge.m                # FLEX 全局菜单与 ads 入口桥接
+│   ├── FLEXingAICapture*.m / FLEXingAI*  # AI 分析包采集、上下文、规则规范与校验
+│   └── FLEXingNetworkAdBlocker.m          # WKWebView CSS 隐藏 + DOM 只读探测
+├── Shared/                      # tweak 与管理 App 共用配置 / 枚举 / 路径搜索
+│   ├── FLEXingAppConfig.h/.m   # 按 App 配置、备用跳过开关、学习坐标与容器读取
+│   ├── FLEXingConfig.h/.m      # 路径、trace 落盘、进程启动单调时钟
+│   └── FLEXingPathSearch.h/.m  # 全站空格分层搜索匹配器
 ├── FLEXingManager/              # 独立管理 App（首页/测试台/导入导出/设置）
+│   ├── FLEXingUsageViewController.m       # 设置 → 使用说明（App 内文档）
+│   ├── FLEXingAppWheelView.m              # 测试台 App 图标滚轮
 │   └── Resources/               # App 图标与 Info.plist
-├── tools/                       # 构建期补丁与辅助脚本
-├── libflex/                     # FLEX 子模块
+├── tools/                       # 构建期补丁（三个 .patch）、兼容脚本、CI 辅助
+├── libflex/                     # FLEX 子模块（vendored）
 ├── libreflex/                   # Reflex 子模块
 ├── Licenses/                    # 第三方许可证
+├── FLEXing_GlobalAdScout_ScoringUpgrade_Design.md  # 14 维评分设计与落地登记
 └── .github/workflows/           # CI：roothide / rootless / 通用 deb 构建
 ```
 
@@ -203,26 +301,38 @@ Flex_4/
 
 | 工作流 | 说明 |
 | --- | --- |
-| `build-roothide-deb.yml` | 构建 `iphoneos-arm64e` roothide 包，并校验 App、entitlements 与遗留设置面板 |
+| `build-roothide-deb.yml` | 构建 `iphoneos-arm64e` roothide 包，校验补丁已应用、App 与 entitlements、遗留设置面板已移除、arm64e ABI |
 | `build-rootless-deb.yml` | 构建 rootless 包 |
 | `build-deb.yml` | 通用 `.deb` 构建 |
 
-推送代码或手动触发后会构建并上传 `.deb`，同时生成 `SHA256SUMS`。roothide 工作流默认发布到 GitHub Release。
+推送代码或手动触发后会构建并上传 `.deb`，同时生成 `SHA256SUMS`。**roothide 工作流在每次 push 都会自动新建 Release**（tag `roothide-v<版本>-r<run 号>`，`make_latest: true`），手动触发由 `publish_release` 开关控制；artifact 保留 30 天。清理历史构建产物可用 `tools/cleanup-github-builds.sh`（默认 DRY-RUN，`APPLY=1` 才真正删除，需要已登录的 `gh`）。
 
 ---
 
-## 常见问题
+## 诊断与常见问题
 
 **修改后没有生效？**
-插件在目标 App 启动时加载。请从后台彻底退出目标 App（上划关闭）再重新打开，仅切回前台不会重新加载。
+插件在目标 App 启动时加载。请从后台彻底退出目标 App（上划关闭）再重新打开，仅切回前台不会重新加载。备用跳过也只在冷启动的 10 秒窗口内工作。
 
 **某些 App（如淘宝、中国移动）里 FLEX 完全不出现，也没有任何报错？**
 先检查越狱环境是否对该 App **关闭了 tweak 注入**：roothide 的 App 级「tweak 注入」开关一旦把目标 App 勾上（禁用 / 排除），注入器根本不会把任何 tweak 加载进该进程，`dlopen` 都不执行，所以不崩溃、不报错、也没有任何日志。这与 FLEX 面板、规则逻辑、`FLEXing.plist` 的 Filter 都无关，改插件侧配置无法解决，需要在 roothide 里取消对该 App 的勾选，再从后台彻底退出并重新打开 App。
 
-排查请打开「FLEXing → 设置 → 注入诊断」，点「清空」后从后台彻底退出目标 App、重新打开，再回本页刷新：
-- 目标 App **没有任何记录** = tweak 根本没进进程，优先检查 roothide 的注入开关，其次才是 `plist` Filter / 反注入 / `__RESTRICT`；
+**注入诊断空白 / 没有任何记录？**
+打开「FLEXing → 设置 → 注入诊断」，点「清空」后彻底退出目标 App、重新打开，再回本页刷新。**先看「写入路径自检」**：
+
+- 各路径均「可写=NO」= trace 落盘失败（沙盒拒绝写共享目录），不代表 tweak 没进进程；把 errno 一并复制出来；
+- 「可写=YES 却仍无 `ctor.reached`」才考虑注入器层被拒（roothide App 级开关 / 反注入 / `__RESTRICT`）；
 - 有 `ctor.reached` 但出现 `skip.*` = tweak 已进进程，按日志里的原因处理（如 `skip.disabled` 表示未在管理 App 启用）；
 - 有 `ctor.done` 且 `initialized=YES` = FLEX 已加载，问题只在三指手势或自动显示。
+
+**备用跳过没生效 / 跳过位置显示未学习？**
+确认总开关或单 App 覆盖已打开、从后台彻底退出后冷启动；在注入诊断里看 `adskip.config.*` / `adskip.hooks.*` / `adskip.scan.*` / `adskip.learned.*`。只有**确认广告消失**后才会记录坐标，打偏不会固化；按钮位置彻底变了可在全局设置或单 App 设置里「清除已学习的跳过位置」，下次冷启动重新学习。
+
+**网页广告规则导致闪退？**
+启动期 `evaluateJavaScript:` 是已验证的信号级崩溃源（`@catch` 拦不住）。当前实现保证进程启动 3 秒内绝不 evaluate，只登记延迟任务；3 秒内的 H5 开屏靠 OCR + HID 覆盖。若仍崩溃，请回传注入诊断的 `webad.*` / `adskip.*` trace。
+
+**找不到「自定义域名拦截」设置？**
+已下线。域名拦截动作与名单入口不再注册拦截，网页广告改走 WKWebView CSS 选择器隐藏；旧规则 / 旧配置仅为兼容保留。
 
 **规则显示「本次未命中」？**
 确认目标应用已启用、Hook 引擎策略正确、规则条件满足；部分权益/数据由服务端校验，本地改动可能不会生效。
@@ -230,11 +340,11 @@ Flex_4/
 **提示没有权限写入 Preferences？**
 管理 App 需要 `platform-application` 与 `com.apple.private.security.no-sandbox` 签名。请使用 Release 中的正式包，不要自行重签丢失 entitlements。
 
-**FLEX 快照页闪退？**
-已在构建期应用 `tools/flex-snapshot-nil-fix.patch` 修复空窗口场景；请确认使用最新构建。
+**FLEX 快照页闪退 / 视图树不选中的深色高亮？**
+已由 `tools/flex-snapshot-nil-fix.patch` 在构建期修复；请确认使用最新构建，且 CI 的「Verify build-time patches were applied」步骤通过。
 
 **如何排查规则保存位置？**
-打开「FLEXing → 设置 → 数据与诊断」，可查看路径诊断、清理或重建诊断文件。
+打开「FLEXing → 设置 → 数据与诊断 → 路径诊断」，可查看共享路径写测试、各容器规则文件自检、从目标 App 容器导入结果，并清理或重建诊断文件。
 
 ---
 
@@ -243,6 +353,8 @@ Flex_4/
 - 提交问题前请先搜索已有 [Issues](https://github.com/small-white-rabbit/Flex_4/issues)。
 - 提交 PR 时请说明复现步骤、目标 iOS 版本与设备架构（roothide / rootless）。
 - 代码风格保持与现有文件一致；修改版本号请只改 `control`。
+- 涉及 `libflex/FLEX` 的改动请同步重生成 `tools/*.patch`；新增源文件请同步 Makefile 编译清单并显式 `git add`。
+- 本机若没有 iOS SDK / Theos，请以 CI 编译结果为准，并注明尚未真机验证。
 
 ---
 

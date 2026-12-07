@@ -5,6 +5,7 @@
 
 #import "FLEXingRuleBridge.h"
 #import <UIKit/UIKit.h>
+#import "../Shared/FLEXingUIStyle.h"
 #import "FLEXingRuleEditorController.h"
 #import "FLEXingRuleInstaller.h"
 #import "FLEXingRuleStore.h"
@@ -22,6 +23,16 @@
 #import "FLEXingAICaptureViewController.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+
+/// present 完成后统一外观：传进来的是 UINavigationController 时，还要处理它的
+/// topViewController（导航按钮挂在内容控制器上，不在导航控制器上）。
+static void FLEXingApplyUniformAppearanceToPresented(UIViewController *vc) {
+    if (!vc) return;
+    FLEXingApplyUniformAppearance(vc);
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        FLEXingApplyUniformAppearance(((UINavigationController *)vc).topViewController);
+    }
+}
 
 @class FLEXingChildViewItem;
 
@@ -155,6 +166,9 @@
         self.addSelectedItem,
     ];
     [self.navigationController setToolbarHidden:YES animated:NO];
+
+    // 统一字体/颜色：这些按钮不再继承宿主 App 的 UIAppearance 设置。
+    FLEXingApplyUniformAppearance(self);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -163,6 +177,8 @@
     if (!self.tableView.editing) {
         [self.navigationController setToolbarHidden:YES animated:NO];
     }
+    // navigationController 此刻才挂上，重新应用一次导航栏/工具栏的独立 appearance。
+    FLEXingApplyUniformAppearance(self);
 }
 
 - (void)_cancel {
@@ -482,6 +498,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         self.addSelectedItem,
     ];
     [self.navigationController setToolbarHidden:YES animated:NO];
+    FLEXingApplyUniformAppearance(self);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -489,6 +506,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (!self.tableView.editing) {
         [self.navigationController setToolbarHidden:YES animated:NO];
     }
+    FLEXingApplyUniformAppearance(self);
 }
 
 - (void)_cancel {
@@ -2286,8 +2304,15 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 // 宿主已有模态时延迟到收起完成，再在“最上层且未被 dismiss 的控制器”上呈现。
 - (void)_presentSafely:(UIViewController *)viewController onHost:(UIViewController *)host {
     if (!viewController || !host) return;
+    // 所有自定义页面都从这里（或 push）进 FLEX 的导航层。顺手把共享的导航栏 /
+    // 工具栏统一成独立 appearance，FLEX 原生页面上的按钮也不会再被宿主 App 的
+    // 全局字体 / 透明前景色影响。
+    FLEXingStyleNavigationBar(host.navigationController.navigationBar);
+    FLEXingStyleToolbarView(host.navigationController.toolbar);
     if (!host.presentedViewController) {
-        [host presentViewController:viewController animated:YES completion:nil];
+        [host presentViewController:viewController animated:YES completion:^{
+            FLEXingApplyUniformAppearanceToPresented(viewController);
+        }];
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
@@ -2297,7 +2322,9 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
                !presenter.presentedViewController.isBeingDismissed) {
             presenter = presenter.presentedViewController;
         }
-        [presenter presentViewController:viewController animated:YES completion:nil];
+        [presenter presentViewController:viewController animated:YES completion:^{
+            FLEXingApplyUniformAppearanceToPresented(viewController);
+        }];
     });
 }
 

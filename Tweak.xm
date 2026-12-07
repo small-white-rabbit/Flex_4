@@ -10,6 +10,7 @@
 #import <UIKit/UIKit.h>
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
+#import "Shared/FLEXingUIStyle.h"
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
 #import "Patches/FLEXingLazyLoadController.h"
@@ -1255,6 +1256,16 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         });
     }
 
+    // FLEX 是注入进宿主 App 的，宿主进程里 [[UILabel appearance] setFont:] /
+    // tintColor / 导航栏 appearance 会一并作用在 FLEX 面板上，导致文字变成宿主
+    // App 的字体、甚至整块透明。面板窗口成为 key 时统一一次整棵视图树，之后
+    // 新建的视图由 UIView.didMoveToWindow 的兜底逐点补齐。
+    if (isFLEXWindow) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FLEXingApplyUniformAppearanceToFLEXWindow(self);
+        });
+    }
+
     if (needsGesture && !isFLEXWindow && !isStatusBar && manager && show) {
         [windowsWithGestures addObject:self];
 
@@ -1565,6 +1576,31 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         return;
     }
     [engine applyDeferredRulesToView:self];
+}
+
+// FLEX 窗口内每一个新入窗的视图都过一次轻量归一：只处理 UILabel / UITextField /
+// UITextView / UIButton 自身（O(1)，不递归），把宿主 App 通过 UIAppearance 塞进来的
+// 自定义字体换成同字号系统字体、把透明文字色换成统一主文字色。宿主 App 自己的
+// 窗口一律直接 return，不改动任何东西。表格滚动时复用的新 cell 也会在这里被覆盖。
+- (void)didMoveToWindow {
+    %orig;
+
+    // 热路径守卫：FLEX UI 还没载入时直接返回，不给宿主 App 的视图入窗
+    // 增加任何额外开销（这个 hook 会作用在所有被注入的进程里）。
+    if (!initialized) return;
+
+    // 再判断窗口是不是 FLEX 自己的：只做 class_getName 前缀比较，零字符串分配；
+    // 管理 App 自己的窗口（类名不以 FLEX 开头）同样在这里被挡掉。
+    UIWindow *window = self.window;
+    if (!FLEXingIsFLEXWindow(window)) return;
+    if (isFLEXingManagerProcess()) return;
+
+    if ([self isKindOfClass:[UINavigationBar class]]) {
+        FLEXingStyleNavigationBar((UINavigationBar *)self);
+    } else if ([self isKindOfClass:[UIToolbar class]]) {
+        FLEXingStyleToolbarView((UIToolbar *)self);
+    }
+    FLEXingNormalizeTextView(self);
 }
 %end
 

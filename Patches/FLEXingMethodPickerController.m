@@ -5,6 +5,7 @@
 
 #import "FLEXingMethodPickerController.h"
 #import "../Shared/FLEXingPathSearch.h"
+#import "../Shared/FLEXingUIStyle.h"
 #import <UIKit/UIKit.h>
 #import "FLEXingRuleModel.h"
 #import "FLEXingRuleStore.h"
@@ -292,6 +293,13 @@
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
                target:self action:@selector(_toggleSelectAll)];
 
+    // 「选择 / 全选 / 添加所选 / 完成」统一字体与颜色，不跟随宿主 App 的 appearance。
+    // 选择模式下才会挂上 navigationItem，这里先把四个按钮逐个写死属性。
+    FLEXingStyleBarButtonItem(self.selectButton, nil);
+    FLEXingStyleBarButtonItem(self.doneButton, nil);
+    FLEXingStyleBarButtonItem(self.addButton, nil);
+    FLEXingStyleBarButtonItem(self.selectAllNavButton, nil);
+    FLEXingApplyUniformAppearance(self);
     [self _reloadMethods];
 }
 
@@ -301,6 +309,7 @@
     [super viewWillAppear:animated];
     self.selectionTapRecognizer.enabled = self.selecting;
     self.selectionPanRecognizer.enabled = self.selecting;
+    FLEXingApplyUniformAppearance(self);
 }
 
 - (void)viewWillDisappear:(BOOL)animated {

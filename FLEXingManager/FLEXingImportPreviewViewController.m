@@ -5,6 +5,7 @@
 
 #import "FLEXingImportPreviewViewController.h"
 #import "../Patches/FLEXingRuleStore.h"
+#import "../Shared/FLEXingUIStyle.h"
 
 static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPreviewCell";
 
@@ -58,6 +59,8 @@ static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPrev
     self.navigationItem.leftBarButtonItem = self.selectAllItem;
 
     [self updateActionItems];
+    // 与注入侧 FLEX 面板保持同一套字体/颜色（全选 / 导入）。
+    FLEXingApplyUniformAppearance(self);
 }
 
 - (NSArray<NSNumber *> *)buildConflictIndexes {

@@ -5,6 +5,7 @@
 
 #import "FLEXingGlobalClassPickerController.h"
 #import "../Shared/FLEXingPathSearch.h"
+#import "../Shared/FLEXingUIStyle.h"
 #import "FLEXingSmartReport.h"
 
 static NSString * const FLEXingGlobalGroupMain = @"主程序";
@@ -118,6 +119,8 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     ];
     [self.navigationController setToolbarHidden:YES animated:NO];
 
+    // 「停止 / 批量 / 全选 / 添加所选」统一字体与颜色，不跟随宿主 App 的 appearance。
+    FLEXingApplyUniformAppearance(self);
     [self _startScan];
 }
 
@@ -126,6 +129,7 @@ static NSInteger FLEXingGroupRank(NSString *title) {
     if (!self.tableView.editing) {
         [self.navigationController setToolbarHidden:YES animated:NO];
     }
+    FLEXingApplyUniformAppearance(self);
 }
 
 // ─── 扫描 ────────────────────────────────────────────────────────────────────

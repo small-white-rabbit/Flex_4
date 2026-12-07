@@ -35,7 +35,8 @@ $(TWEAK_NAME)_LIBRARIES = sqlite3 z
 $(TWEAK_NAME)_CFLAGS += -fobjc-arc -w -Wno-unsupported-availability-guard $(IMPORTS) -g
 # FLEX 源里的 FlexPatch 补丁引用了主项目的 FLEXingRuleBridge.h。
 # 只补头文件搜索路径；实现由注入进程在运行时提供（NSClassFromString），不参与链接。
-$(TWEAK_NAME)_CFLAGS += -I$(CURDIR)/../Patches
+# FLEXingUIStyle.h 是纯 static inline 的统一外观头文件，同样只补搜索路径、不参与链接。
+$(TWEAK_NAME)_CFLAGS += -I$(CURDIR)/../Patches -I$(CURDIR)/../Shared
 $(TWEAK_NAME)_CCFLAGS += -std=gnu++11
 
 include $(THEOS_MAKE_PATH)/tweak.mk
