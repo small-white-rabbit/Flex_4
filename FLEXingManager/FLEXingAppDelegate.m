@@ -9,6 +9,7 @@
 #import "FLEXingTabBarController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingAppEnumerator.h"
+#import "../Shared/FLEXingConfig.h"
 
 // 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
 // 有新增时再广播 App 内通知，让首页 / 测试台 / App 详情页自动刷新（无需手动下拉）。
@@ -31,9 +32,28 @@ static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
     });
 }
 
+// 未捕获异常的落盘：管理 App 里「分享面板点『更多』闪退」这类现场，系统只会给一段
+// 崩溃日志，用户很难捞。这里把异常名 / reason / 前几帧调用栈写进注入诊断同一条 trace，
+// 下次复现后直接打开「设置 → 注入诊断」就能看到原因。
+static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
+    NSArray<NSString *> *symbols = exception.callStackSymbols ?: @[];
+    NSUInteger frameLimit = MIN(symbols.count, (NSUInteger)12);
+    NSString *stack = [[symbols subarrayWithRange:NSMakeRange(0, frameLimit)]
+                       componentsJoinedByString:@" ⏎ "];
+    FLEXingTraceLaunch(@"crash.exception",
+                       [NSString stringWithFormat:@"name=%@ reason=%@ stack=%@",
+                        exception.name ?: @"", exception.reason ?: @"", stack ?: @""]);
+}
+
 @implementation FLEXingAppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    NSSetUncaughtExceptionHandler(&FLEXingManagerUncaughtExceptionHandler);
+    FLEXingTraceLaunch(@"manager.launch",
+                       [NSString stringWithFormat:@"bundle=%@ version=%@",
+                        NSBundle.mainBundle.bundleIdentifier ?: @"",
+                        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""]);
+
     // P7 路径一致性：FLEXingManager 不硬链 libroothide（否则 dyld 启动崩溃），
     // 改由 FLEXingResolveRootPath 运行时解析 jbroot，与注入侧读写同一份规则。
     // 设置项已合并进本 App：根控制器为四页 Tab（首页 / 测试台 / 导入导出 / 设置）。

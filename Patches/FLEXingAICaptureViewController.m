@@ -14,6 +14,7 @@
 #import "FLEXingAIRuleValidator.h"
 #import "FLEXingRuleStore.h"
 #import "../Shared/FLEXingNoticePanel.h"
+#import "../Shared/FLEXingShareCenter.h"
 
 @interface FLEXingAICancelToken : NSObject
 @property (nonatomic) BOOL cancelled;
@@ -514,13 +515,11 @@
                                             (unsigned long)capturedBundle.methodCount, (unsigned long)capturedBundle.estimatedTokens,
                                             [NSByteCountFormatter stringFromByteCount:data.length countStyle:NSByteCountFormatterCountStyleFile],
                                             capturedBundle.truncated ? @" · 已按上限收窄" : @""];
-            UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-            activity.popoverPresentationController.sourceView = strongSelf.view;
-            activity.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1, 1);
-            activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *activityError) {
+            // 走统一分享出口：系统面板 / 存储到「文件」/ 拷贝，崩了也能退回文件通道。
+            NSURL *fileURL = [NSURL fileURLWithPath:path];
+            FLEXingPresentShareMenu(strongSelf, strongSelf.view, @[fileURL], nil, @"AI 分析包", ^{
                 [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-            };
-            [strongSelf presentViewController:activity animated:YES completion:nil];
+            });
         });
     });
 }

@@ -103,6 +103,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingNoticePanel.m \
+	Shared/FLEXingShareCenter.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
@@ -172,6 +173,8 @@ FLEXingManager_FILES = \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingAppEnumerator.m \
 	Shared/FLEXingNoticePanel.m \
+	Shared/FLEXingShareCenter.m \
+	Shared/FLEXingShareInbox.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
@@ -208,6 +211,45 @@ before-stage::
 
 # 设置项已合并进 FLEXingManager.app，不再安装 PreferenceLoader 面板
 # （FLEXingPrefs.bundle 与 /Library/PreferenceLoader/Preferences/FLEXingPrefs.plist）。
+
+# ─── 分享扩展落位（FLEXingManager.app/PlugIns/FLEXingShare.appex）──────────────
+# 不同 Theos 版本对 BUNDLE_EXTENSION 支持不一致：可能产出 FLEXingShare.bundle。
+# 这里统一规范化：挪进 PlugIns、补 Info.plist、校验扩展声明、用扩展自己的
+# entitlements 重签；任何一步缺失都直接让构建失败（否则装上去也没有分享入口，
+# 用户只会看到「分享面板里没有 FLEXing」）。
+before-package::
+	@app="$$(find "$(THEOS_STAGING_DIR)" -maxdepth 6 -type d -name 'FLEXingManager.app' | head -n1)"; \
+	if [ -z "$$app" ]; then echo "ERROR: 暂存目录里找不到 FLEXingManager.app"; exit 1; fi; \
+	mkdir -p "$$app/PlugIns"; \
+	if [ ! -d "$$app/PlugIns/FLEXingShare.appex" ]; then \
+		src="$$(find "$(THEOS_STAGING_DIR)" -maxdepth 8 -type d -name 'FLEXingShare.bundle' | head -n1)"; \
+		if [ -z "$$src" ]; then src="$$(find "$(THEOS_STAGING_DIR)" -maxdepth 8 -type d -name 'FLEXingShare.appex' | head -n1)"; fi; \
+		if [ -n "$$src" ]; then mv "$$src" "$$app/PlugIns/FLEXingShare.appex" && echo "OK: $$src -> PlugIns/FLEXingShare.appex"; fi; \
+	fi; \
+	appex="$$app/PlugIns/FLEXingShare.appex"; \
+	if [ ! -d "$$appex" ]; then echo "ERROR: FLEXingShare.appex 未生成（分享扩展会缺失）"; exit 1; fi; \
+	if [ ! -f "$$appex/Info.plist" ]; then cp "$(CURDIR)/FLEXingShare/Resources/Info.plist" "$$appex/Info.plist" && echo "OK: 补入 FLEXingShare Info.plist"; fi; \
+	version=$$(grep '^Version:' "$(CURDIR)/control" | awk '{print $$2}'); \
+	python3 -c "import plistlib,sys; p=sys.argv[1]; v=sys.argv[2]; d=plistlib.load(open(p,'rb')); \
+ext=d.get('NSExtension') or {}; \
+assert ext.get('NSExtensionPointIdentifier')=='com.apple.share-services', 'NSExtensionPointIdentifier 必须是 com.apple.share-services'; \
+assert d.get('CFBundlePackageType')=='XPC!', 'appex 的 CFBundlePackageType 必须是 XPC!'; \
+assert ext.get('NSExtensionPrincipalClass'), '缺少 NSExtensionPrincipalClass'; \
+d['CFBundleShortVersionString']=v; d['CFBundleVersion']=v; plistlib.dump(d,open(p,'wb')); \
+print('OK: FLEXingShare.appex validated, version -> '+v)" "$$appex/Info.plist" "$$version"; \
+	binary="$$appex/FLEXingShare"; \
+	LDID_BIN="$$(command -v ldid 2>/dev/null || true)"; \
+	if [ -z "$$LDID_BIN" ] && [ -x "$(THEOS)/toolchain/linux/iphone/bin/ldid" ]; then LDID_BIN="$(THEOS)/toolchain/linux/iphone/bin/ldid"; fi; \
+	if [ -f "$$binary" ] && [ -f "$(CURDIR)/FLEXingShare.entitlements" ]; then \
+		if [ -n "$$LDID_BIN" ]; then "$$LDID_BIN" -S"$(CURDIR)/FLEXingShare.entitlements" "$$binary" && echo "OK: FLEXingShare.appex entitlements applied"; \
+		else echo "WARNING: 找不到 ldid，FLEXingShare.appex 未按专门 entitlements 签名"; fi; \
+	else echo "ERROR: 分享扩展可执行文件缺失或有误"; exit 1; fi
+
+before-package::
+	@if [ -f "$(THEOS_STAGING_DIR)/DEBIAN/postinst" ]; then \
+		chmod 0755 "$(THEOS_STAGING_DIR)/DEBIAN/postinst"; \
+		echo "OK: DEBIAN/postinst chmod 0755"; \
+	fi
 
 # 防回归：独立 App 二进制绝不能硬链 libroothide（install_name 指向沙盒内不存在的
 # @loader_path/.jbroot/...，会致 dyld 启动阶段 abort）。检出则构建失败。
@@ -249,4 +291,6 @@ before-package::
 print-%  : ; @echo $* = $($*)
 
 SUBPROJECTS += libflex
+# 分享扩展（appex）必须在 FLEXingManager.app 之后落位，才能被放进它的 PlugIns。
+SUBPROJECTS += FLEXingShare
 include $(THEOS_MAKE_PATH)/aggregate.mk

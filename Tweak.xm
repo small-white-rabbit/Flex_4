@@ -110,10 +110,57 @@ static BOOL FLEX4BetaBundleIdentifierLooksUnsafe(NSString *bundleIdentifier) {
         @"com.apple.mobileassetd",
         @"com.apple.networkextension",
         @"com.apple.security",
-        @"com.apple.xpc."
+        @"com.apple.xpc.",
+        // 系统分享面板 / 分享服务 / 文档服务：它们会承载「更多」活动列表，
+        // 被注入后一旦加载 FLEX 或写共享偏好，就是「点更多直接闪退」的现场。
+        @"com.apple.share",
+        @"com.apple.ShareSheet",
+        @"com.apple.UIKit.activityviewservice",
+        @"com.apple.UIKit.ActivityViewService",
+        @"com.apple.FileProvider",
+        @"com.apple.DocumentManager",
+        @"com.apple.MobileSMS.MessagesViewService"
     ];
 
     for (NSString *prefix in unsafePrefixes) {
+        if ([bundleIdentifier hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+
+    return NO;
+}
+
+// 分享扩展 / 分享面板宿主 / XPC 服务进程判定：只用 Foundation 的路径与 bundle id，
+// 不读共享偏好、不碰 jbroot。命中后 %ctor 立刻 return —— 这类进程是系统自己的
+// UI 服务，注入侧任何动作（加载 FLEX、装钩子、写共享 plist）都可能让它崩，
+// 用户看到的现象就是「分享面板点『更多』闪退」。
+static BOOL FLEX4BetaIsShareServiceProcess(void) {
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
+    NSString *executablePath = NSProcessInfo.processInfo.arguments.firstObject ?: @"";
+
+    if (FLEX4BetaPathIsAppExtension(bundlePath) || FLEX4BetaPathIsAppExtension(executablePath)) {
+        return YES;
+    }
+    if ([bundlePath containsString:@".xpc"] || [executablePath containsString:@".xpc"]) {
+        return YES;
+    }
+
+    NSString *bundleIdentifier = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    if (FLEX4BetaBundleIdentifierLooksUnsafe(bundleIdentifier)) {
+        return YES;
+    }
+
+    NSArray<NSString *> *servicePrefixes = @[
+        @"com.apple.share",
+        @"com.apple.ShareSheet",
+        @"com.apple.UIKit.activityviewservice",
+        @"com.apple.UIKit.ActivityViewService",
+        @"com.apple.FileProvider",
+        @"com.apple.DocumentManager",
+        @"com.apple.MobileSMS.MessagesViewService"
+    ];
+    for (NSString *prefix in servicePrefixes) {
         if ([bundleIdentifier hasPrefix:prefix]) {
             return YES;
         }
@@ -1337,6 +1384,14 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         NSString *earlyMainBundlePath = NSBundle.mainBundle.executablePath ?: @"";
         NSString *earlyDetail = [NSString stringWithFormat:@"constructor reached before guards. process=%@ executable=%@ bundlePath=%@ mainExecutable=%@", earlyProcessName, earlyExecutable, earlyBundlePath, earlyMainBundlePath];
         FLEX4BetaAppendForceOpenLaunchLog(currentBundleIdentifier, FLEXingDisplayNameForCurrentProcess(), @"Constructor Reached", earlyDetail);
+    }
+
+    // FLEX4BetaShareServiceGuardMarker
+    // 分享扩展 / 分享面板宿主 / 系统 XPC 服务：立刻退出，不写 trace、不读共享偏好、
+    // 不 dlopen libFLEX。Logos 的 %hook 在 %ctor 之前就装上了，但所有钩子都有
+    // initialized / flexpatchRulesActive 门禁，这里先行返回即可保证进程内完全惰性。
+    if (FLEX4BetaIsShareServiceProcess()) {
+        return;
     }
 
     FLEXingTraceLaunch(@"ctor.reached",

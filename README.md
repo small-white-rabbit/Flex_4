@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.15-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.16-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.15**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.16**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -24,6 +24,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - [全局广告探索](#全局广告探索)
 - [启动广告备用跳过与位置记忆](#启动广告备用跳过与位置记忆)
 - [AI 分析包与规则回导](#ai-分析包与规则回导)
+- [分享（Share Extension 与三通道导出）](#分享share-extension-与三通道导出)
 - [网页广告](#网页广告)
 - [规则同步与全站搜索](#规则同步与全站搜索)
 - [独立管理 App「FLEXing」](#独立管理-appflexing)
@@ -90,7 +91,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **首页**：运行状态、应用统计、已添加应用列表（真实图标、名称、总开关），右上角「+」进入应用选择/搜索。
 - **应用设置**：FLEX 状态、自动打开 FLEX、Hook 引擎策略、FLEX UI 加载时机、单 App 备用跳过开关与「清除本 App 跳过位置」、单 App 列表占位自愈开关、该应用全部规则、备注；右上角「+」直接启动目标 App。
 - **测试台**：顶部 App 图标滚轮只列出有规则的 App，首次进入停在最后一条规则所属的 App；**正中间的图标才是选中项**，App 多时首尾相接循环滚动，少时整组居中对称平铺；再点一次已选中的图标直接启动该 App。此后按**规则内容指纹**实时感知「哪个 App 的规则刚变过」并自动切过去（无论变动来自本页、应用设置页、导入还是目标 App 内新建），概况行会说明「已自动切到本 App」几秒；搜索中 / 多选编辑中不抢焦点。滚轮下方有可收起的 FLEX 快速开关（与首页的 FLEX 状态共用配置）。下方的规则列表只显示该 App 的规则，默认展开；导航栏搜索框常驻且只在当前选中 App 的规则内检索，切换 App 会清空关键词——**当前 App 0 命中但其它 App 有命中时**，空态会直接列出那些 App，点一行就切过去且保留当前关键词。
-- **导入导出**：HTTPS 订阅源管理、从剪贴板 / 文件 / Flex3 补丁 plist / 目标 App 沙盒导入，导出为文件或复制 JSON 到剪贴板。
+- **导入导出**：HTTPS 订阅源管理、从剪贴板 / 文件 / Flex3 补丁 plist / 目标 App 沙盒 / **分享收件箱**导入，导出为文件或复制 JSON 到剪贴板；导出后可走系统分享面板或「存储到文件」，见 [分享](#分享share-extension-与三通道导出)。
 - **设置**：默认规则（Hook 引擎、FLEX UI 加载时机、启动广告备用跳过、清除已学习的跳过位置、列表占位自愈）、应用列表、数据与诊断（规则数量、从目标 App 导入、路径诊断、本地规则 / 偏好文件路径、注入诊断）、关于（版本、GitHub、使用说明）。
 
 ---
@@ -151,6 +152,25 @@ L1 规则需要填写类名、selector、是否类方法，以及返回值类型
 - 输出为单个树形 JSON（`FlexPatchAIAnalysisTree`），不是 ZIP；采集硬预算 + 分阶段可取消：绝不 `object_getIvar` 解引用任意 ivar、ivar 只声明式读取、集合递归有界、视图树分批让出主线程、JSON 紧凑序列化。
 - 回导入口在采集页右上「导入规则」，必须基于本页刚导出的分析树；AI 输出与 `FLEXingRules-*.json` 同构：顶层数组、数值枚举、`FLEXingRule -toDictionary` 固定字段、schema=1，**禁止旧 envelope / 字符串枚举 / methodRef / targetRef / evidence / confidence / risk**。
 - `FLEXingAIRuleValidator` 运行时重校验类 / 方法 / typeEncoding / 视图树节点 / 规则字段；AI 规则一律默认禁用、高风险动作逐条二次确认，需真机验证后手动启用。普通规则导出保持原 JSON 与系统分享交互，不改成 ZIP。
+
+---
+
+## 分享（Share Extension 与三通道导出）
+
+管理 App 里所有「分享」都走统一出口 `Shared/FLEXingShareCenter`，不再各页面裸调 `UIActivityViewController`：
+
+| 通道 | 实现 | 适用 |
+| --- | --- | --- |
+| 系统分享面板 | `UIActivityViewController` | 微信 / QQ / AirDrop / 拷贝 |
+| 存储到「文件」App | `UIDocumentPickerViewController`（ExportToService） | 20–28 MB 的 AI 分析包、规则 JSON 落盘到本机或网盘 |
+| 拷贝到剪贴板 | `UIPasteboard` | 规则 JSON、路径报告、使用说明这种文本 |
+
+- **为什么不是只有系统面板**：点开后的「更多」一层由系统 ShareSheetUI 自己渲染，是本机最容易崩的一层（管理 App 是 `platform-application` + `no-sandbox` 的非常规 App，没有沙盒容器也没有 Scene 清单）。所以分享改成先出一个自绘的不透明菜单（`FLEXingPresentShareMenu`），把三条通道都摆出来；菜单窗口完全收起后才 `dispatch_async` 去弹系统面板，避免两层窗口同时转场。面板弹不出来时用 `FLEXingShowNotice` 明确告知并给出替代通道，不静默失败。
+- **分享进（Share Extension）**：`FLEXingShare.appex` 编进 `FLEXingManager.app/PlugIns/`，`NSExtensionPointIdentifier = com.apple.share-services`，接受文件 / 图片 / 视频 / 文本 / 网页链接。其它 App 里「分享 → 更多 → 分享到 FLEXing」后，内容落进 `<jbroot>/var/mobile/Library/Preferences/FLEXingShareInbox`，管理 App「导入导出 → 分享收件箱」列出文件、逐条预览导入（复用现成的 JSON / Flex3 plist 导入链路），也可一键清空。
+- **扩展与 App 写同一份数据**：扩展用 `FLEXingShare.entitlements`（`platform-application` + `no-sandbox`）签名，并且用 `-DFLEXING_MANAGER_APP=1` 编译——扩展也在 App 包里，硬链 `libroothide.dylib` 会和 P7 一样在启动瞬间 abort；jbroot 由 `FLEXingResolveRootPath` 运行时解析（解析器已支持剥离 `/PlugIns/` 一层）。
+- **注入侧不再碰分享进程**：`%ctor` 在 `isLikelyUIProcess()` 之前先跑 `FLEX4BetaIsShareServiceProcess()`（`.appex` / `/PlugIns/` / `.xpc` / `com.apple.share*` / `com.apple.ShareSheet*` / `com.apple.UIKit.activityviewservice` / `com.apple.FileProvider*` 等）直接返回，不读共享偏好、不写 trace、不 `dlopen` FLEX。Logos 的 `%hook` 虽然已在 `%ctor` 之前装好，但全部钩子都有 `initialized` / `flexpatchRulesActive` 门禁，进程内保持完全惰性。
+- **崩溃可定位**：管理 App 启动即装 `NSSetUncaughtExceptionHandler`，异常名 / reason / 前 12 帧调用栈写进「设置 → 注入诊断」同一条 trace（`crash.exception`）；分享面板弹出 / 结束也各埋一条（`share.sheet.present` / `share.sheet.finish`），再遇到「点更多闪退」时诊断页能看到最后一步与异常原因。
+- 安装包带 `postinst`：`uicache -a` + 重启 `lsd` / `SpringBoard`，否则分享面板里发现不了新扩展。
 
 ---
 
@@ -287,11 +307,17 @@ Flex_4/
 │   ├── FLEXingAppConfig.h/.m   # 按 App 配置、备用跳过开关、学习坐标与容器读取
 │   ├── FLEXingConfig.h/.m      # 路径、trace 落盘、进程启动单调时钟
 │   ├── FLEXingNoticePanel.h/.m # 自绘提示 / 二次确认面板（不透明、独立高层级窗口）
+│   ├── FLEXingShareCenter.h/.m # 统一分享出口：自绘三通道菜单 + 系统面板 + 文档导出
+│   ├── FLEXingShareInbox.h/.m  # 分享收件箱（扩展写入 / 管理 App 读取）
 │   └── FLEXingPathSearch.h/.m  # 全站空格分层搜索匹配器
 ├── FLEXingManager/              # 独立管理 App（首页/测试台/导入导出/设置）
 │   ├── FLEXingUsageViewController.m       # 设置 → 使用说明（App 内文档）
 │   ├── FLEXingAppWheelView.m              # 测试台 App 图标滚轮
 │   └── Resources/               # App 图标与 Info.plist
+├── FLEXingShare/                # 分享扩展（FLEXingManager.app/PlugIns/FLEXingShare.appex）
+│   ├── FLEXingShareViewController.m       # 「分享到 FLEXing」落盘 UI
+│   └── Resources/Info.plist     # NSExtension（com.apple.share-services）
+├── postinst                     # 安装后注册扩展：uicache -a + 重启 lsd / SpringBoard
 ├── tools/                       # 构建期补丁（三个 .patch）、兼容脚本、CI 辅助
 ├── libflex/                     # FLEX 子模块（vendored）
 ├── libreflex/                   # Reflex 子模块
@@ -337,6 +363,9 @@ Flex_4/
 
 **网页广告规则导致闪退？**
 启动期 `evaluateJavaScript:` 是已验证的信号级崩溃源（`@catch` 拦不住）。当前实现保证进程启动 3 秒内绝不 evaluate，只登记延迟任务；3 秒内的 H5 开屏靠 OCR + HID 覆盖。若仍崩溃，请回传注入诊断的 `webad.*` / `adskip.*` trace。
+
+**分享面板点「更多」就闪退？**
+「更多」那一层是系统 ShareSheetUI 自己渲染的，管理 App 是 `platform-application` + `no-sandbox` 的非常规 App，这一层在本机不稳。当前版本所有分享都先出自绘菜单：**优先用「存储到文件」或「拷贝到剪贴板」**，需要发微信 / QQ 时再点「系统分享面板」。若系统面板仍然闪退，打开「设置 → 注入诊断」，拉到末尾看 `crash.exception`（异常名 + reason + 前 12 帧）与 `share.sheet.present` / `share.sheet.finish`——把这几行发出来即可定点修。分享面板里看不到「分享到 FLEXing」时，确认安装后已重启 `SpringBoard`（包的 `postinst` 会执行 `uicache -a` 并重启 `lsd` / `SpringBoard`）。
 
 **找不到「自定义域名拦截」设置？**
 已下线。域名拦截动作与名单入口不再注册拦截，网页广告改走 WKWebView CSS 选择器隐藏；旧规则 / 旧配置仅为兼容保留。

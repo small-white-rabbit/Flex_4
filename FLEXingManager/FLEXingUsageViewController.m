@@ -6,6 +6,8 @@
 //
 
 #import "FLEXingUsageViewController.h"
+#import "../Shared/FLEXingNoticePanel.h"
+#import "../Shared/FLEXingShareCenter.h"
 
 @interface FLEXingUsageViewController ()
 @property (nonatomic, strong) UITextView *textView;
@@ -137,10 +139,11 @@
     append(@"九、导入导出\n", headingFont, primary, 4);
     append(@"路径：底部「导入导出」页（订阅源、规则导入 / 导出 / 复制全部集中在这里，其它页面不再放重复入口）。\n"
            @"· 规则统计：本地 / 订阅缓存条数，执行时自动合并去重；「刷新全部订阅源」逐个拉取已启用的 HTTPS 源，右上角「+」可添加订阅源。\n"
-           @"· 导出本地规则（文件）：弹出选择框，默认勾选「全部本地规则」，直接点「导出」即生成 FLEXingRules-*.json 并调起系统分享，可发到微信、QQ、AirDrop 或文件 App。\n"
+           @"· 导出本地规则（文件）：弹出选择框，默认勾选「全部本地规则」，直接点「导出」即生成 FLEXingRules-*.json；随后弹出分享菜单，可选「系统分享面板」（微信 / QQ / AirDrop / 拷贝）或「存储到「文件」App」。**本机上系统面板点「更多」可能闪退**，需要落盘到电脑或网盘时请走「存储到文件」。\n"
            @"· 只导出某个 App：在选择框里切到「仅指定 App」，点选已有规则的 App 再导出；文件名带上 App 名称，内容仍是顶层规则数组，可原样导回。\n"
            @"· 复制规则 JSON 到剪贴板：复制全部本地规则，适合直接粘贴保存。\n"
-           @"· 导入支持剪贴板、文件、Flex3 补丁 plist；导入前进入预览页逐条勾选，按同 UUID 或同目标去重，并保留本地的启停和置顶状态。\n\n",
+           @"· 分享收件箱：在相册 / 文件 / 其它 App 里点「分享」→「更多」→「分享到 FLEXing」，内容先存进收件箱；回到本页点「分享收件箱」选择文件即可预览导入（支持 .json / .plist，可一键清空）。\n"
+           @"· 导入支持剪贴板、文件、Flex3 补丁 plist、分享收件箱；导入前进入预览页逐条勾选，按同 UUID 或同目标去重，并保留本地的启停和置顶状态。\n\n",
            bodyFont, secondary, 14);
 
     append(@"十、设置与诊断\n", headingFont, primary, 4);
@@ -160,6 +163,8 @@
            @"· 某些 App 里 FLEX 完全不出现：先在注入诊断看自检与 ctor.reached，再检查 roothide 是否对该 App 关闭了 tweak 注入；改插件侧配置无法解决。\n"
            @"· 备用跳过成功却显示「未学习」：只有确认广告消失才记坐标；清一次已学习位置后重新冷启动学习。按钮位置变了要手动清除。\n"
            @"· 找不到「自定义域名拦截」：该入口已下线，网页广告请用 CSS 选择器隐藏。\n"
+           @"· 分享面板点「更多」闪退：那一层是系统自己渲染的，本机不稳。改用分享菜单里的「存储到文件」或「拷贝到剪贴板」，需要微信 / QQ 时再点「系统分享面板」；闪退后到「设置 → 注入诊断」看末尾的 crash.exception（异常名 / reason / 调用栈）与 share.sheet.* 记录。\n"
+           @"· 分享面板里没有「分享到 FLEXing」：扩展随 App 一起安装，需要重启一次 SpringBoard 才会被发现（安装脚本会自动 uicache + 重启 lsd / SpringBoard）。\n"
            @"· 需要完整日志：设置 → 路径诊断 / 注入诊断，复制或分享报告。\n\n",
            bodyFont, secondary, 14);
 
@@ -174,11 +179,12 @@
 #pragma mark - 分享
 
 - (void)shareDocument {
-    UIActivityViewController *activity =
-        [[UIActivityViewController alloc] initWithActivityItems:@[self.textView.text ?: @""]
-                                         applicationActivities:nil];
-    activity.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
-    [self presentViewController:activity animated:YES completion:nil];
+    NSString *text = self.textView.text ?: @"";
+    if (text.length == 0) {
+        FLEXingShowNotice(@"没有可分享的内容", @"使用说明还在生成，请稍后重试。");
+        return;
+    }
+    FLEXingPresentShareMenu(self, self.view, @[text], text, @"FLEXing 使用说明", nil);
 }
 
 @end

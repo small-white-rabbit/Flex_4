@@ -8,6 +8,7 @@
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
+#import "../Shared/FLEXingShareCenter.h"
 #import <UIKit/UIKit.h>
 #import "../Patches/FLEXingRuleStore.h"
 #import <CoreFoundation/CoreFoundation.h>
@@ -309,11 +310,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 }
 
 - (void)shareReport {
-    UIActivityViewController *activity =
-        [[UIActivityViewController alloc] initWithActivityItems:@[_textView.text ?: @""]
-                                         applicationActivities:nil];
-    activity.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
-    [self presentViewController:activity animated:YES completion:nil];
+    NSString *text = _textView.text ?: @"";
+    if (text.length == 0) {
+        FLEXingShowNotice(@"没有可分享的内容", @"报告还没生成，请先刷新。");
+        return;
+    }
+    FLEXingPresentShareMenu(self, self.view, @[text], text, @"注入诊断报告", nil);
 }
 
 @end

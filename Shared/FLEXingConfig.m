@@ -642,7 +642,13 @@ static dispatch_once_t g_resolverOnce;
 
 static void FLEXingInitRootPathResolver(void) {
     // App 装在 <jbroot>/Applications/FLEXingManager.app，mainBundle 路径上溯两级即 jbroot。
-    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    // 分享扩展（PlugIns/FLEXingShare.appex）位于 App 内一层，先剥掉 PlugIns 再上溯，
+    // 否则算出来的 jbroot 会落在 PlugIns 里，收件箱/共享偏好就会写到错误位置。
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
+    NSRange pluginsRange = [bundlePath rangeOfString:@"/PlugIns/"];
+    if (pluginsRange.location != NSNotFound) {
+        bundlePath = [bundlePath substringToIndex:pluginsRange.location];
+    }
     NSString *jbRoot = [[bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
     g_fallbackJBRoot = [jbRoot copy];
 

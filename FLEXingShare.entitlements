@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  分享扩展要和宿主 App 写同一份收件箱（<jbroot>/var/mobile/Library/Preferences/
+	  FLEXingShareInbox），所以签名身份必须和 FLEXingManager.app 一致：
+	  platform-application + no-sandbox 才能穿过 roothide 的沙盒写 jbroot 目录；
+	  AppDataContainers 用来在极端情况下回读宿主 App 容器。
+	-->
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppBundles</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key>
+	<true/>
+</dict>
+</plist>

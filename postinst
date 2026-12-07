@@ -1,0 +1,24 @@
+#!/bin/sh
+# FLEXing 安装后脚本
+#
+# 分享扩展（FLEXingManager.app/PlugIns/FLEXingShare.appex）装进 App 包以后，
+# 系统不会自己发现新扩展：uicache 重建 App 注册表 + 重启 lsd / SpringBoard
+# 之后，「分享」面板里才会出现「分享到 FLEXing」。
+
+set +e
+
+for candidate in \
+    /usr/bin/uicache \
+    /var/jb/usr/bin/uicache \
+    /var/containers/Bundle/Application/.jbroot-*/usr/bin/uicache
+do
+    if [ -x "$candidate" ]; then
+        "$candidate" -a >/dev/null 2>&1 && break
+    fi
+done
+
+# 扩展列表有进程内缓存，只刷新注册表不重启仍然是旧列表。
+killall -9 lsd >/dev/null 2>&1
+killall -9 SpringBoard >/dev/null 2>&1
+
+exit 0
