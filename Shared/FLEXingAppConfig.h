@@ -121,7 +121,7 @@ NSString * _Nullable FLEXingNormalizeBlockedHost(NSString *raw);
 BOOL FLEXingGetPlaceholderHealEnabled(void);
 BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled);
 
-/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > YES。
+/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
 NSNumber * _Nullable FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier);
 BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier);
@@ -131,11 +131,11 @@ BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
 // 全屏广告（启动图 / 插屏 / 二楼海报）普遍带「摇一摇跳转」：手机一晃就跳去
 // App Store 或别的 App。拦截方式不是隐藏视图，而是把广告专属的摇一摇/传感器
 // 类的「启动型方法」换成空实现，让传感器根本不启动（不会误伤 App 自己的摇动功能）。
-// 默认开启；关闭后需重启目标 App 才能彻底恢复（钩子已在方法表里）。
+// 默认关闭（名单命中 + 显式打开才生效）；关闭后需重启目标 App 才能彻底恢复（钩子已在方法表里）。
 BOOL FLEXingGetShakeJumpGuardEnabled(void);
 BOOL FLEXingSaveShakeJumpGuardEnabled(BOOL enabled);
 
-/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > YES。
+/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
 NSNumber * _Nullable FLEXingGetShakeJumpGuardOverride(NSString *bundleIdentifier);
 BOOL FLEXingSaveShakeJumpGuardOverride(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingClearShakeJumpGuardOverride(NSString *bundleIdentifier);

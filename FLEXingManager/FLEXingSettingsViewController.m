@@ -630,7 +630,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             NSUInteger listed = FLEXingShakeGuardApps().count;
             cell.textLabel.text = @"摇一摇跳转拦截";
             cell.detailTextLabel.text = listed == 0
-                ? @"适用 App：未选择（当前不拦截任何 App）· 点此行勾选带摇一摇广告的 App，勾选后才装拦截并显示单 App 控制项"
+                ? @"适用 App：未选择（当前不拦截任何 App）· 右侧总开关默认关；点此行勾选 App 并打开开关后才装拦截"
                 : [NSString stringWithFormat:@"适用 App：已选 %lu 个（只对这些 App 生效）· 点此行修改名单", (unsigned long)listed];
             cell.detailTextLabel.numberOfLines = 3;
             if (!self.shakeJumpGuardSwitch) {

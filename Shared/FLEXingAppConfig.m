@@ -681,7 +681,10 @@ BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier) {
 BOOL FLEXingGetShakeJumpGuardEnabled(void) {
     NSDictionary *preferences = FLEXingLoadPreferences();
     NSNumber *value = preferences[kShakeJumpGuard];
-    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : YES;
+    // 默认关闭。1.7.8 曾默认开启，但它会替换广告类里「带通用动词」的方法，
+    // 在部分 App 上会打乱广告视图的生命周期（广告反复重建 / 该屏蔽的又冒出来）。
+    // 现在改为「名单命中 + 用户显式打开」才生效，默认不碰任何 App。
+    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : NO;
 }
 
 NSNumber *FLEXingGetShakeJumpGuardOverride(NSString *bundleIdentifier) {

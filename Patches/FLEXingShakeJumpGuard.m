@@ -85,32 +85,30 @@ static NSArray<NSString *> *FLEXingSJSkippedPrefixes(void) {
 }
 
 /// 「启动 / 注册 / 触发」这类动词：命中就当摇一摇的启动入口。
-static NSArray<NSString *> *FLEXingSJActivatorPrefixes(void) {
-    static NSArray<NSString *> *prefixes;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        prefixes = @[
-            @"start", @"begin", @"resume", @"continue", @"register", @"activate",
-            @"enable", @"trigger", @"listen", @"monitor", @"detect", @"setup",
-            @"prepare", @"install", @"attach", @"schedule", @"launch", @"open",
-            @"play", @"run", @"shake", @"handleShake", @"onShake", @"didShake",
-        ];
-    });
-    return prefixes;
-}
-
+/// 只认「选择器名里明确带摇动 / 传感器词根」的方法。
+///
+/// 1.7.8 曾把 start / begin / setup / prepare / install / attach / schedule /
+/// launch / open / play / run / enable / activate / register / resume / continue
+/// 这些**通用动词**全部清空。对广告 SDK 的摇一摇类来说，`setup` / `install` /
+/// `attach` / `open` 往往同时是广告视图生命周期的骨架方法：把它们换成空实现，
+/// SDK 的状态机会错乱 —— 视图建不起来、或认为「广告未就绪」而重新请求，
+/// 表现为「原本能屏蔽的信息流广告又冒出来」+ 反复重建导致的页面卡顿。
+/// 现在反过来收窄：只有名字里含 shake / motion / sensor / acceler / gyro 的
+/// 无返回值方法才动，属性存取器与生命周期方法一律放过。
 static BOOL FLEXingSJSelectorIsActivator(NSString *selector) {
     if (selector.length == 0) return NO;
     NSString *lower = [selector lowercaseString];
     for (NSString *skip in FLEXingSJSkippedPrefixes()) {
         if ([lower hasPrefix:skip]) return NO;
     }
-    for (NSString *prefix in FLEXingSJActivatorPrefixes()) {
-        if ([lower hasPrefix:prefix]) return YES;
+    static NSArray<NSString *> *roots;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roots = @[@"shake", @"motion", @"sensor", @"acceler", @"gyro"];
+    });
+    for (NSString *root in roots) {
+        if ([lower containsString:root]) return YES;
     }
-    // 名字里带 shake 的动作方法（如 handleDeviceShaken:）也算；
-    // 但 getter / setter 已在上面被挡掉。
-    if ([lower containsString:@"shake"]) return YES;
     return NO;
 }
 
@@ -223,11 +221,20 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
 }
 
 - (void)stop {
-    [self.resolveTimer invalidate];
+    // NSTimer 必须在它被调度的线程（主线程）上 invalidate，否则计时器不会停。
+    NSTimer *timer = self.resolveTimer;
     self.resolveTimer = nil;
+    if (timer) {
+        if ([NSThread isMainThread]) {
+            [timer invalidate];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{ [timer invalidate]; });
+        }
+    }
     [self revertAllHooks];
     @synchronized (self) {
         self.started = NO;
+        self.enabled = NO;
     }
 }
 
