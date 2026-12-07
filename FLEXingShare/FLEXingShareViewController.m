@@ -192,7 +192,7 @@
 
     if ([provider hasItemConformingToTypeIdentifier:@"public.plain-text"]) {
         [provider loadItemForTypeIdentifier:@"public.plain-text" options:nil
-                          completionHandler:^(id item, NSError *error) {
+                          completionHandler:^(id<NSSecureCoding> item, NSError *error) {
             NSString *text = [item isKindOfClass:NSString.class] ? (NSString *)item : nil;
             NSError *storeError = nil;
             BOOL ok = (text.length > 0) && FLEXingShareInboxStoreText(text, provider.suggestedName, &storeError);
@@ -207,7 +207,7 @@
 
     if ([provider hasItemConformingToTypeIdentifier:@"public.url"]) {
         [provider loadItemForTypeIdentifier:@"public.url" options:nil
-                          completionHandler:^(id item, NSError *error) {
+                          completionHandler:^(id<NSSecureCoding> item, NSError *error) {
             NSString *string = nil;
             if ([item isKindOfClass:NSURL.class]) {
                 string = [(NSURL *)item absoluteString];
