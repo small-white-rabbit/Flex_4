@@ -44,8 +44,16 @@ static UIViewController *FLEXingShareKeyWindowRoot(void) {
     return fallback.rootViewController;
 }
 
-UIViewController *FLEXingShareResolveHost(UIViewController *preferred) {
-    UIViewController *host = preferred;
+// 菜单窗口收起后要把焦点还给宿主；场景化 App 里 keyWindow 可能已经是 nil，
+// 这时退回到「根控制器所在的那个窗口」。
+static UIWindow *FLEXingShareCurrentKeyWindow(void) {
+    UIWindow *window = UIApplication.sharedApplication.keyWindow;
+    if (window) return window;
+    UIViewController *root = FLEXingShareKeyWindowRoot();
+    return root.view.window;
+}
+
+UIViewController *FLEXingShareResolveHost(UIViewController *preferred) {    UIViewController *host = preferred;
 
     if (!host) {
         host = FLEXingShareKeyWindowRoot();
@@ -120,7 +128,7 @@ static void FLEXingShareMenuDismiss(NSInteger selected, BOOL cancelled) {
 
     window.hidden = YES;
     window.rootViewController = nil;
-    UIWindow *previous = gShareMenuPreviousKey;
+    UIWindow *previous = gShareMenuPreviousKey ?: FLEXingShareCurrentKeyWindow();
     gShareMenuPreviousKey = nil;
     if (previous && !previous.hidden) [previous makeKeyWindow];
     if (cancelled || !cb) return;
@@ -168,7 +176,7 @@ static void FLEXingShareMenuPresent(UIViewController *host,
     CGRect bounds = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     if (bounds.size.width < 40.0 || bounds.size.height < 40.0) return;
 
-    gShareMenuPreviousKey = UIApplication.sharedApplication.keyWindow;
+    gShareMenuPreviousKey = FLEXingShareCurrentKeyWindow();
 
     UIWindow *window = nil;
     if (@available(iOS 13.0, *)) {
