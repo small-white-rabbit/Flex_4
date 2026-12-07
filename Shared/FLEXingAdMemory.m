@@ -93,7 +93,7 @@ static NSString *FLEXingAdMemoryPathForBundle(NSString *bundleIdentifier) {
                 stringByAppendingPathComponent:FLEXingAdMemoryFileName];
     }
     for (NSString *path in FLEXingAdMemoryPaths()) {
-        NSString *container = [[path stringByDeletingLastPathComponent] deletingLastPathComponent];
+        NSString *container = [[path stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
         NSString *identifier = FLEXingAdMemoryBundleIDForContainer(container);
         if (identifier.length == 0) continue;
         [FLEXingAdMemoryLock() lock];
