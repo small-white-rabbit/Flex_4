@@ -612,6 +612,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (BOOL)_installSizeSourceHookForCollectionView:(UICollectionView *)collectionView;
 - (BOOL)_sizeSourceCoversCollectionView:(UICollectionView *)collectionView;
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView;
+- (void)_trackCell:(id)cell
+    inCollectionView:(UICollectionView *)collectionView
+     forceCollapse:(BOOL)forceCollapse;
+- (void)_prepareContainerSnapshot:(UICollectionView *)collectionView;
 - (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UICollectionView *)collectionView;
 - (void)_requestInvalidate:(UICollectionView *)collectionView minInterval:(NSTimeInterval)interval;
 - (NSArray<UIScrollView *> *)_liveCachedContainers;
@@ -918,7 +922,67 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 ///   1) 空白 → 记下 (列表实例, indexPath) 是空行，够次数就在尺寸来源上接管；
 ///   2) 内容回来了 → 立刻删记录并让布局重排（被收掉的行必须能自动长回去）。
 /// 只记「祖先链可见」的 cell：轮播广告里自身 hidden 的横向列表不该被当成整行空白。
+#pragma mark 隐藏后的即时登记（尺寸来源通道的加速入口）
+
+/// 建 / 刷新一个列表容器的数据快照（分区数 + 每分区条目数）。
+/// 必须在锁外调用：numberOfSections / numberOfItemsInSection 会回调 App 数据源。
+- (void)_prepareContainerSnapshot:(UICollectionView *)collectionView {
+    if (!collectionView) return;
+    NSInteger sections = (NSInteger)[collectionView numberOfSections];
+    if (sections < 0) sections = 0;
+    NSMutableArray<NSNumber *> *counts = [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
+    for (NSInteger section = 0; section < sections; section++) {
+        [counts addObject:@([collectionView numberOfItemsInSection:section])];
+    }
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
+    if (!state) {
+        state = [FLEXingHealerContainerState new];
+        [gContainerStates setObject:state forKey:collectionView];
+    }
+    state.sections = sections;
+    state.itemCounts = counts;
+    state.lastValidated = CFAbsoluteTimeGetCurrent();
+    [gStateLock unlock];
+}
+
+- (void)noteHiddenContentInCellContainingView:(UIView *)view {
+    // 没启动 / 没开开关时什么都不做（timer 只在真正启动后才存在）。
+    if (!view || !self.timer) return;
+    if (![NSThread isMainThread]) return;
+
+    UICollectionViewCell *cell = nil;
+    UICollectionView *collectionView = nil;
+    UIView *cursor = view;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 24) {
+        if (!cell && [cursor isKindOfClass:[UICollectionViewCell class]]) {
+            cell = (UICollectionViewCell *)cursor;
+        }
+        // 表格行 / 普通子视图：表格走 cell 的 self-sizing 钩子，这里不重复记账。
+        if ([cursor isKindOfClass:[UITableViewCell class]]) return;
+        if ([cursor isKindOfClass:[UICollectionView class]]) {
+            if (cell) collectionView = (UICollectionView *)cursor;
+            break;
+        }
+        cursor = cursor.superview;
+    }
+    if (!cell || !collectionView) return;
+    if (!FLEXingHealerChainVisible(collectionView, YES)) return;
+
+    // 首次隐藏时字典里往往还没这个列表的快照；RowIsBlank 需要它校验下标，
+    // 缺了就当成「不空」，这一行要白等一轮扫描 —— 所以先补上。
+    [self _prepareContainerSnapshot:collectionView];
+    [self _trackCell:cell inCollectionView:collectionView forceCollapse:YES];
+}
+
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView {
+    [self _trackCell:cell inCollectionView:collectionView forceCollapse:NO];
+}
+
+- (void)_trackCell:(id)cell
+    inCollectionView:(UICollectionView *)collectionView
+      forceCollapse:(BOOL)forceCollapse {
     if (![cell isKindOfClass:[UICollectionViewCell class]]) return;
     // cell 自己在自家规则里被 hidden 也算空白（那一行照样占位）；
     // 但藏在隐藏子树（例如轮播里自隐藏的横向列表）里的 cell 不算，否则会把
@@ -950,7 +1014,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     NSString *className = NSStringFromClass([view class]);
     BOOL knownClass = [gKnownBlankClasses containsObject:className];
     // 在锁外读：判据要遍历子树，可能触发 App 的懒加载/布局；持锁期间绝不碰 UIKit。
-    BOOL hiddenAdSignal = FLEXingHealerCellHasHiddenAdSignal(cell);
+    // forceCollapse：调用方（规则 / 兜底隐藏）刚刚亲手把这一行的内容藏掉，属于确定性
+    // 信号，不必再等 3 轮扫描确认，否则滚动到这块空白时用户会先看到 1.8s 的空档。
+    BOOL hiddenAdSignal = forceCollapse || FLEXingHealerCellHasHiddenAdSignal(cell);
 
     BOOL reachedThreshold = NO;
     BOOL needsHook = NO;

@@ -6,6 +6,7 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingAdControlHeuristics.h"
+#import "FLEXingPlaceholderHealer.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -635,6 +636,11 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                 // 只隐藏会让 Auto Layout 继续预留这块空间（用户看到的"广告没了、空白还在"）。
                 // 隐藏后立即回收占位；需要保留占位的场景请改用「设为透明」。
                 FLEXingCollapseSpaceForViewDepth(view, 0);
+                // 列表（IGListKit / 固定尺寸布局）里 frame / 约束都压不住行高，
+                // 行高只认 delegate 的 sizeForItem。刚藏掉的这一行如果还没滚进视野，
+                // 自愈扫描看不到它，用户滚过去就会先看到一块空白 —— 这里直接把
+                // 「这一行是空的」登记进去，下一帧布局就收掉。
+                [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
             });
             rule.installStatus = @"installed";
             return FLEXingViewApplyResultSuccess;
@@ -976,6 +982,8 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     dispatch_async(dispatch_get_main_queue(), ^{
         view.hidden = YES;
         FLEXingCollapseSpaceForViewDepth(view, 0);
+        // 同 Hidden：固定尺寸布局里行高只认 sizeForItem，必须让自愈立刻记账。
+        [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
     });
     return YES;
 }

@@ -968,6 +968,48 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
         }
     }
 
+    // 兜底：一个广告类都没采到时（广告已被规则 / 兜底隐藏藏掉，页面上根本看不到
+    // 广告视图，关注目标也只能点到空白占位），按「模块广告密度」找自营广告模块：
+    // 模块内「类名带广告语义」的类占比 ≥ 50%、且模块类数 ≥ 8，按密度与规模排序取前 2 个。
+    // 虎扑的 HCADManager 是 459/459 全命中，一眼就能挑出来；业务模块（HPSquare 14/523）
+    // 密度太低不会误入。
+    if (adModules.count == 0) {
+        NSMutableDictionary<NSString *, NSNumber *> *moduleTotals = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSNumber *> *moduleAds = [NSMutableDictionary dictionary];
+        for (NSDictionary *entry in index) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            if ([entry[@"isSystemImage"] boolValue]) continue;
+            NSString *name = entry[@"className"];
+            if (name.length == 0) continue;
+            NSRange dot = [name rangeOfString:@"."];
+            if (dot.location == NSNotFound) continue;
+            NSString *module = [name substringToIndex:dot.location];
+            moduleTotals[module] = @([moduleTotals[module] integerValue] + 1);
+            if (FLEXingAILooksLikeAdClass(name)) {
+                moduleAds[module] = @([moduleAds[module] integerValue] + 1);
+            }
+        }
+        NSMutableArray<NSString *> *ranked = [NSMutableArray array];
+        for (NSString *module in moduleAds) {
+            NSUInteger total = [moduleTotals[module] unsignedIntegerValue];
+            NSUInteger ads = [moduleAds[module] unsignedIntegerValue];
+            if (total < 8 || ads * 2 < total) continue;   // 密度门槛 50%
+            [ranked addObject:module];
+        }
+        [ranked sortUsingComparator:^NSComparisonResult(NSString *left, NSString *right) {
+            NSUInteger leftAds = [moduleAds[left] unsignedIntegerValue];
+            NSUInteger rightAds = [moduleAds[right] unsignedIntegerValue];
+            if (leftAds != rightAds) return leftAds > rightAds ? NSOrderedAscending : NSOrderedDescending;
+            return [left compare:right];
+        }];
+        NSUInteger picked = 0;
+        for (NSString *module in ranked) {
+            if (picked >= 2 || result.count >= limit) break;
+            [adModules addObject:module];
+            picked++;
+        }
+    }
+
     // 模块补全：广告模块整体纳入，按类名顺序（loadedClassIndex 已排序）截断。
     if (adModules.count > 0) {
         NSUInteger moduleQuota = MIN(kFLEXingAIMaxAdChainClasses,
@@ -1022,9 +1064,23 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
     // 广告链路类：关注类的整族样式视图 + 自营广告模块的数据层类。
     // 这些类不一定会出现在当前视图树里（换素材类型才用得上），但一旦缺失，
     // 导出包就无法回答「广告是在哪一层被插进列表的」。
+    // 种子 = 关注类 + 视图树里带广告语义的类（页面上的广告视图哪怕没被选成关注目标，
+    // 它所属的广告族 / 广告模块也应该整包导出，否则换素材就缺证据）。
+    NSMutableArray<NSString *> *adSeeds = [NSMutableArray array];
+    for (NSString *name in self.intent.focusClassNames) {
+        if (name.length > 0) [adSeeds addObject:name];
+    }
+    for (NSString *name in self.referencedClasses) {
+        if (adSeeds.count >= 120) break;
+        if (name.length == 0 || [adSeeds containsObject:name]) continue;
+        if (!FLEXingAILooksLikeAdClass(name)) continue;
+        Class cls = NSClassFromString(name);
+        if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
+        [adSeeds addObject:name];
+    }
     NSArray<NSString *> *adChain =
         FLEXingAIAdChainClassNames(self.loadedClassIndex,
-                                   self.intent.focusClassNames,
+                                   adSeeds,
                                    MIN(kFLEXingAIMaxDetailedClasses, names.count + kFLEXingAIMaxAdChainClasses));
     for (NSString *name in adChain) {
         if (names.count >= kFLEXingAIMaxDetailedClasses) break;

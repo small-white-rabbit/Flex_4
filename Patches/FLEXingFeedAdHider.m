@@ -8,6 +8,7 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import "FLEXingAdControlHeuristics.h"
+#import "FLEXingPlaceholderHealer.h"
 
 /// 最多接管多少个类：广告视图体系通常只有几十个类，上限只防极端 App。
 static const NSInteger kFeedAdMaxClasses = 96;
@@ -147,6 +148,11 @@ static void FLEXingFeedAdDidMoveToSuperview(id self, SEL _cmd) {
     if (!FLEXingFeedAdViewSitsInCell(view)) return;
 
     view.hidden = YES;
+    // 藏掉之后立刻把这一行登记成空白行，让行高在下一帧就收掉。
+    // 钩子是在 App 的布局回调里跑的，延到下一个 runloop 再登记，避免在布局中改布局。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
+    });
 
     NSString *name = NSStringFromClass([self class]);
     [gFeedAdLock lock];
@@ -176,6 +182,7 @@ static void FLEXingFeedAdSweepExistingView(UIView *view, NSInteger depth, NSInte
             !FLEXingFeedAdClassIsCellLike([view class]) &&
             FLEXingFeedAdViewSitsInCell(view)) {
             view.hidden = YES;
+            [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
             [gFeedAdLock lock];
             gFeedAdHitCount++;
             if (gFeedAdHitLog.count >= 12) [gFeedAdHitLog removeObjectAtIndex:0];
