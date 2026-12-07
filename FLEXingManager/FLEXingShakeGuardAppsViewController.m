@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingAppEnumerator.h"
+#import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingUIStyle.h"
 
 @interface FLEXingShakeGuardAppsViewController ()
