@@ -259,11 +259,11 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         [self.textView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
 
-    UIBarButtonItem *share = FLEXingStyleBarButtonItem(
-        [[UIBarButtonItem alloc] initWithTitle:@"分享"
-                                         style:UIBarButtonItemStyleDone
-                                        target:self
-                                        action:@selector(shareTapped:)], nil);
+    UIBarButtonItem *share = [[UIBarButtonItem alloc] initWithTitle:@"分享"
+                                                               style:UIBarButtonItemStyleDone
+                                                              target:self
+                                                              action:@selector(shareTapped:)];
+    FLEXingStyleBarButtonItem(share, nil);
     self.navigationItem.rightBarButtonItem = share;
 
     [self reloadReport];

@@ -35,11 +35,11 @@
     self.title = @"广告类族记忆";
     FLEXingApplyUniformAppearance(self);
 
-    UIBarButtonItem *clear = FLEXingStyleBarButtonItem(
-        [[UIBarButtonItem alloc] initWithTitle:@"清除"
-                                         style:UIBarButtonItemStylePlain
-                                        target:self
-                                        action:@selector(clearTapped:)], nil);
+    UIBarButtonItem *clear = [[UIBarButtonItem alloc] initWithTitle:@"清除"
+                                                              style:UIBarButtonItemStylePlain
+                                                             target:self
+                                                             action:@selector(clearTapped:)];
+    FLEXingStyleBarButtonItem(clear, nil);
     self.navigationItem.rightBarButtonItem = clear;
     [self reload];
 }
