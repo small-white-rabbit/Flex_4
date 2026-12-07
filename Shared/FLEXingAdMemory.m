@@ -1,0 +1,425 @@
+//
+//  FLEXingAdMemory.m
+//  FlexPatch
+//
+
+#import "FLEXingAdMemory.h"
+#import "FLEXingAppConfig.h"
+#import <objc/runtime.h>
+
+NSString * const FLEXingAdMemoryFileName =
+    @"com.github.devnoname120.flexing.admemory.plist";
+
+static NSString * const kAdMemoryAdsKey     = @"ads";      // className -> {n, src, ts}
+static NSString * const kAdMemoryNotKey     = @"not";      // className -> 判定时刻
+static NSString * const kAdMemoryExportsKey = @"exports";  // selector -> 命中次数
+static NSString * const kAdMemoryTimeKey    = @"ts";
+
+// 沿父链找族根的上限。Swift 模块里的广告族通常 3~6 层，12 层足够且不会走到 NSObject。
+static const NSInteger kAdMemoryMaxSuperDepth = 12;
+
+static NSLock *FLEXingAdMemoryLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static NSMutableDictionary<NSString *, NSSet<NSString *> *> *FLEXingAdMemoryAdSets(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+static NSMutableDictionary<NSString *, NSSet<NSString *> *> *FLEXingAdMemoryNotSets(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+static NSMutableDictionary<NSString *, NSNumber *> *FLEXingAdMemoryVerdicts(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+/// bundleID -> 该 App 容器根目录（管理 App 专用，按容器元数据里的
+/// MCMMetadataIdentifier 精确匹配）。找不到时返回 nil。
+static NSMutableDictionary<NSString *, NSString *> *FLEXingAdMemoryContainers(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+#pragma mark - 路径
+
+static NSString *FLEXingAdMemoryOwnPath(void) {
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
+                                                             NSUserDomainMask, YES) firstObject];
+    if (library.length == 0) return nil;
+    return [[library stringByAppendingPathComponent:@"Preferences"]
+            stringByAppendingPathComponent:FLEXingAdMemoryFileName];
+}
+
+static NSArray<NSString *> *FLEXingAdMemoryPaths(void) {
+    return FLEXingAppContainerPreferencePaths(FLEXingAdMemoryFileName) ?: @[];
+}
+
+/// 容器根目录里那份元数据 plist 的 identifier 就是 bundleID。
+static NSString *FLEXingAdMemoryBundleIDForContainer(NSString *container) {
+    if (container.length == 0) return nil;
+    NSString *meta = [container stringByAppendingPathComponent:
+                      @".com.apple.mobile_container_manager.metadata.plist"];
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:meta];
+    if (![dict isKindOfClass:NSDictionary.class]) return nil;
+    id identifier = dict[@"MCMMetadataIdentifier"];
+    return [identifier isKindOfClass:NSString.class] ? identifier : nil;
+}
+
+/// 管理 App 要写别的 App 的白名单，必须落到那个 App 自己的容器里
+/// （注入进程读不到共享 Preferences，只读得到自己容器）。
+static NSString *FLEXingAdMemoryPathForBundle(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+#ifdef FLEXING_MANAGER_APP
+    [FLEXingAdMemoryLock() lock];
+    NSString *cached = FLEXingAdMemoryContainers()[bundleIdentifier];
+    [FLEXingAdMemoryLock() unlock];
+    if (cached.length > 0) {
+        return [[cached stringByAppendingPathComponent:@"Library/Preferences"]
+                stringByAppendingPathComponent:FLEXingAdMemoryFileName];
+    }
+    for (NSString *path in FLEXingAdMemoryPaths()) {
+        NSString *container = [[path stringByDeletingLastPathComponent] deletingLastPathComponent];
+        NSString *identifier = FLEXingAdMemoryBundleIDForContainer(container);
+        if (identifier.length == 0) continue;
+        [FLEXingAdMemoryLock() lock];
+        FLEXingAdMemoryContainers()[identifier] = container;
+        [FLEXingAdMemoryLock() unlock];
+        if ([identifier isEqualToString:bundleIdentifier]) {
+            return path;
+        }
+    }
+    return nil;
+#else
+    return nil;
+#endif
+}
+
+#pragma mark - 读写
+
+static NSDictionary *_Nullable FLEXingAdMemoryRecordAtPath(NSString *path,
+                                                          NSString *bundleIdentifier) {
+    if (path.length == 0) return nil;
+    NSDictionary *all = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![all isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *record = all[bundleIdentifier];
+    return [record isKindOfClass:NSDictionary.class] ? record : nil;
+}
+
+/// 合并所有容器里这个 App 的记录：确认项取命中次数最大的一份，
+/// 白名单取最新的判定，出口取次数和。App 重装换容器 UUID 时旧记录不会覆盖新记录。
+static NSDictionary *FLEXingAdMemoryMergedRecord(NSString *bundleIdentifier) {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *ads = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *not = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *exports = [NSMutableDictionary dictionary];
+
+    for (NSString *path in FLEXingAdMemoryPaths()) {
+        NSDictionary *record = FLEXingAdMemoryRecordAtPath(path, bundleIdentifier);
+        if (!record) continue;
+
+        NSDictionary *recordAds = record[kAdMemoryAdsKey];
+        if ([recordAds isKindOfClass:NSDictionary.class]) {
+            for (NSString *name in recordAds) {
+                NSDictionary *entry = recordAds[name];
+                if (![entry isKindOfClass:NSDictionary.class]) continue;
+                NSMutableDictionary *merged = ads[name] ?: [NSMutableDictionary dictionary];
+                NSInteger oldCount = [merged[@"n"] integerValue];
+                NSInteger newCount = [entry[@"n"] integerValue];
+                if (!merged[@"src"] || newCount > oldCount) {
+                    merged[@"src"] = entry[@"src"] ?: @"";
+                }
+                merged[@"n"] = @(MAX(oldCount, newCount));
+                id ts = entry[kAdMemoryTimeKey];
+                if (!merged[kAdMemoryTimeKey] ||
+                    ([ts respondsToSelector:@selector(doubleValue)] &&
+                     [ts doubleValue] > [merged[kAdMemoryTimeKey] doubleValue])) {
+                    merged[kAdMemoryTimeKey] = ts ?: @0;
+                }
+                ads[name] = merged;
+            }
+        }
+
+        NSDictionary *recordNot = record[kAdMemoryNotKey];
+        if ([recordNot isKindOfClass:NSDictionary.class]) {
+            for (NSString *name in recordNot) {
+                id ts = recordNot[name];
+                double value = [ts respondsToSelector:@selector(doubleValue)] ? [ts doubleValue] : 0;
+                // 0 表示「早年版本写下的排除」，仍然有效（白名单只会被用户主动撤销）。
+                if ([not[name] doubleValue] >= value) continue;
+                not[name] = @(value);
+            }
+        }
+
+        NSDictionary *recordExports = record[kAdMemoryExportsKey];
+        if ([recordExports isKindOfClass:NSDictionary.class]) {
+            for (NSString *selector in recordExports) {
+                exports[selector] = @([exports[selector] integerValue] +
+                                      [recordExports[selector] integerValue]);
+            }
+        }
+    }
+    return @{ kAdMemoryAdsKey: ads, kAdMemoryNotKey: not, kAdMemoryExportsKey: exports };
+}
+
+static void FLEXingAdMemoryInvalidate(NSString *bundleIdentifier) {
+    [FLEXingAdMemoryLock() lock];
+    [FLEXingAdMemoryAdSets() removeObjectForKey:bundleIdentifier];
+    [FLEXingAdMemoryNotSets() removeObjectForKey:bundleIdentifier];
+    [FLEXingAdMemoryVerdicts() removeAllObjects];
+    [FLEXingAdMemoryLock() unlock];
+}
+
+static BOOL FLEXingAdMemoryWrite(NSString *bundleIdentifier, NSDictionary *record) {
+    NSString *path = FLEXingAdMemoryPathForBundle(bundleIdentifier) ?: FLEXingAdMemoryOwnPath();
+    if (path.length == 0) return NO;
+
+    NSString *directory = [path stringByDeletingLastPathComponent];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    [manager createDirectoryAtPath:directory withIntermediateDirectories:YES
+                        attributes:nil error:nil];
+
+    NSMutableDictionary *all = [[NSDictionary dictionaryWithContentsOfFile:path] mutableCopy];
+    if (![all isKindOfClass:NSMutableDictionary.class]) all = [NSMutableDictionary dictionary];
+    all[bundleIdentifier] = record;
+    if (![all writeToFile:path atomically:YES]) return NO;
+
+    // 注入进程常以 root 运行，默认权限会让管理 App 读不到；与规则镜像同一套处理。
+    [manager setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:path error:nil];
+    [manager setAttributes:@{NSFilePosixPermissions: @(0755)} ofItemAtPath:directory error:nil];
+    return YES;
+}
+
+#pragma mark - 集合缓存
+
+static NSSet<NSString *> *FLEXingAdMemoryAdSet(NSString *bundleIdentifier) {
+    [FLEXingAdMemoryLock() lock];
+    NSSet *cached = FLEXingAdMemoryAdSets()[bundleIdentifier];
+    [FLEXingAdMemoryLock() unlock];
+    if (cached) return cached;
+
+    NSDictionary *merged = FLEXingAdMemoryMergedRecord(bundleIdentifier);
+    NSDictionary *ads = merged[kAdMemoryAdsKey];
+    NSSet *set = [NSSet setWithArray:ads.allKeys ?: @[]];
+    [FLEXingAdMemoryLock() lock];
+    FLEXingAdMemoryAdSets()[bundleIdentifier] = set;
+    [FLEXingAdMemoryLock() unlock];
+    return set;
+}
+
+static NSSet<NSString *> *FLEXingAdMemoryNotSet(NSString *bundleIdentifier) {
+    [FLEXingAdMemoryLock() lock];
+    NSSet *cached = FLEXingAdMemoryNotSets()[bundleIdentifier];
+    [FLEXingAdMemoryLock() unlock];
+    if (cached) return cached;
+
+    NSDictionary *merged = FLEXingAdMemoryMergedRecord(bundleIdentifier);
+    NSDictionary *not = merged[kAdMemoryNotKey];
+    NSSet *set = [NSSet setWithArray:not.allKeys ?: @[]];
+    [FLEXingAdMemoryLock() lock];
+    FLEXingAdMemoryNotSets()[bundleIdentifier] = set;
+    [FLEXingAdMemoryLock() unlock];
+    return set;
+}
+
+#pragma mark - 判定
+
+/// 精确 + 沿父链（族根）判定。白名单在任何一层命中都直接否决：
+/// 用户说过「这不是广告」的类，不能被族根的旧结论盖回去。
+static BOOL FLEXingAdMemoryVerdict(NSString *bundleIdentifier, NSString *className) {
+    if (bundleIdentifier.length == 0 || className.length == 0) return NO;
+
+    NSSet *ads = FLEXingAdMemoryAdSet(bundleIdentifier);
+    NSSet *not = FLEXingAdMemoryNotSet(bundleIdentifier);
+    if (ads.count == 0 && not.count == 0) return NO;
+
+    // 缓存键只用类名：本进程只服务一个 App，invalidate 时整表清空，
+    // 不必每次判都拼一次 bundleID 字符串（列表刷新会走很多次）。
+    NSString *cacheKey = className;
+    [FLEXingAdMemoryLock() lock];
+    NSNumber *cached = FLEXingAdMemoryVerdicts()[cacheKey];
+    [FLEXingAdMemoryLock() unlock];
+    if (cached) return cached.boolValue;
+
+    BOOL verdict = NO;
+    if ([not containsObject:className]) {
+        verdict = NO;
+    } else if ([ads containsObject:className]) {
+        verdict = YES;
+    } else {
+        Class cls = NSClassFromString(className);
+        NSInteger guard = 0;
+        while (cls && guard++ < kAdMemoryMaxSuperDepth) {
+            cls = class_getSuperclass(cls);
+            if (!cls || cls == [NSObject class]) break;
+            NSString *superName = NSStringFromClass(cls);
+            if (superName.length == 0) break;
+            if ([not containsObject:superName]) { verdict = NO; break; }
+            if ([ads containsObject:superName]) { verdict = YES; break; }
+        }
+    }
+
+    [FLEXingAdMemoryLock() lock];
+    FLEXingAdMemoryVerdicts()[cacheKey] = @(verdict);
+    [FLEXingAdMemoryLock() unlock];
+    return verdict;
+}
+
+BOOL FLEXingAdMemoryIsKnownAdClass(NSString *bundleIdentifier, NSString *className) {
+    return FLEXingAdMemoryVerdict(bundleIdentifier, className);
+}
+
+BOOL FLEXingAdMemoryIsRejectedClass(NSString *bundleIdentifier, NSString *className) {
+    if (bundleIdentifier.length == 0 || className.length == 0) return NO;
+    return [FLEXingAdMemoryNotSet(bundleIdentifier) containsObject:className];
+}
+
+#pragma mark - 写入
+
+BOOL FLEXingAdMemoryConfirmClass(NSString *bundleIdentifier,
+                                 NSString *className,
+                                 NSString *source) {
+    if (bundleIdentifier.length == 0 || className.length == 0) return NO;
+    // 用户明确排除过的类不再自动学习，否则白名单会被自己的命中反复推翻。
+    if (FLEXingAdMemoryIsRejectedClass(bundleIdentifier, className)) return NO;
+    // 已经在集合里：只需累加计数供诊断，不值得每次都落盘（列表刷新会很频繁）。
+    if ([FLEXingAdMemoryAdSet(bundleIdentifier) containsObject:className]) {
+        // 但族根命中时要把它自己也记进来：下次换样式子类时靠父链也能命中。
+        return YES;
+    }
+
+    NSMutableDictionary *record = [FLEXingAdMemoryMergedRecord(bundleIdentifier) mutableCopy];
+    NSMutableDictionary *ads = [record[kAdMemoryAdsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *entry = [ads[className] mutableCopy] ?: [NSMutableDictionary dictionary];
+    entry[@"n"] = @([entry[@"n"] integerValue] + 1);
+    entry[@"src"] = source.length > 0 ? source : @"name";
+    entry[kAdMemoryTimeKey] = @([NSDate date].timeIntervalSince1970);
+    ads[className] = entry;
+    record[kAdMemoryAdsKey] = ads;
+
+    BOOL ok = FLEXingAdMemoryWrite(bundleIdentifier, record);
+    if (ok) FLEXingAdMemoryInvalidate(bundleIdentifier);
+    return ok;
+}
+
+BOOL FLEXingAdMemoryRejectClass(NSString *bundleIdentifier, NSString *className) {
+    if (bundleIdentifier.length == 0 || className.length == 0) return NO;
+
+    NSMutableDictionary *record = [FLEXingAdMemoryMergedRecord(bundleIdentifier) mutableCopy];
+    NSMutableDictionary *not = [record[kAdMemoryNotKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    not[className] = @([NSDate date].timeIntervalSince1970);
+    record[kAdMemoryNotKey] = not;
+
+    // 白名单优先于确认：同时清掉确认项，避免两份记录互相打架。
+    NSMutableDictionary *ads = [record[kAdMemoryAdsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    [ads removeObjectForKey:className];
+    record[kAdMemoryAdsKey] = ads;
+
+    BOOL ok = FLEXingAdMemoryWrite(bundleIdentifier, record);
+    if (ok) FLEXingAdMemoryInvalidate(bundleIdentifier);
+    return ok;
+}
+
+BOOL FLEXingAdMemoryUnrejectClass(NSString *bundleIdentifier, NSString *className) {
+    if (bundleIdentifier.length == 0 || className.length == 0) return NO;
+    NSMutableDictionary *record = [FLEXingAdMemoryMergedRecord(bundleIdentifier) mutableCopy];
+    NSMutableDictionary *not = [record[kAdMemoryNotKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (!not[className]) return YES;
+    [not removeObjectForKey:className];
+    record[kAdMemoryNotKey] = not;
+    BOOL ok = FLEXingAdMemoryWrite(bundleIdentifier, record);
+    if (ok) FLEXingAdMemoryInvalidate(bundleIdentifier);
+    return ok;
+}
+
+BOOL FLEXingAdMemoryNoteExportSelector(NSString *bundleIdentifier, NSString *selector) {
+    if (bundleIdentifier.length == 0 || selector.length == 0) return NO;
+    NSDictionary *merged = FLEXingAdMemoryMergedRecord(bundleIdentifier);
+    NSDictionary *exports = merged[kAdMemoryExportsKey];
+    if ([exports[selector] integerValue] > 0) return YES;   // 已记过，不重复落盘
+
+    NSMutableDictionary *record = [merged mutableCopy];
+    NSMutableDictionary *map = [exports mutableCopy] ?: [NSMutableDictionary dictionary];
+    map[selector] = @1;
+    record[kAdMemoryExportsKey] = map;
+    return FLEXingAdMemoryWrite(bundleIdentifier, record);
+}
+
+#pragma mark - 读取
+
+NSArray<NSString *> *FLEXingAdMemoryExportSelectors(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return @[];
+    NSDictionary *exports = FLEXingAdMemoryMergedRecord(bundleIdentifier)[kAdMemoryExportsKey];
+    return exports.allKeys ?: @[];
+}
+
+NSDictionary<NSString *, NSDictionary *> *FLEXingAdMemoryConfirmedClasses(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return @{};
+    id ads = FLEXingAdMemoryMergedRecord(bundleIdentifier)[kAdMemoryAdsKey];
+    return [ads isKindOfClass:NSDictionary.class] ? ads : @{};
+}
+
+NSDictionary<NSString *, NSNumber *> *FLEXingAdMemoryRejectedClasses(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return @{};
+    id not = FLEXingAdMemoryMergedRecord(bundleIdentifier)[kAdMemoryNotKey];
+    return [not isKindOfClass:NSDictionary.class] ? not : @{};
+}
+
+BOOL FLEXingAdMemoryClearForBundle(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    NSString *path = FLEXingAdMemoryPathForBundle(bundleIdentifier) ?: FLEXingAdMemoryOwnPath();
+    if (path.length == 0) return NO;
+    NSMutableDictionary *all = [[NSDictionary dictionaryWithContentsOfFile:path] mutableCopy];
+    if (![all isKindOfClass:NSMutableDictionary.class]) return YES;   // 没有文件 = 已经是空的
+    [all removeObjectForKey:bundleIdentifier];
+    BOOL ok = [all writeToFile:path atomically:YES];
+    if (ok) FLEXingAdMemoryInvalidate(bundleIdentifier);
+    return ok;
+}
+
+NSString *FLEXingAdMemorySummary(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return @"未学习";
+    NSUInteger confirmed = FLEXingAdMemoryConfirmedClasses(bundleIdentifier).count;
+    NSUInteger rejected = FLEXingAdMemoryRejectedClasses(bundleIdentifier).count;
+    if (confirmed == 0 && rejected == 0) return @"未学习：命中 advertisement 类后自动记忆";
+    if (rejected == 0) return [NSString stringWithFormat:@"已学 %lu 个广告类", (unsigned long)confirmed];
+    return [NSString stringWithFormat:@"已学 %lu 个广告类 · 已排除 %lu 个",
+            (unsigned long)confirmed, (unsigned long)rejected];
+}
+
+NSString *FLEXingAdMemoryDiagnostics(NSString *bundleIdentifier) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSUInteger files = 0, readable = 0;
+    for (NSString *path in FLEXingAdMemoryPaths()) {
+        if (![manager fileExistsAtPath:path]) continue;
+        files++;
+        if ([NSDictionary dictionaryWithContentsOfFile:path]) readable++;
+    }
+    NSString *target = FLEXingAdMemoryPathForBundle(bundleIdentifier) ?: FLEXingAdMemoryOwnPath();
+    BOOL writable = target.length > 0 &&
+        [manager isWritableFileAtPath:[target stringByDeletingLastPathComponent]];
+
+    NSMutableString *report = [NSMutableString stringWithFormat:
+        @"记忆文件：%lu 份（可读 %lu 份）\n写入目标：%@\n目录可写：%@",
+        (unsigned long)files, (unsigned long)readable,
+        target.lastPathComponent ?: @"(无)", writable ? @"是" : @"否"];
+    if (bundleIdentifier.length > 0) {
+        [report appendFormat:@"\n\n本 App：%@\n数据出口：%@",
+         FLEXingAdMemorySummary(bundleIdentifier),
+         [FLEXingAdMemoryExportSelectors(bundleIdentifier) componentsJoinedByString:@", "] ?: @"（无）"];
+    }
+    return report;
+}

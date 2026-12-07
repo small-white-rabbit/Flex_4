@@ -21,6 +21,7 @@
 #import "FLEXingGlobalClassPickerController.h"
 #import "FLEXingGlobalAdScoutController.h"
 #import "FLEXingAICaptureViewController.h"
+#import "FLEXingAdDiagnostics.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -934,6 +935,32 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         ((void(*)(id,SEL,NSString*,FLEXActionBlock))
          [flexManager methodForSelector:oldSel])(flexManager, oldSel, @"FlexPatch — 导出AI分析包", aiAction);
         NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 导出AI分析包」（旧 API）");
+    }
+
+    // 第四个并列入口：识别诊断。只装判定证据（几 KB），
+    // 用来回答「为什么这条广告没被判出来」，不再是几十 MB 的完整分析树。
+    if ([flexManager respondsToSelector:newSel]) {
+        typedef UIViewController * (^FLEXViewControllerBlock)(void);
+        FLEXViewControllerBlock diagBlock = ^UIViewController * {
+            return [[FLEXingAdDiagnosticsViewController alloc] initForCurrentBundle];
+        };
+        ((void(*)(id,SEL,NSString*,FLEXViewControllerBlock))
+         [flexManager methodForSelector:newSel])(flexManager, newSel, @"FlexPatch — 识别诊断", diagBlock);
+        NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 识别诊断」");
+    } else if ([flexManager respondsToSelector:oldSel]) {
+        typedef void (^FLEXActionBlock)(__kindof UITableViewController *host);
+        FLEXActionBlock diagAction = ^(__kindof UITableViewController *host) {
+            FLEXingAdDiagnosticsViewController *vc =
+                [[FLEXingAdDiagnosticsViewController alloc] initForCurrentBundle];
+            if (host.navigationController) {
+                [host.navigationController pushViewController:vc animated:YES];
+            } else {
+                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
+            }
+        };
+        ((void(*)(id,SEL,NSString*,FLEXActionBlock))
+         [flexManager methodForSelector:oldSel])(flexManager, oldSel, @"FlexPatch — 识别诊断", diagAction);
     }
 
     // setSkippedViewPredicate: 让 FLEX 视图选择器跳过 FlexPatch 自身覆盖层

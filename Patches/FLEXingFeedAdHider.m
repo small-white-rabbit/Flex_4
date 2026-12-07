@@ -9,6 +9,8 @@
 #import <string.h>
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingPlaceholderHealer.h"
+#import "FLEXingAdMemory.h"
+#import "FLEXingAdDiagnostics.h"
 
 /// 最多接管多少个类：广告视图体系通常只有几十个类，上限只防极端 App。
 static const NSInteger kFeedAdMaxClasses = 96;
@@ -33,6 +35,7 @@ static NSMutableArray<NSString *> *gFeedAdHitLog;
 static NSUInteger gFeedAdHitCount;
 static BOOL gFeedAdInstalled;
 static BOOL gFeedAdEnabled;
+static NSString *gFeedAdBundleID;
 static dispatch_once_t gFeedAdOnce;
 static dispatch_queue_t gFeedAdScanQueue;
 
@@ -148,6 +151,10 @@ static void FLEXingFeedAdDidMoveToSuperview(id self, SEL _cmd) {
     if (!FLEXingFeedAdViewSitsInCell(view)) return;
 
     view.hidden = YES;
+    [FLEXingAdDiagnostics noteClassOnce:FLEXingAdDiagnosticsKindViewHidden
+                              className:NSStringFromClass([self class])
+                                  extra:@{ @"frame": NSStringFromCGRect(view.frame),
+                                           @"cell": NSStringFromClass(view.superview.class) ?: @"" }];
     // 藏掉之后立刻把这一行登记成空白行，让行高在下一帧就收掉。
     // 钩子是在 App 的布局回调里跑的，延到下一个 runloop 再登记，避免在布局中改布局。
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -236,6 +243,8 @@ static NSArray<NSString *> *FLEXingFeedAdCollectClassNames(void) {
             [name hasPrefix:@"NS"] || [name hasPrefix:@"__"]) continue;
         if (!FLEXingFeedAdClassIsViewSubclass(cls)) continue;
         if (FLEXingFeedAdClassIsCellLike(cls)) continue;
+        // 用户点过「这不是广告」的类，即使名字像也不接管。
+        if (FLEXingAdMemoryIsRejectedClass(gFeedAdBundleID, name)) continue;
         if (!FLEXingFeedAdClassLooksLikeAd(cls)) continue;
         // 只装「广告类族根」：父类也带广告语义时跳过。
         // 父子两级都装钩子会出事 —— 子类实例先走子类钩子，其原实现里调
@@ -245,6 +254,28 @@ static NSArray<NSString *> *FLEXingFeedAdCollectClassNames(void) {
         if (parent && FLEXingFeedAdClassLooksLikeAd(parent)) continue;
         [result addObject:name];
         if ((NSInteger)result.count >= kFeedAdMaxClasses) break;
+    }
+
+    // 记忆补全：名字不带 ad token、但同族以前被确认过的视图类。
+    // 这是「换样式就漏」的正解 —— 新样式的类名往往只是换了后缀（Video / Atlas / Web），
+    // 靠族根记忆命中，不必等下一次人工分析。
+    if (gFeedAdBundleID.length > 0) {
+        for (NSString *name in FLEXingAdMemoryConfirmedClasses(gFeedAdBundleID)) {
+            if ((NSInteger)result.count >= kFeedAdMaxClasses) break;
+            if ([result containsObject:name]) continue;
+            Class cls = NSClassFromString(name);
+            if (!cls) continue;
+            if (!FLEXingFeedAdClassIsViewSubclass(cls)) continue;
+            if (FLEXingFeedAdClassIsCellLike(cls)) continue;
+            if (FLEXingAdMemoryIsRejectedClass(gFeedAdBundleID, name)) continue;
+            Class parent = class_getSuperclass(cls);
+            if (parent &&
+                (FLEXingFeedAdClassLooksLikeAd(parent) ||
+                 [FLEXingAdMemoryIsKnownAdClass(gFeedAdBundleID, NSStringFromClass(parent))])) {
+                continue;
+            }
+            [result addObject:name];
+        }
     }
     free(classes);
     return result;
@@ -312,6 +343,9 @@ static NSArray<NSString *> *FLEXingFeedAdCollectClassNames(void) {
         gFeedAdScanQueue = dispatch_queue_create(
             "com.flexpatch.feedad.scan", DISPATCH_QUEUE_SERIAL);
     });
+
+    // 记忆按 App 存，重复启动时也要更新（用户可能先开别的 App 再切回来）。
+    gFeedAdBundleID = [bundleIdentifier copy];
 
     @synchronized (self) {
         gFeedAdEnabled = YES;

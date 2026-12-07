@@ -104,6 +104,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
+	Shared/FLEXingAdMemory.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
@@ -112,6 +113,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingPlaceholderHealer.m \
 	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingFeedAdDataFilter.m \
+	Patches/FLEXingAdDiagnostics.m \
 	Patches/FLEXingPullPosterGuard.m \
 	Patches/FLEXingLaunchGuard.m \
 	Patches/FLEXingRuleInstaller.m \
@@ -169,6 +171,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingSettingsViewController.m \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
+	FLEXingManager/FLEXingAdFamilyMemoryViewController.m \
 	FLEXingManager/FLEXingUsageViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
@@ -177,6 +180,7 @@ FLEXingManager_FILES = \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
 	Shared/FLEXingShareInbox.m \
+	Shared/FLEXingAdMemory.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \

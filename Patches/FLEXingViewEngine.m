@@ -6,6 +6,8 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingAdControlHeuristics.h"
+#import "FLEXingAdMemory.h"
+#import "FLEXingAdDiagnostics.h"
 #import "FLEXingPlaceholderHealer.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -641,6 +643,16 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                 // 自愈扫描看不到它，用户滚过去就会先看到一块空白 —— 这里直接把
                 // 「这一行是空的」登记进去，下一帧布局就收掉。
                 [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
+                // 被用户/规则当成广告藏掉、类名却不在广告词表里 → 词表缺口的最强线索。
+                // 记进识别诊断（按类去重），下次不用再靠分析包找这几个类。
+                NSString *hiddenName = NSStringFromClass(view.class);
+                if (hiddenName.length > 0 &&
+                    ![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:hiddenName]) {
+                    [FLEXingAdDiagnostics noteClassOnce:FLEXingAdDiagnosticsKindUncategorizedAd
+                                              className:hiddenName
+                                                  extra:@{ @"reason": @"rule-hidden",
+                                                            @"frame": NSStringFromCGRect(view.frame) }];
+                }
             });
             rule.installStatus = @"installed";
             return FLEXingViewApplyResultSuccess;
@@ -984,6 +996,14 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         FLEXingCollapseSpaceForViewDepth(view, 0);
         // 同 Hidden：固定尺寸布局里行高只认 sizeForItem，必须让自愈立刻记账。
         [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
+        NSString *hiddenName = NSStringFromClass(view.class);
+        if (hiddenName.length > 0 &&
+            ![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:hiddenName]) {
+            [FLEXingAdDiagnostics noteClassOnce:FLEXingAdDiagnosticsKindUncategorizedAd
+                                      className:hiddenName
+                                          extra:@{ @"reason": @"rule-persistent-hidden",
+                                                    @"frame": NSStringFromCGRect(view.frame) }];
+        }
     });
     return YES;
 }
@@ -1097,6 +1117,18 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     } else {
         // 老路径规则（className 即 Cell 类）：保留宽泛子树判断的语义。
         record.wideAdSignal = YES;
+    }
+    // 用户亲手给这个广告装过规则 = 最强的「确认是广告」证据：写进本 App 的记忆，
+    // 下次同族换样式子类时，视图层与数据层都能靠父链直接命中，不必重新判名字。
+    // 只在锚点自身像广告时记 —— 用户隐藏正常内容行时不把该族误标成广告。
+    if (anchor.length > 0 &&
+        [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:anchor]) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        FLEXingAdMemoryConfirmClass(bundleID, anchor, @"rule");
+        NSString *memoryRoot = FLEXingAdClassFamilyRootName(NSClassFromString(anchor));
+        if (memoryRoot.length > 0 && ![memoryRoot isEqualToString:anchor]) {
+            FLEXingAdMemoryConfirmClass(bundleID, memoryRoot, @"rule");
+        }
     }
     [record.ruleUUIDs addObject:rule.ruleUUID ?: @""];
     NSSet<NSString *> *anchors = [record.anchorClassNames copy];

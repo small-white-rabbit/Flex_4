@@ -8,6 +8,7 @@
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
+#import "FLEXingAdFamilyMemoryViewController.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingHitStats.h"
@@ -642,7 +643,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch: {
             // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈
-            return 5;
+            // 5 广告类族记忆（自学习结果 + 撤销入口）
+            return 6;
         }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -762,6 +764,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }
             self.placeholderHealSwitch.on = FLEXingIsPlaceholderHealEnabledForBundle(bundleID);
             cell.accessoryView = self.placeholderHealSwitch;
+        } else if (indexPath.row == 5) {
+            cell.textLabel.text = @"广告类族记忆";
+            cell.detailTextLabel.text = FLEXingAdMemorySummary(bundleID);
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
     }
@@ -869,6 +877,15 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 3) {
         [self confirmClearLearnedPoint];
+        return;
+    }
+    if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 5) {
+        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+        NSString *appName = self.applicationInfo[FLEXingAppNameKey] ?: bundleID;
+        FLEXingAdFamilyMemoryViewController *vc =
+            [[FLEXingAdFamilyMemoryViewController alloc] initWithBundleIdentifier:bundleID
+                                                                          appName:appName];
+        [self.navigationController pushViewController:vc animated:YES];
         return;
     }
     if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) return;

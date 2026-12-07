@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 #import <UIKit/UIKit.h>
 #import <string.h>
+#import "FLEXingAdMemory.h"
 
 /// 一条被接管的方法记录。class_addMethod 装上去的 IMP 无法撤除，所以 stop 时
 /// 只把「原本就存在」的方法实现换回去；记录表保留，钩子函数仍能找回原实现。
@@ -35,6 +36,7 @@ static NSMutableSet<NSString *> *gDFLoggedDrops;
 static NSMutableDictionary<NSString *, NSNumber *> *gDFClassVerdicts;
 static BOOL gDFInstalled;
 static BOOL gDFEnabled;
+static NSString *gDFBundleID;
 static dispatch_queue_t gDFQueue;
 static dispatch_once_t gDFOnce;
 
@@ -60,6 +62,20 @@ static NSMutableSet<NSString *> *FLEXingDFHookKeys(void) {
 }
 
 static NSMutableSet<NSString *> *FLEXingDFLoggedDrops(void) {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+
+static NSMutableSet<NSString *> *FLEXingDFNotedExports(void) {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+
+static NSMutableSet<NSString *> *FLEXingDFConfirmedClasses(void) {
     static NSMutableSet *set;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ set = [NSMutableSet set]; });
@@ -121,6 +137,25 @@ static BOOL FLEXingDFHasSDKHint(const char *name) {
     return NO;
 }
 
+static BOOL FLEXingDFClassNameLooksLikeAd(NSString *name);
+
+/// 广告「类族根」：沿父类链向上找到最高的「仍带广告语义」的类。
+/// 只记叶子没用——同一广告位的样式子类（大图 / 竖图 / 视频）是兄弟关系，
+/// 记下族根后它们靠父链命中，等于一次覆盖整族。
+static NSString *FLEXingDFFamilyRoot(Class cls) {
+    NSString *root = nil;
+    Class cursor = cls;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 12) {
+        NSString *name = NSStringFromClass(cursor);
+        if (name.length == 0) break;
+        if (!FLEXingDFClassNameLooksLikeAd(name)) break;
+        root = name;
+        cursor = class_getSuperclass(cursor);
+    }
+    return root;
+}
+
 static BOOL FLEXingDFClassNameLooksLikeAd(NSString *name) {
     if (name.length == 0) return NO;
     NSString *lower = name.lowercaseString;
@@ -164,6 +199,23 @@ static BOOL FLEXingDFClassLooksLikeAd(Class cls) {
 }
 
 
+/// 把「已经确认是广告」的类连同族根写进本 App 的记忆。
+/// 只在第一次见到时落盘：列表每次刷新都会经过这里，重复写盘没有意义。
+static void FLEXingDFRemember(Class cls, NSString *className, NSString *source) {
+    if (gDFBundleID.length == 0 || className.length == 0) return;
+    [FLEXingDFLock() lock];
+    BOOL seen = [gDFConfirmedClasses() containsObject:className];
+    if (!seen) [gDFConfirmedClasses() addObject:className];
+    [FLEXingDFLock() unlock];
+    if (seen) return;
+
+    FLEXingAdMemoryConfirmClass(gDFBundleID, className, source);
+    NSString *root = FLEXingDFFamilyRoot(cls);
+    if (root.length > 0 && ![root isEqualToString:className]) {
+        FLEXingAdMemoryConfirmClass(gDFBundleID, root, source);
+    }
+}
+
 /// 这个数组元素是不是「广告条目」。
 /// 只认自定义模型对象：字符串 / 数字 / 集合 / 字典这类容器不会带广告语义，
 /// 但它们的类名也不该参与判定（避免把 @"AD" 这类值当成广告）。
@@ -179,14 +231,46 @@ static BOOL FLEXingDFItemLooksLikeAd(id item) {
         return NO;
     }
     @try {
-        return FLEXingDFClassLooksLikeAd([item class]);
+        Class cls = [item class];
+        NSString *className = NSStringFromClass(cls);
+        if (className.length == 0) return NO;
+
+        // 1) 白名单优先：用户点过「这不是广告」的类，任何证据都不再删它。
+        if (FLEXingAdMemoryIsRejectedClass(gDFBundleID, className)) return NO;
+
+        // 2) 类名硬证据（驼峰 AD 整词 / SDK 前缀）。
+        if (FLEXingDFClassLooksLikeAd(cls)) {
+            FLEXingDFRemember(cls, className, @"name");
+            return YES;
+        }
+
+        // 3) 记忆兜底：以前确认过的类族。靠父链命中，所以「换了样式子类」
+        //    或「名字不带 ad token 的自营链路」也能覆盖，不必每次等人分析。
+        if (FLEXingAdMemoryIsKnownAdClass(gDFBundleID, className)) {
+            FLEXingDFRemember(cls, className, @"memory");
+            return YES;
+        }
+        return NO;
     } @catch (__unused NSException *exception) {
         return NO;
     }
 }
 
+/// 记下「这个出口真的吐过广告」：诊断用，也方便以后只盯这几种出口。
+/// 每个选择器只在第一次剔除时记一次 —— 落盘要点磁盘，不能每条广告都来一次。
+static void FLEXingDFNoteExportOnce(FLEXingDFHook *hook) {
+    NSString *selector = hook.selector;
+    if (selector.length == 0 || gDFBundleID.length == 0) return;
+    [FLEXingDFLock() lock];
+    BOOL seen = [FLEXingDFNotedExports() containsObject:selector];
+    if (!seen) [FLEXingDFNotedExports() addObject:selector];
+    [FLEXingDFLock() unlock];
+    if (!seen) FLEXingAdMemoryNoteExportSelector(gDFBundleID, selector);
+}
+
 static void FLEXingDFRecordDrop(FLEXingDFHook *hook, NSString *className) {
     if (className.length == 0) return;
+    FLEXingDFNoteExportOnce(hook);
     [FLEXingDFLock() lock];
     hook.droppedCount += 1;
     BOOL first = NO;
@@ -444,7 +528,14 @@ static void FLEXingDFScheduleScans(void) {
         }
         gDFInstalled = YES;
     }
+    gDFBundleID = [bundleIdentifier copy];
     NSLog(@"[FlexPatch] 信息流广告数据层过滤：%@ 启动，开始接管列表数据出口", bundleIdentifier);
+    if (gDFBundleID.length > 0) {
+        // 预热：把记忆集合读进内存，避免第一帧列表在主线程做磁盘 IO。
+        dispatch_async(gDFQueue, ^{
+            (void)FLEXingAdMemoryConfirmedClasses(gDFBundleID);
+        });
+    }
     FLEXingDFScheduleScans();
 }
 

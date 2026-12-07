@@ -146,6 +146,13 @@ NSString *FLEXingExplorerLoadTriggerName(FLEXingExplorerLoadTrigger trigger);
 NSString *FLEXingHookEngineShortName(FLEXingHookEngine engine);
 NSString *FLEXingExplorerLoadTriggerShortName(FLEXingExplorerLoadTrigger trigger);
 
+// ─── 容器文件发现（通用） ────────────────────────────────────────────────────
+
+/// 目标 App 容器里 `Library/Preferences/<fileName>` 的全部候选路径。
+/// 管理 App 会扫全部已安装 App 的容器；注入进程只返回本进程容器（不越权扫别的 App）。
+/// 供「按 App 落盘」的旁路数据使用（跳过位置、类族记忆…），不用于共享配置。
+NSArray<NSString *> *FLEXingAppContainerPreferencePaths(NSString *fileName);
+
 #ifdef __cplusplus
 }
 #endif

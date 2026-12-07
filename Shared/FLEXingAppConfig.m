@@ -357,9 +357,10 @@ BOOL FLEXingClearAllAdSkipLearnedPoints(void) {
 /// 发现逻辑（LSApplicationWorkspace 的真实容器 + 自身容器父目录 + 常见挂载点兜底），
 /// 不再只硬编码两个 /var/mobile 前缀——roothide 下前缀与实际路径不一致会全漏。
 /// 注入进程只返回「本进程容器」，不越权扫别的 App。
-static NSArray<NSString *> *_adSkipContainerPaths(void) {
+NSArray<NSString *> *FLEXingAppContainerPreferencePaths(NSString *fileName) {
+    if (fileName.length == 0) return @[];
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
-    NSString *relative = [@"Library/Preferences" stringByAppendingPathComponent:FLEXingAdSkipPointsFile];
+    NSString *relative = [@"Library/Preferences" stringByAppendingPathComponent:fileName];
     void (^add)(NSString *) = ^(NSString *container) {
         if (container.length == 0) return;
         NSString *p = [container stringByAppendingPathComponent:relative];
@@ -399,6 +400,11 @@ static NSArray<NSString *> *_adSkipContainerPaths(void) {
     }
 #endif
     return paths;
+}
+
+/// 启动广告跳过位置记忆的候选文件路径（本进程容器 / 全部容器）。
+static NSArray<NSString *> *_adSkipContainerPaths(void) {
+    return FLEXingAppContainerPreferencePaths(FLEXingAdSkipPointsFile);
 }
 
 /// 汇总共享 plist + 所有可见容器的记录；同一 bundleID 存在多份时取 ts 最新的
