@@ -6,7 +6,6 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingAdControlHeuristics.h"
-#import "FLEXingAdMemory.h"
 #import "FLEXingAdDiagnostics.h"
 #import "FLEXingPlaceholderHealer.h"
 #import <UIKit/UIKit.h>
@@ -1118,18 +1117,11 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         // 老路径规则（className 即 Cell 类）：保留宽泛子树判断的语义。
         record.wideAdSignal = YES;
     }
-    // 用户亲手给这个广告装过规则 = 最强的「确认是广告」证据：写进本 App 的记忆，
-    // 下次同族换样式子类时，视图层与数据层都能靠父链直接命中，不必重新判名字。
-    // 只在锚点自身像广告时记 —— 用户隐藏正常内容行时不把该族误标成广告。
-    if (anchor.length > 0 &&
-        [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:anchor]) {
-        NSString *bundleID = rule.bundleIdentifier ?: @"";
-        FLEXingAdMemoryConfirmClass(bundleID, anchor, @"rule");
-        NSString *memoryRoot = FLEXingAdClassFamilyRootName(NSClassFromString(anchor));
-        if (memoryRoot.length > 0 && ![memoryRoot isEqualToString:anchor]) {
-            FLEXingAdMemoryConfirmClass(bundleID, memoryRoot, @"rule");
-        }
-    }
+    // 刻意**不**把「装过规则」当成广告证据写入类族记忆。
+    // 用户在设计阶段会批量给一堆类加规则来试效果（有些连他自己都不知道作用），
+    // 拿这种信号去扩宽自动判定，等于把试验污染固化成长期结论。记忆只认两件事：
+    //   ① 类名硬证据（数据层剔除过广告条目）；② 用户在「广告类族记忆」页手动标记。
+    // 规则是否真的有效，看规则自身的命中次数即可，与记忆无关。
     [record.ruleUUIDs addObject:rule.ruleUUID ?: @""];
     NSSet<NSString *> *anchors = [record.anchorClassNames copy];
     BOOL wide = record.wideAdSignal;

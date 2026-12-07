@@ -41,6 +41,13 @@
                                                              action:@selector(clearTapped:)];
     FLEXingStyleBarButtonItem(clear, nil);
     self.navigationItem.rightBarButtonItem = clear;
+
+    UIBarButtonItem *add = [[UIBarButtonItem alloc] initWithTitle:@"标记"
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(addTapped:)];
+    FLEXingStyleBarButtonItem(add, nil);
+    self.navigationItem.leftBarButtonItem = add;
     [self reload];
 }
 
@@ -93,8 +100,9 @@
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"这些类是这个 App 自己学到的：命中过广告判据、或你亲手给它装过「隐藏」规则。"
-               @"下次同族换样式子类时，视图层与数据层都会靠父链直接命中，不再需要人工分析。";
+        return @"这些类来自「类名硬证据」（确实剔掉过广告条目）或你手动标记。\n"
+               @"批量测试用的规则**不会**写进这里 —— 那类规则常常连作用都不确定，拿它当证据会把误判固化。\n"
+               @"下次同族换样式子类时，视图层与数据层都会靠父链直接命中。";
     }
     if (section == 1) {
         return @"标为「这不是广告」的类进白名单，优先级最高：任何判据都不会再对它做隐藏或删除。";
@@ -181,6 +189,34 @@
         FLEXingAdMemoryUnrejectClass(weakSelf.bundleIdentifier, className);
         [weakSelf reload];
     });
+}
+
+- (void)addTapped:(id)sender {
+    // 需要输入框的弹窗仍用系统 alert（自绘提示面板没有文本输入能力）。
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"手动标记成广告"
+                         message:@"输入类名（Swift 类写成 模块名.类名）。标记后它的整族都会按广告处理，\n报表本身判断错的，随时可以在下面标回「这不是广告」。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"例如 HCADManager.HCMainListADViewModel";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"标记" style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *name = [alert.textFields.firstObject.text
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (name.length == 0) return;
+        BOOL ok = FLEXingAdMemoryConfirmClass(weakSelf.bundleIdentifier, name, @"manual");
+        [weakSelf reload];
+        FLEXingShowNotice(ok ? @"已标记为广告" : @"写入失败",
+                          ok ? @"这一族下次起直接按广告处理（父链命中）。"
+                             : @"没能写入目标 App 的容器，请确认目标 App 已安装并启动过一次。");
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)clearTapped:(id)sender {
