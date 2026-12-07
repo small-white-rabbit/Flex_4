@@ -33,6 +33,25 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 + (instancetype)snapshotWithRules:(NSArray<FLEXingRule *> *)rules;
 @end
 
+// ─── 采纳率历史（D13，双事件） ────────────────────────────────────────────────
+// 与只记 deleted 的 action-history 完全分离：注入进程只写「自己进程容器」里的
+// outcome-history.json，绝不 read-modify-write 共享 plist；管理 App 读取时扫描全部
+// 容器镜像合并统计，因此不会出现两侧互相覆盖。
+
+typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
+    FLEXingRuleOutcomeEventConfirmAd = 1,            // 用户确认是广告（清扫采纳）
+    FLEXingRuleOutcomeEventConfirmFalsePositive = 2, // 用户确认误判（删除规则）
+};
+
+@interface FLEXingRuleOutcomeSummary : NSObject
+@property (nonatomic, readonly) NSInteger confirmCount;
+@property (nonatomic, readonly) NSInteger rejectCount;
+/// 0~1；样本数 <2 时固定 0.5（中性），不放大单次误操作。
+@property (nonatomic, readonly) CGFloat acceptanceRate;
+@property (nonatomic, readonly) BOOL hasEnoughSamples;
+@property (nonatomic, copy, readonly) NSString *summaryText;
+@end
+
 // ─── FLEXingRuleStore ────────────────────────────────────────────────────────
 
 @interface FLEXingRuleStore : NSObject
@@ -75,26 +94,7 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 + (NSString *)actionHistoryPath;
 + (NSArray<NSString *> *)actionHistoryPathCandidates;
 
-// ─── 采纳率历史（D13，双事件） ────────────────────────────────────────────────
-// 与只记 deleted 的 action-history 完全分离：注入进程只写「自己进程容器」里的
-// outcome-history.json，绝不 read-modify-write 共享 plist；管理 App 读取时扫描全部
-// 容器镜像合并统计，因此不会出现两侧互相覆盖。
-// 数值与 FLEXingAdEvidenceModel.h 的 FLEXingAdOutcomeEventType 保持一致。
-
-typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
-    FLEXingRuleOutcomeEventConfirmAd = 1,            // 用户确认是广告（清扫采纳）
-    FLEXingRuleOutcomeEventConfirmFalsePositive = 2, // 用户确认误判（删除规则）
-};
-
-@interface FLEXingRuleOutcomeSummary : NSObject
-@property (nonatomic, readonly) NSInteger confirmCount;
-@property (nonatomic, readonly) NSInteger rejectCount;
-/// 0~1；样本数 <2 时固定 0.5（中性），不放大单次误操作。
-@property (nonatomic, readonly) CGFloat acceptanceRate;
-@property (nonatomic, readonly) BOOL hasEnoughSamples;
-@property (nonatomic, copy, readonly) NSString *summaryText;
-@end
-
+// ─── 采纳率历史（D13，双事件）方法 ────────────────────────────────────────────
 /// 追加一条采纳/误判事件。写入失败不阻断任何用户操作。
 - (void)recordOutcomeForDeduplicationKey:(NSString *)deduplicationKey
                                 bundleID:(NSString *)bundleID
