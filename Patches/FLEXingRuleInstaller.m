@@ -9,6 +9,7 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingPlaceholderHealer.h"
+#import "FLEXingPullPosterGuard.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingLazyLoadController.h"
 #import "FLEXingNetworkAdBlocker.h"
@@ -186,6 +187,11 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 刻意放在 PatchesEnabled 门禁之后：没有规则时「整行空白」多半是 App 自己的
     // 空状态占位，不该由自愈去猜测和收掉。内部自带开关与幂等保护。
     [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+
+    // 下拉海报广告拦截：虎扑推荐页下拉越过阈值会弹全屏海报广告（HCPullPosterADV2ViewController），
+    // 广告自带「摇一摇」跳转，摇一下就跳去别的 App。刷新本身要保留，广告要拦掉。
+    // 与 F6 同一处启动：都在 PatchesEnabled 门禁之后，关掉补丁就不拦。
+    [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
 
     // ── 启动守卫检查 ───────────────────────────────────────────────────────────
     FLEXingLaunchGuard *guard = [FLEXingLaunchGuard sharedGuard];

@@ -109,6 +109,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingViewEngine.m \
 	Patches/FLEXingPlaceholderHealer.m \
+	Patches/FLEXingPullPosterGuard.m \
 	Patches/FLEXingLaunchGuard.m \
 	Patches/FLEXingRuleInstaller.m \
 	Patches/FLEXingLazyLoadController.m \

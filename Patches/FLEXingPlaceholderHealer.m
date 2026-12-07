@@ -33,6 +33,7 @@
 #import <stdint.h>
 #import <string.h>
 #import "FLEXingAppConfig.h"
+#import "FLEXingAdControlHeuristics.h"
 
 // 尺寸来源选择器（通道 3）。
 // 必须是宏而不是 `static SEL const`：@selector 不是编译期常量，
@@ -52,6 +53,10 @@ static const NSInteger kHealerSubtreeBudget     = 32;    // 单个 cell 最多�
 static const CGFloat   kHealerMinHeight         = 24.0;  // 低于这个高度不值得动（分隔行）
 static const NSInteger kHealerConfirmTicks      = 3;     // 连续几次判空才锁定
 static const NSTimeInterval kHealerTickInterval = 0.6;   // 扫描周期
+// 启动后的快速扫描：目标是「打开页面那一瞬间的空白」不要被看见。
+// 12 轮 × 0.2s ≈ 2.4s 内的空白能在第一两轮就被收掉，之后回到 0.6s 省电。
+static const NSTimeInterval kHealerFastTickInterval = 0.2;
+static const NSUInteger   kHealerFastTickCount    = 12;
 // 确认标记有效期必须**大于最长扫描间隔**（降频后是 3 × 0.6 = 1.8s），
 // 否则标记会在两次扫描之间过期，表现为「收掉 → 还原 → 再收掉」的周期闪烁。
 static const NSTimeInterval kHealerConfirmTTL   = 3.0;
@@ -419,6 +424,34 @@ static BOOL FLEXingHealerCellLooksEmpty(id cell) {
     return FLEXingHealerCellContentInvisible(cell);
 }
 
+/// contentView 子树里是否存在「被隐藏 / 全透明的、类名像广告」的子视图。
+/// 这是「这块空白是我们自己藏广告藏出来的」的确定性信号：隐藏动作就发生在几帧前，
+/// 不需要再用 3 轮扫描去确认。打开页面时那块一闪而过的空白，长度基本就等于确认期。
+static BOOL FLEXingHealerContentHasHiddenAdSignal(UIView *view, NSInteger depth, NSInteger *visited) {
+    if (!view) return NO;
+    if (depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
+    (*visited)++;
+    for (UIView *subview in view.subviews) {
+        if (subview.hidden || subview.alpha <= 0.01) {
+            if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass([subview class])]) {
+                return YES;
+            }
+        }
+        if (FLEXingHealerContentHasHiddenAdSignal(subview, depth + 1, visited)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingHealerCellHasHiddenAdSignal(id cell) {
+    if (![cell isKindOfClass:[UIView class]]) return NO;
+    UIView *view = (UIView *)cell;
+    if (![view respondsToSelector:@selector(contentView)]) return NO;
+    UIView *contentView = [(id)view contentView];
+    if (!contentView) return NO;
+    NSInteger visited = 0;
+    return FLEXingHealerContentHasHiddenAdSignal(contentView, 0, &visited);
+}
+
 /// 钩子期判据：实例必须「已被扫描确认」且「当前内容仍不可见」。
 /// 未经确认的实例只在「这个类已被接管」且内容整块不可见时才生效 ——
 /// App 若用独立 sizing cell（复用池外的临时实例）量高，那些实例永远拿不到扫描标记，
@@ -551,6 +584,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
 // 指针 ABI 取返回值，在 arm64 上读到脏高位。必须显式声明。
 - (void)_armTimerIfNeeded;
+- (void)_restartTimerWithInterval:(NSTimeInterval)interval;
 - (void)_tick:(NSTimer *)timer;
 - (BOOL)_probeCell:(id)cell;
 - (BOOL)_installHooksForClass:(Class)cls className:(NSString *)className;
@@ -613,7 +647,22 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
 - (void)_armTimerIfNeeded {
     if (self.timer) return;
-    NSTimer *timer = [NSTimer timerWithTimeInterval:kHealerTickInterval
+    // 刚启动时用快速扫描：广告被规则藏到「自愈收掉」之间那块空白，长度几乎等于
+    // 「第一次扫到它的时间」。0.6s 起步会让人明确看到一次空白闪动，所以启动后
+    // 先按 kHealerFastTickInterval 连扫若干轮，稳定后再回到常规频率。
+    [self _restartTimerWithInterval:kHealerFastTickInterval];
+    NSLog(@"[FlexPatch] 占位自愈：已启动守护（%@，前 %lu 轮每 %.2fs 一次，之后每 %.1fs 一次）",
+          self.bundleIdentifier, (unsigned long)kHealerFastTickCount,
+          kHealerFastTickInterval, kHealerTickInterval);
+    // 立刻扫一轮：页面往往在 ctor 之后才完成首次布局，早一轮就少一次可见空白。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self _tick:nil];
+    });
+}
+
+- (void)_restartTimerWithInterval:(NSTimeInterval)interval {
+    [self.timer invalidate];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:interval
                                              target:self
                                            selector:@selector(_tick:)
                                            userInfo:nil
@@ -621,8 +670,6 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // commonModes：列表滚动（tracking mode）期间也要继续扫，否则滚动时空白不会被发现。
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
     self.timer = timer;
-    NSLog(@"[FlexPatch] 占位自愈：已启动守护（%@，每 %.1fs 一次）",
-          self.bundleIdentifier, kHealerTickInterval);
 }
 
 - (void)stop {
@@ -656,6 +703,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
 
     self.tickCount++;
+    // 快速扫描阶段结束，回到常规频率：避免长时间停留时持续占用主线程。
+    if (self.tickCount == kHealerFastTickCount) {
+        [self _restartTimerWithInterval:kHealerTickInterval];
+    }
     // 前 60 次（约 36 秒）每轮全扫，之后降到每 3 轮一次：冷启动/进新页面能立刻发现，
     // 长时间停留时也不持续占用主线程。
     if (self.tickCount > 60 && self.tickCount % 3 != 0) return;
@@ -789,6 +840,11 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
 
     NSInteger count = [self.probeCounts[className] integerValue] + 1;
+    // 藏掉的是广告类子视图：确定性信号，直接当「已确认」处理，第一轮就收掉。
+    // 这条分支专门消掉「打开页面先空白一下再收回」的可见空窗。
+    if (count < kHealerConfirmTicks && FLEXingHealerCellHasHiddenAdSignal(cell)) {
+        count = kHealerConfirmTicks;
+    }
     self.probeCounts[className] = @(count);
 
     // 实例级确认标记：钩子只在标记新鲜且当前仍判空时坍陷。
@@ -852,6 +908,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
     NSString *className = NSStringFromClass([view class]);
     BOOL knownClass = [gKnownBlankClasses containsObject:className];
+    // 在锁外读：判据要遍历子树，可能触发 App 的懒加载/布局；持锁期间绝不碰 UIKit。
+    BOOL hiddenAdSignal = FLEXingHealerCellHasHiddenAdSignal(cell);
 
     BOOL reachedThreshold = NO;
     BOOL needsHook = NO;
@@ -869,8 +927,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     FLEXingHealerBlankRow *row = state.rows[key];
     if (!row) {
         row = [FLEXingHealerBlankRow new];
-        // 已知空白类：上次已经确认过，这次 2 次就够，减少「数据刷新后空白重现」的空窗。
-        row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
+        // 藏掉的是广告类子视图：确定性信号，直接到阈值，第一轮就收掉这一行。
+        // 否则（内容还没加载、骨架屏、纯空壳）仍按确认次数走，避免误收真实内容。
+        if (hiddenAdSignal) {
+            row.confirms = kHealerConfirmTicks;
+        } else {
+            // 已知空白类：上次已经确认过，这次 2 次就够，减少「数据刷新后空白重现」的空窗。
+            row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
+        }
         state.rows[key] = row;
     } else {
         row.confirms += 1;
