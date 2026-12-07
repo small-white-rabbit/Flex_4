@@ -28,6 +28,8 @@ static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
 static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
 // 摇一摇跳转拦截：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
 static NSString * const kShakeJumpGuard         = @"ShakeJumpGuardEnabled";
+// 摇一摇拦截的适用 App 名单（root 级数组，存 bundleID 字符串）。
+static NSString * const kShakeGuardApps         = @"ShakeJumpGuardApps";
 static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
 static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
@@ -705,6 +707,34 @@ BOOL FLEXingClearShakeJumpGuardOverride(NSString *bundleIdentifier) {
             (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
     }
     return ok;
+}
+
+// ─── 摇一摇拦截「适用 App 名单」──────────────────────────────────────────────
+
+NSArray<NSString *> *FLEXingShakeGuardApps(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    id value = preferences[kShakeGuardApps];
+    if (![value isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    for (id item in (NSArray *)value) {
+        if ([item isKindOfClass:NSString.class] && [item length] > 0) [result addObject:item];
+    }
+    return [result copy];
+}
+
+BOOL FLEXingIsShakeGuardAppListed(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    return [FLEXingShakeGuardApps() containsObject:bundleIdentifier];
+}
+
+BOOL FLEXingSetShakeGuardAppListed(NSString *bundleIdentifier, BOOL listed) {
+    if (bundleIdentifier.length == 0) return NO;
+    NSMutableArray<NSString *> *apps = [FLEXingShakeGuardApps() mutableCopy] ?: [NSMutableArray array];
+    BOOL contains = [apps containsObject:bundleIdentifier];
+    if (listed == contains) return YES;
+    if (listed) [apps addObject:bundleIdentifier];
+    else [apps removeObject:bundleIdentifier];
+    return _saveRootKey(kShakeGuardApps, [apps copy]);
 }
 
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────

@@ -169,6 +169,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
 	FLEXingManager/FLEXingUsageViewController.m \
+	FLEXingManager/FLEXingShakeGuardAppsViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Shared/FLEXingPathSearch.m \

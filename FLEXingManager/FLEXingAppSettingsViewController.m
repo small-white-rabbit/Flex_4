@@ -647,7 +647,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return 1;
-        case FLEXingAppSettingsSectionLaunch:  return 6;   // 4：清除本 App 跳过位置；5：列表占位自愈；6：摇一摇跳转拦截
+        case FLEXingAppSettingsSectionLaunch: {
+            // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈；
+            // 第 6 行（摇一摇）只在「适用 App 名单」里勾选过本 App 时出现，
+            // 避免每个 App 都多一行用不到的开关。
+            NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+            BOOL shakeListed = FLEXingIsShakeGuardAppListed(bundleID);
+            return shakeListed ? 6 : 5;
+        }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;

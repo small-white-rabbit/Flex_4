@@ -193,14 +193,18 @@ static void FLEXingSJNoopIMP(id self, SEL _cmd) {
 
 - (void)startForBundle:(NSString *)bundleIdentifier {
     NSString *bundle = [bundleIdentifier copy] ?: @"";
+    BOOL listed = FLEXingIsShakeGuardAppListed(bundle);
     @synchronized (self) {
         self.bundleIdentifier = bundle;
-        self.enabled = FLEXingIsShakeJumpGuardEnabledForBundle(bundle);
+        // 双重门禁：全局/单 App 开关 + 「适用 App 名单」。
+        // 名单之外一律不动手 —— 带摇一摇广告的 App 很少，少装一套 hook 就少一处风险。
+        self.enabled = listed && FLEXingIsShakeJumpGuardEnabledForBundle(bundle);
         if (self.started) return;
         self.started = YES;
     }
     if (!self.enabled) {
-        NSLog(@"[FlexPatch] 摇一摇拦截：%@ 未启用，跳过", bundle);
+        NSLog(@"[FlexPatch] 摇一摇拦截：%@ 未启用（%@），跳过", bundle,
+              listed ? @"开关关闭" : @"不在适用 App 名单内");
         return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{

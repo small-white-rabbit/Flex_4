@@ -141,6 +141,14 @@ BOOL FLEXingSaveShakeJumpGuardOverride(NSString *bundleIdentifier, BOOL enabled)
 BOOL FLEXingClearShakeJumpGuardOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsShakeJumpGuardEnabledForBundle(NSString *bundleIdentifier);
 
+// ─── 摇一摇拦截「适用 App 名单」（跨进程共享）────────────────────────────────
+// 带摇一摇广告的 App 很少，名单之外一律不拦、也不在单 App 设置页显示控制项，
+// 避免对普通 App 动手（少一个 hook 就少一处风险）。名单为空 = 全部不拦。
+NSArray<NSString *> *FLEXingShakeGuardApps(void);
+BOOL FLEXingIsShakeGuardAppListed(NSString *bundleIdentifier);
+/// 勾选 / 取消勾选一个 App；写入共享 plist 并广播变更。
+BOOL FLEXingSetShakeGuardAppListed(NSString *bundleIdentifier, BOOL listed);
+
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);
