@@ -204,8 +204,8 @@ static BOOL FLEXingDFClassLooksLikeAd(Class cls) {
 static void FLEXingDFRemember(Class cls, NSString *className, NSString *source) {
     if (gDFBundleID.length == 0 || className.length == 0) return;
     [FLEXingDFLock() lock];
-    BOOL seen = [gDFConfirmedClasses() containsObject:className];
-    if (!seen) [gDFConfirmedClasses() addObject:className];
+    BOOL seen = [FLEXingDFConfirmedClasses() containsObject:className];
+    if (!seen) [FLEXingDFConfirmedClasses() addObject:className];
     [FLEXingDFLock() unlock];
     if (seen) return;
 
