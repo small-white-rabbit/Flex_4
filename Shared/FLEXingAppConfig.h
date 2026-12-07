@@ -110,6 +110,23 @@ BOOL FLEXingSaveCustomDomainBlockEnabled(BOOL enabled);
 /// 只接受形如 example.com / sub.example.com 的纯域名，不接受 URL、路径、通配符。
 NSString * _Nullable FLEXingNormalizeBlockedHost(NSString *raw);
 
+// ─── 列表占位自愈（F6，跨进程共享）────────────────────────────────────────────
+// 广告被隐藏后仍然留白的根因：hidden 只是不绘制，行/条目的尺寸由列表布局决定，
+// Auto Layout 压 contentView 对 UICollectionView（含 IGListKit）无效。
+// 自愈层不依赖规则：运行时扫描可见 cell，只要「cell 或其 contentView 子树完全
+// 不可见」且这行仍占着 ≥24pt 高度，就在尺寸层把这一行收掉（self-sizing 两条
+// 通用入口），并记住「这类 cell 需要自愈」，下次启动直接接管。
+// 每次判定都实时重算，普通行内容一出现就自动还原，所以不会污染正常条目。
+// 默认开启：触发前提是「整行确实什么都看不到」，用户没有信息损失。
+BOOL FLEXingGetPlaceholderHealEnabled(void);
+BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled);
+
+/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > YES。
+NSNumber * _Nullable FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier);
+BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled);
+BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier);
+BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
+
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);

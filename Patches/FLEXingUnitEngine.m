@@ -942,7 +942,7 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
     }
 
     // 全部字段 KVC 均失败：很可能是 Swift 模型不支持 KVC。按类名限流打印一次
-    // 诊断日志，不静默也不刷屏——取不到证据≠不是广告，但也不能假装判断过了。
+    // 诊断日志，再做类名兜底——既不能静默放过广告条目，也不能刷屏。
     if (specs.count > 0 && failedKeys == (NSInteger)specs.count) {
         NSString *className = NSStringFromClass([item class]);
         [FLEXingKVCFailureLogLock() lock];
@@ -950,9 +950,15 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
         if (!alreadyLogged) [FLEXingKVCFailureLoggedClasses() addObject:className];
         [FLEXingKVCFailureLogLock() unlock];
         if (!alreadyLogged) {
-            NSLog(@"[FlexPatch] ⚠️ 广告标记字段 KVC 全部失败（类：%@，可能是 Swift 模型）："
-                  @"该类条目目前无法被识别为广告，不会被误删，也不会被过滤", className);
+            NSLog(@"[FlexPatch] ℹ️ 广告标记字段 KVC 全部失败（类：%@，可能是 Swift 模型），"
+                  @"改按模型类名兜底判定", className);
         }
+        // 类名兜底：Swift 模型通常不暴露 KVC（或字段名不在默认表里），字段判定全部
+        // 失败时按模型类名兜底。广告模型的类名本身就是硬证据
+        // （HCHomeExtensionAdBannerModel / GDTSplashAdModel / XxxBannerModel），
+        // 且只认整词/连写广告特征：Header / Upload / Address / Adapter 这类普通
+        // 业务词不会命中，系统类与 FLEX 自身类也已在判定里排除。
+        if (FLEXingClassNameLooksLikeAd(className, @[])) return YES;
     }
     return NO;
 }

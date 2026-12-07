@@ -24,6 +24,8 @@ static NSString * const kCustomBlockedHosts     = @"CustomBlockedHosts";
 static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
 // 启动广告跳过位置记忆：共享 plist 里的记录表 + 两级重置令牌；明细落在目标 App 容器。
 static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
+// 列表占位自愈（F6）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
+static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
 static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
 static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
@@ -573,6 +575,63 @@ BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier) {
     NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
     if (!app || ![app objectForKey:kAdSkipFallback]) return YES;
     [app removeObjectForKey:kAdSkipFallback];
+    NSMutableDictionary *mutableApps = [apps mutableCopy];
+    mutableApps[bundleIdentifier] = app;
+    prefs[kApplicationsKey] = mutableApps;
+
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0 error:&err];
+    if (!data) return NO;
+    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (ok) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
+    }
+    return ok;
+}
+
+// ─── 列表占位自愈（F6）───────────────────────────────────────────────────────
+// 与「启动广告备用跳过」同一套开关形态：root 总开关 + 单 App 覆盖。
+// 唯一区别是默认值：自愈默认开启（未设置视为 YES），因为它的触发前提是
+// 「整行确实什么都看不到」，收掉这行不会丢失任何用户可见内容。
+
+BOOL FLEXingGetPlaceholderHealEnabled(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *value = preferences[kPlaceholderHeal];
+    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : YES;
+}
+
+NSNumber *FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    id value = _appDict(bundleIdentifier)[kPlaceholderHeal];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier) {
+    NSNumber *override = FLEXingGetPlaceholderHealOverride(bundleIdentifier);
+    if (override) return override.boolValue;
+    return FLEXingGetPlaceholderHealEnabled();
+}
+
+BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled) {
+    return _saveRootKey(kPlaceholderHeal, @(enabled));
+}
+
+BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled) {
+    if (bundleIdentifier.length == 0) return NO;
+    return _saveBundleKey(bundleIdentifier, kPlaceholderHeal, @(enabled));
+}
+
+BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *apps = prefs[kApplicationsKey];
+    if (![apps isKindOfClass:NSDictionary.class]) return YES; // 本就没有覆盖
+    NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
+    if (!app || ![app objectForKey:kPlaceholderHeal]) return YES;
+    [app removeObjectForKey:kPlaceholderHeal];
     NSMutableDictionary *mutableApps = [apps mutableCopy];
     mutableApps[bundleIdentifier] = app;
     prefs[kApplicationsKey] = mutableApps;

@@ -9,6 +9,7 @@
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingSubscriptionManager.h"
+#import "../Shared/FLEXingNoticePanel.h"
 
 /// 把 App 名转成可安全用于文件名的片段：去掉路径分隔符与非法字符，保留中文。
 /// 全部导出不使用它，文件名保持 FLEXingRules-日期.json 不变。
@@ -567,11 +568,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 #pragma mark - Utilities
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 @end

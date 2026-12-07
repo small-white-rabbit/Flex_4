@@ -6,6 +6,7 @@
 #import "FLEXingImportPreviewViewController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingUIStyle.h"
+#import "../Shared/FLEXingNoticePanel.h"
 
 static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPreviewCell";
 
@@ -215,25 +216,27 @@ static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPrev
 
     NSString *skippedPart = self.skippedCount > 0
         ? [NSString stringWithFormat:@"，跳过 %lu 条", (unsigned long)self.skippedCount] : @"";
-    NSString *message = [NSString stringWithFormat:@"新增 %lu 条，覆盖 %lu 条%@。\n重新打开目标 App 后生效。",
-                         (unsigned long)added, (unsigned long)updated, skippedPart];
+    // 补上「去哪儿看」：规则按 App 分组，测试台只显示当前选中 App 的规则，
+    // 不写清楚用户会以为没导入成功。
+    NSMutableOrderedSet<NSString *> *bundles = [NSMutableOrderedSet orderedSet];
+    for (FLEXingRule *rule in selected) {
+        if (rule.bundleIdentifier.length > 0) [bundles addObject:rule.bundleIdentifier];
+    }
+    NSString *wherePart = bundles.count > 0
+        ? [NSString stringWithFormat:@"\n\n所在 App：%@\n测试台左右滑动切到该 App 即可看到（按导入原样保留启用状态）。",
+           [bundles.array componentsJoinedByString:@"、"]]
+        : @"";
+    NSString *message = [NSString stringWithFormat:@"新增 %lu 条，覆盖 %lu 条%@。\n重新打开目标 App 后生效。%@",
+                         (unsigned long)added, (unsigned long)updated, skippedPart, wherePart];
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"导入完成"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    FLEXingShowConfirm(@"导入完成", message, @"好", nil, NO, ^{
         [weakSelf.navigationController popViewControllerAnimated:YES];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 @end

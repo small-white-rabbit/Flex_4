@@ -8,6 +8,7 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingPlaceholderHealer.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingLazyLoadController.h"
 #import "FLEXingNetworkAdBlocker.h"
@@ -177,6 +178,14 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [self _registerDarwinListener];
         return;
     }
+
+    // 列表占位自愈（F6）：只有在「去广告规则开着」之后才启动。
+    // 规则负责把广告藏起来，自愈负责把藏起来之后那块空白在尺寸层收掉
+    // （table 自适应行高走 contentView，collection/IGListKit 走 self-sizing，
+    // 两者尺寸来源不同，所以不能只靠 F5 压 contentView）。
+    // 刻意放在 PatchesEnabled 门禁之后：没有规则时「整行空白」多半是 App 自己的
+    // 空状态占位，不该由自愈去猜测和收掉。内部自带开关与幂等保护。
+    [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
 
     // ── 启动守卫检查 ───────────────────────────────────────────────────────────
     FLEXingLaunchGuard *guard = [FLEXingLaunchGuard sharedGuard];

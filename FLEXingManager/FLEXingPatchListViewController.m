@@ -9,6 +9,8 @@
 #import "FLEXingAppIconLoader.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
+#import "../Shared/FLEXingUIStyle.h"
+#import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
@@ -20,6 +22,32 @@ static NSString * const FLEXingAppNameKey = @"appName";
 static NSString * const FLEXingRulesKey = @"rules";
 static NSString * const FLEXingCollapsedSectionsKey = @"FLEXingCollapsedRuleSections";
 static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBenchQuickControlHidden";
+
+/// 规则内容指纹：判断「某个 App 的规则有没有变动过」。
+/// 只挑会影响用户判断的字段（是否存在、启停、动作、目标、名称、置顶、精确匹配），
+/// 刻意排除 hitCount / lastHitTime / installStatus 这些运行时诊断字段——它们每轮
+/// 都在变，纳入指纹会让自愈式切换被命中统计刷屏。
+/// 结果按行排序，避免规则顺序变化被误判为内容变动。
+static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:rules.count];
+    for (FLEXingRule *rule in rules) {
+        [lines addObject:[NSString stringWithFormat:@"%@|%d|%d|%d|%@|%@|%d|%d|%@|%@|%d|%d",
+                          rule.ruleUUID ?: @"",
+                          (int)rule.enabled,
+                          (int)rule.action,
+                          (int)rule.layer,
+                          rule.className ?: @"",
+                          rule.selector ?: @"",
+                          (int)rule.isClassMethod,
+                          (int)rule.pinned,
+                          rule.name ?: @"",
+                          rule.note ?: @"",
+                          (int)rule.preciseTargeting,
+                          (int)rule.sameClassIndex]];
+    }
+    [lines sortUsingSelector:@selector(compare:)];
+    return [lines componentsJoinedByString:@"\n"];
+}
 
 /// 开关记录 ruleUUID，避免按 row 定位在排序/刷新后错位。
 @interface FLEXingRuleSwitch : UISwitch
@@ -129,6 +157,10 @@ static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBen
 @property (nonatomic, copy) NSString *query;
 @property (nonatomic, copy) NSArray<FLEXingRule *> *allRules;
 @property (nonatomic, copy) NSArray<NSDictionary *> *sections;
+/// 搜索在当前 App 无命中时，其它 App 的命中情况（bundleID / 应用名 / 条数）。
+/// 存在的意义：本页搜索严格限定当前选中 App，导入 AI 规则后若停在别的 App，
+/// 用户会以为「规则没导入成功」。这里把其它 App 的命中亮出来并可一键切换。
+@property (nonatomic, copy) NSArray<NSDictionary *> *crossAppHits;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appNames;
 /// bundleID → 已安装应用信息（图标路径、真实名称）。
 @property (nonatomic, copy) NSDictionary<NSString *, FLEXingAppInfo *> *appInfoByBundle;
@@ -143,6 +175,19 @@ static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBen
 @property (nonatomic, copy) NSArray<FLEXingAppWheelItem *> *wheelItems;
 @property (nonatomic, copy) NSString *selectedBundleID;
 @property (nonatomic, strong) UILabel *summaryLabel;
+/// bundleID → 规则内容指纹（见 FLEXingRuleChangeFingerprint）。
+/// 每次 reloadRules 重算并与上一轮比对：哪个 App 的指纹变了，就把滚轮切过去。
+/// 这样「默认打开哪个 App」不再取决于管理 App 启动时机或“最后一条规则”的数组顺序，
+/// 而是取决于「谁刚刚变过」——无论变动来自测试台、App 详情页、导入，还是目标 App 内新建。
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *ruleFingerprints;
+/// 第一轮只建立基线，不触发切换，避免刚进页面就被判断成“有变动”。
+@property (nonatomic, assign) BOOL hasRuleFingerprintBaseline;
+/// 最近一次自动切换的目标与时间，仅在概况行做几秒提示，说明“为什么自己跳过去了”。
+@property (nonatomic, copy) NSString *lastAutoSwitchBundleID;
+@property (nonatomic, assign) NSTimeInterval lastAutoSwitchTime;
+/// 合并通知触发的重算：一次导入 / 批量启停会连发多条 Darwin 通知，
+/// 每条都全量扫描一遍 App 容器很浪费，这里压成一次。
+@property (nonatomic, assign) BOOL reloadPending;
 /// 滚轮下方的 FLEX 快速控制条（可收起）。
 @property (nonatomic, strong) UIView *flexQuickBar;
 @property (nonatomic, strong) NSLayoutConstraint *flexQuickBarHeightConstraint;
@@ -178,6 +223,8 @@ static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBen
 - (void)toggleFlexQuickControlHidden;
 - (void)rebuildWheel;
 - (void)wheelDidSelectIndex:(NSInteger)index;
+/// 切到指定 App 但保留当前关键词：用于「搜索命中在其它 App」时的跳转。
+- (void)switchToBundleKeepingQuery:(NSString *)bundleID;
 - (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name;
 - (BOOL)hasActiveFilter;
 
@@ -274,6 +321,32 @@ static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBen
                                              selector:@selector(rulesDidSync:)
                                                  name:FLEXingManagerRulesDidSyncNotification
                                                object:nil];
+
+    // 从别的 App 切回管理 App 时补一次：目标 App 内的规则变动不一定在后台投递
+    // Darwin 通知（系统可能挂起本进程），回前台是最后一个可靠的重算时机。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(applicationDidBecomeActive:)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    [self requestReload];
+}
+
+/// 通知驱动的重算入口：多次通知在 0.15 秒内合并成一次，避免批量启停规则时
+/// 反复全量导入容器规则（每次都要枚举已安装 App 并读取各自沙盒）。
+- (void)requestReload {
+    if (self.reloadPending) return;
+    self.reloadPending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.reloadPending = NO;
+        [strongSelf reloadRules];
+    });
 }
 
 - (void)dealloc {
@@ -368,11 +441,8 @@ static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBen
     }
 
     NSString *msg = [NSString stringWithFormat:@"确认删除 %lu 条规则？此操作不可撤销。", (unsigned long)toDelete.count];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"批量删除"
-                                                                   message:msg
-                                                            preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+    FLEXingShowConfirm(@"批量删除", msg, @"删除", @"取消", YES, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         // 批量删除：一次性内存过滤 + 一次落盘，避免逐条写盘造成卡顿
         NSMutableArray<NSString *> *uuids = [NSMutableArray arrayWithCapacity:toDelete.count];
@@ -382,9 +452,7 @@ static NSString * const FLEXingTestBenchQuickControlHiddenKey = @"FLEXingTestBen
         [[FLEXingRuleStore sharedStore] deleteLocalRulesWithUUIDs:uuids error:nil];
         [strongSelf exitSelectMode];
         [strongSelf reloadRules];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)setActionForSelectedRules {
@@ -710,11 +778,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 /// 用户滑动 / 点选滚轮：只切换下方列表的数据源，其它 App 的规则一律不显示。
@@ -735,6 +799,31 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
                                                   forKey:FLEXingCollapsedSectionsKey];
     }
+    [self rebuildSections];
+    [self updateFlexQuickControl];
+}
+
+/// 切到指定 App 但**不清空关键词**：用于「当前 App 无命中、其它 App 有命中」时
+/// 的空态跳转。用户刚敲的词是他唯一的目标线索，清掉等于让他重敲一遍。
+- (void)switchToBundleKeepingQuery:(NSString *)bundleID {
+    if (bundleID.length == 0) return;
+    NSInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < self.wheelItems.count; i++) {
+        if ([self.wheelItems[i].bundleIdentifier isEqualToString:bundleID]) {
+            index = (NSInteger)i;
+            break;
+        }
+    }
+    if (index == NSNotFound) return;
+
+    self.selectedBundleID = bundleID;
+    // 选中 App 的规则默认展开，避免切过去仍被旧抽屉状态收着。
+    if ([self.collapsedBundleIDs containsObject:bundleID]) {
+        [self.collapsedBundleIDs removeObject:bundleID];
+        [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
+                                                 forKey:FLEXingCollapsedSectionsKey];
+    }
+    [self.appWheel selectItemAtIndex:index animated:YES];
     [self rebuildSections];
     [self updateFlexQuickControl];
 }
@@ -897,12 +986,89 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     self.allRules = [store allLocalRules] ?: @[];
     self.hitStatsByBundle = [FLEXingHitStats loadAllStats];
+    // 必须在 rebuildWheel 之前判定：自动切换要改 selectedBundleID，
+    // 滚轮随后按它定位索引，否则会先按旧选中项渲染再跳，出现一次闪动。
+    [self detectRuleChangesAndAutoSelect];
     [self rebuildWheel];
     [self rebuildSections];
 }
 
+/// 实时探知「哪个 App 的规则变动过」并自动把滚轮切到该 App。
+///
+/// 变动来源不限于本页操作：目标 App 内新建/删除、App 详情页改规则、导入规则包，
+/// 都会经 FLEXingRuleStore 落盘 → Darwin 通知 → 本页 reloadRules（或 viewWillAppear /
+/// 回到前台时补一次），所以按内容指纹比对即可覆盖全部入口，不依赖数组顺序，
+/// 也不依赖管理 App 是否重启。
+- (void)detectRuleChangesAndAutoSelect {
+    NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *grouped = [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in self.allRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (bundleID.length == 0) continue;
+        NSMutableArray<FLEXingRule *> *bucket = grouped[bundleID];
+        if (!bucket) {
+            bucket = [NSMutableArray array];
+            grouped[bundleID] = bucket;
+        }
+        [bucket addObject:rule];
+    }
+
+    NSMutableDictionary<NSString *, NSString *> *next =
+        [NSMutableDictionary dictionaryWithCapacity:grouped.count];
+    for (NSString *bundleID in grouped) {
+        next[bundleID] = FLEXingRuleChangeFingerprint(grouped[bundleID]);
+    }
+
+    NSDictionary<NSString *, NSString *> *previous = self.ruleFingerprints;
+    BOOL firstSnapshot = !self.hasRuleFingerprintBaseline || previous.count == 0;
+    self.ruleFingerprints = next;
+    self.hasRuleFingerprintBaseline = YES;
+    if (firstSnapshot) return;
+
+    // 只关心「现在仍有规则」的 App：规则被删空的 App 已不在滚轮里，切过去没内容可看。
+    NSMutableArray<NSString *> *changed = [NSMutableArray array];
+    for (NSString *bundleID in next) {
+        NSString *old = previous[bundleID];
+        if (old.length == 0 || ![old isEqualToString:next[bundleID]]) {
+            [changed addObject:bundleID];
+        }
+    }
+    if (changed.count == 0) return;
+
+    // 正在搜索时不抢焦点：用户此刻盯着的是关键词结果，切 App 会让他重敲一遍。
+    if ([self hasActiveFilter] || self.searchController.active) return;
+    // 多选编辑中不切：切换会清掉已选行，用户会以为选择被吞了。
+    if (self.tableView.isEditing) return;
+
+    NSString *current = self.selectedBundleID ?: @"";
+    // 变动发生在当前 App 上（本页启停 / 编辑 / 删除），本来就在看它，不用切。
+    if (current.length > 0 && [changed containsObject:current]) return;
+
+    // 多个 App 同时变动（典型：一次导入覆盖多个 App）：取规则列表里最靠后的，
+    // 与「最近变动的 App」语义一致（列表按写入顺序追加）。
+    NSString *target = nil;
+    for (FLEXingRule *rule in self.allRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if ([changed containsObject:bundleID]) target = bundleID;
+    }
+    if (target.length == 0 || [target isEqualToString:current]) return;
+
+    self.selectedBundleID = target;
+    self.lastAutoSwitchBundleID = target;
+    self.lastAutoSwitchTime = CFAbsoluteTimeGetCurrent();
+
+    // 提示只活几秒：到点重算一次概况，把它换回常规说明，不必等下一次刷新。
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (![strongSelf.lastAutoSwitchBundleID isEqualToString:strongSelf.selectedBundleID ?: @""]) return;
+        [strongSelf updateSummary];
+    });
+}
+
 - (void)rulesDidSync:(NSNotification *)notification {
-    [self reloadRules];
+    [self requestReload];
 }
 
 - (void)rebuildSections {
@@ -939,6 +1105,41 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             FLEXingRulesKey: [ordered copy]
         }];
     }
+
+    // 当前 App 一条都没命中时，顺手统计其它 App 的命中，供空态行提示 + 一键切换。
+    // 本页搜索严格限定当前选中 App（见上方 bundleID 过滤），没有这段提示时，
+    // 用户会以为规则没导入成功——导入 AI 规则后最常见的困惑点。
+    NSMutableArray<NSDictionary *> *otherHits = [NSMutableArray array];
+    if (tokens.count > 0 && matching.count == 0) {
+        NSString *currentBundle = selectedBundle ?: @"";
+        for (FLEXingRule *rule in self.allRules) {
+            NSString *bundleID = rule.bundleIdentifier ?: @"";
+            if (bundleID.length == 0 || [bundleID isEqualToString:currentBundle]) continue;
+            if (![FLEXingPathSearch matchesTokens:tokens
+                                           levels:[FLEXingPathSearch levelsForRule:rule appName:nil]]) {
+                continue;
+            }
+            NSUInteger hitIndex = NSNotFound;
+            for (NSUInteger i = 0; i < otherHits.count; i++) {
+                if ([otherHits[i][FLEXingBundleIDKey] isEqualToString:bundleID]) {
+                    hitIndex = i;
+                    break;
+                }
+            }
+            if (hitIndex == NSNotFound) {
+                [otherHits addObject:[@{
+                    FLEXingBundleIDKey: bundleID,
+                    FLEXingAppNameKey: [self displayNameForBundle:bundleID],
+                    @"count": @1
+                } mutableCopy]];
+            } else {
+                NSMutableDictionary *entry = [otherHits[hitIndex] mutableCopy];
+                entry[@"count"] = @([entry[@"count"] unsignedIntegerValue] + 1);
+                otherHits[hitIndex] = entry;
+            }
+        }
+    }
+    self.crossAppHits = otherHits;
 
     self.sections = sections;
     [self.tableView reloadData];
@@ -984,6 +1185,23 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         secondLine = [NSString stringWithFormat:
                       @"  仅当前 App 的规则 · 空格按层级递进 · 命中 %lu 条",
                       (unsigned long)visibleRules.count];
+        if (visibleRules.count == 0 && self.crossAppHits.count > 0) {
+            // 无命中但其它 App 有：直接给出条数与去处，避免误判「规则丢了」。
+            NSUInteger otherTotal = 0;
+            for (NSDictionary *hit in self.crossAppHits) {
+                otherTotal += [hit[@"count"] unsignedIntegerValue];
+            }
+            secondLine = [NSString stringWithFormat:
+                          @"  当前 App 0 命中 · 其它 %lu 个 App 共 %lu 条，点下方行切换",
+                          (unsigned long)self.crossAppHits.count, (unsigned long)otherTotal];
+        }
+    }
+    // 自动切换后的几秒内说明原因，避免用户以为滚轮在自己乱跳。
+    if (![self hasActiveFilter] &&
+        self.lastAutoSwitchBundleID.length > 0 &&
+        [self.lastAutoSwitchBundleID isEqualToString:bundleID] &&
+        (CFAbsoluteTimeGetCurrent() - self.lastAutoSwitchTime) < 6.0) {
+        secondLine = @"  已自动切到本 App · 它的规则刚刚变动过";
     }
     self.summaryLabel.text = [NSString stringWithFormat:
                               @"  %@ · %lu 条规则 · 已启用 %lu 条\n%@",
@@ -1092,11 +1310,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 #pragma mark - UISearchResultsUpdating / UISearchBarDelegate
@@ -1126,7 +1340,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (self.sections.count == 0) return 1;
+    if (self.sections.count == 0) {
+        // 搜索无命中但有其它 App 命中时，一格一个 App，直接可点切换。
+        return MAX(1, (NSInteger)self.crossAppHits.count);
+    }
     NSDictionary *group = self.sections[(NSUInteger)section];
     // 抽屉收起后该分组不占行，便于快速查看其它应用
     if ([self.collapsedBundleIDs containsObject:group[FLEXingBundleIDKey]]) return 0;
@@ -1150,8 +1367,15 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     if (self.sections.count == 0) {
         header.bundleID = nil;
-        [header configureWithTitle:([self hasActiveFilter] ? @"当前 App 内没有匹配的规则" : @"当前规则")
-                            detail:nil
+        NSString *title = [self hasActiveFilter] ? @"当前 App 内没有匹配的规则" : @"当前规则";
+        NSString *detail = nil;
+        if ([self hasActiveFilter] && self.crossAppHits.count > 0) {
+            title = @"当前 App 内没有匹配，其它 App 有命中";
+            detail = [NSString stringWithFormat:@"%lu 个应用 · 点行切换",
+                      (unsigned long)self.crossAppHits.count];
+        }
+        [header configureWithTitle:title
+                            detail:detail
                          collapsed:NO
                       showsChevron:NO];
         return header;
@@ -1219,16 +1443,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     NSString *message = [NSString stringWithFormat:@"将删除「%@」下的 %lu 条规则，此操作不可恢复。",
                          appName ?: bundleID, (unsigned long)uuids.count];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"删除该应用全部规则"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
+    FLEXingShowConfirm(@"删除该应用全部规则", message, @"删除", @"取消", YES, ^{
         [weakSelf deleteAllRulesWithUUIDs:uuids bundleID:bundleID];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)deleteAllRulesWithUUIDs:(NSArray<NSString *> *)uuids bundleID:(NSString *)bundleID {
@@ -1313,6 +1531,25 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.sections.count == 0) {
+        if (self.crossAppHits.count > 0 && indexPath.row < (NSInteger)self.crossAppHits.count) {
+            NSDictionary *hit = self.crossAppHits[(NSUInteger)indexPath.row];
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"OtherAppHitCell"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                              reuseIdentifier:@"OtherAppHitCell"];
+            }
+            cell.textLabel.text = [NSString stringWithFormat:@"%@ · %@ 条命中",
+                                   hit[FLEXingAppNameKey] ?: @"未知应用", hit[@"count"] ?: @0];
+            cell.textLabel.textColor = FLEXingUIPrimaryTextColor();
+            cell.textLabel.font = FLEXingUIBodyFont();
+            cell.detailTextLabel.text = @"点此切到该 App 查看（保留当前关键词）";
+            cell.detailTextLabel.textColor = FLEXingUISecondaryTextColor();
+            cell.detailTextLabel.font = FLEXingUICaptionFont();
+            cell.detailTextLabel.numberOfLines = 1;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            return cell;
+        }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"EmptyCell"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EmptyCell"];
@@ -1419,7 +1656,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (self.sections.count == 0) {
-        if ([self hasActiveFilter]) return;
+        if ([self hasActiveFilter]) {
+            // 其它 App 命中：点一格就切过去，关键词保留，切完立刻能看到搜索结果。
+            if (indexPath.row >= 0 && indexPath.row < (NSInteger)self.crossAppHits.count) {
+                NSString *bundleID = self.crossAppHits[(NSUInteger)indexPath.row][FLEXingBundleIDKey];
+                [self switchToBundleKeepingQuery:bundleID];
+            }
+            return;
+        }
         [self addTapped];
         return;
     }

@@ -7,6 +7,7 @@
 #import "FLEXingUsageViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
+#import "../Shared/FLEXingNoticePanel.h"
 #import <UIKit/UIKit.h>
 #import "../Patches/FLEXingRuleStore.h"
 #import <CoreFoundation/CoreFoundation.h>
@@ -136,21 +137,13 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (void)copyTrace {
     UIPasteboard.generalPasteboard.string = _textView.text ?: @"";
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已复制"
-                                                                  message:@"诊断内容已复制到剪贴板，可直接粘贴发出来排查。"
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(@"已复制", @"诊断内容已复制到剪贴板，可直接粘贴发出来排查。");
 }
 
 - (void)clearTrace {
     FLEXingClearLaunchTrace();
     [self reloadTrace];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已清空"
-                                                                  message:@"现在请从后台彻底退出目标 App，重新打开后回到本页刷新。"
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(@"已清空", @"现在请从后台彻底退出目标 App，重新打开后回到本页刷新。");
 }
 
 @end
@@ -312,11 +305,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 }
 
 - (void)showClearResult:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"完成"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(@"完成", message);
 }
 
 - (void)shareReport {
@@ -334,6 +323,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 @interface FLEXingSettingsViewController ()
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
+@property (nonatomic, strong) UISwitch *placeholderHealSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -360,11 +350,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 #pragma mark - Helpers
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 /// 下拉选择：选项收进 cell 右侧的菜单按钮，避免再跳一层页面。
@@ -433,30 +419,26 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     FLEXingSaveAdSkipFallbackEnabled(sender.isOn);
 }
 
+- (void)placeholderHealSwitchChanged:(UISwitch *)sender {
+    // 占位自愈：广告藏起来之后那块空白由尺寸层收掉（table 自适应行高 /
+    // collection self-sizing / IGListKit 都覆盖）。默认开，可通过这里关闭。
+    FLEXingSavePlaceholderHealEnabled(sender.isOn);
+}
+
 - (void)confirmClearLearnedPoints {
     NSUInteger count = FLEXingAdSkipLearnedPointCount();
     NSString *message = [NSString stringWithFormat:
         @"当前记录了 %lu 个 App 的跳过按钮坐标。\n\n%@\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
         (unsigned long)count, FLEXingAdSkipLearnedPointDiagnostics(nil)];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除已学习的跳过位置"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
+    FLEXingShowConfirm(@"清除已学习的跳过位置", message, @"清除", @"取消", YES, ^{
         BOOL ok = FLEXingClearAllAdSkipLearnedPoints();
         [weakSelf.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:3 inSection:0]]
                                   withRowAnimation:UITableViewRowAnimationNone];
-        UIAlertController *done = [UIAlertController
-            alertControllerWithTitle:ok ? @"已清除" : @"清除失败"
-                             message:ok ? @"已让全部旧坐标失效。请从后台彻底退出目标 App，重新冷启动后会自动重新识别并记录。"
-                                        : @"写入共享配置失败，请检查偏好设置目录权限后重试。"
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [done addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [weakSelf presentViewController:done animated:YES completion:nil];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+        FLEXingShowNotice(ok ? @"已清除" : @"清除失败",
+                          ok ? @"已让全部旧坐标失效。请从后台彻底退出目标 App，重新冷启动后会自动重新识别并记录。"
+                             : @"写入共享配置失败，请检查偏好设置目录权限后重试。");
+    });
 }
 
 - (void)persistPreferences:(NSMutableDictionary *)preferences {
@@ -573,7 +555,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 4;   // 第 4 行：清除已学习的跳过位置
+        case 0: return 5;   // 第 4 行：清除已学习的跳过位置；第 5 行：列表占位自愈
         case 1: return 3;
         case 2: return 6;
         case 3: return 3;
@@ -624,6 +606,18 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             cell.detailTextLabel.numberOfLines = 2;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 4) {
+            cell.textLabel.text = @"列表占位自愈";
+            cell.detailTextLabel.text = @"默认开：广告被隐藏后剩下的空白行，自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原";
+            cell.detailTextLabel.numberOfLines = 3;
+            if (!self.placeholderHealSwitch) {
+                self.placeholderHealSwitch = [[UISwitch alloc] init];
+                [self.placeholderHealSwitch addTarget:self
+                                               action:@selector(placeholderHealSwitchChanged:)
+                                     forControlEvents:UIControlEventValueChanged];
+            }
+            self.placeholderHealSwitch.on = FLEXingGetPlaceholderHealEnabled();
+            cell.accessoryView = self.placeholderHealSwitch;
         }
         return cell;
     }

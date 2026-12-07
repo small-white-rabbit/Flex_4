@@ -13,6 +13,7 @@
 #import "FLEXingAITargetPickerController.h"
 #import "FLEXingAIRuleValidator.h"
 #import "FLEXingRuleStore.h"
+#import "../Shared/FLEXingNoticePanel.h"
 
 @interface FLEXingAICancelToken : NSObject
 @property (nonatomic) BOOL cancelled;
@@ -104,14 +105,20 @@
         FLEXingRule *rule = _result.confirmationRules[(NSUInteger)indexPath.row];
         BOOL alreadySelected = [_highRiskSelected containsObject:rule.ruleUUID];
         NSString *message = [NSString stringWithFormat:@"%@ · %@\n\n可能移除视图、拦截网络、坍缩 Cell 或改变行高。确认后仅保存为禁用规则，仍需真机验证。", rule.name ?: @"", FLEXingRuleActionDisplayName(rule.action)];
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:alreadySelected ? @"取消选择此规则？" : @"确认高风险规则" message:message preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:alreadySelected ? @"取消选择" : @"确认" style:alreadySelected ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-            if (alreadySelected) [self->_highRiskSelected removeObject:rule.ruleUUID];
-            else [self->_highRiskSelected addObject:rule.ruleUUID];
-            [self.tableView reloadData];
-        }]];
-        [self presentViewController:alert animated:YES completion:nil];
+        // 自绘面板：注入进程里的系统弹窗底色经常透明，只剩几个字看不清。
+        __weak typeof(self) weakSelf = self;
+        FLEXingShowConfirm(alreadySelected ? @"取消选择此规则？" : @"确认高风险规则",
+                           message,
+                           alreadySelected ? @"取消选择" : @"确认",
+                           @"取消",
+                           !alreadySelected,
+                           ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (alreadySelected) [strongSelf->_highRiskSelected removeObject:rule.ruleUUID];
+            else [strongSelf->_highRiskSelected addObject:rule.ruleUUID];
+            [strongSelf.tableView reloadData];
+        });
         return;
     }
     FLEXingRule *rule = _result.rules[(NSUInteger)indexPath.row];
@@ -149,10 +156,7 @@
 }
 
 - (void)showAlertOnRoot:(NSString *)title message:(NSString *)message {
-    UIViewController *presenter = self.navigationController.topViewController ?: self;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [presenter presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 @end
@@ -554,9 +558,7 @@
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {}
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 @end

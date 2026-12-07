@@ -102,11 +102,13 @@ $(TWEAK_NAME)_GENERATOR = internal
 $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Shared/FLEXingPathSearch.m \
+	Shared/FLEXingNoticePanel.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
 	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingViewEngine.m \
+	Patches/FLEXingPlaceholderHealer.m \
 	Patches/FLEXingLaunchGuard.m \
 	Patches/FLEXingRuleInstaller.m \
 	Patches/FLEXingLazyLoadController.m \
@@ -169,6 +171,7 @@ FLEXingManager_FILES = \
 	Shared/FLEXingAppConfig.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingAppEnumerator.m \
+	Shared/FLEXingNoticePanel.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \

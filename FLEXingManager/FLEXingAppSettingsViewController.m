@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
+#import "../Shared/FLEXingNoticePanel.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingHitStats.h"
@@ -38,6 +39,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, strong) UITextView *adjustmentsTextView;
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
+@property (nonatomic, strong) UISwitch *placeholderHealSwitch;
 /// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
 /// 让每次滚动都重扫。清除后主动重算。
 @property (nonatomic, copy) NSString *adSkipLearnedSummary;
@@ -223,6 +225,12 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     FLEXingSaveAdSkipFallbackOverride(bundleID, sender.isOn);
 }
 
+- (void)placeholderHealSwitchChanged:(UISwitch *)sender {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleID.length == 0) return;
+    FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
+}
+
 - (void)confirmClearLearnedPoint {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
@@ -230,13 +238,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         @"%@\n\n%@\n\n清除后本 App 的旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。识别成功会自动校准，通常无需手动清除。",
         FLEXingAdSkipLearnedPointSummary(bundleID),
         FLEXingAdSkipLearnedPointDiagnostics(bundleID)];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除本 App 跳过位置"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
+    FLEXingShowConfirm(@"清除本 App 跳过位置", message, @"清除", @"取消", YES, ^{
         BOOL ok = FLEXingClearAdSkipLearnedPoint(bundleID);
         weakSelf.adSkipLearnedSummary = FLEXingAdSkipLearnedPointSummary(bundleID);
         [weakSelf.tableView reloadRowsAtIndexPaths:
@@ -245,8 +248,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         [weakSelf showAlertWithTitle:ok ? @"已清除" : @"清除失败"
                              message:ok ? @"请从后台彻底退出本 App，重新冷启动后会自动重新识别并记录。"
                                         : @"写入共享配置失败，请检查偏好设置目录权限后重试。"];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)textViewDidEndEditing:(UITextView *)textView {
@@ -287,11 +289,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 }
 
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowNotice(title, message);
 }
 
 #pragma mark - 下拉选择
@@ -538,14 +536,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *targets = [self selectedRules];
     if (targets.count == 0) return;
 
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"批量删除"
-                         message:[NSString stringWithFormat:@"确认删除 %lu 条规则？此操作不可撤销。",
-                                  (unsigned long)targets.count]
-                  preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
+    FLEXingShowConfirm(@"批量删除",
+                       [NSString stringWithFormat:@"确认删除 %lu 条规则？此操作不可撤销。",
+                        (unsigned long)targets.count],
+                       @"删除", @"取消", YES, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         NSMutableArray<NSString *> *uuids = [NSMutableArray arrayWithCapacity:targets.count];
         for (FLEXingRule *rule in targets) {
@@ -554,9 +549,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [[FLEXingRuleStore sharedStore] deleteLocalRulesWithUUIDs:uuids error:nil];
         [strongSelf exitSelectMode];
         [strongSelf reloadRules];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 /// 与测试台一致的批量动作列表。requiredLayer 表示该动作兼容的规则层级。
@@ -647,7 +640,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return 1;
-        case FLEXingAppSettingsSectionLaunch:  return 4;   // 第 4 行：清除本 App 跳过位置
+        case FLEXingAppSettingsSectionLaunch:  return 5;   // 第 4 行：清除本 App 跳过位置；第 5 行：列表占位自愈
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
@@ -749,6 +742,23 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.numberOfLines = 2;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 4) {
+            NSNumber *healOverride = FLEXingGetPlaceholderHealOverride(bundleID);
+            cell.textLabel.text = @"列表占位自愈";
+            cell.detailTextLabel.text = healOverride
+                ? [NSString stringWithFormat:@"本 App 覆盖：%@（广告藏起来后的空白行自动在尺寸层收掉）",
+                   healOverride.boolValue ? @"开启" : @"关闭"]
+                : [NSString stringWithFormat:@"跟随全局默认：%@（自动收掉「整行什么都看不到却仍占高度」的空白）",
+                   FLEXingGetPlaceholderHealEnabled() ? @"开启" : @"关闭"];
+            cell.detailTextLabel.numberOfLines = 2;
+            if (!self.placeholderHealSwitch) {
+                self.placeholderHealSwitch = [[UISwitch alloc] init];
+                [self.placeholderHealSwitch addTarget:self
+                                               action:@selector(placeholderHealSwitchChanged:)
+                                     forControlEvents:UIControlEventValueChanged];
+            }
+            self.placeholderHealSwitch.on = FLEXingIsPlaceholderHealEnabledForBundle(bundleID);
+            cell.accessoryView = self.placeholderHealSwitch;
         }
         return cell;
     }

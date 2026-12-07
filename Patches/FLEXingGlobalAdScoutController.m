@@ -59,6 +59,7 @@
 
 #import "FLEXingGlobalAdScoutController.h"
 #import "../Shared/FLEXingUIStyle.h"
+#import "../Shared/FLEXingNoticePanel.h"
 #import "FLEXingElementPriors.h"
 #import "FLEXingElementScorer.h"
 #import "FLEXingAdEvidenceModel.h"
@@ -4309,23 +4310,18 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         @"在管理 App 删除规则会自动记为误判样本。"];
 
     __weak typeof(self) weakSelf = self;
-    UIAlertController *confirm = [UIAlertController
-        alertControllerWithTitle:@"确认全局清扫"
-                         message:[NSString stringWithFormat:
-                             @"将处理 %ld 个视图，并为 %lu 类生成规则（另有 %ld 条方法控制点建议）。\n"
-                             @"启动/插屏 %ld：%@"
-                             @"横幅/悬浮 %ld：隐藏并回收占位；"
-                             @"信息流 %ld：折叠 Cell 内容、不留白且抗复用。%@",
-                             (long)viewCount, (unsigned long)viewGroups.count, (long)methodCount,
-                             (long)skipCount, skipDescription,
-                             (long)persistentCount, (long)collapseCount, risk]
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [confirm addAction:[UIAlertAction actionWithTitle:@"清扫" style:UIAlertActionStyleDestructive
-                                              handler:^(UIAlertAction *action) {
+    NSString *confirmMessage = [NSString stringWithFormat:
+        @"将处理 %ld 个视图，并为 %lu 类生成规则（另有 %ld 条方法控制点建议）。\n"
+        @"启动/插屏 %ld：%@"
+        @"横幅/悬浮 %ld：隐藏并回收占位；"
+        @"信息流 %ld：折叠 Cell 内容、不留白且抗复用。%@",
+        (long)viewCount, (unsigned long)viewGroups.count, (long)methodCount,
+        (long)skipCount, skipDescription,
+        (long)persistentCount, (long)collapseCount, risk];
+    // 用自绘面板而不是 UIAlertController：文案长、且在宿主进程里系统弹窗底色常常透明。
+    FLEXingShowConfirm(@"确认全局清扫", confirmMessage, @"清扫", @"取消", YES, ^{
         [weakSelf _applyViewGroups:viewGroups methodGroups:methodGroups];
-    }]];
-    [self presentViewController:confirm animated:YES completion:nil];
+    });
 }
 
 #pragma mark - 分级屏蔽 + 规则落盘
@@ -4551,28 +4547,14 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (void)_showAlertWithTitle:(NSString *)title
                     message:(NSString *)message
                     onClose:(BOOL)close {
-    if (self.presentedViewController && !self.presentedViewController.isBeingDismissed) {
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf _showAlertWithTitle:title message:message onClose:close];
-        });
-        return;
-    }
-
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:title message:message
-                  preferredStyle:UIAlertControllerStyleAlert];
+    // 统一走自绘面板：FLEX 注入在宿主进程里，系统 alert 的玻璃底色在宿主窗口上
+    // 经常几乎透明，加上广告 SDK 悬浮窗层级更高，会盖住弹窗只剩几个字。
+    void (^onClose)(void) = nil;
     if (close) {
         __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            [weakSelf dismissViewControllerAnimated:YES completion:nil];
-        }]];
-    } else {
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        onClose = ^{ [weakSelf dismissViewControllerAnimated:YES completion:nil]; };
     }
-    [self presentViewController:alert animated:YES completion:nil];
+    FLEXingShowConfirm(title, message, @"好", nil, NO, onClose);
 }
 
 @end
