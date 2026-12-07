@@ -9,6 +9,7 @@
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import "FLEXingAdFamilyMemoryViewController.h"
+#import "../Shared/FLEXingAdMemory.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingHitStats.h"
