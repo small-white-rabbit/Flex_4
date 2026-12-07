@@ -142,6 +142,27 @@ static BOOL FLEXingAnchorClassIsAdRelated(Class cls) {
     return NO;
 }
 
+/// 广告「类族根」：沿父类链向上找到最高的「仍带广告语义」的类。
+/// 信息流广告的样式类经常是同一基类下的一大家子（HCMainListADBigImageView /
+/// HCMainListADVerticalImageView / HCMainListADVerticalVideoView … 全都继承
+/// HCMainListADBaseView）。规则安装时只记采样到的那一个具体类，就会出现
+/// 「这次是大图被拦、下次换成视频样式又冒出来」—— 锚点跟着具体类走，覆盖率永远
+/// 只有采样到的那一种。把族根一并记为锚点，等于一次覆盖整族（含以后新增的样式类）。
+static NSString *FLEXingAdClassFamilyRootName(Class cls) {
+    if (!cls) return nil;
+    NSString *root = nil;
+    Class cursor = cls;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 12) {
+        NSString *name = NSStringFromClass(cursor);
+        if (name.length == 0) break;
+        if (![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:name]) break;
+        root = name;
+        cursor = class_getSuperclass(cursor);
+    }
+    return root;
+}
+
 static BOOL FLEXingContentViewHasAnchorDepth(UIView *view, NSInteger depth,
                                              NSSet<NSString *> *anchors,
                                              NSInteger *visited) {
@@ -1062,6 +1083,9 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     if (!record.anchorClassNames) record.anchorClassNames = [NSMutableSet set];
     if (anchor.length > 0) {
         [record.anchorClassNames addObject:anchor];
+        // 同时记族根：一处规则覆盖整族样式类，避免「换个广告样式就漏」。
+        NSString *familyRoot = FLEXingAdClassFamilyRootName(view.class);
+        if (familyRoot.length > 0) [record.anchorClassNames addObject:familyRoot];
     } else {
         // 老路径规则（className 即 Cell 类）：保留宽泛子树判断的语义。
         record.wideAdSignal = YES;

@@ -26,10 +26,6 @@ static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
 static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
 // 列表占位自愈（F6）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
 static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
-// 摇一摇跳转拦截：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
-static NSString * const kShakeJumpGuard         = @"ShakeJumpGuardEnabled";
-// 摇一摇拦截的适用 App 名单（root 级数组，存 bundleID 字符串）。
-static NSString * const kShakeGuardApps         = @"ShakeJumpGuardApps";
 static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
 static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
@@ -62,7 +58,7 @@ static NSDictionary *_appDict(NSString *bundleID) {
 
 /// 写入前的损坏检查。
 /// 所有写入都是「读全量 → 改一个键 → 写全量」；如果 plist 已经损坏，读回来的是空字典，
-/// 写回就等于把用户所有配置（规则开关、占位自愈、摇一摇名单…）一次清空。
+/// 写回就等于把用户所有配置（规则开关、占位自愈、跳过位置…）一次清空。
 /// 出现这种情况先把坏文件备份改名，再让写入继续 —— 有备份可回滚，也不会静默丢配置。
 static void FLEXingBackupCorruptedPreferencesIfNeeded(void) {
     NSString *path = FLEXingPreferencesPath();
@@ -672,93 +668,6 @@ BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier) {
             (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
     }
     return ok;
-}
-
-// ─── 摇一摇跳转拦截 ─────────────────────────────────────────────────────────
-// 与「启动广告备用跳过」/「列表占位自愈」同一套开关形态：root 总开关 + 单 App 覆盖，
-// 默认开启（广告传感器不启动，App 自己的摇动功能不受影响）。
-
-BOOL FLEXingGetShakeJumpGuardEnabled(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSNumber *value = preferences[kShakeJumpGuard];
-    // 默认关闭。1.7.8 曾默认开启，但它会替换广告类里「带通用动词」的方法，
-    // 在部分 App 上会打乱广告视图的生命周期（广告反复重建 / 该屏蔽的又冒出来）。
-    // 现在改为「名单命中 + 用户显式打开」才生效，默认不碰任何 App。
-    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : NO;
-}
-
-NSNumber *FLEXingGetShakeJumpGuardOverride(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) return nil;
-    id value = _appDict(bundleIdentifier)[kShakeJumpGuard];
-    return [value isKindOfClass:NSNumber.class] ? value : nil;
-}
-
-BOOL FLEXingIsShakeJumpGuardEnabledForBundle(NSString *bundleIdentifier) {
-    NSNumber *override = FLEXingGetShakeJumpGuardOverride(bundleIdentifier);
-    if (override) return override.boolValue;
-    return FLEXingGetShakeJumpGuardEnabled();
-}
-
-BOOL FLEXingSaveShakeJumpGuardEnabled(BOOL enabled) {
-    return _saveRootKey(kShakeJumpGuard, @(enabled));
-}
-
-BOOL FLEXingSaveShakeJumpGuardOverride(NSString *bundleIdentifier, BOOL enabled) {
-    if (bundleIdentifier.length == 0) return NO;
-    return _saveBundleKey(bundleIdentifier, kShakeJumpGuard, @(enabled));
-}
-
-BOOL FLEXingClearShakeJumpGuardOverride(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) return NO;
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *apps = prefs[kApplicationsKey];
-    if (![apps isKindOfClass:NSDictionary.class]) return YES; // 本就没有覆盖
-    NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
-    if (!app || ![app objectForKey:kShakeJumpGuard]) return YES;
-    [app removeObjectForKey:kShakeJumpGuard];
-    NSMutableDictionary *mutableApps = [apps mutableCopy];
-    mutableApps[bundleIdentifier] = app;
-    prefs[kApplicationsKey] = mutableApps;
-
-    NSError *err = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
-                                                              format:NSPropertyListBinaryFormat_v1_0
-                                                             options:0 error:&err];
-    if (!data) return NO;
-    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (ok) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-            (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
-    }
-    return ok;
-}
-
-// ─── 摇一摇拦截「适用 App 名单」──────────────────────────────────────────────
-
-NSArray<NSString *> *FLEXingShakeGuardApps(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    id value = preferences[kShakeGuardApps];
-    if (![value isKindOfClass:NSArray.class]) return @[];
-    NSMutableArray<NSString *> *result = [NSMutableArray array];
-    for (id item in (NSArray *)value) {
-        if ([item isKindOfClass:NSString.class] && [item length] > 0) [result addObject:item];
-    }
-    return [result copy];
-}
-
-BOOL FLEXingIsShakeGuardAppListed(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) return NO;
-    return [FLEXingShakeGuardApps() containsObject:bundleIdentifier];
-}
-
-BOOL FLEXingSetShakeGuardAppListed(NSString *bundleIdentifier, BOOL listed) {
-    if (bundleIdentifier.length == 0) return NO;
-    NSMutableArray<NSString *> *apps = [FLEXingShakeGuardApps() mutableCopy] ?: [NSMutableArray array];
-    BOOL contains = [apps containsObject:bundleIdentifier];
-    if (listed == contains) return YES;
-    if (listed) [apps addObject:bundleIdentifier];
-    else [apps removeObject:bundleIdentifier];
-    return _saveRootKey(kShakeGuardApps, [apps copy]);
 }
 
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────

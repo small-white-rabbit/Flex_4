@@ -40,7 +40,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
-@property (nonatomic, strong) UISwitch *shakeJumpGuardSwitch;
 /// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
 /// 让每次滚动都重扫。清除后主动重算。
 @property (nonatomic, copy) NSString *adSkipLearnedSummary;
@@ -230,12 +229,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
     FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
-}
-
-- (void)shakeJumpGuardSwitchChanged:(UISwitch *)sender {
-    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    if (bundleID.length == 0) return;
-    FLEXingSaveShakeJumpGuardOverride(bundleID, sender.isOn);
 }
 
 - (void)confirmClearLearnedPoint {
@@ -648,12 +641,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch: {
-            // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈；
-            // 第 6 行（摇一摇）只在「适用 App 名单」里勾选过本 App 时出现，
-            // 避免每个 App 都多一行用不到的开关。
-            NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-            BOOL shakeListed = FLEXingIsShakeGuardAppListed(bundleID);
-            return shakeListed ? 6 : 5;
+            // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈
+            return 5;
         }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -773,23 +762,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }
             self.placeholderHealSwitch.on = FLEXingIsPlaceholderHealEnabledForBundle(bundleID);
             cell.accessoryView = self.placeholderHealSwitch;
-        } else if (indexPath.row == 5) {
-            NSNumber *shakeOverride = FLEXingGetShakeJumpGuardOverride(bundleID);
-            cell.textLabel.text = @"摇一摇跳转拦截";
-            cell.detailTextLabel.text = shakeOverride
-                ? [NSString stringWithFormat:@"本 App 覆盖：%@（晃动手机不再被广告带走；关闭需重启本 App 才生效）",
-                   shakeOverride.boolValue ? @"开启" : @"关闭"]
-                : [NSString stringWithFormat:@"跟随全局默认：%@（拦广告专属的摇一摇/传感器启动，不影响 App 自身摇动功能）",
-                   FLEXingGetShakeJumpGuardEnabled() ? @"开启" : @"关闭"];
-            cell.detailTextLabel.numberOfLines = 2;
-            if (!self.shakeJumpGuardSwitch) {
-                self.shakeJumpGuardSwitch = [[UISwitch alloc] init];
-                [self.shakeJumpGuardSwitch addTarget:self
-                                              action:@selector(shakeJumpGuardSwitchChanged:)
-                                    forControlEvents:UIControlEventValueChanged];
-            }
-            self.shakeJumpGuardSwitch.on = FLEXingIsShakeJumpGuardEnabledForBundle(bundleID);
-            cell.accessoryView = self.shakeJumpGuardSwitch;
         }
         return cell;
     }

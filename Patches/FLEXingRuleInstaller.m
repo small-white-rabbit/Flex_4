@@ -9,8 +9,8 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingPlaceholderHealer.h"
+#import "FLEXingFeedAdHider.h"
 #import "FLEXingPullPosterGuard.h"
-#import "FLEXingShakeJumpGuard.h"
 #import "FLEXingLaunchGuard.h"
 #import "FLEXingLazyLoadController.h"
 #import "FLEXingNetworkAdBlocker.h"
@@ -170,11 +170,6 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 内部 dispatch_once，ctor 里两个调用点重复触发也不会重复武装。
     FLEXingStartLaunchSkipWatcher(bundleID);
 
-    // 摇一摇跳转拦截：与规则解耦，只看自己的开关（ShakeJumpGuardEnabled）。
-    // 放在 PatchesEnabled 门禁之前：用户可能只想关规则、但继续拦摇一摇广告。
-    // 内部自带开关判断与幂等保护，重复调用无副作用。
-    [[FLEXingShakeJumpGuard sharedGuard] startForBundle:bundleID];
-
     // ── 序 1：补丁开关判断（与 FLEX UI 启用状态无关）─────────────────────────
     // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。
     if (!FLEXingIsPatchesEnabled(bundleID)) {
@@ -182,6 +177,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         // 清掉上一次运行遗留的命中统计，避免管理 App 显示过期数据。
         [FLEXingHitReporter stop];
         // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
+        [[FLEXingFeedAdHider sharedHider] stop];
         [self _registerDarwinListener];
         return;
     }
@@ -193,6 +189,12 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 刻意放在 PatchesEnabled 门禁之后：没有规则时「整行空白」多半是 App 自己的
     // 空状态占位，不该由自愈去猜测和收掉。内部自带开关与幂等保护。
     [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+
+    // 信息流广告兜底隐藏：把「cell 内的广告视图」直接 hidden，行高回收交给 F6
+    // （隐藏后整行不可见 → 尺寸层归零 → 内容回来自动还原）。与规则解耦：
+    // 规则锚点只覆盖采样到的那一种广告样式类，这里按「广告类族」整族覆盖，
+    // 解决「同一广告位换素材后偶尔又冒出来」的问题。
+    [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
 
     // 下拉海报广告拦截：虎扑推荐页下拉越过阈值会弹全屏海报广告（HCPullPosterADV2ViewController），
     // 广告自带「摇一摇」跳转，摇一下就跳去别的 App。刷新本身要保留，广告要拦掉。
@@ -360,6 +362,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
         [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
         [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+        [[FLEXingFeedAdHider sharedHider] stop];
         [FLEXingHitReporter stop];
         // 补丁开关关闭后，排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
         @synchronized (self) {
@@ -423,6 +426,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
 
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
+    [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
     [self _applyNetworkAdBlockRules:adHostRules];
     [FLEXingHitReporter startForBundle:bundleID];
 
@@ -493,6 +497,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 只卸运行态，不清用户配置：下次 reloadRules 会按 plist 恢复。
     [FLEXingNetworkAdBlocker setCustomBlockedHosts:@[] enabled:NO];
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
+    [[FLEXingFeedAdHider sharedHider] stop];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }

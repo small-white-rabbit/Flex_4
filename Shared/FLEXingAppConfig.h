@@ -127,27 +127,6 @@ BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled
 BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
 
-// ─── 摇一摇跳转拦截（跨进程共享）────────────────────────────────────────────
-// 全屏广告（启动图 / 插屏 / 二楼海报）普遍带「摇一摇跳转」：手机一晃就跳去
-// App Store 或别的 App。拦截方式不是隐藏视图，而是把广告专属的摇一摇/传感器
-// 类的「启动型方法」换成空实现，让传感器根本不启动（不会误伤 App 自己的摇动功能）。
-// 默认关闭（名单命中 + 显式打开才生效）；关闭后需重启目标 App 才能彻底恢复（钩子已在方法表里）。
-BOOL FLEXingGetShakeJumpGuardEnabled(void);
-BOOL FLEXingSaveShakeJumpGuardEnabled(BOOL enabled);
-
-/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
-NSNumber * _Nullable FLEXingGetShakeJumpGuardOverride(NSString *bundleIdentifier);
-BOOL FLEXingSaveShakeJumpGuardOverride(NSString *bundleIdentifier, BOOL enabled);
-BOOL FLEXingClearShakeJumpGuardOverride(NSString *bundleIdentifier);
-BOOL FLEXingIsShakeJumpGuardEnabledForBundle(NSString *bundleIdentifier);
-
-// ─── 摇一摇拦截「适用 App 名单」（跨进程共享）────────────────────────────────
-// 带摇一摇广告的 App 很少，名单之外一律不拦、也不在单 App 设置页显示控制项，
-// 避免对普通 App 动手（少一个 hook 就少一处风险）。名单为空 = 全部不拦。
-NSArray<NSString *> *FLEXingShakeGuardApps(void);
-BOOL FLEXingIsShakeGuardAppListed(NSString *bundleIdentifier);
-/// 勾选 / 取消勾选一个 App；写入共享 plist 并广播变更。
-BOOL FLEXingSetShakeGuardAppListed(NSString *bundleIdentifier, BOOL listed);
 
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 

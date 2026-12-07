@@ -5,7 +5,6 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingUsageViewController.h"
-#import "FLEXingShakeGuardAppsViewController.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
@@ -325,7 +324,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
-@property (nonatomic, strong) UISwitch *shakeJumpGuardSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -425,12 +423,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     // 占位自愈：广告藏起来之后那块空白由尺寸层收掉（table 自适应行高 /
     // collection self-sizing / IGListKit 都覆盖）。默认开，可通过这里关闭。
     FLEXingSavePlaceholderHealEnabled(sender.isOn);
-}
-
-- (void)shakeJumpGuardSwitchChanged:(UISwitch *)sender {
-    // 摇一摇跳转拦截：把广告专属的摇一摇/传感器类的启动方法换成空实现。
-    // 关闭后需重启目标 App 才彻底恢复（钩子已在方法表里）。
-    FLEXingSaveShakeJumpGuardEnabled(sender.isOn);
 }
 
 - (void)confirmClearLearnedPoints {
@@ -563,7 +555,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 6;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈；6：摇一摇跳转拦截
+        case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
         case 1: return 3;
         case 2: return 6;
         case 3: return 3;
@@ -626,22 +618,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             }
             self.placeholderHealSwitch.on = FLEXingGetPlaceholderHealEnabled();
             cell.accessoryView = self.placeholderHealSwitch;
-        } else if (indexPath.row == 5) {
-            NSUInteger listed = FLEXingShakeGuardApps().count;
-            cell.textLabel.text = @"摇一摇跳转拦截";
-            cell.detailTextLabel.text = listed == 0
-                ? @"适用 App：未选择（当前不拦截任何 App）· 右侧总开关默认关；点此行勾选 App 并打开开关后才装拦截"
-                : [NSString stringWithFormat:@"适用 App：已选 %lu 个（只对这些 App 生效）· 点此行修改名单", (unsigned long)listed];
-            cell.detailTextLabel.numberOfLines = 3;
-            if (!self.shakeJumpGuardSwitch) {
-                self.shakeJumpGuardSwitch = [[UISwitch alloc] init];
-                [self.shakeJumpGuardSwitch addTarget:self
-                                              action:@selector(shakeJumpGuardSwitchChanged:)
-                                    forControlEvents:UIControlEventValueChanged];
-            }
-            self.shakeJumpGuardSwitch.on = FLEXingGetShakeJumpGuardEnabled();
-            cell.accessoryView = self.shakeJumpGuardSwitch;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
         return cell;
     }
@@ -743,10 +719,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
     if (indexPath.section == 0) {
         if (indexPath.row == 3) [self confirmClearLearnedPoints];
-        else if (indexPath.row == 5) {
-            [self.navigationController pushViewController:[[FLEXingShakeGuardAppsViewController alloc] init]
-                                                 animated:YES];
-        }
         return;
     }
 

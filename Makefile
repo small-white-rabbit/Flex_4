@@ -109,8 +109,8 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingViewEngine.m \
 	Patches/FLEXingPlaceholderHealer.m \
+	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingPullPosterGuard.m \
-	Patches/FLEXingShakeJumpGuard.m \
 	Patches/FLEXingLaunchGuard.m \
 	Patches/FLEXingRuleInstaller.m \
 	Patches/FLEXingLazyLoadController.m \
@@ -167,7 +167,6 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
 	FLEXingManager/FLEXingUsageViewController.m \
-	FLEXingManager/FLEXingShakeGuardAppsViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
 	Shared/FLEXingPathSearch.m \

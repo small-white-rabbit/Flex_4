@@ -428,6 +428,22 @@ static BOOL FLEXingHealerCellLooksEmpty(id cell) {
     return FLEXingHealerCellContentInvisible(cell);
 }
 
+/// 「这个视图类像广告」：自身类名不命中时沿父类链向上再查至多 3 层。
+/// 信息流广告的样式子类经常不带 ad 词（HCMainListVerticalVideoView），广告语义
+/// 落在基类（HCMainListADBaseView）上。只查自身会把这类被我们隐藏掉的广告
+/// 判成「普通内容」，F6 于是永远等不到「这块空白是藏广告藏出来的」直通信号，
+/// 白白多等 3 轮确认（打开页面时那一下空白就是这么来的）。
+static BOOL FLEXingHealerViewClassLooksLikeAd(Class cls) {
+    NSInteger guard = 0;
+    while (cls && guard++ < 4) {
+        NSString *name = NSStringFromClass(cls);
+        if (name.length > 0 &&
+            [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:name]) return YES;
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
 /// contentView 子树里是否存在「被隐藏 / 全透明的、类名像广告」的子视图。
 /// 这是「这块空白是我们自己藏广告藏出来的」的确定性信号：隐藏动作就发生在几帧前，
 /// 不需要再用 3 轮扫描去确认。打开页面时那块一闪而过的空白，长度基本就等于确认期。
@@ -437,9 +453,7 @@ static BOOL FLEXingHealerContentHasHiddenAdSignal(UIView *view, NSInteger depth,
     (*visited)++;
     for (UIView *subview in view.subviews) {
         if (subview.hidden || subview.alpha <= 0.01) {
-            if ([FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass([subview class])]) {
-                return YES;
-            }
+            if (FLEXingHealerViewClassLooksLikeAd(subview.class)) return YES;
         }
         if (FLEXingHealerContentHasHiddenAdSignal(subview, depth + 1, visited)) return YES;
     }
