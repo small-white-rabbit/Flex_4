@@ -34,9 +34,10 @@
 #import <string.h>
 #import "FLEXingAppConfig.h"
 
-// 尺寸来源选择器（通道 3）
-static SEL const kFLEXingHealerSizeForItemSEL =
-    @selector(collectionView:layout:sizeForItemAtIndexPath:);
+// 尺寸来源选择器（通道 3）。
+// 必须是宏而不是 `static SEL const`：@selector 不是编译期常量，
+// 用于静态初始化会直接编译失败（CI 已踩过）。
+#define kFLEXingHealerSizeForItemSEL @selector(collectionView:layout:sizeForItemAtIndexPath:)
 
 // ─── 硬预算：所有遍历都必须有界，避免列表滚动时掉帧 ──────────────────────────
 static const NSInteger kHealerMaxContainers     = 6;     // 每次最多考察几个列表容器
