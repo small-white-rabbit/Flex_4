@@ -193,7 +193,10 @@
     if ([provider hasItemConformingToTypeIdentifier:@"public.plain-text"]) {
         [provider loadItemForTypeIdentifier:@"public.plain-text" options:nil
                           completionHandler:^(id<NSSecureCoding> item, NSError *error) {
-            NSString *text = [item isKindOfClass:NSString.class] ? (NSString *)item : nil;
+            // 协议限定的 id 发不了 isKindOfClass:（NSSecureCoding 不含 NSObject 协议），
+            // 先转成裸 id 再判定；block 参数类型必须保持原样，否则与系统声明不兼容。
+            id rawItem = (id)item;
+            NSString *text = [rawItem isKindOfClass:NSString.class] ? (NSString *)rawItem : nil;
             NSError *storeError = nil;
             BOOL ok = (text.length > 0) && FLEXingShareInboxStoreText(text, provider.suggestedName, &storeError);
             NSString *message = ok ? nil
@@ -208,11 +211,12 @@
     if ([provider hasItemConformingToTypeIdentifier:@"public.url"]) {
         [provider loadItemForTypeIdentifier:@"public.url" options:nil
                           completionHandler:^(id<NSSecureCoding> item, NSError *error) {
+            id rawItem = (id)item;
             NSString *string = nil;
-            if ([item isKindOfClass:NSURL.class]) {
-                string = [(NSURL *)item absoluteString];
-            } else if ([item isKindOfClass:NSString.class]) {
-                string = (NSString *)item;
+            if ([rawItem isKindOfClass:NSURL.class]) {
+                string = [(NSURL *)rawItem absoluteString];
+            } else if ([rawItem isKindOfClass:NSString.class]) {
+                string = (NSString *)rawItem;
             }
             NSError *storeError = nil;
             BOOL ok = (string.length > 0) && FLEXingShareInboxStoreText(string, @"分享链接.txt", &storeError);
