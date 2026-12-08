@@ -187,32 +187,6 @@ inline BOOL isSpringBoardProcess() {
     return NO;
 }
 
-inline void enableNetworkMonitoringIfPossible() {
-    if (!manager || !FLEXingNetworkMonitoringEnabled()) {
-        return;
-    }
-
-    // FLEX exposes this as the setter for the `networkDebuggingEnabled` property
-    // (from FLEXManager+Networking), but keep a fallback for older/variant builds.
-    SEL selectors[] = {
-        @selector(setNetworkDebuggingEnabled:),
-        NSSelectorFromString(@"enableNetworkDebugging")
-    };
-
-    for (NSUInteger i = 0; i < sizeof(selectors) / sizeof(SEL); i++) {
-        SEL selector = selectors[i];
-        if ([manager respondsToSelector:selector]) {
-            if (selector == @selector(setNetworkDebuggingEnabled:)) {
-                ((void (*)(id, SEL, BOOL))[manager methodForSelector:selector])(manager, selector, YES);
-            } else {
-                ((void (*)(id, SEL))[manager methodForSelector:selector])(manager, selector);
-            }
-            HBLogInfo(@"FLEXing: Enabled network monitoring via %@", NSStringFromSelector(selector));
-            break;
-        }
-    }
-}
-
 static NSString *FLEXingDisplayNameForCurrentProcess(void) {
     NSString *displayName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
     if (displayName.length == 0) {
@@ -1089,7 +1063,7 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
     }
 
     // 1.7.31（审查 F1-8）：FLEX 被别的 tweak 预先加载过时，也要尊重本 App 的「启用 FLEX」
-    // 开关 —— 否则用户只开了补丁、关了 FLEX UI 的 App 照样初始化 manager、注册手势、开网络监控。
+    // 开关 —— 否则用户只开了补丁、关了 FLEX UI 的 App 照样初始化 manager、注册手势。
     if ((handle || flexAlreadyLoaded()) && currentBundleAllowsFLEX) {
         // FLEXing.dylib itself does not hard-link against libFLEX.dylib,
         // instead libFLEX.dylib provides getters for the relevant class
@@ -1104,7 +1078,6 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
         if (FLXGetManager && FLXRevealSEL) {
             manager = FLXGetManager();
             show = FLXRevealSEL();
-            enableNetworkMonitoringIfPossible();
             FLEXingRegisterPanelEntryIfPossible();
 
             FLEXingWindowsWithGestures();

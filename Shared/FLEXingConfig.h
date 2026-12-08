@@ -74,7 +74,6 @@ BOOL FLEX4BetaSetForceOpenBundle(NSString *bundleIdentifier, BOOL enabled);
 NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void);
 BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail);
 BOOL FLEX4BetaClearForceOpenLaunchLogs(void);
-BOOL FLEXingNetworkMonitoringEnabled(void);
 NSString *FLEXingAdjustmentsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL autoShow, NSString *adjustments);
 

@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.35-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.36-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.35**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.36**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.36 剔除自研网络监控自动开启逻辑**：按用户确认，完整保留 FLEX 自带的 `Network History` / `FLEXNetworkObserver` 及其手动开关，只删除 FlexPatch 自己添加的启动自动开启链路：移除 `Tweak.xm` 的 `enableNetworkMonitoringIfPossible` 与初始化调用、`Shared` 的 `FLEXingNetworkMonitoringEnabled` 和 `NetworkMonitoringExplicit` 偏好，不再由插件主动调用 `setNetworkDebuggingEnabled:YES`。旧共享 `NetworkMonitoring` 键也不再读取；FLEX 自身功能与宿主网络行为不因本次改动被额外拦截或禁用。control / 两个 Info.plist / README 同步升版 1.7.36。
 
   **1.7.35 首页排序 / 准入展示 / 滚轮首帧与网络稳定性**：① 首页顺序改为持久化自定义顺序，不再随 Updated / 异步刷新乱动；支持长按整行拖动，新 App 只追加末尾，纯排序不发 Darwin 热重载。② 首页展示恢复为「有规则 ∪ 应用加载勾选」，`PatchesEnabled=NO` 只表示未启用、不再从列表消失，可直接重新打开。③ 滚轮 cell 在创建和 `willDisplayCell` 阶段即应用中心距离对应的缩放 / 透明度，修掉首帧 1.0 → 0.84 的先大后小。④ 修复插件导致部分 App 无网络：旧版默认开启并自动落盘 FLEX 网络监控，向宿主注册 `NSURLProtocol` / swizzle `NSURLSession`；现默认关闭并忽略旧自动开启值，只有 `NetworkMonitoringExplicit=YES` 才启用，带证书固定 / 网络防护的 App 不再被初始化副作用断网。⑤ 智能识别中心不再在后台线程遍历 UIView / CALayer、读取列表 delegate / dataSource 或对宿主对象执行 KVC；报告构建改到主线程并延至 loading 首帧之后，修掉部分 App 因 UIKit 竞态打开即闪退的问题。control / 两个 Info.plist / README 同步升版 1.7.35。
 
