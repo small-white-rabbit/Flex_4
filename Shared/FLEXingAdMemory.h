@@ -55,6 +55,14 @@ BOOL FLEXingAdMemoryClearForBundle(NSString *bundleIdentifier);
 /// 设置页一行文案：「已学 N 个类 / 已排除 M 个」。
 NSString *FLEXingAdMemorySummary(NSString *bundleIdentifier);
 
+/// 「记忆版本号」：每次写入成功 / 清除记忆后自增。
+/// 下游把整条判定链的结论缓存成「答案表」时，用这个版本号校验答案是否还有效：
+/// 用户点「这不是广告」、撤销白名单、或者插件新学到一个类族，都会让旧答案立刻作废。
+/// 只在**本进程内**有效（管理 App 写别的 App 容器，目标 App 要下次冷启动才读到），
+/// 这与「记忆落盘到目标 App 容器」的既有设计一致。
+/// 读取是原子操作，没有加锁：答案表的热路径每次命中都要读一次。
+uint64_t FLEXingAdMemoryGeneration(void);
+
 /// 诊断：命中哪个文件、是否可写、条数；用于「学不到」时快速定位。
 NSString *FLEXingAdMemoryDiagnostics(NSString *bundleIdentifier);
 

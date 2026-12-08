@@ -751,20 +751,56 @@ static BOOL FLEXingHealerRowIsProtected(UIScrollView *container, CGFloat propose
     return NO;
 }
 
+/// 「这个类像不像广告」的答案表：结论只由「类名 + 父类链」决定，而词表是编译期
+/// 写死的、继承链在进程内不会变 —— 输入真的不变，所以答案可以一直套用。
+/// 这和数据层不同：那边还依赖「广告记忆集合」（用户会标记/撤销、插件会学到新族），
+/// 所以必须带记忆版本号；这里没有那部分输入，就不需要失效凭证。
+/// 隐藏广告信号扫描会对 contentView 子树里每个被隐藏的视图跑一次，原来每次都要
+/// 做 4 层 NSStringFromClass + CamelCase 分词，滚动期是纯浪费。
+static NSCache<NSString *, NSNumber *> *FLEXingHealerClassVerdictCache(void) {
+    static NSCache<NSString *, NSNumber *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 512;
+    });
+    return cache;
+}
+static volatile int32_t gHealerClassVerdictHits = 0;
+static volatile int32_t gHealerClassVerdictMisses = 0;
+
 /// 「这个视图类像广告」：自身类名不命中时沿父类链向上再查至多 3 层。
 /// 信息流广告的样式子类经常不带 ad 词（HCMainListVerticalVideoView），广告语义
 /// 落在基类（HCMainListADBaseView）上。只查自身会把这类被我们隐藏掉的广告
 /// 判成「普通内容」，F6 于是永远等不到「这块空白是藏广告藏出来的」直通信号，
 /// 白白多等 3 轮确认（打开页面时那一下空白就是这么来的）。
 static BOOL FLEXingHealerViewClassLooksLikeAd(Class cls) {
-    NSInteger guard = 0;
-    while (cls && guard++ < 4) {
-        NSString *name = NSStringFromClass(cls);
-        if (name.length > 0 &&
-            [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:name]) return YES;
-        cls = class_getSuperclass(cls);
+    if (!cls) return NO;
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return NO;
+
+    NSCache<NSString *, NSNumber *> *cache = FLEXingHealerClassVerdictCache();
+    NSNumber *cached = [cache objectForKey:className];
+    if (cached) {
+        __sync_fetch_and_add(&gHealerClassVerdictHits, 1);
+        return cached.boolValue;
     }
-    return NO;
+    __sync_fetch_and_add(&gHealerClassVerdictMisses, 1);
+
+    BOOL verdict = NO;
+    NSInteger guard = 0;
+    Class cursor = cls;
+    while (cursor && guard++ < 4) {
+        NSString *name = NSStringFromClass(cursor);
+        if (name.length > 0 &&
+            [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:name]) {
+            verdict = YES;
+            break;
+        }
+        cursor = class_getSuperclass(cursor);
+    }
+    [cache setObject:@(verdict) forKey:className];
+    return verdict;
 }
 
 /// contentView 子树里是否存在「被隐藏 / 全透明的、类名像广告」的子视图。
@@ -2084,6 +2120,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         @"budgetSkips": @(self.budgetSkips),
         @"scrollSkips": @(self.scrollSkips),
         @"tickExceptions": @(self.tickExceptions),
+        @"classVerdictHits": @(__sync_fetch_and_add(&gHealerClassVerdictHits, 0)),
+        @"classVerdictMisses": @(__sync_fetch_and_add(&gHealerClassVerdictMisses, 0)),
     };
     if (self.lastProbeSummary) info[@"lastProbe"] = self.lastProbeSummary;
 

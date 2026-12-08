@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.23-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.24-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.23**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.24**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -74,6 +74,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **1.7.22 严密性收敛**：把「什么行不许收」收进**唯一准入闸门**，五条尺寸出口 + 三条记账入口一律先过它（此前判据散在八处，每加一条通道都可能漏复制，1.7.20 的照片浏览器误收就是这么来的）；修掉「收成 0.01 后子视图被压成 0 高、判空把坍陷结果当成没内容、行再也长不回来」的自锁；行记录补 45 秒存活期 + cell 类名校验（下拉刷新 / 顶部插入导致 indexPath 错位时立刻撤销旧记录，不会把正常帖子收掉）；诊断包新增 `protectedBy`，写明这一轮被哪条判据放行了几次。尺寸来源钩子改为先登记记录再换 IMP，并校验方法参数个数，避免接管瞬间退到父类尺寸或 ABI 不匹配。
 
   **1.7.23 性能护栏（针对 1.7.7~1.7.10 那类「影响 App 使用」的卡顿）**：那次的根因是主线程定时器跑全类表扫描 + 批量替换第三方 SDK 的通用动词方法，叠加高频布局遍历，且**没有任何上限**，只能靠用户反馈发现。现在给所有热路径加了预算与可观测性：单轮 F6 扫描超过 4ms 就自动跳过接下来 2 轮（快扫阶段不跳，首屏消闪不受影响），用户正在拖动/惯性滚动时绝不重走整棵视图树（沿用弱引用容器缓存），扫描抛异常只记账不把宿主 App 带崩；诊断包 `modules.placeholderHealer.perf` 输出 `lastTickMs` / `maxTickMs` / `overBudgetTicks` / `budgetSkips` / `scrollSkips` / `tickExceptions`。另外三处纯性能修复：`PersistentHidden` 的类级 `layoutSubviews` 钩子把同一实例重复排队的占位回收合并成一个主队列任务（滚动时每秒几十次 layout 不再堆满相同 block）；`AutoCleanAdSubviews` 与 `FilterAdItems` 的类名判定按「类名 + 关键词」缓存（原来每次布局对上千子视图重复做 `NSStringFromClass` + 分词）；Swift 模型 KVC 全失败的类确认一次后直接走类名兜底，不再为每个条目连抛 7 个 `NSException`。整类枚举（视图兜底 / 数据层过滤）本来就在专用串行后台队列，不在主线程。
+
+  **1.7.24 越用越顺手：整链答案表 + 失效凭证**：像「2、9、1、0、3 比大小」比熟了一眼就能套答案 —— 只要数字没变，就不必逐个重比。插件里「列表每次刷新都把整个数组重新判一遍」正是这种情况：信息流数据层现在把**整条判定链**（白名单 → 类名硬证据 → 记忆族兜底）的结论按类名缓存成答案表，稳态下每个数组元素只剩一次缓存查询，不再重复做 `NSStringFromClass`、驼峰分词、4 层父链遍历和两次记忆查表。关键是**输入变了答案必须作废**：广告记忆新增「版本号」，用户标记「这不是广告」/ 撤销白名单 / 插件新学到一个族根，都会让答案表整体失效重算。顺带修掉一个真实缺陷 —— 旧版内层类名缓存永不过期，新学到的族根对「已经判过一次 NO 的类」要等冷启动才生效（那是越用越固化，不是越用越顺手）。F6 的「隐藏广告信号」类判定同样按类缓存：词表是编译期固定的、继承链运行时不变，属于真正不变的输入，可以一直套用。诊断里 `modules.feedAdDataFilter.answerTable`（`countLimit` / `hits` / `misses` / `hitRatePercent` / `memoryGeneration`）与 `modules.placeholderHealer.perf.classVerdictHits/Misses` 能直接看到命中率随使用上升。两张表都用线程安全的 `NSCache`，命中路径完全无锁。**明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
 - **下拉海报广告拦截**：下拉刷新越过阈值后弹出的全屏海报广告（虎扑推荐页 `HCADManager.HCPullPosterADV2ViewController`，自带「摇一摇」跳转）会被直接拦掉——刷新保留，广告不展示。两层拦截：类级把 `showFromViewWithSourceView:` 变成空实现，另有 `presentViewController:animated:completion:` 兜底，类还没加载也拦得住；拦下后调用广告自己的 `closeClosure`，让下拉头 / 刷新态正常复原。跟随「去广告 / Hook 规则」总开关，关掉补丁就不拦。
 - **网页广告**：WKWebView DOM 坐标探测生成精确 CSS 选择器 + document-start UserScript / evaluate 双路径隐藏；**进程启动 3 秒内绝不调用 `evaluateJavaScript:`**（已验证的崩溃防护）。域名拦截动作与自定义域名设置入口已下线，只为兼容旧规则保留枚举与 API，不再注册任何拦截；详见 [网页广告](#网页广告)。
 - **常见广告 SDK 一键预设**、按 App 归类规则与命中统计。
@@ -325,7 +327,7 @@ Flex_4/
 ├── SpringBoard.xm               # SpringBoard 相关注入
 ├── Interfaces.h                 # 私有接口声明
 ├── FLEXing.plist                # 构建期由 tools/flex4-autoflex-option-a.py 生成
-├── control                      # Debian 包信息（版本号单一来源，当前 1.7.23）
+├── control                      # Debian 包信息（版本号单一来源，当前 1.7.24）
 ├── Makefile                     # tweak + FLEXingManager 双目标构建
 ├── Patches/                     # 规则引擎、安装器、命中统计、广告探索与评分
 │   ├── FLEXingGlobalAdScoutController.m   # 全局广告探索（扫描 / 清单 / 清扫 / 深度扫描）

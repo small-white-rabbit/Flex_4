@@ -6,6 +6,7 @@
 #import "FLEXingFeedAdDataFilter.h"
 #import <objc/runtime.h>
 #import <UIKit/UIKit.h>
+#import <stdint.h>
 #import <string.h>
 #import "FLEXingAdMemory.h"
 
@@ -33,12 +34,17 @@
 static NSMutableArray<FLEXingDFHook *> *gDFHooks;
 static NSMutableSet<NSString *> *gDFHookKeys;
 static NSMutableSet<NSString *> *gDFLoggedDrops;
-static NSMutableDictionary<NSString *, NSNumber *> *gDFClassVerdicts;
 static BOOL gDFInstalled;
 static BOOL gDFEnabled;
 static NSString *gDFBundleID;
 static dispatch_queue_t gDFQueue;
 static dispatch_once_t gDFOnce;
+
+// 「答案表」命中 / 未命中计数：诊断里能看出是不是真的越用越顺手。
+static volatile int32_t gDFAnswerHits = 0;
+static volatile int32_t gDFAnswerMisses = 0;
+// NSCache 自带上限与线程安全，命中路径不用加锁；类名种类有限，1024 足够。
+static const NSUInteger kDFAnswerTableLimit = 1024;
 
 static NSLock *FLEXingDFLock(void) {
     static NSLock *lock;
@@ -82,11 +88,20 @@ static NSMutableSet<NSString *> *FLEXingDFConfirmedClasses(void) {
     return set;
 }
 
-static NSMutableDictionary<NSString *, NSNumber *> *FLEXingDFClassVerdicts(void) {
-    static NSMutableDictionary *map;
+/// 「答案表」：className -> @[ @(整链结论), @(当时的记忆版本号) ]。
+/// 2、9、1、0、3 比大小，比熟了就不用逐个比 —— 只要数字没变，直接取上次那个答案。
+/// 这里「数字」= 类名 + 记忆快照（白名单 / 已确认类族），两者都不变时结论必然相同：
+/// 类名硬证据是纯字符串判定，记忆判定只查这两个集合，与实例内容、时序、滚动位置无关。
+/// 记忆一变（用户标记「这不是广告」、撤销、插件新学到族根）版本号自增，
+/// 所有旧答案立刻作废重算 —— 否则新学到的族对「已经判过一次 NO 的类」永远不生效。
+static NSCache<NSString *, NSArray *> *FLEXingDFAnswers(void) {
+    static NSCache<NSString *, NSArray *> *cache;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
-    return map;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = kDFAnswerTableLimit;
+    });
+    return cache;
 }
 
 #pragma mark - 广告判定
@@ -167,18 +182,11 @@ static BOOL FLEXingDFClassNameLooksLikeAd(NSString *name) {
     return FLEXingDFHasAdWord(raw) || FLEXingDFHasSDKHint(raw);
 }
 
-/// 类名像广告：自身不命中就沿父类链向上查 3 层（广告语义常只在基类上）。
+/// 类名硬证据（自身 + 父类链 3 层，广告语义常只在基类上）：纯计算，不带缓存。
+/// 缓存统一由外层「答案表」做 —— 以前这里也缓存一层，但那一层不随记忆失效，
+/// 会和「白名单 / 新学到的族根」打架，等于套了一个永不过期的旧答案。
 static BOOL FLEXingDFClassLooksLikeAd(Class cls) {
     if (!cls) return NO;
-
-    // 类名 → 是否广告 的缓存：列表每次刷新都要判一遍整数组，重复做字符串
-    // 切分没有意义（类数有限，一个 App 里也就几百种）。
-    NSString *className = NSStringFromClass(cls);
-    [FLEXingDFLock() lock];
-    NSNumber *cached = FLEXingDFClassVerdicts()[className];
-    [FLEXingDFLock() unlock];
-    if (cached) return cached.boolValue;
-
     BOOL verdict = NO;
     NSInteger guard = 0;
     Class cursor = cls;
@@ -189,11 +197,6 @@ static BOOL FLEXingDFClassLooksLikeAd(Class cls) {
             break;
         }
         cursor = class_getSuperclass(cursor);
-    }
-    if (className.length > 0) {
-        [FLEXingDFLock() lock];
-        FLEXingDFClassVerdicts()[className] = @(verdict);
-        [FLEXingDFLock() unlock];
     }
     return verdict;
 }
@@ -235,22 +238,39 @@ static BOOL FLEXingDFItemLooksLikeAd(id item) {
         NSString *className = NSStringFromClass(cls);
         if (className.length == 0) return NO;
 
-        // 1) 白名单优先：用户点过「这不是广告」的类，任何证据都不再删它。
-        if (FLEXingAdMemoryIsRejectedClass(gDFBundleID, className)) return NO;
+        // ── 先套答案：输入（类名 + 记忆快照）没变就直接取上次的结论 ──────────
+        // 列表每次刷新都要把整数组判一遍，原来每个元素都要走「白名单查表 →
+        // 类名分词 → 父链 4 层 → 记忆族判定」四步；现在稳态下只剩一次字典查询。
+        uint64_t generation = FLEXingAdMemoryGeneration();
+        NSArray *answer = [FLEXingDFAnswers() objectForKey:className];
+        if (answer.count == 2 &&
+            [answer[1] unsignedLongLongValue] == generation) {
+            __sync_fetch_and_add(&gDFAnswerHits, 1);
+            return [answer[0] boolValue];
+        }
+        __sync_fetch_and_add(&gDFAnswerMisses, 1);
 
-        // 2) 类名硬证据（驼峰 AD 整词 / SDK 前缀）。
-        if (FLEXingDFClassLooksLikeAd(cls)) {
-            FLEXingDFRemember(cls, className, @"name");
-            return YES;
+        // ── 没有答案 / 答案已失效，才跑完整判定链 ───────────────────────────
+        // 证据口径不变：白名单最优先；只有「类名硬证据」和「用户手动标记过的
+        // 记忆」算数，规则安装、命中次数都不写记忆（否则批量测试规则会固化误判）。
+        BOOL verdict = NO;
+        if (!FLEXingAdMemoryIsRejectedClass(gDFBundleID, className)) {
+            if (FLEXingDFClassLooksLikeAd(cls)) {
+                FLEXingDFRemember(cls, className, @"name");
+                verdict = YES;
+            } else if (FLEXingAdMemoryIsKnownAdClass(gDFBundleID, className)) {
+                FLEXingDFRemember(cls, className, @"memory");
+                verdict = YES;
+            }
         }
 
-        // 3) 记忆兜底：以前确认过的类族。靠父链命中，所以「换了样式子类」
-        //    或「名字不带 ad token 的自营链路」也能覆盖，不必每次等人分析。
-        if (FLEXingAdMemoryIsKnownAdClass(gDFBundleID, className)) {
-            FLEXingDFRemember(cls, className, @"memory");
-            return YES;
-        }
-        return NO;
+        // 答案写入时用「进入时的版本号」。FLEXingDFRemember 首次落盘会让版本号
+        // 自增，所以这条答案下一轮自动重算一次，把刚学到的族根吃进来之后就稳定了。
+        // 这正是旧版缺的那一步：以前内层类名缓存永不过期，新族对判过 NO 的类
+        // 要等冷启动才生效（越用越固化，而不是越用越顺手）。
+        [FLEXingDFAnswers() setObject:@[@(verdict), @(generation)]
+                                forKey:className];
+        return verdict;
     } @catch (__unused NSException *exception) {
         return NO;
     }
@@ -529,6 +549,9 @@ static void FLEXingDFScheduleScans(void) {
         gDFInstalled = YES;
     }
     gDFBundleID = [bundleIdentifier copy];
+    // 答案表的 key 只有类名，但结论还依赖这个 bundle 的记忆集合。
+    // 换 App / 重新启用时先清表，绝不能把 A App 的答案套到 B App 上。
+    [FLEXingDFAnswers() removeAllObjects];
     NSLog(@"[FlexPatch] 信息流广告数据层过滤：%@ 启动，开始接管列表数据出口", bundleIdentifier);
     if (gDFBundleID.length > 0) {
         // 预热：把记忆集合读进内存，避免第一帧列表在主线程做磁盘 IO。
@@ -568,12 +591,22 @@ static void FLEXingDFScheduleScans(void) {
             @"droppedClasses": [hook.droppedClassNames copy] ?: @[],
         }];
     }
+    int32_t hits = __sync_fetch_and_add(&gDFAnswerHits, 0);
+    int32_t misses = __sync_fetch_and_add(&gDFAnswerMisses, 0);
+    NSInteger hitRate = (hits + misses) > 0 ? (NSInteger)(hits * 100 / (hits + misses)) : 0;
     return @{
         @"installed": @(gDFInstalled),
         @"enabled": @(gDFEnabled),
         @"hookCount": @(rows.count),
         @"droppedTotal": @(dropped),
         @"hooks": rows,
+        @"answerTable": @{
+            @"countLimit": @(kDFAnswerTableLimit),
+            @"hits": @(hits),
+            @"misses": @(misses),
+            @"hitRatePercent": @(hitRate),
+            @"memoryGeneration": @(FLEXingAdMemoryGeneration()),
+        },
     };
 }
 

@@ -6,6 +6,7 @@
 #import "FLEXingAdMemory.h"
 #import "FLEXingAppConfig.h"
 #import <objc/runtime.h>
+#import <stdint.h>
 
 NSString * const FLEXingAdMemoryFileName =
     @"com.github.devnoname120.flexing.admemory.plist";
@@ -17,6 +18,15 @@ static NSString * const kAdMemoryTimeKey    = @"ts";
 
 // 沿父链找族根的上限。Swift 模块里的广告族通常 3~6 层，12 层足够且不会走到 NSObject。
 static const NSInteger kAdMemoryMaxSuperDepth = 12;
+
+// 答案表的失效凭证。初值 1（0 保留给「尚未初始化」），只增不回绕。
+// 用 __sync 内建保持与 F6 保护计数一致的风格：读是无锁原子操作，
+// 答案表命中时每个列表元素都要读一次，不能在这里加锁。
+static volatile uint64_t gAdMemoryGeneration = 1;
+
+uint64_t FLEXingAdMemoryGeneration(void) {
+    return __sync_fetch_and_add(&gAdMemoryGeneration, 0);
+}
 
 static NSLock *FLEXingAdMemoryLock(void) {
     static NSLock *lock;
@@ -180,6 +190,9 @@ static void FLEXingAdMemoryInvalidate(NSString *bundleIdentifier) {
     [FLEXingAdMemoryAdSets() removeObjectForKey:bundleIdentifier];
     [FLEXingAdMemoryNotSets() removeObjectForKey:bundleIdentifier];
     [FLEXingAdMemoryVerdicts() removeAllObjects];
+    // 记忆变了下所有的「答案表」都要重算：尤其是新确认的族根，
+    // 它能让此前判过 NO 的子类靠父链翻成 YES。少了这一步就是「越用越固化」。
+    __sync_fetch_and_add(&gAdMemoryGeneration, 1);
     [FLEXingAdMemoryLock() unlock];
 }
 
@@ -413,9 +426,10 @@ NSString *FLEXingAdMemoryDiagnostics(NSString *bundleIdentifier) {
         [manager isWritableFileAtPath:[target stringByDeletingLastPathComponent]];
 
     NSMutableString *report = [NSMutableString stringWithFormat:
-        @"记忆文件：%lu 份（可读 %lu 份）\n写入目标：%@\n目录可写：%@",
+        @"记忆文件：%lu 份（可读 %lu 份）\n写入目标：%@\n目录可写：%@\n记忆版本：%llu",
         (unsigned long)files, (unsigned long)readable,
-        target.lastPathComponent ?: @"(无)", writable ? @"是" : @"否"];
+        target.lastPathComponent ?: @"(无)", writable ? @"是" : @"否",
+        (unsigned long long)FLEXingAdMemoryGeneration()];
     if (bundleIdentifier.length > 0) {
         [report appendFormat:@"\n\n本 App：%@\n数据出口：%@",
          FLEXingAdMemorySummary(bundleIdentifier),
