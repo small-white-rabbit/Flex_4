@@ -11,7 +11,6 @@
 //
 
 #import "FLEXingRuleAudit.h"
-#import "FLEXingAdControlHeuristics.h"
 #import "FLEXingAppConfig.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingHitStats.h"
@@ -281,7 +280,12 @@ static BOOL FLEXingAuditViewInFullPageAdSlot(UIView *view) {
     CGRect b = view.bounds;
     if (CGRectGetWidth(b) < CGRectGetWidth(hostPage.bounds) * 0.6 ||
         CGRectGetHeight(b) < CGRectGetHeight(hostPage.bounds) * 0.5) return NO;
-    return [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass(view.class)];
+    // 用本文件自带的窄口径判据（SDK 前缀 + Ad 整词，不含 recommend 弱词），
+    // 不引 FLEXingAdControlHeuristics.m —— 它没进 Manager 编译目标，
+    // 规则检查却是 tweak / Manager 共用文件，跨文件调用会链接失败。
+    NSString *name = NSStringFromClass(view.class);
+    if (name.length == 0) return NO;
+    return FLEXingAuditClassNameLooksLikeAd(nil, name);
 }
 
 static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction action,
