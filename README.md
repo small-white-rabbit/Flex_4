@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.20-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.21-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.20**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.21**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -69,7 +69,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **规则检查（命中 ≠ 有效）**：规则列表里的「命中 N 次」只说明钩子匹配上了，不代表广告真的消失。这一页在每次视图层命中后 0.6 秒回看一眼那个视图，给出三种结论：**有效**（看不见了、也没留空白）、**空白**（藏住了但列表行还占着高度——`hidden` 只影响绘制，行高由 delegate / layout 决定）、**无效**（命中后仍看得见，多半被列表复用重新显示）。判为空白 / 无效时会再等 2.4 秒复查一次，占位自愈把行收掉就改判有效，不会把已经修好的报成问题。只观察、不改视图；问题优先排序，点进去能看到这条规则到底做了什么、藏掉的是不是广告类。批量加过一堆说不清作用的规则时，用它把「真的在干活」和「什么都没改变」分开。FLEX 全局菜单第 5 个入口，管理 App「设置 → 数据与诊断 → 规则检查」可跨 App 看落盘结果。
 - **信息流广告数据层过滤**：比隐藏更彻底的一层——直接把「喂给列表的数组」里的广告条目剔掉，列表根本不会为它建行（也就没有空白占位、没有隐藏后被复用的时序问题）。不认具体 App 的类名，启动时在后台枚举运行时类，接管几类「返回数组」的列表数据出口：`IGListBindingSectionController` 的 `sectionController:viewModelsForObject:`（item 级）、`IGListAdapterDataSource` 的 `objectsForListAdapter:`（section 级）、以及业务列表适配器的 `generate*ListViewData:`（虎扑 `HPADBaseRowViewModelAdapter`）。判据只认硬证据：驼峰边界上的 `AD` 整词（`HCMainListADViewModel` / `GDTNativeAd`）与广告 SDK 前缀（`HCAD` / `GDT` / `BUAD` / `CSJ` / `Pangle` / `Noah` / `Sigmob` …），**刻意不用 `recommend` / `banner` / `sponsor` 这类宽松词**——那一层是「选锚点」，判错只影响一条规则；这里删对象，判宽了会把正常推荐条目整屏删光。返回非数组（或数组里没有广告）一律原样返回，保持对象身份。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
 - **信息流广告视图兜底隐藏**：规则锚点只能覆盖「采样到的那一种广告样式类」，同一广告位换个素材类型（大图 / 竖图 / 图集 / 视频）就换一个子类渲染，规则随之失效——表现为「大多数时候能屏蔽，偶尔又冒出来一个」。本模块不认具体类，启动时在后台枚举运行时类，只挑「类名带广告语义」且不是 Cell 的 `UIView` 子类族根，给 `didMoveToSuperview` 装类级钩子：这类视图一旦进入某个带 `contentView` 的 Cell 子树就 hidden 掉自己，行高由 F6 在尺寸层收掉（内容回来自动还原）。广告 Cell 类一律跳过（共用 Cell 被 `hidden` 后复用到普通行会整行消失，那是 F5 受控坍陷的职责）；全屏广告视图挂不到 Cell 上，不归本模块管。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
-- **列表占位自愈（F6）**：广告藏起来之后那块空白由它在**尺寸层**收掉——不识别广告、也不依赖规则，只看「整行确实什么都看不到却仍占高度」。三条尺寸通道：`preferredLayoutAttributesFittingAttributes:`（collection self-sizing）、`systemLayoutSizeFitting:`（UITableView 自适应行高）、`collectionView:layout:sizeForItemAtIndexPath:`（IGListKit `IGListCollectionViewLayout` / 固定尺寸 FlowLayout 这类**根本不问 cell 要尺寸**的布局）。最后这条按列表实例 + indexPath 记账，确认后返回 0 高并主动让布局重排，数据快照变化时立刻作废记录，宁可短暂还原也不误收真实内容。**隐藏即收**：规则 / 兜底隐藏亲手藏掉某行内容的瞬间，会直接把这一行登记成「已确认空白」（扫描只看可见 cell，被藏掉的行走完 3 次确认要 1.8s，滚过去就先看到一块空白），下一帧布局高度就归零。绝不压 `contentView`；连续判空才收紧、内容一出现立刻还原，可重新播放/滚动不闪烁；启动后先按 0.3s 连扫 4 轮压缩首屏空窗；扫描按容器去抖、列表容器带弱引用缓存（不再每 0.6s 重走整棵视图树），重排请求也按列表去抖并延到下一 runloop，避免信息流滚动掉帧。默认开启，总开关在「设置 → 默认规则」，单 App 可在应用设置里覆盖。**整屏单页不碰**：照片浏览器 / 全屏翻页器刚弹出时，图片还在下载，内部 `scrollView` 尺寸为 0，这一行与「空白占位」长得一模一样；一旦被收成 0.01 高，图片加载完也没有机会再长回来（表现为「点开大图，全屏显示一秒后自己消失」）。所以这一行只要「高度接近整屏」或「所在列表是满屏横向翻页器（`pagingEnabled` + 横向 FlowLayout / 只有一屏内容）」就一律放行；cell 子树里带可缩放 `scrollView`（捏合放大）的也放行——空白只代表图片还没下载完。
+- **列表占位自愈（F6）**：广告藏起来之后那块空白由它在**尺寸层**收掉——不识别广告、也不依赖规则，只看「整行确实什么都看不到却仍占高度」。四条尺寸通道：`preferredLayoutAttributesFittingAttributes:`（collection self-sizing）、`systemLayoutSizeFitting:`（UITableView 自适应行高）、`collectionView:layout:sizeForItemAtIndexPath:`（IGListKit `IGListCollectionViewLayout` / 固定尺寸 FlowLayout 这类**根本不问 cell 要尺寸**的布局）、`tableView:heightForRowAtIndexPath:`（delegate 直接给行高的 UITableView —— 此时 cell 的 self-sizing 完全不参与布局，只装 cell 钩子收不掉，必须接管 delegate）。后两条按列表实例 + indexPath 记账，确认后返回 0 高并主动让布局重排，数据快照变化时立刻作废记录，宁可短暂还原也不误收真实内容。**隐藏即收**：规则 / 兜底隐藏亲手藏掉某行内容的瞬间，会直接把这一行登记成「已确认空白」（扫描只看可见 cell，被藏掉的行走完 3 次确认要 1.8s，滚过去就先看到一块空白），下一帧布局高度就归零（1.7.21 起表格行也走这条，之前遇到 `UITableViewCell` 会直接跳过，白等一轮扫描）。绝不压 `contentView`；连续判空才收紧、内容一出现立刻还原，可重新播放/滚动不闪烁；启动后先按 0.3s 连扫 4 轮压缩首屏空窗；扫描按容器去抖、列表容器带弱引用缓存（不再每 0.6s 重走整棵视图树），重排请求也按列表去抖并延到下一 runloop，避免信息流滚动掉帧。默认开启，总开关在「设置 → 默认规则」，单 App 可在应用设置里覆盖。**整屏单页不碰**：照片浏览器 / 全屏翻页器刚弹出时，图片还在下载，内部 `scrollView` 尺寸为 0，这一行与「空白占位」长得一模一样；一旦被收成 0.01 高，图片加载完也没有机会再长回来（表现为「点开大图，全屏显示一秒后自己消失」）。所以这一行只要「高度接近整屏」或「所在列表是满屏横向翻页器（`pagingEnabled` + 横向 FlowLayout / 只有一屏内容）」就一律放行；cell 子树里带可缩放 `scrollView`（捏合放大）的也放行——空白只代表图片还没下载完。
 - **下拉海报广告拦截**：下拉刷新越过阈值后弹出的全屏海报广告（虎扑推荐页 `HCADManager.HCPullPosterADV2ViewController`，自带「摇一摇」跳转）会被直接拦掉——刷新保留，广告不展示。两层拦截：类级把 `showFromViewWithSourceView:` 变成空实现，另有 `presentViewController:animated:completion:` 兜底，类还没加载也拦得住；拦下后调用广告自己的 `closeClosure`，让下拉头 / 刷新态正常复原。跟随「去广告 / Hook 规则」总开关，关掉补丁就不拦。
 - **网页广告**：WKWebView DOM 坐标探测生成精确 CSS 选择器 + document-start UserScript / evaluate 双路径隐藏；**进程启动 3 秒内绝不调用 `evaluateJavaScript:`**（已验证的崩溃防护）。域名拦截动作与自定义域名设置入口已下线，只为兼容旧规则保留枚举与 API，不再注册任何拦截；详见 [网页广告](#网页广告)。
 - **常见广告 SDK 一键预设**、按 App 归类规则与命中统计。
@@ -300,7 +300,7 @@ Flex_4/
 ├── SpringBoard.xm               # SpringBoard 相关注入
 ├── Interfaces.h                 # 私有接口声明
 ├── FLEXing.plist                # 构建期由 tools/flex4-autoflex-option-a.py 生成
-├── control                      # Debian 包信息（版本号单一来源，当前 1.7.20）
+├── control                      # Debian 包信息（版本号单一来源，当前 1.7.21）
 ├── Makefile                     # tweak + FLEXingManager 双目标构建
 ├── Patches/                     # 规则引擎、安装器、命中统计、广告探索与评分
 │   ├── FLEXingGlobalAdScoutController.m   # 全局广告探索（扫描 / 清单 / 清扫 / 深度扫描）

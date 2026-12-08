@@ -39,6 +39,8 @@
 // 必须是宏而不是 `static SEL const`：@selector 不是编译期常量，
 // 用于静态初始化会直接编译失败（CI 已踩过）。
 #define kFLEXingHealerSizeForItemSEL @selector(collectionView:layout:sizeForItemAtIndexPath:)
+// 通道 4：表格行高来源（delegate）。同样必须是宏。
+#define kFLEXingHealerHeightForRowSEL @selector(tableView:heightForRowAtIndexPath:)
 
 // ─── 硬预算：所有遍历都必须有界，避免列表滚动时掉帧 ──────────────────────────
 static const NSInteger kHealerMaxContainers     = 6;     // 每次最多考察几个列表容器
@@ -98,7 +100,9 @@ static void *kFLEXingHealerConfirmedKey = &kFLEXingHealerConfirmedKey;
 static NSMutableDictionary<NSNumber *, FLEXingHealerHookRecord *> *gHealerRecords;
 static NSLock *gHealerRecordsLock;          // 保护 gHealerRecords
 static NSMutableDictionary<NSNumber *, FLEXingHealerSizeSourceRecord *> *gSizeSourceRecords;
-static NSLock *gStateLock;                  // 保护 gSizeSourceRecords / gContainerStates
+/// 通道 4：装在「tableView:heightForRowAtIndexPath:」实现者类上的记录。
+static NSMutableDictionary<NSNumber *, FLEXingHealerSizeSourceRecord *> *gHeightSourceRecords;
+static NSLock *gStateLock;                  // 保护 size/height 来源表与 gContainerStates
 
 #pragma mark - 空白行记录（通道 3 用）
 
@@ -139,7 +143,7 @@ static NSLock *gStateLock;                  // 保护 gSizeSourceRecords / gCont
 @end
 
 /// 弱键强值：容器销毁后状态自动出表，不泄漏、也不会把指针复用当成同一个列表。
-static NSMapTable<UICollectionView *, FLEXingHealerContainerState *> *gContainerStates;
+static NSMapTable<UIScrollView *, FLEXingHealerContainerState *> *gContainerStates;
 
 static NSMutableSet<NSString *> *gKnownBlankClasses;   // 已确认过空白的 cell 类名
 
@@ -152,7 +156,7 @@ static inline NSNumber *FLEXingHealerRowKey(NSIndexPath *indexPath) {
 /// 注意：**绝不在持锁期间调用 UIKit**（numberOfSections / numberOfItemsInSection 会回调
 /// App 的数据源，万一它触发别的列表布局，重入本锁就是死锁）。这里只做纯数组范围校验；
 /// 完整的数据快照校验放在扫描线程里做（每 0.6s 一次），不等价但足够安全。
-static BOOL FLEXingHealerRowIsBlank(UICollectionView *collectionView, NSIndexPath *indexPath) {
+static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *indexPath) {
     if (!collectionView || !indexPath) return NO;
     NSInteger section = indexPath.section;
     NSInteger item = indexPath.item;
@@ -353,6 +357,122 @@ static void FLEXingHealerRevertSizeSourceHooks(void) {
 
     [gStateLock lock];
     [gSizeSourceRecords removeAllObjects];
+    [gStateLock unlock];
+}
+
+#pragma mark - 通道 4：UITableView 行高来源钩子
+
+/// 表格行高只认 delegate 的 tableView:heightForRowAtIndexPath:。
+/// 通道 1/2（cell 的 systemLayoutSizeFittingSize:）在 delegate 返回具体高度时根本不参与
+/// 布局：威锋论坛的 WeiFeng.NewsFeedAdCell 被规则 hidden=YES 后，行高仍由
+/// WeiFeng.NewsListViewController 的 heightForRow 返回 241，于是「广告没了、241pt 空白还在」。
+/// 这一条与 collection 的 sizeForItem 通道对称，专门补上表格侧的固定/计算行高。
+static CGFloat FLEXingHealerHeightForRow(id self, SEL _cmd,
+                                         UITableView *tableView,
+                                         NSIndexPath *indexPath) {
+    FLEXingHealerSizeSourceRecord *record = nil;
+    if (gHeightSourceRecords) {
+        [gStateLock lock];
+        Class cursor = [self class];
+        NSInteger guard = 0;
+        while (cursor && guard++ < 4) {
+            record = gHeightSourceRecords[@((uintptr_t)cursor)];
+            if (record) break;
+            cursor = class_getSuperclass(cursor);
+        }
+        [gStateLock unlock];
+    }
+
+    CGFloat height = 0;
+    if (record && record.original) {
+        height = ((CGFloat (*)(id, SEL, id, id))record.original)(
+            self, _cmd, tableView, indexPath);
+    } else {
+        // 记录已空（卸载/热重载中）但方法还没换回去：退到父类实现，绝不凭空造高度。
+        Class superclass = class_getSuperclass([self class]);
+        Method inherited = superclass ? class_getInstanceMethod(superclass, _cmd) : NULL;
+        if (!inherited) return tableView.rowHeight;
+        height = ((CGFloat (*)(id, SEL, id, id))method_getImplementation(inherited))(
+            self, _cmd, tableView, indexPath);
+    }
+
+    // 整屏单页 / 照片浏览器一律放行（不能只看「看起来是空白」就收掉）。
+    if (FLEXingHealerRowIsSinglePageMedia(tableView, height)) return height;
+    if (!FLEXingHealerRowIsBlank(tableView, indexPath)) return height;
+    if (height <= 0.5) return height;
+    return 0.01;
+}
+
+/// 行高方法返回 CGFloat：arm64 上编码是 'd'，兼容旧 ABI 的 'f'。
+static BOOL FLEXingHealerHeightSignatureOK(Method method) {
+    if (!method) return NO;
+    const char *encoding = method_getTypeEncoding(method);
+    if (!encoding || !*encoding) return NO;
+    return encoding[0] == 'd' || encoding[0] == 'f';
+}
+
+static BOOL FLEXingHealerInstallHeightSourceForClass(Class cls) {
+    if (!cls) return NO;
+    NSNumber *key = @((uintptr_t)cls);
+    [gStateLock lock];
+    BOOL already = (gHeightSourceRecords[key] != nil);
+    [gStateLock unlock];
+    if (already) return YES;
+
+    SEL selector = kFLEXingHealerHeightForRowSEL;
+    BOOL addedMethod = NO;
+    IMP original = NULL;
+    Method own = FLEXingHealerOwnMethod(cls, selector);
+    if (own) {
+        if (!FLEXingHealerHeightSignatureOK(own)) return NO;
+        original = method_setImplementation(own, (IMP)FLEXingHealerHeightForRow);
+        if (!original) return NO;
+    } else {
+        Method inherited = class_getInstanceMethod(cls, selector);
+        if (!inherited || !FLEXingHealerHeightSignatureOK(inherited)) return NO;
+        original = method_getImplementation(inherited);
+        const char *typeEncoding = method_getTypeEncoding(inherited);
+        if (!original || !typeEncoding) return NO;
+        if (!class_addMethod(cls, selector, (IMP)FLEXingHealerHeightForRow, typeEncoding)) return NO;
+        addedMethod = YES;
+    }
+
+    FLEXingHealerSizeSourceRecord *record = [FLEXingHealerSizeSourceRecord new];
+    record.cls = cls;
+    record.original = original;
+    record.addedMethod = addedMethod;
+    [gStateLock lock];
+    gHeightSourceRecords[key] = record;
+    [gStateLock unlock];
+    return YES;
+}
+
+static void FLEXingHealerRevertHeightSourceHooks(void) {
+    if (!gHeightSourceRecords) return;
+    [gStateLock lock];
+    NSDictionary<NSNumber *, FLEXingHealerSizeSourceRecord *> *snapshot = [gHeightSourceRecords copy];
+    [gStateLock unlock];
+    if (snapshot.count == 0) return;
+
+    for (FLEXingHealerSizeSourceRecord *record in snapshot.allValues) {
+        Class cls = record.cls;
+        if (!cls || !record.original) continue;
+        SEL selector = kFLEXingHealerHeightForRowSEL;
+        if (record.addedMethod) {
+            Class superclass = class_getSuperclass(cls);
+            Method inherited = superclass ? class_getInstanceMethod(superclass, selector) : NULL;
+            if (inherited) {
+                class_replaceMethod(cls, selector, method_getImplementation(inherited),
+                                    method_getTypeEncoding(inherited));
+            }
+        } else {
+            Method own = FLEXingHealerOwnMethod(cls, selector);
+            if (own) method_setImplementation(own, record.original);
+        }
+    }
+
+    [gStateLock lock];
+    [gHeightSourceRecords removeAllObjects];
     [gStateLock unlock];
 }
 
@@ -718,9 +838,16 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_trackCell:(id)cell
     inCollectionView:(UICollectionView *)collectionView
      forceCollapse:(BOOL)forceCollapse;
-- (void)_prepareContainerSnapshot:(UICollectionView *)collectionView;
-- (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UICollectionView *)collectionView;
-- (void)_requestInvalidate:(UICollectionView *)collectionView minInterval:(NSTimeInterval)interval;
+- (void)_trackTableCell:(id)cell inTableView:(UITableView *)tableView;
+- (void)_trackTableCell:(id)cell
+            inTableView:(UITableView *)tableView
+          forceCollapse:(BOOL)forceCollapse;
+- (void)_validateTableSnapshot:(UITableView *)tableView;
+- (BOOL)_installHeightSourceForTableView:(UITableView *)tableView;
+- (BOOL)_heightSourceCoversTableView:(UITableView *)tableView;
+- (void)_prepareContainerSnapshot:(UIScrollView *)collectionView;
+- (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UIScrollView *)collectionView;
+- (void)_requestInvalidate:(UIScrollView *)collectionView minInterval:(NSTimeInterval)interval;
 - (NSArray<UIScrollView *> *)_liveCachedContainers;
 - (void)_revertAllHooks;
 @end
@@ -732,6 +859,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     gHealerRecords = [NSMutableDictionary dictionary];
     gHealerRecordsLock = [NSLock new];
     gSizeSourceRecords = [NSMutableDictionary dictionary];
+    gHeightSourceRecords = [NSMutableDictionary dictionary];
     gStateLock = [NSLock new];
     gContainerStates = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory
                                             valueOptions:NSPointerFunctionsStrongMemory];
@@ -875,7 +1003,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     for (UIScrollView *container in containers) {
         // 区块/条目数一变（分页、插入、删除），按 indexPath 记的行记录就不可信了。
         // 先在锁外把 UIKit 快照读出来，再回锁里比对/清空 —— 持锁期间绝不回调 App 数据源。
-        if ([container isKindOfClass:[UICollectionView class]]) {
+        if ([container isKindOfClass:[UITableView class]]) {
+            [self _validateTableSnapshot:(UITableView *)container];
+        } else if ([container isKindOfClass:[UICollectionView class]]) {
             UICollectionView *collectionView = (UICollectionView *)container;
             [gStateLock lock];
             FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
@@ -955,6 +1085,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
             if ([self _probeCell:cell]) emptyCount++;
             if ([container isKindOfClass:[UICollectionView class]]) {
                 [self _trackCell:cell inCollectionView:(UICollectionView *)container];
+            } else if ([container isKindOfClass:[UITableView class]]) {
+                [self _trackTableCell:cell inTableView:(UITableView *)container];
             }
         }
         if (checked >= kHealerMaxCellsPerTick) break;
@@ -1035,13 +1167,28 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
 /// 建 / 刷新一个列表容器的数据快照（分区数 + 每分区条目数）。
 /// 必须在锁外调用：numberOfSections / numberOfItemsInSection 会回调 App 数据源。
-- (void)_prepareContainerSnapshot:(UICollectionView *)collectionView {
+- (void)_prepareContainerSnapshot:(UIScrollView *)collectionView {
     if (!collectionView) return;
-    NSInteger sections = (NSInteger)[collectionView numberOfSections];
-    if (sections < 0) sections = 0;
-    NSMutableArray<NSNumber *> *counts = [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
-    for (NSInteger section = 0; section < sections; section++) {
-        [counts addObject:@([collectionView numberOfItemsInSection:section])];
+    NSInteger sections = 0;
+    NSMutableArray<NSNumber *> *counts = [NSMutableArray array];
+    if ([collectionView isKindOfClass:[UITableView class]]) {
+        UITableView *tableView = (UITableView *)collectionView;
+        sections = (NSInteger)[tableView numberOfSections];
+        if (sections < 0) sections = 0;
+        counts = [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
+        for (NSInteger section = 0; section < sections; section++) {
+            [counts addObject:@([tableView numberOfRowsInSection:section])];
+        }
+    } else if ([collectionView isKindOfClass:[UICollectionView class]]) {
+        UICollectionView *cv = (UICollectionView *)collectionView;
+        sections = (NSInteger)[cv numberOfSections];
+        if (sections < 0) sections = 0;
+        counts = [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
+        for (NSInteger section = 0; section < sections; section++) {
+            [counts addObject:@([cv numberOfItemsInSection:section])];
+        }
+    } else {
+        return;
     }
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
@@ -1060,29 +1207,44 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     if (!view || !self.timer) return;
     if (![NSThread isMainThread]) return;
 
-    UICollectionViewCell *cell = nil;
-    UICollectionView *collectionView = nil;
+    UIView *cell = nil;
+    UIScrollView *container = nil;
+    BOOL isTableCell = NO;
     UIView *cursor = view;
     NSInteger guard = 0;
     while (cursor && guard++ < 24) {
-        if (!cell && [cursor isKindOfClass:[UICollectionViewCell class]]) {
-            cell = (UICollectionViewCell *)cursor;
+        if (!cell) {
+            if ([cursor isKindOfClass:[UICollectionViewCell class]]) {
+                cell = cursor;
+            } else if ([cursor isKindOfClass:[UITableViewCell class]]) {
+                cell = cursor;
+                isTableCell = YES;
+            }
         }
-        // 表格行 / 普通子视图：表格走 cell 的 self-sizing 钩子，这里不重复记账。
-        if ([cursor isKindOfClass:[UITableViewCell class]]) return;
+        // 内层列表优先：信息流常把 UITableView 嵌在 UICollectionViewCell 里，
+        // 遇到第一个列表容器就停，别把内层行的账记到外层分页容器上。
+        if ([cursor isKindOfClass:[UITableView class]]) {
+            if (cell && isTableCell) container = (UIScrollView *)cursor;
+            break;
+        }
         if ([cursor isKindOfClass:[UICollectionView class]]) {
-            if (cell) collectionView = (UICollectionView *)cursor;
+            if (cell && !isTableCell) container = (UIScrollView *)cursor;
             break;
         }
         cursor = cursor.superview;
     }
-    if (!cell || !collectionView) return;
-    if (!FLEXingHealerChainVisible(collectionView, YES)) return;
+    if (!cell || !container) return;
+    if (!FLEXingHealerChainVisible(container, YES)) return;
 
     // 首次隐藏时字典里往往还没这个列表的快照；RowIsBlank 需要它校验下标，
     // 缺了就当成「不空」，这一行要白等一轮扫描 —— 所以先补上。
-    [self _prepareContainerSnapshot:collectionView];
-    [self _trackCell:cell inCollectionView:collectionView forceCollapse:YES];
+    [self _prepareContainerSnapshot:container];
+    if (isTableCell) {
+        // 表格行高来自 delegate，隐藏即收必须走通道 4，不能只装 cell 的 self-sizing 钩子。
+        [self _trackTableCell:cell inTableView:(UITableView *)container forceCollapse:YES];
+    } else {
+        [self _trackCell:cell inCollectionView:(UICollectionView *)container forceCollapse:YES];
+    }
 }
 
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView {
@@ -1209,7 +1371,205 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
 }
 
-- (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UICollectionView *)collectionView {
+#pragma mark 通道 4：表格行记录 / 行高来源
+
+/// 与 collection 的快照校验对称：分区数 / 行数一变，按 indexPath 记的行记录就不可信。
+- (void)_validateTableSnapshot:(UITableView *)tableView {
+    if (!tableView) return;
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:tableView];
+    BOOL known = (state != nil);
+    BOOL hasRows = (state.rows.count > 0);
+    [gStateLock unlock];
+    if (known && !hasRows) return;
+
+    NSInteger sections = (NSInteger)[tableView numberOfSections];
+    if (sections < 0) sections = 0;
+    NSMutableArray<NSNumber *> *counts =
+        [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
+    for (NSInteger section = 0; section < sections; section++) {
+        [counts addObject:@([tableView numberOfRowsInSection:section])];
+    }
+
+    NSUInteger dropped = 0;
+    [gStateLock lock];
+    state = [gContainerStates objectForKey:tableView];
+    if (!state) {
+        state = [FLEXingHealerContainerState new];
+        state.sections = sections;
+        state.itemCounts = counts;
+        state.lastValidated = CFAbsoluteTimeGetCurrent();
+        [gContainerStates setObject:state forKey:tableView];
+    } else if (state.rows.count > 0) {
+        NSMutableArray<NSNumber *> *deadKeys = [NSMutableArray array];
+        for (NSNumber *key in state.rows) {
+            NSUInteger raw = key.unsignedIntegerValue;
+            NSInteger section = (NSInteger)(raw >> 20);
+            NSInteger row = (NSInteger)(raw & 0xFFFFF);
+            if (section < 0 || section >= sections ||
+                section >= (NSInteger)state.itemCounts.count) {
+                [deadKeys addObject:key];
+                continue;
+            }
+            NSInteger oldCount = state.itemCounts[(NSUInteger)section].integerValue;
+            NSInteger newCount = counts[(NSUInteger)section].integerValue;
+            if (row < 0 || row >= newCount || newCount < oldCount) [deadKeys addObject:key];
+        }
+        dropped = deadKeys.count;
+        [state.rows removeObjectsForKeys:deadKeys];
+        state.sections = sections;
+        state.itemCounts = counts;
+        state.lastValidated = CFAbsoluteTimeGetCurrent();
+    } else {
+        state.sections = sections;
+        state.itemCounts = counts;
+        state.lastValidated = CFAbsoluteTimeGetCurrent();
+    }
+    [gStateLock unlock];
+    if (dropped > 0) [self _requestInvalidate:tableView minInterval:0.35];
+}
+
+- (BOOL)_heightSourceCoversTableView:(UITableView *)tableView {
+    if (!tableView || !gHeightSourceRecords) return NO;
+    NSMutableArray *targets = [NSMutableArray array];
+    id delegate = tableView.delegate;
+    id dataSource = tableView.dataSource;
+    if (delegate) [targets addObject:delegate];
+    if (dataSource && dataSource != delegate) [targets addObject:dataSource];
+    for (id target in targets) {
+        if (![target respondsToSelector:kFLEXingHealerHeightForRowSEL]) continue;
+        Class cursor = [target class];
+        NSInteger guard = 0;
+        [gStateLock lock];
+        BOOL found = NO;
+        while (cursor && guard++ < 4) {
+            if (gHeightSourceRecords[@((uintptr_t)cursor)]) { found = YES; break; }
+            cursor = class_getSuperclass(cursor);
+        }
+        [gStateLock unlock];
+        if (found) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)_installHeightSourceForTableView:(UITableView *)tableView {
+    if (!tableView) return NO;
+    NSMutableArray *targets = [NSMutableArray array];
+    id delegate = tableView.delegate;
+    id dataSource = tableView.dataSource;
+    if (delegate) [targets addObject:delegate];
+    if (dataSource && dataSource != delegate) [targets addObject:dataSource];
+
+    BOOL installed = NO;
+    for (id target in targets) {
+        if (![target respondsToSelector:kFLEXingHealerHeightForRowSEL]) continue;
+        Class cls = [target class];
+        NSString *clsName = NSStringFromClass(cls);
+        // 系统类（含 _UI 私有类）不装：语义没把握，宁可放过这一行。
+        if ([clsName hasPrefix:@"UI"] || [clsName hasPrefix:@"_UI"]) continue;
+        if (FLEXingHealerInstallHeightSourceForClass(cls)) {
+            installed = YES;
+            [self.sizeSourceClasses addObject:clsName];
+        }
+    }
+    return installed;
+}
+
+- (void)_trackTableCell:(id)cell inTableView:(UITableView *)tableView {
+    [self _trackTableCell:cell inTableView:tableView forceCollapse:NO];
+}
+
+/// 表格侧的「按 (tableView 实例, indexPath) 记账」。cell 被 hidden 后行高仍由
+/// delegate 决定，只有接管 heightForRowAtIndexPath: 才能真正把这一行收掉。
+- (void)_trackTableCell:(id)cell
+            inTableView:(UITableView *)tableView
+          forceCollapse:(BOOL)forceCollapse {
+    if (!tableView || ![cell isKindOfClass:[UITableViewCell class]]) return;
+    if (!FLEXingHealerChainVisible(tableView, YES)) return;
+    if (!FLEXingHealerChainVisible((UIView *)cell, NO)) return;
+
+    NSIndexPath *indexPath = [tableView indexPathForCell:(UITableViewCell *)cell];
+    if (!indexPath) return;
+
+    UIView *view = (UIView *)cell;
+    CGFloat height = view.bounds.size.height;
+    NSNumber *key = FLEXingHealerRowKey(indexPath);
+    if (FLEXingHealerRowIsSinglePageMedia(tableView, height)) {
+        [self _dropRowForKey:key inCollectionView:tableView];
+        return;
+    }
+    BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
+    if (contentInvisible && FLEXingHealerCellHasZoomableScrollView(cell)) {
+        [self _dropRowForKey:key inCollectionView:tableView];
+        return;
+    }
+    if (!contentInvisible) {
+        [self _dropRowForKey:key inCollectionView:tableView];
+        return;
+    }
+    if (height < kHealerMinHeight) return;
+
+    // 首次登记前补一次数据快照：RowIsBlank 需要用它校验下标，缺了会当成「不空」。
+    [gStateLock lock];
+    FLEXingHealerContainerState *pre = [gContainerStates objectForKey:tableView];
+    BOOL needSnapshot = (pre == nil || pre.itemCounts.count == 0);
+    [gStateLock unlock];
+    if (needSnapshot) [self _prepareContainerSnapshot:tableView];
+
+    NSString *className = NSStringFromClass([view class]);
+    BOOL knownClass = [gKnownBlankClasses containsObject:className];
+    BOOL hiddenAdSignal = forceCollapse || FLEXingHealerCellHasHiddenAdSignal(cell);
+    BOOL announce = NO;
+    BOOL needsHook = NO;
+    BOOL needsInvalidate = NO;
+
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:tableView];
+    if (!state) {
+        state = [FLEXingHealerContainerState new];
+        [gContainerStates setObject:state forKey:tableView];
+    }
+    FLEXingHealerBlankRow *row = state.rows[key];
+    if (!row) {
+        row = [FLEXingHealerBlankRow new];
+        row.confirms = hiddenAdSignal ? kHealerConfirmTicks
+                                      : (knownClass ? kHealerKnownClassConfirmTicks : 1);
+        state.rows[key] = row;
+    } else {
+        row.confirms += 1;
+    }
+    row.cellClassName = className;
+    row.height = height;
+    row.lastSeen = CFAbsoluteTimeGetCurrent();
+    if (row.confirms == kHealerConfirmTicks) announce = YES;
+    if (row.confirms >= kHealerConfirmTicks && (announce || self.tickCount % 10 == 0)) {
+        needsHook = YES;
+    }
+    [gStateLock unlock];
+
+    if (announce) [gKnownBlankClasses addObject:className];
+    if (needsHook && !announce && [self _heightSourceCoversTableView:tableView]) {
+        needsHook = NO;
+    }
+    if (needsHook) {
+        if ([self _installHeightSourceForTableView:tableView]) {
+            needsInvalidate = YES;
+            if (announce) {
+                NSLog(@"[FlexPatch] 占位自愈：%@[%ld-%ld] 表格行高由 delegate 决定，已接管 %@（%@）",
+                      NSStringFromClass([tableView class]), (long)indexPath.section,
+                      (long)indexPath.row, NSStringFromSelector(kFLEXingHealerHeightForRowSEL),
+                      className);
+            }
+        } else if (announce) {
+            NSLog(@"[FlexPatch] 占位自愈：%@ 的 delegate 不实现 %@，该表格行无法收掉",
+                  NSStringFromClass([tableView class]),
+                  NSStringFromSelector(kFLEXingHealerHeightForRowSEL));
+        }
+    }
+    if (needsInvalidate) [self _requestInvalidate:tableView minInterval:0.35];
+}
+
+- (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UIScrollView *)collectionView {
     if (!key || !collectionView) return;
     BOOL removed = NO;
     BOOL wasConfirmed = NO;
@@ -1233,7 +1593,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 统一的重排入口：按列表实例去抖，并延后到下一个 runloop 执行。
 /// 直接在扫描 / 尺寸回调里调用 invalidateLayout 会同步触发一次完整布局计算，
 /// IGListCollectionViewLayout 更是整表重算 —— 一帧里被要求几次就是肉眼可见的卡顿。
-- (void)_requestInvalidate:(UICollectionView *)collectionView minInterval:(NSTimeInterval)interval {
+- (void)_requestInvalidate:(UIScrollView *)collectionView minInterval:(NSTimeInterval)interval {
     if (!collectionView) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     [gStateLock lock];
@@ -1244,11 +1604,21 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     [gStateLock unlock];
     if (!allow) return;
 
-    UICollectionViewLayout *layout = collectionView.collectionViewLayout;
-    if (!layout || ![layout respondsToSelector:@selector(invalidateLayout)]) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [layout invalidateLayout];
-    });
+    if ([collectionView isKindOfClass:[UICollectionView class]]) {
+        UICollectionViewLayout *layout = ((UICollectionView *)collectionView).collectionViewLayout;
+        if (!layout || ![layout respondsToSelector:@selector(invalidateLayout)]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [layout invalidateLayout];
+        });
+    } else if ([collectionView isKindOfClass:[UITableView class]]) {
+        // 表格的行高来自 delegate 的 heightForRowAtIndexPath:，没有 invalidateLayout。
+        // 一次「空更新」会让 tableView 重新逐行问高度，不重建 cell、不播动画。
+        UITableView *tableView = (UITableView *)collectionView;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [tableView beginUpdates];
+            [tableView endUpdates];
+        });
+    }
 }
 
 /// 缓存里仍在某个窗口上的容器。页面被 pop 掉的列表 window 会变 nil，直接跳过，
@@ -1435,11 +1805,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     self.installedHookClasses = 0;
     [gHealerRecordsLock unlock];
 
-    // 通道 3：先还原尺寸来源，再让用过的布局重排，把被收掉的行长回去。
+    // 通道 3/4：先还原尺寸来源，再让用过的布局重排，把被收掉的行长回去。
     FLEXingHealerRevertSizeSourceHooks();
+    FLEXingHealerRevertHeightSourceHooks();
     [gStateLock lock];
-    NSMutableArray<UICollectionView *> *containers = [NSMutableArray array];
-    for (UICollectionView *container in gContainerStates.keyEnumerator) {
+    NSMutableArray<UIScrollView *> *containers = [NSMutableArray array];
+    for (UIScrollView *container in gContainerStates.keyEnumerator) {
         FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
         if (!state) continue;
         [state.rows removeAllObjects];
@@ -1447,8 +1818,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         if (container) [containers addObject:container];
     }
     [gStateLock unlock];
-    for (UICollectionView *container in containers) {
-        [container.collectionViewLayout invalidateLayout];
+    for (UIScrollView *container in containers) {
+        if ([container isKindOfClass:[UICollectionView class]]) {
+            [[(UICollectionView *)container collectionViewLayout] invalidateLayout];
+        } else if ([container isKindOfClass:[UITableView class]]) {
+            UITableView *tableView = (UITableView *)container;
+            [tableView beginUpdates];
+            [tableView endUpdates];
+        }
     }
     [self.sizeSourceClasses removeAllObjects];
 }
@@ -1464,14 +1841,23 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     info[@"skippedClasses"] = [self.skippedClasses copy];
     info[@"hookClassCount"] = @(self.installedHookClasses);
     info[@"sizeSourceClasses"] = [[self.sizeSourceClasses allObjects] copy];
+    NSMutableArray<NSString *> *heightSources = [NSMutableArray array];
+    [gStateLock lock];
+    NSDictionary *heightSnapshot = [gHeightSourceRecords copy];
+    [gStateLock unlock];
+    for (FLEXingHealerSizeSourceRecord *record in heightSnapshot.allValues) {
+        NSString *name = record.cls ? NSStringFromClass(record.cls) : nil;
+        if (name.length > 0) [heightSources addObject:name];
+    }
+    info[@"heightSourceClasses"] = [heightSources copy];
     info[@"knownBlankClasses"] = [[gKnownBlankClasses allObjects] copy];
     if (self.lastProbeSummary) info[@"lastProbe"] = self.lastProbeSummary;
 
-    // 固定尺寸通道的“已经收掉哪些行”，每项形如 "UICollectionView 类名#s-i=高度@确认次数"。
+    // 固定尺寸通道的「已经收掉哪些行」，每项形如 "列表类名#s-i=高度@确认次数"（含表格）。
     NSMutableArray<NSString *> *rows = [NSMutableArray array];
     NSUInteger hookedContainers = 0;
     [gStateLock lock];
-    for (UICollectionView *container in gContainerStates.keyEnumerator) {
+    for (UIScrollView *container in gContainerStates.keyEnumerator) {
         FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
         if (!state) continue;
         if (state.sizeSourceHooked) hookedContainers++;
