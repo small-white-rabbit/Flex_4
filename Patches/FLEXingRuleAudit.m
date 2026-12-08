@@ -158,9 +158,12 @@ static BOOL FLEXingAuditActionObservable(FLEXingRuleAction action) {
 
 /// 沿父链找列表宿主，返回它的高度。UITable/UICollection 复用单元的尺寸由布局决定，
 /// 视图自己 hidden 完全不影响它 —— 这正是「空白」的来源。
+/// **从 view 自身开始找**：「隐藏 XXCell」是最常见的一类规则（威锋的空白占位就是
+/// hidden 打在 NewsFeedAdCell 上），若从 superview 找就会漏掉宿主行，把 241pt
+/// 的空白误报成「有效」—— 检查工具反而会替问题背书。
 static CGFloat FLEXingAuditHostRowHeight(UIView *view, BOOL *found) {
     if (found) *found = NO;
-    UIView *cursor = view.superview;
+    UIView *cursor = view;
     NSInteger guard = 0;
     while (cursor && guard++ < 14) {
         if ([cursor isKindOfClass:[UICollectionReusableView class]] ||
@@ -171,6 +174,41 @@ static CGFloat FLEXingAuditHostRowHeight(UIView *view, BOOL *found) {
         cursor = cursor.superview;
     }
     return 0;
+}
+
+/// 视图当前所在的「逻辑条目」（类名 + indexPath）。
+/// 列表 cell 会在 0.6~3 秒内被复用成完全不同的内容；那时再回看同一个 UIView，
+/// 检查的已经不是那次命中了。命中时记下条目，复查时若条目变了就按「未判定」
+/// 处理，绝不硬判「无效」—— 否则信息流里几乎每条规则都会被误报成白加了。
+static NSString *FLEXingAuditRowIdentity(UIView *view) {
+    UIView *cursor = view;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 16) {
+        BOOL collectionCell = [cursor isKindOfClass:[UICollectionViewCell class]];
+        BOOL tableCell = [cursor isKindOfClass:[UITableViewCell class]];
+        if (collectionCell || tableCell) {
+            UIView *owner = cursor.superview;
+            NSInteger ownerGuard = 0;
+            while (owner && ownerGuard++ < 8) {
+                if (collectionCell && [owner isKindOfClass:[UICollectionView class]]) break;
+                if (tableCell && [owner isKindOfClass:[UITableView class]]) break;
+                owner = owner.superview;
+            }
+            NSIndexPath *indexPath = nil;
+            if (collectionCell && [owner isKindOfClass:[UICollectionView class]]) {
+                indexPath = [(UICollectionView *)owner indexPathForCell:(UICollectionViewCell *)cursor];
+            } else if (tableCell && [owner isKindOfClass:[UITableView class]]) {
+                indexPath = [(UITableView *)owner indexPathForCell:(UITableViewCell *)cursor];
+            }
+            if (!indexPath) return @"";
+            return [NSString stringWithFormat:@"%@#%ld-%ld",
+                    NSStringFromClass(cursor.class),
+                    (long)indexPath.section,
+                    (long)(collectionCell ? indexPath.item : indexPath.row)];
+        }
+        cursor = cursor.superview;
+    }
+    return @"";
 }
 
 /// 用户此刻是否还看得见它：自己在窗口里、整条父链都没有 hidden/零透明、有面积。
@@ -209,9 +247,11 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
         }
         case FLEXingRuleActionRemoveFromSuperview: {
             if (FLEXingAuditViewOnScreen(view)) return FLEXingRuleAuditVerdictIneffective;
+            // 真的已从视图树摘掉：即使它自己就是 cell（HostRowHeight 现在含自身），
+            // 也该判「有效」，不能因为 bounds 还没归零就误报成「留了空白」。
+            if (view.superview == nil) return FLEXingRuleAuditVerdictEffective;
             if (rowFound && rowHeight >= kAuditBlankRowHeight) return FLEXingRuleAuditVerdictBlank;
-            return view.superview == nil ? FLEXingRuleAuditVerdictEffective
-                                         : FLEXingRuleAuditVerdictIneffective;
+            return FLEXingRuleAuditVerdictIneffective;
         }
         case FLEXingRuleActionCollapseAdCell:
         case FLEXingRuleActionReclaimConstraints:
@@ -253,6 +293,14 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
 
 - (void)auditRule:(FLEXingRule *)rule appliedToView:(UIView *)view {
     if (!rule || !view) return;
+    // 头文件承诺「非主线程自动转主线程登记」：bounds / superview /
+    // indexPathForCell 都是主线程专属，这里必须真的兑现。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self auditRule:rule appliedToView:view];
+        });
+        return;
+    }
 
     NSString *uuid = rule.ruleUUID;
     if (uuid.length == 0) return;
@@ -272,11 +320,24 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
     if (!FLEXingAuditActionObservable(action)) return;
     if (![self _shouldSampleUUID:uuid]) return;
 
+    // 命中时所处的逻辑条目。cell 复用后同一个 UIView 展示的是另一条内容，
+    // 那时「又看得见了」并不等于「规则被覆盖」，不能据此硬判无效。
+    NSString *initialIdentity = FLEXingAuditRowIdentity(view);
     __weak UIView *weakView = view;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAuditFirstLookDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         UIView *strongView = weakView;
         if (!strongView) {
+            [[self class] _recordVerdict:FLEXingRuleAuditVerdictOffscreen
+                                 forUUID:uuid
+                                   frame:CGRectZero
+                               rowHeight:0
+                                rowFound:NO];
+            return;
+        }
+        // 条目已经换了：这次命中无法坐实，按「未判定」记，别污染统计。
+        if (initialIdentity.length > 0 &&
+            ![initialIdentity isEqualToString:FLEXingAuditRowIdentity(strongView)]) {
             [[self class] _recordVerdict:FLEXingRuleAuditVerdictOffscreen
                                  forUUID:uuid
                                    frame:CGRectZero
@@ -308,6 +369,15 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
             UIView *again = weakView;
             if (!again) {
                 // 复查前滚走了：首查的结论无法坐实，按「未判定」记，别污染统计。
+                [[self class] _recordVerdict:FLEXingRuleAuditVerdictOffscreen
+                                     forUUID:uuid
+                                       frame:CGRectZero
+                                   rowHeight:0
+                                    rowFound:NO];
+                return;
+            }
+            if (initialIdentity.length > 0 &&
+                ![initialIdentity isEqualToString:FLEXingAuditRowIdentity(again)]) {
                 [[self class] _recordVerdict:FLEXingRuleAuditVerdictOffscreen
                                      forUUID:uuid
                                        frame:CGRectZero
@@ -625,6 +695,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 + (void)resetForBundle:(NSString *)bundleID {
     NSString *bid = bundleID.length > 0 ? bundleID : FLEXingAuditCurrentBundleID();
+    if (bid.length == 0) return;
 
     if ([bid isEqualToString:FLEXingAuditCurrentBundleID()]) {
         [FLEXingAuditLock() lock];
@@ -633,12 +704,32 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         [FLEXingAuditLock() unlock];
     }
 
-    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
-                                                             NSUserDomainMask, YES) firstObject];
-    if (library.length == 0) return;
-    NSString *path = [[library stringByAppendingPathComponent:@"Preferences"]
-                      stringByAppendingPathComponent:FLEXingRuleAuditFileName];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    // 管理 App 里 bundleID 指向别的 App：要删的是那个 App 容器里的文件。
+    // 旧实现只删 NSHomeDirectory() 下自己容器的那一份，用户点「清除」后
+    // 目标 App 的记录其实纹丝不动，下次打开还是旧结论。
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in FLEXingAppContainerPreferencePaths(FLEXingRuleAuditFileName)) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) continue;
+        NSDictionary *payload = nil;
+        @try {
+            payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        } @catch (__unused NSException *e) { }
+        if (![payload isKindOfClass:[NSDictionary class]]) continue;
+        NSString *owner = payload[@"bundleIdentifier"];
+        if (![owner isKindOfClass:[NSString class]] || ![owner isEqualToString:bid]) continue;
+        [fm removeItemAtPath:path error:nil];
+    }
+
+    // 落盘文件损坏、解析不出 bundleIdentifier 时，本进程那一份也要能清掉。
+    if ([bid isEqualToString:FLEXingAuditCurrentBundleID()]) {
+        NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
+                                                                 NSUserDomainMask, YES) firstObject];
+        if (library.length == 0) return;
+        NSString *path = [[library stringByAppendingPathComponent:@"Preferences"]
+                          stringByAppendingPathComponent:FLEXingRuleAuditFileName];
+        [fm removeItemAtPath:path error:nil];
+    }
 }
 
 + (NSString *)detailTextForRule:(FLEXingRule *)rule

@@ -43,7 +43,9 @@
 #define kFLEXingHealerHeightForRowSEL @selector(tableView:heightForRowAtIndexPath:)
 
 // ─── 硬预算：所有遍历都必须有界，避免列表滚动时掉帧 ──────────────────────────
-static const NSInteger kHealerMaxContainers     = 6;     // 每次最多考察几个列表容器
+static const NSInteger kHealerMaxContainers     = 10;    // 每次最多考察几个列表容器
+                                                         // （6 不够：tab 页里常有 6+ 个仍在窗口树上的
+                                                         //   容器，DFS 顺序会把内层的真列表挤出去）
 static const NSInteger kHealerMaxViewVisit      = 900;   // 容器收集阶段最多访问多少视图
 // 视图树深度预算：首页类 feed 的列表常常埋在第 16~26 层
 // （HPHomePageScrollView > UIView > UIView > UIView > IGListCollectionView），
@@ -66,11 +68,49 @@ static const NSTimeInterval kHealerConfirmTTL   = 3.0;
 // 已知空白类（已经锁定过的 cell 类）再次判空时只需 2 次确认：
 // 数据刷新会清空行记录，用 2 次把「还原 → 再收掉」的可见空窗压到 1.2s 内。
 static const NSInteger kHealerKnownClassConfirmTicks = 2;
+// 行记录不是永久有效的：数据快照校验只覆盖「看得见的变化」，
+// 一个滚出屏幕、之后被 App 换掉数据源的行会留下僵尸记录，
+// 等下次某个 indexPath 复用时把完全无关的正常内容收成 0 高。
+// 每轮扫描都会刷新仍在观察的行的 lastSeen，超过这个时长没再见过就作废。
+static const NSTimeInterval kHealerRowTTL      = 45.0;
 
 /// 实例级「已确认是空占位」标记（存 CFAbsoluteTime）。
 /// 钩子只对带这个标记、且当前仍判空的实例生效：cell 复用成普通行后，
 /// 实时判空会立刻返回 NO，零高度不会传染给正常条目。
 static void *kFLEXingHealerConfirmedKey = &kFLEXingHealerConfirmedKey;
+
+/// 诊断计数（原子，尺寸钩子每帧可能被调用几十次，不能为计数加锁）。
+/// 「F6 没生效」时先读 exitCalls：0 = 这条通道根本没被调用（钩子没装 / 布局不问它），
+/// 有数但没效果再看 protectedBy 是不是被判据放行了。
+typedef NS_ENUM(NSInteger, FLEXingHealerExitKind) {
+    FLEXingHealerExitPCAttrs = 0,
+    FLEXingHealerExitSize,
+    FLEXingHealerExitSizePrio,
+    FLEXingHealerExitSizeForItem,
+    FLEXingHealerExitHeightForRow,
+    FLEXingHealerExitKindCount,
+};
+static int32_t gHealerExitHits[FLEXingHealerExitKindCount];
+static const char * const kFLEXingHealerExitNames[] = {
+    "preferredLayoutAttributes", "systemLayoutSize", "systemLayoutSizePrio",
+    "sizeForItem", "heightForRow"
+};
+static inline void FLEXingHealerNoteExit(FLEXingHealerExitKind kind) {
+    __sync_fetch_and_add(&gHealerExitHits[kind], 1);
+}
+
+typedef NS_ENUM(NSInteger, FLEXingHealerProtectionKind) {
+    FLEXingHealerProtectionNone = 0,
+    FLEXingHealerProtectionOffscreenContainer,
+    FLEXingHealerProtectionHiddenContainer,
+    FLEXingHealerProtectionSinglePageMedia,
+    FLEXingHealerProtectionZoomableImage,
+    FLEXingHealerProtectionKindCount,
+};
+static int32_t gHealerProtectionHits[FLEXingHealerProtectionKindCount];
+static const char * const kFLEXingHealerProtectionNames[] = {
+    "none", "offscreenContainer", "hiddenContainer", "singlePageMedia", "zoomableImage"
+};
 
 #pragma mark - Hook 记录
 
@@ -112,6 +152,9 @@ static NSLock *gStateLock;                  // 保护 size/height 来源表与 g
 @property (nonatomic, assign) CGFloat height;
 @property (nonatomic, assign) NSInteger confirms;
 @property (nonatomic, assign) CFAbsoluteTime lastSeen;
+/// 记账那一刻统一准入闸门的结果。按 indexPath 查询的尺寸钩子拿不到 cell，
+/// 只能读这个标志，所以「整屏单页 / 可缩放图片」这类保护必须随记录一起存下来。
+@property (nonatomic, assign) BOOL protectedRow;
 @end
 
 @implementation FLEXingHealerBlankRow
@@ -171,7 +214,11 @@ static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *i
             row = state.rows[FLEXingHealerRowKey(indexPath)];
         }
     }
-    BOOL blank = (row != nil && row.confirms >= kHealerConfirmTicks);
+    // 三道闸：已确认、放行判据没把它保护起来、且近期还被扫描见过。
+    BOOL blank = (row != nil &&
+                  row.confirms >= kHealerConfirmTicks &&
+                  !row.protectedRow &&
+                  CFAbsoluteTimeGetCurrent() - row.lastSeen <= kHealerRowTTL);
     [gStateLock unlock];
     return blank;
 }
@@ -252,6 +299,9 @@ static FLEXingHealerHookRecord *FLEXingHealerRecordForClass(Class cls) {
 // 前置声明：这几个判定定义在「空白判定」段，尺寸钩子要先用到（C 函数没有隐式声明）。
 static BOOL FLEXingHealerRowIsSinglePageMedia(UIView *container, CGFloat rowHeight);
 static UIScrollView *FLEXingHealerOwningScrollView(UIView *view);
+/// 唯一准入闸门：任何「把某行收成 0.01」的出口都必须先过它。
+/// 判据只在这个函数里增删，杜绝「新增一条通道忘了加保护」这类反复出现的事故。
+static BOOL FLEXingHealerRowIsProtected(UIScrollView *container, CGFloat proposedHeight, id cell);
 
 /// 尺寸来源（delegate / datasource）返回原尺寸，但若这行已被确认为空白行，则把高度收掉。
 /// 不自己搬 frame：让 layout 用 0 高重新算一遍，后续行、contentSize 都由它自己处理。
@@ -259,6 +309,7 @@ static CGSize FLEXingHealerSizeForItem(id self, SEL _cmd,
                                        UICollectionView *collectionView,
                                        UICollectionViewLayout *layout,
                                        NSIndexPath *indexPath) {
+    FLEXingHealerNoteExit(FLEXingHealerExitSizeForItem);
     FLEXingHealerSizeSourceRecord *record = nil;
     if (gSizeSourceRecords) {
         [gStateLock lock];
@@ -288,7 +339,7 @@ static CGSize FLEXingHealerSizeForItem(id self, SEL _cmd,
     }
 
     // 整屏单页（照片浏览器 / 全屏翻页）：内容还没加载完时和空白行无法区分，直接放行。
-    if (FLEXingHealerRowIsSinglePageMedia(collectionView, size.height)) return size;
+    if (FLEXingHealerRowIsProtected(collectionView, size.height, nil)) return size;
     if (!FLEXingHealerRowIsBlank(collectionView, indexPath)) return size;
     if (size.height <= 0.5) return size;   // 已经是零高度，不重复收
     return CGSizeMake(size.width, 0.01);   // 极小非零值，避免被当成「未计算」
@@ -304,30 +355,37 @@ static BOOL FLEXingHealerInstallSizeSourceForClass(Class cls) {
     if (already) return YES;
 
     SEL selector = kFLEXingHealerSizeForItemSEL;
-    BOOL addedMethod = NO;
-    IMP original = NULL;
     Method own = FLEXingHealerOwnMethod(cls, selector);
-    if (own) {
-        if (!FLEXingHealerSignatureOK(own, "{CGSize")) return NO;
-        original = method_setImplementation(own, (IMP)FLEXingHealerSizeForItem);
-        if (!original) return NO;
-    } else {
-        Method inherited = class_getInstanceMethod(cls, selector);
-        if (!inherited || !FLEXingHealerSignatureOK(inherited, "{CGSize")) return NO;
-        original = method_getImplementation(inherited);
-        const char *typeEncoding = method_getTypeEncoding(inherited);
-        if (!original || !typeEncoding) return NO;
-        if (!class_addMethod(cls, selector, (IMP)FLEXingHealerSizeForItem, typeEncoding)) return NO;
-        addedMethod = YES;
-    }
+    Method source = own ? own : class_getInstanceMethod(cls, selector);
+    if (!source || !FLEXingHealerSignatureOK(source, "{CGSize")) return NO;
+    // collectionView:layout:sizeForItemAtIndexPath: = self + _cmd + 3 个参数
+    if (method_getNumberOfArguments(source) != 5) return NO;
+    IMP original = method_getImplementation(source);
+    const char *typeEncoding = method_getTypeEncoding(source);
+    if (!original || !typeEncoding) return NO;
+    BOOL addedMethod = (own == NULL);
 
+    // 先登记、后换 IMP：钩子一旦生效就必须能查到原实现。反过来做会留出一个窗口，
+    // 窗口里钩子会退到「父类实现」—— 与 App 自己重写的 sizeForItem 完全不同，
+    // 布局拿到的是凭空来的尺寸。
     FLEXingHealerSizeSourceRecord *record = [FLEXingHealerSizeSourceRecord new];
     record.cls = cls;
     record.original = original;
     record.addedMethod = addedMethod;
     [gStateLock lock];
+    if (gSizeSourceRecords[key]) { [gStateLock unlock]; return YES; }
     gSizeSourceRecords[key] = record;
     [gStateLock unlock];
+
+    BOOL ok = own ? (method_setImplementation(own, (IMP)FLEXingHealerSizeForItem) != NULL)
+                  : class_addMethod(cls, selector, (IMP)FLEXingHealerSizeForItem,
+                                    typeEncoding);
+    if (!ok) {
+        [gStateLock lock];
+        [gSizeSourceRecords removeObjectForKey:key];
+        [gStateLock unlock];
+        return NO;
+    }
     return YES;
 }
 
@@ -370,6 +428,7 @@ static void FLEXingHealerRevertSizeSourceHooks(void) {
 static CGFloat FLEXingHealerHeightForRow(id self, SEL _cmd,
                                          UITableView *tableView,
                                          NSIndexPath *indexPath) {
+    FLEXingHealerNoteExit(FLEXingHealerExitHeightForRow);
     FLEXingHealerSizeSourceRecord *record = nil;
     if (gHeightSourceRecords) {
         [gStateLock lock];
@@ -397,7 +456,7 @@ static CGFloat FLEXingHealerHeightForRow(id self, SEL _cmd,
     }
 
     // 整屏单页 / 照片浏览器一律放行（不能只看「看起来是空白」就收掉）。
-    if (FLEXingHealerRowIsSinglePageMedia(tableView, height)) return height;
+    if (FLEXingHealerRowIsProtected(tableView, height, nil)) return height;
     if (!FLEXingHealerRowIsBlank(tableView, indexPath)) return height;
     if (height <= 0.5) return height;
     return 0.01;
@@ -420,30 +479,36 @@ static BOOL FLEXingHealerInstallHeightSourceForClass(Class cls) {
     if (already) return YES;
 
     SEL selector = kFLEXingHealerHeightForRowSEL;
-    BOOL addedMethod = NO;
-    IMP original = NULL;
     Method own = FLEXingHealerOwnMethod(cls, selector);
-    if (own) {
-        if (!FLEXingHealerHeightSignatureOK(own)) return NO;
-        original = method_setImplementation(own, (IMP)FLEXingHealerHeightForRow);
-        if (!original) return NO;
-    } else {
-        Method inherited = class_getInstanceMethod(cls, selector);
-        if (!inherited || !FLEXingHealerHeightSignatureOK(inherited)) return NO;
-        original = method_getImplementation(inherited);
-        const char *typeEncoding = method_getTypeEncoding(inherited);
-        if (!original || !typeEncoding) return NO;
-        if (!class_addMethod(cls, selector, (IMP)FLEXingHealerHeightForRow, typeEncoding)) return NO;
-        addedMethod = YES;
-    }
+    Method source = own ? own : class_getInstanceMethod(cls, selector);
+    if (!source || !FLEXingHealerHeightSignatureOK(source)) return NO;
+    // tableView:heightForRowAtIndexPath: = self + _cmd + 2 个参数
+    if (method_getNumberOfArguments(source) != 4) return NO;
+    IMP original = method_getImplementation(source);
+    const char *typeEncoding = method_getTypeEncoding(source);
+    if (!original || !typeEncoding) return NO;
+    BOOL addedMethod = (own == NULL);
 
+    // 与 sizeForItem 对称：先登记记录，再换 IMP，避免钩子生效后查不到原实现
+    // 而退去调用父类高度（那会把所有行的高度改掉，不只是空白行）。
     FLEXingHealerSizeSourceRecord *record = [FLEXingHealerSizeSourceRecord new];
     record.cls = cls;
     record.original = original;
     record.addedMethod = addedMethod;
     [gStateLock lock];
+    if (gHeightSourceRecords[key]) { [gStateLock unlock]; return YES; }
     gHeightSourceRecords[key] = record;
     [gStateLock unlock];
+
+    BOOL ok = own ? (method_setImplementation(own, (IMP)FLEXingHealerHeightForRow) != NULL)
+                  : class_addMethod(cls, selector, (IMP)FLEXingHealerHeightForRow,
+                                    typeEncoding);
+    if (!ok) {
+        [gStateLock lock];
+        [gHeightSourceRecords removeObjectForKey:key];
+        [gStateLock unlock];
+        return NO;
+    }
     return YES;
 }
 
@@ -563,7 +628,13 @@ static BOOL FLEXingHealerChainVisible(UIView *view, BOOL includeSelf) {
 
 /// contentView 子树是否「整体不可见」：所有叶子要么 hidden / 全透明，
 /// 要么尺寸为 0；无子视图也算空。超预算一律返回 NO（不敢断言就不动）。
-static BOOL FLEXingHealerSubtreeAllInvisible(UIView *view, NSInteger depth, NSInteger *visited) {
+///
+/// ignoreZeroSize = YES 用于「这一行已经被我们收成 0.01」的场景：此时子视图
+/// 尺寸归零是坍陷的**结果**，不是「没内容」的证据。若继续拿它判空，就会自锁 ——
+/// 图片/文字加载回来后子视图仍被 Auto Layout 压成 0 高，记录永远等不到撤销，
+/// 行再也长不回来（1.7.20 照片浏览器事故的根因之一）。
+static BOOL FLEXingHealerSubtreeAllInvisible(UIView *view, NSInteger depth,
+                                             NSInteger *visited, BOOL ignoreZeroSize) {
     if (!view) return YES;
     if (depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
     (*visited)++;
@@ -572,11 +643,13 @@ static BOOL FLEXingHealerSubtreeAllInvisible(UIView *view, NSInteger depth, NSIn
 
     NSArray<UIView *> *subviews = view.subviews;
     if (subviews.count == 0) {
+        if (ignoreZeroSize) return NO;
         CGSize size = view.bounds.size;
         return size.width <= 0.5 || size.height <= 0.5;
     }
     for (UIView *subview in subviews) {
-        if (!FLEXingHealerSubtreeAllInvisible(subview, depth + 1, visited)) return NO;
+        if (!FLEXingHealerSubtreeAllInvisible(subview, depth + 1, visited,
+                                              ignoreZeroSize)) return NO;
     }
     return YES;
 }
@@ -602,8 +675,11 @@ static BOOL FLEXingHealerCellContentInvisible(id cell) {
     if (!contentView) return NO;
     if (contentView.subviews.count == 0) return YES;
 
+    // 已被收掉的行：尺寸归零是坍陷结果，只认 hidden / alpha 这类真实隐藏信号。
+    BOOL collapsed = view.bounds.size.height < 1.0 ||
+                     contentView.bounds.size.height < 1.0;
     NSInteger visited = 0;
-    return FLEXingHealerSubtreeAllInvisible(contentView, 0, &visited);
+    return FLEXingHealerSubtreeAllInvisible(contentView, 0, &visited, collapsed);
 }
 
 /// 扫描期判据：内容不可见，且这一行确实还占着值得回收的高度。
@@ -638,6 +714,36 @@ static BOOL FLEXingHealerCellHasZoomableScrollView(id cell) {
     if (!contentView) return NO;
     NSInteger visited = 0;
     return FLEXingHealerViewHasZoomableScrollView(contentView, 0, &visited);
+}
+
+/// F6 的唯一准入闸门：所有「把某行收成 0.01」的出口都必须先过它。
+/// 以前这些判据散在五个尺寸出口 + 三个记账入口里，每加一条通道都要人工记得
+/// 复制一遍 —— 1.7.20 的照片浏览器误收就是漏了一处，1.7.21 又新增了表格通道。
+/// 现在「什么行不许收」只在这里定义，新增通道漏掉调用时最坏只是不生效，
+/// 不会再从另一条路径把正常内容收掉。
+static BOOL FLEXingHealerRowIsProtected(UIScrollView *container, CGFloat proposedHeight, id cell) {
+    // 已经脱离视图树的列表：不该再动，也不该留着旧记录。
+    if (container && container.window == nil) {
+        __sync_fetch_and_add(&gHealerProtectionHits[FLEXingHealerProtectionOffscreenContainer], 1);
+        return YES;
+    }
+    // 列表自身藏在 hidden / 全透明子树里：那块「空白」是整块被隐藏，不是占位行。
+    if (container && !FLEXingHealerChainVisible(container, YES)) {
+        __sync_fetch_and_add(&gHealerProtectionHits[FLEXingHealerProtectionHiddenContainer], 1);
+        return YES;
+    }
+    // 整屏单页 / 满屏翻页器：内容还在下载，收掉就再也长不回来。
+    // container 为 nil 时内部用屏幕高度兜底，独立 sizing cell 也能过这一关。
+    if (FLEXingHealerRowIsSinglePageMedia(container, proposedHeight)) {
+        __sync_fetch_and_add(&gHealerProtectionHits[FLEXingHealerProtectionSinglePageMedia], 1);
+        return YES;
+    }
+    // 子树里有可缩放 scrollView（捏合放大）：空白只代表图片还没来。
+    if (cell && FLEXingHealerCellHasZoomableScrollView(cell)) {
+        __sync_fetch_and_add(&gHealerProtectionHits[FLEXingHealerProtectionZoomableImage], 1);
+        return YES;
+    }
+    return NO;
 }
 
 /// 「这个视图类像广告」：自身类名不命中时沿父类链向上再查至多 3 层。
@@ -703,12 +809,15 @@ static BOOL FLEXingHealerShouldCollapse(id cell) {
     }
     if (!contentView || contentView.subviews.count == 0) return NO;
     NSInteger visited = 0;
-    return FLEXingHealerSubtreeAllInvisible(contentView, 0, &visited);
+    // 钩子期的独立 sizing cell 可能本来就是 0 尺寸，这里不能启用 ignoreZeroSize，
+    // 否则「空壳 / 全零尺寸」这类真正的空白会永远量不出来。
+    return FLEXingHealerSubtreeAllInvisible(contentView, 0, &visited, NO);
 }
 
 #pragma mark - 通道 1/2：cell 尺寸钩子
 
 static id FLEXingHealerPCAttrs(id self, SEL _cmd, id layoutAttributes) {
+    FLEXingHealerNoteExit(FLEXingHealerExitPCAttrs);
     FLEXingHealerHookRecord *record = FLEXingHealerRecordForClass([self class]);
     // 映射已空（卸载/热重载）但方法还没换回去：绝不能凭空造尺寸，原样返回。
     if (!record) return layoutAttributes;
@@ -723,14 +832,15 @@ static id FLEXingHealerPCAttrs(id self, SEL _cmd, id layoutAttributes) {
     CGRect frame = attributes.frame;
     if (frame.size.height <= 0.5) return attributes;   // 已经是零高度，不重复改
     // 整屏单页：照片浏览器刚弹出时内部还在加载，收掉就再也长不回来。
-    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)self),
-                                          frame.size.height)) return attributes;
+    if (FLEXingHealerRowIsProtected(FLEXingHealerOwningScrollView((UIView *)self),
+                                    frame.size.height, self)) return attributes;
     frame.size.height = 0.01;                           // 极小非零值，避免被当成“未计算”
     attributes.frame = frame;
     return attributes;
 }
 
 static CGSize FLEXingHealerSize(id self, SEL _cmd, CGSize targetSize) {
+    FLEXingHealerNoteExit(FLEXingHealerExitSize);
     FLEXingHealerHookRecord *record = FLEXingHealerRecordForClass([self class]);
     if (!record) return targetSize;   // 映射已空：原样返回，不凭空造尺寸
     CGSize size = targetSize;
@@ -738,8 +848,8 @@ static CGSize FLEXingHealerSize(id self, SEL _cmd, CGSize targetSize) {
         size = ((CGSize (*)(id, SEL, CGSize))record.origSize)(self, _cmd, targetSize);
     }
     if (!FLEXingHealerShouldCollapse(self)) return size;
-    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)self),
-                                          size.height)) {
+    if (FLEXingHealerRowIsProtected(FLEXingHealerOwningScrollView((UIView *)self),
+                                    size.height, self)) {
         return size;
     }
     return CGSizeMake(size.width, 0.01);
@@ -747,6 +857,7 @@ static CGSize FLEXingHealerSize(id self, SEL _cmd, CGSize targetSize) {
 
 static CGSize FLEXingHealerSizePrio(id self, SEL _cmd, CGSize targetSize,
                                     float horizontalPriority, float verticalPriority) {
+    FLEXingHealerNoteExit(FLEXingHealerExitSizePrio);
     FLEXingHealerHookRecord *record = FLEXingHealerRecordForClass([self class]);
     if (!record) return targetSize;   // 映射已空：原样返回，不凭空造尺寸
     CGSize size = targetSize;
@@ -755,8 +866,8 @@ static CGSize FLEXingHealerSizePrio(id self, SEL _cmd, CGSize targetSize,
             self, _cmd, targetSize, horizontalPriority, verticalPriority);
     }
     if (!FLEXingHealerShouldCollapse(self)) return size;
-    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)self),
-                                          size.height)) {
+    if (FLEXingHealerRowIsProtected(FLEXingHealerOwningScrollView((UIView *)self),
+                                    size.height, self)) {
         return size;
     }
     return CGSizeMake(size.width, 0.01);
@@ -1110,14 +1221,13 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     if (height < 0.5) return NO;
     // 矮行（分隔条 / 说明行）不处理；也不清标记，避免影响已锁定的判定。
     if (height < kHealerMinHeight) return NO;
-    // 整屏单页（照片浏览器 / 全屏翻页）：不能当空白行收掉。
-    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)cell), height)) {
+    // 唯一准入闸门：整屏单页 / 满屏翻页器 / 可缩放图片 / 隐藏子树，一律不收。
+    if (FLEXingHealerRowIsProtected(FLEXingHealerOwningScrollView((UIView *)cell),
+                                    height, cell)) {
         return NO;
     }
 
     BOOL looksEmpty = FLEXingHealerCellLooksEmpty(cell);
-    // 可缩放的照片查看器：空白只代表图片还在下载，不是占位行。
-    if (looksEmpty && FLEXingHealerCellHasZoomableScrollView(cell)) return NO;
     if (!looksEmpty) {
         [self.probeCounts removeObjectForKey:className];
         objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
@@ -1267,18 +1377,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     UIView *view = (UIView *)cell;
     CGFloat height = view.bounds.size.height;
     NSNumber *key = FLEXingHealerRowKey(indexPath);
-    // 整屏单页（照片浏览器 / 全屏翻页）不归 F6 管：它刚出现时内容往往还没加载，
-    // 收成 0.01 就再也长不回来。顺手把旧版本可能留下的行记录撤掉。
-    if (FLEXingHealerRowIsSinglePageMedia(collectionView, height)) {
+    // 唯一准入闸门：受保护的行不但不收，还要把旧版本可能留下的记录撤掉。
+    if (FLEXingHealerRowIsProtected(collectionView, height, cell)) {
         [self _dropRowForKey:key inCollectionView:collectionView];
         return;
     }
     BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
-    // 可缩放的照片查看器同理：空白只代表图片还在下载。
-    if (contentInvisible && FLEXingHealerCellHasZoomableScrollView(cell)) {
-        [self _dropRowForKey:key inCollectionView:collectionView];
-        return;
-    }
 
     // 内容看得见：这已经不是空白行，撤销记录（包括我们自己收成 0.01 的行）。
     // 先看一眼这个列表有没有记录，绝大多数正常行连锁都不用进。
@@ -1291,7 +1395,17 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         return;
     }
     // 高度已经很小且内容仍不可见：本来就被收掉了，保持现状，不要重复记账。
-    if (height < kHealerMinHeight) return;
+    // 但要刷新 lastSeen，否则稳态的空白行会在 TTL 到期后被当成僵尸记录作废，
+    // 出现「收掉 → 45s 后自己弹回来 → 再收」的周期跳动。
+    if (height < kHealerMinHeight) {
+        [gStateLock lock];
+        FLEXingHealerContainerState *collapsedState =
+            [gContainerStates objectForKey:collectionView];
+        FLEXingHealerBlankRow *collapsedRow = collapsedState.rows[key];
+        if (collapsedRow) collapsedRow.lastSeen = CFAbsoluteTimeGetCurrent();
+        [gStateLock unlock];
+        return;
+    }
 
     NSString *className = NSStringFromClass([view class]);
     BOOL knownClass = [gKnownBlankClasses containsObject:className];
@@ -1314,6 +1428,16 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         [gContainerStates setObject:state forKey:collectionView];
     }
     FLEXingHealerBlankRow *row = state.rows[key];
+    if (row && row.cellClassName.length > 0 &&
+        ![row.cellClassName isEqualToString:className]) {
+        // 这个 indexPath 现在显示的是另一种 cell（顶部插入 / 下拉刷新 / 数据源重建）。
+        // 按 indexPath 粘住的记录已经错位，继续用它返回 0.01 会把正常内容收掉。
+        // 立刻撤销，本轮不重新登记 —— 下一轮用新 cell 走完整确认流程。
+        [state.rows removeObjectForKey:key];
+        [gStateLock unlock];
+        [self _requestInvalidate:collectionView minInterval:0.2];
+        return;
+    }
     if (!row) {
         row = [FLEXingHealerBlankRow new];
         // 藏掉的是广告类子视图：确定性信号，直接到阈值，第一轮就收掉这一行。
@@ -1331,6 +1455,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     row.cellClassName = className;
     row.height = height;
     row.lastSeen = CFAbsoluteTimeGetCurrent();
+    row.protectedRow = NO;   // 能走到这里说明已经过了唯一准入闸门
 
     if (row.confirms == kHealerConfirmTicks) {
         reachedThreshold = YES;
@@ -1494,20 +1619,25 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     UIView *view = (UIView *)cell;
     CGFloat height = view.bounds.size.height;
     NSNumber *key = FLEXingHealerRowKey(indexPath);
-    if (FLEXingHealerRowIsSinglePageMedia(tableView, height)) {
+    if (FLEXingHealerRowIsProtected(tableView, height, cell)) {
         [self _dropRowForKey:key inCollectionView:tableView];
         return;
     }
     BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
-    if (contentInvisible && FLEXingHealerCellHasZoomableScrollView(cell)) {
-        [self _dropRowForKey:key inCollectionView:tableView];
-        return;
-    }
     if (!contentInvisible) {
         [self _dropRowForKey:key inCollectionView:tableView];
         return;
     }
-    if (height < kHealerMinHeight) return;
+    // 已被收掉的行：维持 lastSeen，避免 TTL 到期后出现周期性弹回。
+    if (height < kHealerMinHeight) {
+        [gStateLock lock];
+        FLEXingHealerContainerState *collapsedState =
+            [gContainerStates objectForKey:tableView];
+        FLEXingHealerBlankRow *collapsedRow = collapsedState.rows[key];
+        if (collapsedRow) collapsedRow.lastSeen = CFAbsoluteTimeGetCurrent();
+        [gStateLock unlock];
+        return;
+    }
 
     // 首次登记前补一次数据快照：RowIsBlank 需要用它校验下标，缺了会当成「不空」。
     [gStateLock lock];
@@ -1530,6 +1660,15 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         [gContainerStates setObject:state forKey:tableView];
     }
     FLEXingHealerBlankRow *row = state.rows[key];
+    if (row && row.cellClassName.length > 0 &&
+        ![row.cellClassName isEqualToString:className]) {
+        // 与 collection 侧对称：indexPath 上换了另一种 cell，旧记录已错位，
+        // 继续用它会让 heightForRow 把正常内容返回成 0.01。
+        [state.rows removeObjectForKey:key];
+        [gStateLock unlock];
+        [self _requestInvalidate:tableView minInterval:0.2];
+        return;
+    }
     if (!row) {
         row = [FLEXingHealerBlankRow new];
         row.confirms = hiddenAdSignal ? kHealerConfirmTicks
@@ -1541,6 +1680,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     row.cellClassName = className;
     row.height = height;
     row.lastSeen = CFAbsoluteTimeGetCurrent();
+    row.protectedRow = NO;   // 能走到这里说明已经过了唯一准入闸门
     if (row.confirms == kHealerConfirmTicks) announce = YES;
     if (row.confirms >= kHealerConfirmTicks && (announce || self.tickCount % 10 == 0)) {
         needsHook = YES;
@@ -1615,8 +1755,15 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         // 一次「空更新」会让 tableView 重新逐行问高度，不重建 cell、不播动画。
         UITableView *tableView = (UITableView *)collectionView;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [tableView beginUpdates];
-            [tableView endUpdates];
+            // 页面已经被 pop / 窗口已摘掉时不要再动它；数据源正在批量更新期间
+            // 空更新会抛 NSInternalInconsistencyException —— 自愈绝不能把宿主 App 弄崩。
+            if (tableView.window == nil) return;
+            @try {
+                [tableView beginUpdates];
+                [tableView endUpdates];
+            } @catch (__unused NSException *exception) {
+                NSLog(@"[FlexPatch] 占位自愈：表格重排与宿主批量更新冲突，跳过本轮");
+            }
         });
     }
 }
@@ -1851,6 +1998,25 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
     info[@"heightSourceClasses"] = [heightSources copy];
     info[@"knownBlankClasses"] = [[gKnownBlankClasses allObjects] copy];
+    // 统一准入闸门放行的原因分布：下次「该收没收」先读这里，
+    // 一眼分清是判据主动放行（怕误收）还是尺寸通道根本没被调用。
+    NSMutableDictionary<NSString *, NSNumber *> *protections = [NSMutableDictionary dictionary];
+    for (NSInteger i = FLEXingHealerProtectionNone + 1;
+         i < FLEXingHealerProtectionKindCount; i++) {
+        int32_t hits = gHealerProtectionHits[i];
+        if (hits <= 0) continue;
+        NSString *name = [NSString stringWithUTF8String:kFLEXingHealerProtectionNames[i]];
+        if (name.length > 0) protections[name] = @(hits);
+    }
+    info[@"protectedBy"] = [protections copy];
+    NSMutableDictionary<NSString *, NSNumber *> *exitCalls = [NSMutableDictionary dictionary];
+    for (NSInteger i = 0; i < FLEXingHealerExitKindCount; i++) {
+        int32_t hits = gHealerExitHits[i];
+        if (hits <= 0) continue;
+        NSString *name = [NSString stringWithUTF8String:kFLEXingHealerExitNames[i]];
+        if (name.length > 0) exitCalls[name] = @(hits);
+    }
+    info[@"exitCalls"] = [exitCalls copy];
     if (self.lastProbeSummary) info[@"lastProbe"] = self.lastProbeSummary;
 
     // 固定尺寸通道的「已经收掉哪些行」，每项形如 "列表类名#s-i=高度@确认次数"（含表格）。
