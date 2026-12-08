@@ -1348,6 +1348,158 @@ static NSArray<NSDictionary *> *FLEXingAIAdCandidateRows(NSArray *windowNodes, N
     return rows;
 }
 
+/// 子树里有没有广告文案。模板广告的素材容器常叫 NANativeTemplateView /
+/// CSJInterView 之类，类名不带 ad 词，但文案里几乎总会有「广告来源：xxx」、
+/// 「立即查看」这类硬标识。用它把整棵素材子树归回广告分支，否则会被误算成
+/// 「这一页还有正文」，和整页广告位的结论自相矛盾。
+/// 只读已采集的 texts，最深 6 层，导出时一次性执行。
+static BOOL FLEXingAINodeSubtreeHasAdText(NSDictionary *node, NSUInteger depth) {
+    if (depth > 6) return NO;
+    NSArray *texts = [node[@"texts"] isKindOfClass:NSArray.class] ? node[@"texts"] : nil;
+    NSArray<NSString *> *marks = @[@"广告来源", @"广告", @"推广", @"赞助", @"Sponsored",
+                                   @"立即查看", @"立即下载", @"立即安装", @"查看详情", @"穿山甲"];
+    for (id raw in texts ?: @[]) {
+        NSString *s = [raw isKindOfClass:NSString.class] ? raw : nil;
+        if (s.length == 0) continue;
+        for (NSString *mark in marks) {
+            if ([s containsString:mark]) return YES;
+        }
+    }
+    NSArray *kids = [node[@"children"] isKindOfClass:NSArray.class] ? node[@"children"] : @[];
+    for (NSDictionary *kid in kids) {
+        if (FLEXingAINodeSubtreeHasAdText(kid, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+/// 在单个页容器里找「铺满整页的广告覆盖视图」。只按类名 + 尺寸走窄口径，
+/// 不把「子树含广告文案」向下传播 —— 否则页容器会先把整页标成广告分支，
+/// 真正的覆盖视图反而被吞掉。写成静态 C 函数，避免递归 block 自捕获的循环引用。
+static void FLEXingAIScanPageForOverlays(NSDictionary *node, BOOL inAdSubtree, NSUInteger depth,
+                                         CGFloat pageW, CGFloat pageH,
+                                         NSMutableArray *overlays) {
+    if (depth > 8) return;
+    NSString *cn = node[@"className"] ?: @"";
+    BOOL nameAd = FLEXingAILooksLikeAdClass(cn);
+    NSDictionary *f = [node[@"frame"] isKindOfClass:NSDictionary.class] ? node[@"frame"] : nil;
+    CGFloat w = (CGFloat)[f[@"width"] doubleValue], h = (CGFloat)[f[@"height"] doubleValue];
+    if (!inAdSubtree && nameAd && w >= pageW * 0.8 && h >= pageH * 0.7) {
+        [overlays addObject:node];
+    }
+    NSArray *kids = [node[@"children"] isKindOfClass:NSArray.class] ? node[@"children"] : @[];
+    for (NSDictionary *kid in kids) {
+        FLEXingAIScanPageForOverlays(kid, inAdSubtree || nameAd, depth + 1, pageW, pageH, overlays);
+    }
+}
+
+/// 整页广告位索引：UC 小说 / 漫画 / 图集这类 App 会把广告做成翻页器里
+/// 独占的一「页」，不是列表里的一行。视图层 hidden 只会让这一页变空白，
+/// 页槽位仍由 pageDataSource 决定 —— F6 只收 cell 行高，对页完全无效。
+/// 这里从已采集节点纯归纳出这种结构，让分析包自己给出结论，
+/// 不必每次靠人工翻视图树才发现「去掉广告还是整页空白」。
+/// 只读快照：不访问运行时视图对象、不改任何视图。
+static NSArray<NSDictionary *> *FLEXingAIFullPageAdSlotRows(NSArray *windowNodes, NSUInteger limit) {
+    NSMutableArray *flat = [NSMutableArray array];
+    FLEXingAICollectNodeRows(windowNodes, 0, kFLEXingAIMaxViewDepth, flat, kFLEXingAIMaxViewNodes);
+
+    // 用顶层 window 的 frame 近似屏幕尺寸，不新增 UIScreen 运行时访问。
+    CGFloat screenW = 390, screenH = 844;
+    for (NSDictionary *node in flat) {
+        if ([node[@"depth"] integerValue] != 0) continue;
+        NSDictionary *f = [node[@"frame"] isKindOfClass:NSDictionary.class] ? node[@"frame"] : nil;
+        CGFloat w = (CGFloat)[f[@"width"] doubleValue], h = (CGFloat)[f[@"height"] doubleValue];
+        if (w > 0 && h > 0) { screenW = w; screenH = h; break; }
+    }
+
+    Class scrollClass = NSClassFromString(@"UIScrollView");
+    if (!scrollClass) return @[];
+    NSMutableArray *rows = [NSMutableArray array];
+
+    for (NSDictionary *node in flat) {
+        if (rows.count >= limit) break;
+        NSString *scrollName = node[@"className"] ?: @"";
+        Class cls = NSClassFromString(scrollName);
+        if (!cls || ![cls isSubclassOfClass:scrollClass]) continue;
+        // UITableView / UICollectionView 有自己的 cell 行高通道（F6），别当翻页器。
+        if ([scrollName containsString:@"TableView"] || [scrollName containsString:@"CollectionView"]) continue;
+        NSDictionary *sf = [node[@"frame"] isKindOfClass:NSDictionary.class] ? node[@"frame"] : nil;
+        CGFloat sw = (CGFloat)[sf[@"width"] doubleValue], sh = (CGFloat)[sf[@"height"] doubleValue];
+        if (sw < screenW * 0.8 || sh < screenH * 0.5) continue;
+
+        NSArray *children = [node[@"children"] isKindOfClass:NSArray.class] ? node[@"children"] : @[];
+        NSMutableArray *pages = [NSMutableArray array];
+        NSMutableSet<NSString *> *pageXs = [NSMutableSet set];
+        for (NSDictionary *child in children) {
+            if (![child isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *cf = [child[@"frame"] isKindOfClass:NSDictionary.class] ? child[@"frame"] : nil;
+            CGFloat cw = (CGFloat)[cf[@"width"] doubleValue], ch = (CGFloat)[cf[@"height"] doubleValue];
+            // 页容器与滚动容器等宽、近等高，按绝对 x 依次排开（UC 用 ~60000pt
+            // 的超宽 contentSize + 3 个复用页容器模拟无限翻页）。
+            if (cw < sw * 0.8 || cw > sw * 1.2 || ch < sh * 0.7 || ch > sh * 1.25) continue;
+            [pages addObject:child];
+            [pageXs addObject:[NSString stringWithFormat:@"%.0f", [cf[@"x"] doubleValue]]];
+        }
+        if (pages.count < 2 || pageXs.count < 2) continue;
+
+        for (NSDictionary *page in pages) {
+            if (rows.count >= limit) break;
+            NSDictionary *pf = [page[@"frame"] isKindOfClass:NSDictionary.class] ? page[@"frame"] : nil;
+            CGFloat pw = (CGFloat)[pf[@"width"] doubleValue], ph = (CGFloat)[pf[@"height"] doubleValue];
+            if (pw <= 0 || ph <= 0) continue;
+
+            // 找铺满整页的广告覆盖视图。只按「类名 + 尺寸 + 不在广告子树内」
+            // 走窄口径，绝不把「子树含广告文案」向下传播 —— 否则页容器会先把
+            // 整页标成广告分支，真正的覆盖视图反而被吞掉，一个 slot 都找不到。
+            NSMutableArray *overlays = [NSMutableArray array];
+            FLEXingAIScanPageForOverlays(page, NO, 0, pw, ph, overlays);
+
+            // 正文容器：页容器直接子视图里「不是广告类、子树没有广告文案、
+            // 且自己还有内容」的节点。UC 的广告页只有空的 UIView 正文容器 +
+            // 模板广告素材，所以这里是 0 —— 正好佐证「这页本来就没有正文」。
+            NSUInteger bodyCount = 0;
+            NSMutableArray *bodyClasses = [NSMutableArray array];
+            for (NSDictionary *child in ([page[@"children"] isKindOfClass:NSArray.class] ? page[@"children"] : @[])) {
+                NSString *cn = child[@"className"] ?: @"";
+                if (FLEXingAILooksLikeAdClass(cn)) continue;
+                if (FLEXingAINodeSubtreeHasAdText(child, 0)) continue;
+                NSArray *kids = [child[@"children"] isKindOfClass:NSArray.class] ? child[@"children"] : @[];
+                if (kids.count == 0) continue;
+                bodyCount++;
+                if (bodyClasses.count < 6 && ![bodyClasses containsObject:cn]) [bodyClasses addObject:cn];
+            }
+
+            if (overlays.count == 0) continue;
+            NSMutableArray *overlayIds = [NSMutableArray array], *overlayNames = [NSMutableArray array];
+            NSUInteger hiddenOverlays = 0;
+            for (NSDictionary *ov in overlays) {
+                [overlayIds addObject:ov[@"nodeId"] ?: @""];
+                NSString *on = ov[@"className"] ?: @"";
+                if (![overlayNames containsObject:on]) [overlayNames addObject:on];
+                if ([ov[@"hidden"] boolValue]) hiddenOverlays++;
+            }
+            NSDictionary *targeting = [page[@"targeting"] isKindOfClass:NSDictionary.class] ? page[@"targeting"] : @{};
+            [rows addObject:@{
+                @"nodeId": page[@"nodeId"] ?: @"",
+                @"className": page[@"className"] ?: @"",
+                @"frame": pf ?: [NSNull null],
+                @"scrollViewNodeId": node[@"nodeId"] ?: @"",
+                @"scrollViewClass": scrollName,
+                @"siblingPageCount": @(pages.count),
+                @"adOverlayNodeIds": overlayIds,
+                @"adOverlayClasses": overlayNames,
+                @"adOverlayHiddenCount": @(hiddenOverlays),
+                @"bodyContainerCount": @(bodyCount),
+                @"bodyContainerClasses": bodyClasses,
+                @"ancestorSignature": targeting[@"ancestorSignature"] ?: @"",
+                @"diagnosis": @"整页广告位：广告视图独占翻页器的一页，页内没有对应正文；隐藏广告后页槽位仍由数据源占位，必然留下整页空白。",
+                @"f6Applicable": @NO,
+                @"remedy": @"视图层 hidden / F6 行高坍陷都收不掉页槽位。只能数据层把该页从页序列剔除，或让翻页器跳过空白页（改 contentOffset，有阅读进度风险）。"
+            }];
+        }
+    }
+    return rows;
+}
+
 /// WebView 内容索引：视图树只能看到 WKCompositingView 这一层合成视图，
 /// 其下的 DOM 元素由 WebCore 渲染、不是 UIView，FLEX 视图选择器与原生视图树都无法选择。
 /// 这里只对已采集节点做纯归纳：不访问 WKWebView 运行时对象、不执行 JS、不读 ivar。
@@ -1880,6 +2032,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     NSDictionary *webViews = @{};
     NSArray *candidateSelectors = @[];
     NSArray *adCandidates = @[];
+    NSArray *fullPageAdSlots = @[];
     NSDictionary *truncation = @{};
     @try {
         NSArray *focusNames = self.intent.focusClassNames ?: @[];
@@ -1898,6 +2051,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         candidateSelectors = FLEXingAICandidateSelectorRows(self.detailedClasses ?: @[],
                                                            existingRuleDictionaries, 200) ?: @[];
         adCandidates = FLEXingAIAdCandidateRows(self.windowNodes ?: @[], 120) ?: @[];
+        fullPageAdSlots = FLEXingAIFullPageAdSlotRows(self.windowNodes ?: @[], 24) ?: @[];
         truncation = FLEXingAITruncationInfo(self.bundle.truncated, self.limitNotes ?: @[],
                                             self.loadedClassIndex.count, self.detailedClasses.count,
                                             self.nodeCounter, self.objectRows.count, self.methodCount) ?: @{};
@@ -1918,6 +2072,19 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
             };
             coverage = mutableCoverage;
         }
+        // 整页广告位是「隐藏广告后仍整页空白」的结构性根因，直接写进 recommendations，
+        // 免得看到空白又去加隐藏 / 归零规则（那些规则在这里不会有任何效果）。
+        if (fullPageAdSlots.count > 0) {
+            NSMutableDictionary *mutableCoverage = [coverage mutableCopy];
+            NSArray *old = [mutableCoverage[@"recommendations"] isKindOfClass:NSArray.class]
+                ? mutableCoverage[@"recommendations"] : @[];
+            NSMutableArray *recs = [NSMutableArray arrayWithArray:old];
+            [recs addObject:[NSString stringWithFormat:
+                @"检测到 %lu 个「整页广告位」（fullPageAdSlots）：广告独占翻页器一页，隐藏后必然整页空白。F6 只收 cell 行高、对页槽位无效，不要再为此加 Hidden / frame 归零规则；解法是数据层把该页从页序列剔除，或让翻页器跳过空白页。",
+                (unsigned long)fullPageAdSlots.count]];
+            mutableCoverage[@"recommendations"] = recs;
+            coverage = mutableCoverage;
+        }
     } @catch (NSException *exception) { }
 
     struct utsname systemInfo;
@@ -1932,7 +2099,8 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         @"ruleSchemaVersion": @1,
         @"capabilities": @[@"focusCoverageDiagnostics", @"candidateSelectors",
                            @"structuredTruncation", @"ruleSummary", @"adCandidateIndex",
-                           @"webContentIndex", @"adIdentityGetters", @"adChainClassIndex"],
+                           @"webContentIndex", @"adIdentityGetters", @"adChainClassIndex",
+                           @"fullPageAdSlotIndex"],
         @"hint": @"本包是只读运行时快照；所有结论必须基于 viewTree / runtime / existingRules 中的真实证据。"
     };
     root[@"capture"] = @{
@@ -1986,6 +2154,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     root[@"ruleSummary"] = ruleSummary;
     root[@"candidateSelectors"] = candidateSelectors;
     root[@"adCandidates"] = adCandidates;
+    root[@"fullPageAdSlots"] = fullPageAdSlots;
     root[@"webViews"] = webViews;
     root[@"ruleGuide"] = ruleGuide;
     if (self.intent.screenshot && !self.bundle.cancelled) {

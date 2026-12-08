@@ -11,6 +11,7 @@
 //
 
 #import "FLEXingRuleAudit.h"
+#import "FLEXingAdControlHeuristics.h"
 #import "FLEXingAppConfig.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingHitStats.h"
@@ -227,6 +228,62 @@ static BOOL FLEXingAuditViewOnScreen(UIView *view) {
     return YES;
 }
 
+/// 「整页广告位」结构判据：UC 小说 / 漫画 / 图集把广告做成翻页器里独占的一页，
+/// 而不是列表里的一行。页槽位由 pageDataSource 决定，视图层 hidden 收不掉它；
+/// F6 只接管 cell 行高，对页也无效。若把这种情况判成 effective，
+/// 检查工具就成了「去掉广告却整页空白」的背书者。
+/// 三重收敛：多页横向翻页器 + 命中的是铺满整页的广告类视图 + 视图在该页内。
+/// 纯几何 / 父链判定，不读私有 ivar、不枚举全类表。
+static BOOL FLEXingAuditViewInFullPageAdSlot(UIView *view) {
+    if (!view) return NO;
+    CGRect screen = UIScreen.mainScreen.bounds;
+    CGFloat screenW = CGRectGetWidth(screen), screenH = CGRectGetHeight(screen);
+    if (screenW <= 0 || screenH <= 0) return NO;
+
+    UIView *cursor = view.superview;
+    UIScrollView *pager = nil;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 12) {
+        if ([cursor isKindOfClass:UIScrollView.class] &&
+            ![cursor isKindOfClass:UITableView.class] &&
+            ![cursor isKindOfClass:UICollectionView.class]) {
+            CGFloat w = CGRectGetWidth(cursor.bounds), h = CGRectGetHeight(cursor.bounds);
+            if (w >= screenW * 0.8 && h >= screenH * 0.5) { pager = (UIScrollView *)cursor; break; }
+        }
+        cursor = cursor.superview;
+    }
+    if (!pager) return NO;
+
+    CGFloat pw = CGRectGetWidth(pager.bounds), ph = CGRectGetHeight(pager.bounds);
+    NSMutableArray<UIView *> *pages = [NSMutableArray array];
+    NSMutableSet<NSString *> *pageXs = [NSMutableSet set];
+    for (UIView *sub in pager.subviews) {
+        CGFloat w = CGRectGetWidth(sub.bounds), h = CGRectGetHeight(sub.bounds);
+        if (w < pw * 0.8 || w > pw * 1.2 || h < ph * 0.7 || h > ph * 1.25) continue;
+        [pages addObject:sub];
+        [pageXs addObject:[NSString stringWithFormat:@"%.0f", CGRectGetMinX(sub.frame)]];
+    }
+    // 至少两个不同位置的等宽页容器：排除整屏单页 / 照片浏览器（1.7.20 的教训）。
+    if (pages.count < 2 || pageXs.count < 2) return NO;
+
+    UIView *hostPage = nil;
+    for (UIView *page in pages) {
+        UIView *p = view;
+        NSInteger g = 0;
+        while (p && g++ < 12) {
+            if (p == page) { hostPage = page; break; }
+            p = p.superview;
+        }
+        if (hostPage) break;
+    }
+    if (!hostPage) return NO;
+
+    CGRect b = view.bounds;
+    if (CGRectGetWidth(b) < CGRectGetWidth(hostPage.bounds) * 0.6 ||
+        CGRectGetHeight(b) < CGRectGetHeight(hostPage.bounds) * 0.5) return NO;
+    return [FLEXingAdControlHeuristics classNameLooksLikeAdRelated:NSStringFromClass(view.class)];
+}
+
 static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction action,
                                                             UIView *view,
                                                             CGFloat *outRowHeight,
@@ -242,6 +299,8 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
         case FLEXingRuleActionAlphaZero: {
             if (FLEXingAuditViewOnScreen(view)) return FLEXingRuleAuditVerdictIneffective;
             // 藏住了。但如果宿主行还在占高，用户看到的是空白 —— 这条规则只完成了一半。
+            // 整页广告位更彻底：页槽位仍在，F6 也收不掉，只能记成结构性留白。
+            if (FLEXingAuditViewInFullPageAdSlot(view)) return FLEXingRuleAuditVerdictBlank;
             if (rowFound && rowHeight >= kAuditBlankRowHeight) return FLEXingRuleAuditVerdictBlank;
             return FLEXingRuleAuditVerdictEffective;
         }
@@ -702,7 +761,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         @"problems": problems,
         @"supersededActionCount": @(superseded.count),
         @"supersededActions": [superseded copy],
-        @"reading": @"blank = 视图藏住了但行还占高（交给 F6 占位自愈或数据层）；ineffective = 命中后仍看得见；"
+        @"reading": @"blank = 视图藏住了但行还占高（交给 F6 占位自愈或数据层）；整页广告位（翻页器独占一页）同样记 blank，但属结构性留白、F6 不处理，需数据层剔除该页或跳过空白页；ineffective = 命中后仍看得见；"
                     "supersededActions = F6 接管后已无必要 / 已下线的旧动作，建议停用但不会自动改规则。",
     };
 }
@@ -807,7 +866,10 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
             [text appendString:@"\n这条为什么算有问题：\n"];
             if ([entry[FLEXingRuleAuditVerdictKeyBlank] integerValue] > 0) {
                 [text appendString:@"· 空白：视图藏住了，但列表行仍占高度。这一行应由 F6 占位自愈在尺寸层收掉；"
-                                  @"若 F6 没生效，看识别诊断的 exitCalls / protectedBy，或在数据层剔掉这一条。\n"];
+                                  @"若 F6 没生效，看识别诊断的 exitCalls / protectedBy，或在数据层剔掉这一条。\n"
+                                  @"· 若命中的是「整页广告位」（广告独占翻页器一页，如 UC 小说插页），"
+                                  @"页槽位由数据源决定、F6 只收 cell 行高，加隐藏/归零规则都不会让空白页消失；"
+                                  @"看分析包 fullPageAdSlots，解法在数据层剔除该页或跳过空白页。\n"];
             }
             if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {
                 [text appendString:@"· 无效：命中后仍然看得见（多半被列表复用重新显示，"

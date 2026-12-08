@@ -164,13 +164,14 @@
 
 #pragma mark - 采集页
 
-@interface FLEXingAICaptureViewController ()
+@interface FLEXingAICaptureViewController () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) FLEXingAICaptureIntent *intent;
 @property (nonatomic, strong) FLEXingAIContextBundle *lastBundle;
 @property (nonatomic, strong) UITextView *freeTextView;
 @property (nonatomic, strong) UILabel *selectedClassesLabel;
 @property (nonatomic, strong) UILabel *summaryLabel;
 @property (nonatomic, strong) UIButton *exportButton;
+@property (nonatomic, strong) UIScrollView *contentScrollView;
 @property (nonatomic, strong) UIStackView *progressContainer;
 @property (nonatomic, strong) UIProgressView *progressView;
 @property (nonatomic, strong) UILabel *phaseLabel;
@@ -197,7 +198,15 @@
 
     UIScrollView *scrollView = [[UIScrollView alloc] init];
     scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.contentScrollView = scrollView;
     [self.view addSubview:scrollView];
+    // 描述框是多行 UITextView，回车只是换行，键盘没有自带收起入口。
+    // 点空白处也能收；cancelsTouchesInView=NO 保证按钮 / 开关照常可点。
+    UITapGestureRecognizer *tapToDismiss = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboard)];
+    tapToDismiss.cancelsTouchesInView = NO;
+    tapToDismiss.delegate = self;
+    [scrollView addGestureRecognizer:tapToDismiss];
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
@@ -238,6 +247,7 @@
     self.freeTextView.layer.borderWidth = 0.5;
     self.freeTextView.layer.borderColor = UIColor.separatorColor.CGColor;
     self.freeTextView.text = @"";
+    self.freeTextView.inputAccessoryView = [self keyboardDoneAccessory];
     NSLayoutConstraint *freeTextHeight = [self.freeTextView.heightAnchor constraintEqualToConstant:64];
     freeTextHeight.active = YES;
     [stack addArrangedSubview:self.freeTextView];
@@ -293,10 +303,15 @@
         [stack.bottomAnchor constraintEqualToAnchor:scrollView.bottomAnchor constant:-24],
         [stack.widthAnchor constraintEqualToAnchor:scrollView.widthAnchor constant:-32]
     ]];
+
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [center addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self.view endEditing:YES];
     if (self.capturing && (self.isMovingFromParentViewController || self.isBeingDismissed)) {
         self.cancelToken.cancelled = YES;
     }
@@ -304,6 +319,66 @@
 
 - (void)dealloc {
     [self.progressTimer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+#pragma mark - 键盘：编辑描述不遮挡「采集并导出」
+
+/// 键盘上方常驻「完成」按钮：UITextView 的 return 键是换行，
+/// 没有它时用户输完描述根本收不回键盘，底部导出按钮一直被盖住。
+- (UIView *)keyboardDoneAccessory {
+    UIToolbar *bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, CGRectGetWidth(self.view.bounds), 44)];
+    UIBarButtonItem *space = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone target:self action:@selector(dismissKeyboard)];
+    bar.items = @[space, done];
+    [bar sizeToFit];
+    return bar;
+}
+
+- (void)dismissKeyboard {
+    [self.view endEditing:YES];
+}
+
+/// 点输入框 / 按钮 / 开关时不要顺手把键盘收掉，否则刚点描述框就被 endEditing 打断。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    UIView *view = touch.view;
+    while (view && view != self.contentScrollView) {
+        if ([view isKindOfClass:UITextView.class] || [view isKindOfClass:UIControl.class]) return NO;
+        view = view.superview;
+    }
+    return YES;
+}
+
+/// scrollView 底部约束到 view.bottom，键盘与它的交集高度就是需要补的 inset。
+/// 不补的话 contentSize 滚到底也够不到导出按钮，看起来就是「按钮被遮住且选不了」。
+- (void)keyboardFrameWillChange:(NSNotification *)note {
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    if (CGRectIsEmpty(endFrame)) return;
+    CGRect inView = [self.view convertRect:endFrame fromView:nil];
+    CGFloat overlap = CGRectGetMaxY(self.contentScrollView.frame) - CGRectGetMinY(inView);
+    // contentInsetAdjustmentBehavior=Automatic 时系统还会叠加 safeArea，
+    // 先扣掉，避免键盘收起方向留出一段多余空白。
+    CGFloat bottom = MAX(0, overlap - self.view.safeAreaInsets.bottom);
+    [self setKeyboardBottomInset:bottom duration:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue]];
+}
+
+- (void)keyboardWillHide:(NSNotification *)note {
+    [self setKeyboardBottomInset:0 duration:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue]];
+}
+
+- (void)setKeyboardBottomInset:(CGFloat)bottom duration:(NSTimeInterval)duration {
+    UIScrollView *scrollView = self.contentScrollView;
+    if (!scrollView) return;
+    if (duration <= 0) duration = 0.25;
+    [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        UIEdgeInsets inset = scrollView.contentInset;
+        inset.bottom = bottom;
+        scrollView.contentInset = inset;
+        UIEdgeInsets indicator = scrollView.verticalScrollIndicatorInsets;
+        indicator.bottom = bottom;
+        scrollView.verticalScrollIndicatorInsets = indicator;
+        [scrollView layoutIfNeeded];
+    } completion:nil];
 }
 
 #pragma mark - 视图构建

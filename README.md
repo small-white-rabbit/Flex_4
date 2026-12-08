@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.24-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.25-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.24**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.25**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.25 整页广告位 + 两处稳定性修复**：UC 小说翻页时某些页夹全屏广告，即使隐藏广告仍整页空白。分析包给出的证据是 `NBSmoothTurningViewController` 的 `containerScrollView` 用 ~60000pt 超宽 contentSize + 3 个复用页容器（x=58890 / 59278 / 59670）做虚拟无限翻页；中间那页 `NBContentPageView` 的正文容器是空的，整页由 `UCNBExtendTouchAdView`（390×696）+ `NANativeTemplateView` 穿山甲素材铺满，`NBContentViewController.isFullAdOrCommentPage` / `isContentFullPageModel` 也在旁佐证。**根源是广告独占一「页」，不是列表里的一「行」**：页槽位由 `pageDataSource` 决定，视图层 `hidden` 与 F6 的 cell 行高坍陷都碰不到它，所以隐藏广告必然留下空白页。为此新增**整页广告位索引**：分析包顶层 `fullPageAdSlots`（页容器 / 滚动容器 / 广告覆盖视图 / `bodyContainerCount` / `f6Applicable:false` / `remedy`），`coverage.recommendations` 直接写明「不要再为此加隐藏 / 归零规则」；规则检查把落在整页广告位上的隐藏判为 `blank`（结构性留白，不再误报「有效」），详情页与识别诊断同步说明。**明确的边界**：插件不改 `contentOffset` 做自动跳页 —— UC 翻页器有 `itemBeginPoint` / `resetScrollViewContentSize` 等进度记账，强改偏移可能跳章或来回弹，收益不抵风险；真正解法是数据层把该页从页序列剔除（UC 特有方法，不通用），或用户自行使用 App 内「免广告」。另修两处稳定性：FLEX 的 `FLEXTabList` 在转场中把 nil 快照塞进 `NSMutableArray`（`replaceObjectAtIndex:withObject:`）导致 UCWEB 的 `SIGABRT` —— `flex-snapshot-nil-fix.patch` 补上 `FLEXUtility.previewImageForView:` 与 `FLEXTabList` 双保险（含 index 越界）；采集页「一句话描述」是多行 `UITextView`、键盘没有收起入口，底部导出按钮被遮住，现加「完成」工具条、点空白 / 拖动收键盘、键盘高度补进 `contentInset`。
 - **下拉海报广告拦截**：下拉刷新越过阈值后弹出的全屏海报广告（虎扑推荐页 `HCADManager.HCPullPosterADV2ViewController`，自带「摇一摇」跳转）会被直接拦掉——刷新保留，广告不展示。两层拦截：类级把 `showFromViewWithSourceView:` 变成空实现，另有 `presentViewController:animated:completion:` 兜底，类还没加载也拦得住；拦下后调用广告自己的 `closeClosure`，让下拉头 / 刷新态正常复原。跟随「去广告 / Hook 规则」总开关，关掉补丁就不拦。
 - **网页广告**：WKWebView DOM 坐标探测生成精确 CSS 选择器 + document-start UserScript / evaluate 双路径隐藏；**进程启动 3 秒内绝不调用 `evaluateJavaScript:`**（已验证的崩溃防护）。域名拦截动作与自定义域名设置入口已下线，只为兼容旧规则保留枚举与 API，不再注册任何拦截；详见 [网页广告](#网页广告)。
 - **常见广告 SDK 一键预设**、按 App 归类规则与命中统计。
@@ -92,7 +94,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
 - FLEX 全局菜单【FlexPatch — 导出AI分析包】：导出**单个树形 JSON**，包含完整视图树、全部已加载类索引、关注类的完整方法与成员、ViewController 内部对象、规则规范 / 枚举 / 正反示例。
 - **广告链路类会自动补全**：除关注类外，还会把关注类的**整个广告类族**（同一广告基类的全部样式子类：大图 / 竖图 / 图集 / 视频 / 各渠道变体）和关注类所在**广告模块的全部类**（自营广告 SDK 的 ViewModel / SectionController / Adapter / Presenter）一并以完整方法元数据导出，并在类索引里标 `inAdChain`。信息流广告换个素材类型就换一个视图子类，只导出「关注类」会看不到数据层、也无法覆盖同族样式。广告已被规则藏掉、页面上根本看不到广告视图时，还会按「模块广告密度」（模块内类名带广告语义的占比 ≥ 50%）自动挑出自营广告模块整体导出。
-- 采集页只保留「关注目标 / 一句话描述 / 截图开关 / 脱敏开关」，分阶段采集、带进度 / 耗时 / 取消 / 超时，不联网、不上传。
+- 采集页只保留「关注目标 / 一句话描述 / 截图开关 / 脱敏开关」，分阶段采集、带进度 / 耗时 / 取消 / 超时，不联网、不上传。编辑描述时键盘上方有「完成」按钮，也可点空白 / 拖动收起；键盘高度会补进滚动区，底部导出按钮始终可滚动到。
+- `fullPageAdSlots` 会自动标出「广告独占翻页器一页」的结构（小说 / 漫画 / 图集常见）：给出页容器、滚动容器、铺满整页的广告覆盖视图与 `bodyContainerCount`，并注明 `f6Applicable:false`。这类结构隐藏广告后必然整页空白，视图层动作无效，别再堆隐藏 / 归零规则。
 - 规则回导与 `FLEXingRules-*.json` 同构（顶层数组、数值枚举、schema=1）；导入时校验类 / 方法 / typeEncoding / 视图树节点，规则默认禁用、高风险动作逐条二次确认；详见 [AI 分析包与规则回导](#ai-分析包与规则回导)。
 
 ### 诊断与稳定性
@@ -335,7 +338,7 @@ Flex_4/
 ├── SpringBoard.xm               # SpringBoard 相关注入
 ├── Interfaces.h                 # 私有接口声明
 ├── FLEXing.plist                # 构建期由 tools/flex4-autoflex-option-a.py 生成
-├── control                      # Debian 包信息（版本号单一来源，当前 1.7.24）
+├── control                      # Debian 包信息（版本号单一来源，当前 1.7.25）
 ├── Makefile                     # tweak + FLEXingManager 双目标构建
 ├── Patches/                     # 规则引擎、安装器、命中统计、广告探索与评分
 │   ├── FLEXingGlobalAdScoutController.m   # 全局广告探索（扫描 / 清单 / 清扫 / 深度扫描）

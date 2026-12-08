@@ -188,3 +188,74 @@ index 7ccf043..d41154a 100644
      }
  }
  
+diff --git a/Classes/ExplorerInterface/Tabs/FLEXTabList.m b/Classes/ExplorerInterface/Tabs/FLEXTabList.m
+index 15471b7..3ed9484 100644
+--- a/Classes/ExplorerInterface/Tabs/FLEXTabList.m
++++ b/Classes/ExplorerInterface/Tabs/FLEXTabList.m
+@@ -73,7 +73,9 @@
+     // Add new tab and snapshot,
+     // update active tab and index
+     [_openTabs addObject:newTab];
+-    [_openTabSnapshots addObject:[FLEXUtility previewImageForView:newTab.view]];
++    // previewImageForView: 在转场 / 视图脱离窗口时可能拿不到图像上下文，
++    // addObject:nil 会抛 NSInvalidArgumentException 把宿主 App 带崩。
++    [_openTabSnapshots addObject:([FLEXUtility previewImageForView:newTab.view] ?: [UIImage new])];
+     _activeTab = newTab;
+     _activeTabIndex = self.openTabs.count - 1;
+ }
+@@ -134,10 +136,12 @@
+ }
+ 
+ - (void)updateSnapshotForActiveTab {
+-    if (self.activeTabIndex != NSNotFound) {
+-        UIImage *newSnapshot = [FLEXUtility previewImageForView:self.activeTab.view];
+-        [_openTabSnapshots replaceObjectAtIndex:self.activeTabIndex withObject:newSnapshot];
+-    }
++    if (self.activeTabIndex == NSNotFound) return;
++    // tab 可能在转场中被关闭，index 越界会抛 NSRangeException；
++    // 截图为 nil 会抛 NSInvalidArgumentException。两种都先挡住。
++    if ((NSUInteger)self.activeTabIndex >= _openTabSnapshots.count) return;
++    UIImage *newSnapshot = [FLEXUtility previewImageForView:self.activeTab.view] ?: [UIImage new];
++    [_openTabSnapshots replaceObjectAtIndex:self.activeTabIndex withObject:newSnapshot];
+ }
+ 
+ @end
+diff --git a/Classes/Utility/FLEXUtility.m b/Classes/Utility/FLEXUtility.m
+index 44dc03f..0c35090 100644
+--- a/Classes/Utility/FLEXUtility.m
++++ b/Classes/Utility/FLEXUtility.m
+@@ -133,16 +133,31 @@ BOOL FLEXConstructorsShouldRun(void) {
+ }
+ 
+ + (UIImage *)previewImageForView:(UIView *)view {
++    // 转场动画中 / 视图已脱离窗口 / 图形上下文创建失败时，
++    // UIGraphicsGetImageFromCurrentImageContext() 会返回 nil。FLEXTabList 把
++    // 这个 nil 直接塞进 NSMutableArray（addObject: 或
++    // replaceObjectAtIndex:withObject:）会抛 NSInvalidArgumentException，
++    // 把宿主 App 直接带崩。这里保证任何情况下都返回非 nil 的占位图。
+     if (CGRectIsEmpty(view.bounds)) {
+         return [UIImage new];
+     }
+     
+     CGSize viewSize = view.bounds.size;
+     UIGraphicsBeginImageContextWithOptions(viewSize, NO, 0.0);
+-    [view drawViewHierarchyInRect:CGRectMake(0, 0, viewSize.width, viewSize.height) afterScreenUpdates:YES];
+-    UIImage *previewImage = UIGraphicsGetImageFromCurrentImageContext();
++    if (!UIGraphicsGetCurrentContext()) {
++        UIGraphicsEndImageContext();
++        return [UIImage new];
++    }
++
++    UIImage *previewImage = nil;
++    @try {
++        [view drawViewHierarchyInRect:CGRectMake(0, 0, viewSize.width, viewSize.height) afterScreenUpdates:YES];
++        previewImage = UIGraphicsGetImageFromCurrentImageContext();
++    } @catch (__unused NSException *exception) {
++        previewImage = nil;
++    }
+     UIGraphicsEndImageContext();
+-    return previewImage;
++    return previewImage ?: [UIImage new];
+ }
+ 
+ + (UIImage *)previewImageForLayer:(CALayer *)layer {

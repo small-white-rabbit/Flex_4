@@ -185,6 +185,7 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         @"看漏没漏：modules.feedAdDataFilter.droppedTotal 为 0 而 hookCount > 0，说明出口接管了但一条没剔，广告可能走别的出口。",
         @"看空白：modules.placeholderHealer 里 lockedCellClasses 越多，说明这个 App 越依赖尺寸层坍陷。",
         @"看规则有效性：modules.ruleAudit.blank > 0 说明有规则只藏了视图、行还占高；ineffective > 0 说明命中后仍看得见。",
+        @"整页广告位（广告独占翻页器一页，如 UC 小说插页）也会记 blank：页槽位由数据源决定、F6 只收 cell 行高，隐藏广告后必然整页空白。看 AI 分析包 fullPageAdSlots 确认结构；解法是数据层剔除该页或跳过空白页，不要再堆隐藏/归零规则。",
     ];
     return report;
 }
