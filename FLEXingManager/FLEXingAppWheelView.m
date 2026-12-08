@@ -377,31 +377,36 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
 #pragma mark - 视觉
 
 /// 正中间的图标最大最亮并带蓝框（即选中项），两侧逐级缩小变淡。
-/// 循环模式下「选中」按几何中心判定，滚动时高亮自然跟着中间走。
-- (void)updateCellAppearance {
+/// 单个 cell 在显示前也走这里，避免首帧先以 1.0 倍出现、下一帧才缩到目标尺寸。
+- (void)updateAppearanceForCell:(FLEXingAppWheelCell *)appCell {
     if (self.items.count == 0) return;
     CGFloat stride = [self stride];
     CGFloat centerX = self.collectionView.contentOffset.x
         + CGRectGetWidth(self.collectionView.bounds) / 2.0;
+    CGFloat distance = fabs(appCell.center.x - centerX);
+    // 对称模式一屏放得下：所有图标等大等亮，只用蓝框区分选中，保持左右对称。
+    CGFloat ratio = self.looping ? MIN(1.0, distance / stride) : 0.0;
+    appCell.contentView.transform = CGAffineTransformMakeScale(1.0 - 0.16 * ratio,
+                                                               1.0 - 0.16 * ratio);
+    appCell.contentView.alpha = 1.0 - 0.45 * ratio;
+
+    BOOL selected;
+    if (self.looping) {
+        selected = distance < stride * 0.5;
+    } else {
+        NSIndexPath *indexPath = [self.collectionView indexPathForCell:appCell];
+        selected = indexPath && indexPath.item == self.selectedIndex;
+    }
+    // setter 内部有状态缓存，只有中间项真正变化时才碰 font/border。
+    [appCell setSelectedAppearance:selected];
+}
+
+/// 循环模式下「选中」按几何中心判定，滚动时高亮自然跟着中间走。
+- (void)updateCellAppearance {
+    if (self.items.count == 0) return;
     for (UICollectionViewCell *cell in self.collectionView.visibleCells) {
         if (![cell isKindOfClass:FLEXingAppWheelCell.class]) continue;
-        FLEXingAppWheelCell *appCell = (FLEXingAppWheelCell *)cell;
-        CGFloat distance = fabs(cell.center.x - centerX);
-        // 对称模式一屏放得下：所有图标等大等亮，只用蓝框区分选中，保持左右对称。
-        CGFloat ratio = self.looping ? MIN(1.0, distance / stride) : 0.0;
-        appCell.contentView.transform = CGAffineTransformMakeScale(1.0 - 0.16 * ratio,
-                                                                   1.0 - 0.16 * ratio);
-        appCell.contentView.alpha = 1.0 - 0.45 * ratio;
-
-        BOOL selected;
-        if (self.looping) {
-            selected = distance < stride * 0.5;
-        } else {
-            NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
-            selected = indexPath && indexPath.item == self.selectedIndex;
-        }
-        // setter 内部有状态缓存，只有中间项真正变化时才碰 font/border。
-        [appCell setSelectedAppearance:selected];
+        [self updateAppearanceForCell:(FLEXingAppWheelCell *)cell];
     }
 }
 
@@ -426,7 +431,16 @@ static NSInteger FLEXingWheelRepeatCount(NSInteger itemCount) {
         cell.iconView.image = item.icon;
         cell.nameLabel.text = item.displayName;
     }
+    [self updateAppearanceForCell:cell];
     return cell;
+}
+
+- (void)collectionView:(UICollectionView *)collectionView
+       willDisplayCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if ([cell isKindOfClass:FLEXingAppWheelCell.class]) {
+        [self updateAppearanceForCell:(FLEXingAppWheelCell *)cell];
+    }
 }
 
 - (void)collectionView:(UICollectionView *)collectionView

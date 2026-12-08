@@ -53,7 +53,7 @@ static NSString * const FLEXingEnabledKey = @"Enabled";
 static NSString * const FLEXingAutoShowKey = @"AutoShow";
 static NSString * const FLEXingAdjustmentsKey = @"Adjustments";
 static NSString * const FLEXingUpdatedKey = @"Updated";
-static NSString * const FLEXingNetworkMonitoringKey = @"NetworkMonitoring";
+static NSString * const FLEXingNetworkMonitoringExplicitKey = @"NetworkMonitoringExplicit";
 static NSString * const FLEX4BetaGlobalAutoShowKey = @"GlobalAutoShow";
 static NSString * const FLEX4BetaForceOpenApplicationsKey = @"ForceOpenApplications";
 static NSString * const FLEX4BetaForceOpenLaunchLogsKey = @"ForceOpenLaunchLogs";
@@ -390,9 +390,8 @@ NSMutableDictionary *FLEXingLoadMutablePreferences(void) {
         mutablePreferences[FLEXingApplicationsKey] = [applications mutableCopy];
     }
 
-    if (!mutablePreferences[FLEXingNetworkMonitoringKey]) {
-        mutablePreferences[FLEXingNetworkMonitoringKey] = @YES;
-    }
+    // 1.7.35：不再自动写入 NetworkMonitoring=YES（旧默认会向 App 网络层注入、导致部分 App 断网）。
+    // 网络监控默认关闭，读取见 FLEXingNetworkMonitoringEnabled（改用新 key NetworkMonitoringExplicit）。
 
     if (!mutablePreferences[FLEX4BetaGlobalAutoShowKey]) {
         mutablePreferences[FLEX4BetaGlobalAutoShowKey] = @YES;
@@ -651,9 +650,16 @@ BOOL FLEX4BetaClearForceOpenLaunchLogs(void) {
 }
 
 BOOL FLEXingNetworkMonitoringEnabled(void) {
+    // 1.7.35（修复「插件导致 App 无网络」）：历史上 NetworkMonitoring 默认 YES 且会被自动落盘，
+    // 注入侧启动时便对宿主 App 开启 FLEX 网络观察（注册 NSURLProtocol / swizzle NSURLSession），
+    // 带证书固定 / 网络防护的 App（阅读类等）因此请求失败、表现为「无网络」。该 App 无任何启用
+    // 规则也会中招，因为这不是规则、而是 FLEX UI 初始化时的全局副作用。
+    // 改为默认关闭，并忽略旧版本自动写入的 NetworkMonitoring=YES：只有新偏好键
+    // NetworkMonitoringExplicit=YES 才返回 YES。需要 FLEX 网络调试时，也可直接在
+    // FLEX 面板 → Network 手动开启（FLEX 自带开关，不经此偏好）。
     NSDictionary *preferences = FLEXingLoadPreferences();
-    NSNumber *enabled = preferences[FLEXingNetworkMonitoringKey];
-    return [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : YES;
+    NSNumber *enabled = preferences[FLEXingNetworkMonitoringExplicitKey];
+    return [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : NO;
 }
 
 NSString *FLEXingAdjustmentsForBundle(NSString *bundleIdentifier) {

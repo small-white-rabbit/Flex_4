@@ -80,21 +80,20 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 - (void)_startBuild {
     self.loading = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // 报告构建会遍历 UIView / CALayer、读取列表 dataSource / delegate，并通过 KVC
+    // 调用宿主 getter，整条链必须主线程隔离。后台访问会与宿主布局 / cell 复用竞态，
+    // 在部分 App 中直接闪退。延到下一轮主 RunLoop，先让 loading 页面完成首帧绘制。
+    dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         FLEXingSmartReport *report =
             [FLEXingSmartReportBuilder buildReportForView:strongSelf.targetView
                                                  bundleID:strongSelf.bundleID];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) innerSelf = weakSelf;
-            if (!innerSelf) return;
-            innerSelf.report = report;
-            innerSelf.loading = NO;
-            [innerSelf _rebuildMapRows];
-            [innerSelf _reloadReusableCase];
-            [innerSelf.tableView reloadData];
-        });
+        strongSelf.report = report;
+        strongSelf.loading = NO;
+        [strongSelf _rebuildMapRows];
+        [strongSelf _reloadReusableCase];
+        [strongSelf.tableView reloadData];
     });
 }
 

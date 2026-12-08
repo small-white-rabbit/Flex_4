@@ -15,6 +15,7 @@
 #import <sys/stat.h>
 
 static NSString * const FLEXingHomeCellIdentifier = @"FLEXingHomeCell";
+static NSString * const FLEXingHomeOrderKey = @"HomeApplicationOrder";
 
 // ─── 应用名 / 补丁开关 ─────────────────────────────────────────────────────────
 
@@ -67,6 +68,42 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
                                              NULL, NULL, true);
     }
     return saved;
+}
+
+/// 首页顺序只是管理 App 的展示偏好，不广播 Darwin 通知，避免纯排序触发目标 App 热重载。
+static BOOL FLEXingHomeSaveOrder(NSArray<NSString *> *orderedBundles) {
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences()
+        ?: [NSMutableDictionary dictionary];
+    preferences[FLEXingHomeOrderKey] = orderedBundles ?: @[];
+
+    NSString *path = FLEXingPreferencesPath();
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL saved = [preferences writeToFile:path atomically:YES];
+    if (saved) chmod(path.fileSystemRepresentation, 0666);
+    return saved;
+}
+
+/// 已保存顺序优先；新出现的 App 只追加到末尾，消失项不占用位置。
+static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candidateBundles) {
+    id rawSavedOrder = FLEXingLoadPreferences()[FLEXingHomeOrderKey];
+    NSArray *savedOrder = [rawSavedOrder isKindOfClass:NSArray.class] ? rawSavedOrder : @[];
+    NSMutableArray<NSString *> *orderedBundles = [NSMutableArray array];
+
+    for (id value in savedOrder) {
+        if (![value isKindOfClass:NSString.class]) continue;
+        NSString *bundleID = (NSString *)value;
+        if ([candidateBundles containsObject:bundleID] && ![orderedBundles containsObject:bundleID]) {
+            [orderedBundles addObject:bundleID];
+        }
+    }
+    for (NSString *bundleID in candidateBundles) {
+        if (![orderedBundles containsObject:bundleID]) [orderedBundles addObject:bundleID];
+    }
+
+    // 首次升级或集合确实变化时才落盘；普通 Tab 切换 / 图标加载不改顺序、不写文件。
+    if (![savedOrder isEqualToArray:orderedBundles]) FLEXingHomeSaveOrder(orderedBundles);
+    return orderedBundles;
 }
 
 #pragma mark - 状态卡片
@@ -197,9 +234,9 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 
 #pragma mark - 首页
 
-@interface FLEXingHomeViewController ()
+@interface FLEXingHomeViewController () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) FLEXingHomeStatusView *statusView;
-/// 已添加应用的 bundleID，按首次添加顺序。
+/// 已添加应用的 bundleID，按用户自定义顺序。
 @property (nonatomic, copy) NSArray<NSString *> *appBundleIdentifiers;
 /// bundleID → 该应用下的规则数。
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *ruleCountsByBundle;
@@ -211,6 +248,10 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 @property (nonatomic, copy) NSDictionary<NSString *, FLEXingAppInfo *> *appInfoByBundle;
 /// 应用信息扫描中标记，避免每次刷新重复派发后台任务。
 @property (nonatomic, assign) BOOL loadingApplicationInfo;
+@property (nonatomic, strong) UILongPressGestureRecognizer *reorderGesture;
+@property (nonatomic, strong) UIView *reorderSnapshot;
+@property (nonatomic, strong) NSIndexPath *reorderSourceIndexPath;
+@property (nonatomic, assign) BOOL homeOrderChangedDuringReorder;
 @end
 
 @implementation FLEXingHomeViewController
@@ -229,6 +270,12 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     // 固定高度的状态卡片直接作为表头，不参与行刷新，避免首屏出现重排闪烁。
     self.statusView = [[FLEXingHomeStatusView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 150)];
     self.tableView.tableHeaderView = self.statusView;
+
+    self.reorderGesture = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleReorderGesture:)];
+    self.reorderGesture.minimumPressDuration = 0.45;
+    self.reorderGesture.delegate = self;
+    [self.tableView addGestureRecognizer:self.reorderGesture];
 
     [self refreshData];
 
@@ -260,6 +307,9 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 }
 
 - (void)refreshData {
+    // 拖动期间不被规则同步 / 页面回显打断；手势结束时会统一补一次刷新。
+    if (self.reorderSourceIndexPath) return;
+
     // 已安装应用信息用于显示真实名称和图标；后台扫描，避免首屏被枚举阻塞。
     [self loadApplicationInfoIfNeeded];
 
@@ -324,15 +374,12 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
         if (![candidateBundles containsObject:bundleID]) [candidateBundles addObject:bundleID];
     }
 
-    // 1.7.30：首页 = 「注入侧真的会生效的 App」。开关关掉的（PatchesEnabled=NO 或
-    // 只登记了 Enabled=NO）一律不列出来 —— 它们不会注入运行，留在列表里只会让人
-    // 以为「我明明关了它，怎么还在动我的列表」。规则仍保留在磁盘上，重新勾选即恢复。
-    NSMutableArray<NSString *> *orderedBundles = [NSMutableArray array];
-    for (NSString *bundleID in candidateBundles) {
-        if (FLEXingIsBundleAdmittedForPatches(bundleID)) [orderedBundles addObject:bundleID];
-    }
+    // 1.7.35：首页展示「有规则 ∪ 应用加载勾选」。PatchesEnabled 只控制右侧开关和
+    // 真正注入准入，不再把关掉规则的 App 从首页移除，避免关掉后找不到入口重新打开。
+    // 顺序以用户拖动结果为准；首次升级沿用上面的候选顺序，新 App 固定追加末尾。
+    NSArray<NSString *> *orderedBundles = FLEXingHomeOrderedBundles(candidateBundles);
 
-    // 「已授权 App」= 列表里注入侧会真正工作的 App 数（与列表口径一致）。
+    // 状态卡片仍统计真正准入的 App；列表则同时保留未启用项。
     NSUInteger enabledApplications = 0;
     for (NSString *bundleID in orderedBundles) {
         if (FLEXingIsBundleAdmittedForPatches(bundleID)) enabledApplications += 1;
@@ -367,7 +414,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
             if (!strongSelf) return;
             strongSelf.appInfoByBundle = applications;
             strongSelf.loadingApplicationInfo = NO;
-            [strongSelf.tableView reloadData];
+            if (!strongSelf.reorderSourceIndexPath) [strongSelf.tableView reloadData];
         });
     });
 }
@@ -414,12 +461,124 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     [self refreshData];
 }
 
+#pragma mark - 长按拖动排序
+
+- (void)moveHomeApplicationFromRow:(NSInteger)sourceRow toRow:(NSInteger)destinationRow {
+    NSInteger count = (NSInteger)self.appBundleIdentifiers.count;
+    if (sourceRow < 0 || sourceRow >= count || destinationRow < 0 || destinationRow >= count
+        || sourceRow == destinationRow) return;
+    NSMutableArray<NSString *> *orderedBundles = [self.appBundleIdentifiers mutableCopy];
+    NSString *bundleID = orderedBundles[(NSUInteger)sourceRow];
+    [orderedBundles removeObjectAtIndex:(NSUInteger)sourceRow];
+    [orderedBundles insertObject:bundleID atIndex:(NSUInteger)destinationRow];
+    self.appBundleIdentifiers = orderedBundles;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer != self.reorderGesture) return YES;
+    if (self.appBundleIdentifiers.count < 2) return NO;
+
+    CGPoint point = [gestureRecognizer locationInView:self.tableView];
+    NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:point];
+    if (!indexPath || indexPath.row >= (NSInteger)self.appBundleIdentifiers.count) return NO;
+
+    // 在开关上长按时仍交给开关，不意外进入整行拖动。
+    UIView *hitView = [self.tableView hitTest:point withEvent:nil];
+    while (hitView && hitView != self.tableView) {
+        if ([hitView isKindOfClass:UIControl.class]) return NO;
+        hitView = hitView.superview;
+    }
+    return YES;
+}
+
+- (void)handleReorderGesture:(UILongPressGestureRecognizer *)gesture {
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan: {
+            NSIndexPath *indexPath = [self.tableView
+                indexPathForRowAtPoint:[gesture locationInView:self.tableView]];
+            if (!indexPath || indexPath.row >= (NSInteger)self.appBundleIdentifiers.count) return;
+            UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+            UIView *snapshot = [cell snapshotViewAfterScreenUpdates:NO];
+            if (!snapshot) return;
+
+            self.reorderSourceIndexPath = indexPath;
+            self.homeOrderChangedDuringReorder = NO;
+            self.reorderSnapshot = snapshot;
+            snapshot.frame = [self.tableView rectForRowAtIndexPath:indexPath];
+            snapshot.layer.shadowColor = UIColor.blackColor.CGColor;
+            snapshot.layer.shadowOpacity = 0.18;
+            snapshot.layer.shadowRadius = 10.0;
+            snapshot.layer.shadowOffset = CGSizeMake(0, 5);
+            [self.tableView addSubview:snapshot];
+            cell.hidden = YES;
+            self.tableView.panGestureRecognizer.enabled = NO;
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            NSIndexPath *source = self.reorderSourceIndexPath;
+            if (!source || !self.reorderSnapshot) return;
+
+            CGPoint point = [gesture locationInView:self.tableView];
+            CGPoint center = self.reorderSnapshot.center;
+            center.y = point.y;
+            self.reorderSnapshot.center = center;
+
+            NSIndexPath *target = [self.tableView indexPathForRowAtPoint:point];
+            if (!target) {
+                // 拖过首行 / 尾行后仍允许落到两端，不要求手指精确停在某个 cell 内。
+                CGRect firstRect = [self.tableView rectForRowAtIndexPath:
+                    [NSIndexPath indexPathForRow:0 inSection:0]];
+                NSInteger row = point.y < CGRectGetMidY(firstRect)
+                    ? 0 : (NSInteger)self.appBundleIdentifiers.count - 1;
+                target = [NSIndexPath indexPathForRow:row inSection:0];
+            }
+            if (target.row == source.row) return;
+
+            [self moveHomeApplicationFromRow:source.row toRow:target.row];
+            self.homeOrderChangedDuringReorder = YES;
+            [self.tableView moveRowAtIndexPath:source toIndexPath:target];
+            self.reorderSourceIndexPath = target;
+            [self.tableView cellForRowAtIndexPath:target].hidden = YES;
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            BOOL wasReordering = self.reorderSourceIndexPath != nil;
+            BOOL shouldSave = self.homeOrderChangedDuringReorder;
+            [self.reorderSnapshot removeFromSuperview];
+            self.reorderSnapshot = nil;
+            self.reorderSourceIndexPath = nil;
+            self.homeOrderChangedDuringReorder = NO;
+            self.tableView.panGestureRecognizer.enabled = YES;
+            for (UITableViewCell *cell in self.tableView.visibleCells) cell.hidden = NO;
+            if (shouldSave) FLEXingHomeSaveOrder(self.appBundleIdentifiers);
+            if (wasReordering) [self refreshData];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 #pragma mark - Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return MAX((NSInteger)self.appBundleIdentifiers.count, 1);
+}
+
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
+    return self.appBundleIdentifiers.count > 1
+        && indexPath.row < (NSInteger)self.appBundleIdentifiers.count;
+}
+
+- (void)tableView:(UITableView *)tableView
+    moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
+           toIndexPath:(NSIndexPath *)destinationIndexPath {
+    [self moveHomeApplicationFromRow:sourceIndexPath.row toRow:destinationIndexPath.row];
+    FLEXingHomeSaveOrder(self.appBundleIdentifiers);
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -485,6 +644,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.hidden = NO;
 
     if (self.appBundleIdentifiers.count == 0) {
         cell.imageView.image = [UIImage systemImageNamed:@"app.badge.plus"];
