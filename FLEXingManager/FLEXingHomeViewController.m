@@ -119,7 +119,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
         self.subscriptionValueLabel = [FLEXingHomeStatusView valueLabel];
 
         UIStackView *metrics = [[UIStackView alloc] initWithArrangedSubviews:@[
-            [FLEXingHomeStatusView tileWithValue:self.applicationValueLabel caption:@"已启用 App"],
+            [FLEXingHomeStatusView tileWithValue:self.applicationValueLabel caption:@"已授权 App"],
             [FLEXingHomeStatusView tileWithValue:self.ruleValueLabel caption:@"规则总数"],
             [FLEXingHomeStatusView tileWithValue:self.enabledValueLabel caption:@"已启用规则"],
             [FLEXingHomeStatusView tileWithValue:self.subscriptionValueLabel caption:@"订阅规则"],
@@ -203,6 +203,8 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 @property (nonatomic, copy) NSArray<NSString *> *appBundleIdentifiers;
 /// bundleID → 该应用下的规则数。
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *ruleCountsByBundle;
+/// bundleID → 该应用下「已启用」的规则数（1.7.28：0 规则的勾选项也要显示）。
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *enabledRuleCountsByBundle;
 /// 应用图标缓存，避免每次刷新都重新取图。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
 /// bundleID → 已安装应用信息（用于图标路径和名称）。
@@ -268,8 +270,8 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
 
     NSArray<FLEXingRule *> *localRules = [store allLocalRules] ?: @[];
 
-    // 按首次出现顺序收集应用，同时统计每个应用的规则数。
-    NSMutableArray<NSString *> *orderedBundles = [NSMutableArray array];
+    // 按首次出现顺序收集「有规则」的应用，同时统计规则数 / 启用数。
+    NSMutableArray<NSString *> *ruleBundles = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSNumber *> *enabledCounts = [NSMutableDictionary dictionary];
     NSUInteger enabledRules = 0;
@@ -278,7 +280,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
         NSString *bundleID = rule.bundleIdentifier ?: @"";
         if (bundleID.length == 0) continue;
 
-        if (!counts[bundleID]) [orderedBundles addObject:bundleID];
+        if (!counts[bundleID]) [ruleBundles addObject:bundleID];
         counts[bundleID] = @([counts[bundleID] integerValue] + 1);
 
         if (rule.enabled) {
@@ -287,17 +289,50 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
         }
     }
 
-    // 「已启用 App」= 至少有一条启用规则、且该应用的补丁开关是打开的。
+    // 1.7.28 兼容迁移兜底：注入侧改成「必须显式授权」后，历史上「有规则但
+    // Applications 里没条目」的 App 会失去授权。AppDelegate 启动时已做一次，
+    // 这里再兜一次（首页刷新频繁，函数本身幂等、无新增时不写盘）。
+    FLEXingRegisterBundlesForPatches(ruleBundles);
+
+    // 「已添加应用」= 应用加载里勾选的（Enabled=YES，按 Updated 首次添加顺序）
+    // ∪ 有规则的。勾选项即使一条规则都没有也要出现在首页 —— 用户是先选 App、
+    // 再慢慢加规则；有规则但没勾选的保留显示，避免旧数据从首页凭空消失。
+    id rawApplications = FLEXingLoadPreferences()[@"Applications"];
+    NSDictionary *applications = [rawApplications isKindOfClass:NSDictionary.class]
+        ? rawApplications : nil;
+    NSMutableArray<NSString *> *checkedBundles = [NSMutableArray array];
+    for (NSString *bundleID in applications) {
+        if (![bundleID isKindOfClass:NSString.class] || bundleID.length == 0) continue;
+        NSDictionary *settings = applications[bundleID];
+        if (![settings isKindOfClass:NSDictionary.class]) continue;
+        id enabled = settings[@"Enabled"];
+        if ([enabled respondsToSelector:@selector(boolValue)] && [enabled boolValue]) {
+            [checkedBundles addObject:bundleID];
+        }
+    }
+    [checkedBundles sortUsingComparator:^NSComparisonResult(NSString *left, NSString *right) {
+        NSDictionary *a = applications[left], *b = applications[right];
+        id ta = a[@"Updated"], tb = b[@"Updated"];
+        double va = [ta respondsToSelector:@selector(doubleValue)] ? [ta doubleValue] : 0;
+        double vb = [tb respondsToSelector:@selector(doubleValue)] ? [tb doubleValue] : 0;
+        if (va != vb) return va < vb ? NSOrderedAscending : NSOrderedDescending;
+        return [left compare:right];
+    }];
+
+    NSMutableArray<NSString *> *orderedBundles = [checkedBundles mutableCopy];
+    for (NSString *bundleID in ruleBundles) {
+        if (![orderedBundles containsObject:bundleID]) [orderedBundles addObject:bundleID];
+    }
+
+    // 「已授权 App」= 列表里注入侧会真正工作的 App 数（与列表口径一致）。
     NSUInteger enabledApplications = 0;
     for (NSString *bundleID in orderedBundles) {
-        if ([enabledCounts[bundleID] integerValue] > 0 &&
-            FLEXingIsPatchesEnabled(bundleID)) {
-            enabledApplications += 1;
-        }
+        if (FLEXingIsBundleAdmittedForPatches(bundleID)) enabledApplications += 1;
     }
 
     self.appBundleIdentifiers = orderedBundles;
     self.ruleCountsByBundle = counts;
+    self.enabledRuleCountsByBundle = enabledCounts;
 
     NSArray<FLEXingRule *> *subscribedRules = [store allSubscribedRules] ?: @[];
     [self.statusView updateWithApplicationCount:enabledApplications
@@ -448,7 +483,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
         cell.imageView.tintColor = UIColor.tertiaryLabelColor;
         cell.textLabel.text = @"还没有添加应用";
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.text = @"点右上角 + 选择应用，再到目标 App 里选取元素";
+        cell.detailTextLabel.text = @"点右上角 + 在「应用加载」里勾选应用；勾选后即使没有规则也会显示在这里";
         return cell;
     }
 
@@ -465,11 +500,25 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     cell.imageView.contentMode = UIViewContentModeCenter;
     cell.textLabel.text = applicationName;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 条规则 · %@",
-                                 (long)ruleCount, bundleID];
+
+    // 1.7.28：应用加载里勾选、但还没加规则的 App 也会出现在这里，
+    // 别把它显示成干巴巴的「0 条规则」，顺带标出注入侧是否真的已授权。
+    NSInteger enabledCount = [self.enabledRuleCountsByBundle[bundleID] integerValue];
+    BOOL admitted = FLEXingIsBundleAdmittedForPatches(bundleID);
+    NSString *state = admitted ? @"已启用" : @"未启用";
+    if (ruleCount == 0) {
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · 尚未添加规则 · %@",
+                                     state, bundleID];
+    } else {
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %ld 条规则（%ld 启用）· %@",
+                                     state, (long)ruleCount, (long)enabledCount, bundleID];
+    }
+    cell.detailTextLabel.numberOfLines = 1;
+    cell.detailTextLabel.adjustsFontSizeToFitWidth = YES;
+    cell.detailTextLabel.minimumScaleFactor = 0.8;
 
     UISwitch *toggle = [[UISwitch alloc] init];
-    toggle.on = FLEXingIsPatchesEnabled(bundleID);
+    toggle.on = admitted;
     toggle.tag = indexPath.row;
     [toggle addTarget:self action:@selector(appSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = toggle;

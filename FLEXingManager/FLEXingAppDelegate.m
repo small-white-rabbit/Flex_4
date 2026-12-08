@@ -11,6 +11,7 @@
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
+#import "../Shared/FLEXingAppConfig.h"
 
 // 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
 // 有新增时再广播 App 内通知，让首页 / 测试台 / App 详情页自动刷新（无需手动下拉）。
@@ -84,6 +85,20 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
     // 启动即 dump，便于和注入侧日志对比定位规则落点。
     [FLEXingRuleStore importRulesFromApplicationContainers];
     [FLEXingRuleStore diagnosticDump];
+
+    // 1.7.28：注入侧从「默认放行」改成「必须显式授权」。这里做一次性兼容迁移，
+    // 把「有规则但 Applications 里没有条目」的 App 补登记为显式授权，
+    // 保证升级后用户已有的规则不会突然失效。只补不覆盖，首页另有兜底。
+    // 必须在用户没打开 Manager 直接开目标 App 的场景下也生效，故放在启动时。
+    NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+    NSMutableArray<NSString *> *ruleBundles = [NSMutableArray array];
+    for (FLEXingRule *rule in localRules) {
+        NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (bundleID.length && ![ruleBundles containsObject:bundleID]) {
+            [ruleBundles addObject:bundleID];
+        }
+    }
+    FLEXingRegisterBundlesForPatches(ruleBundles);
 
     // 应用枚举要遍历多个 bundle 目录，首次较慢。启动后在后台预热缓存，
     // 用户点「+」进入应用列表时通常已可直接命中，不再等待扫描。

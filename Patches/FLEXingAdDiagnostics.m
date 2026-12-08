@@ -7,7 +7,6 @@
 #import "FLEXingFeedAdHider.h"
 #import "FLEXingFeedAdDataFilter.h"
 #import "FLEXingPlaceholderHealer.h"
-#import "FLEXingPageSlotHealer.h"
 #import "FLEXingAdMemory.h"
 #import "FLEXingRuleAudit.h"
 #import "FLEXingUIStyle.h"
@@ -157,8 +156,6 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         [[FLEXingFeedAdDataFilter sharedFilter] diagnostics]);
     NSDictionary *healer = FLEXingAdDiagnosticsJSONSafeDict(
         [[FLEXingPlaceholderHealer sharedHealer] diagnostics]);
-    NSDictionary *pageSlot = FLEXingAdDiagnosticsJSONSafeDict(
-        [[FLEXingPageSlotHealer sharedHealer] diagnostics]);
 
     NSMutableDictionary *report = [NSMutableDictionary dictionary];
     report[@"generator"] = @{
@@ -179,7 +176,6 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         @"feedAdHider": hider,
         @"feedAdDataFilter": dataFilter,
         @"placeholderHealer": healer,
-        @"pageSlotHealer": pageSlot,
         @"ruleAudit": FLEXingAdDiagnosticsJSONSafeDict(
             [FLEXingRuleAudit diagnosticsForBundle:bundleID]),
     };
@@ -188,9 +184,8 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         @"取消认：symptoms 里 kind=uncategorized-ad 是被隐藏、但类名不含广告语义的类 —— 换个 App 就是词表缺口的候选。",
         @"看漏没漏：modules.feedAdDataFilter.droppedTotal 为 0 而 hookCount > 0，说明出口接管了但一条没剔，广告可能走别的出口。",
         @"看空白：modules.placeholderHealer 里 lockedCellClasses 越多，说明这个 App 越依赖尺寸层坍陷。",
-        @"整页空白页看 modules.pageSlotHealer：hookCount=0 说明这个 App 不走「取相邻页 VC」出口；hookHits>0 但 skippedTotal=0 看 semanticCandidates / structureRejects 区分是没识别到还是被结构复核否决。该模块不改 contentOffset。",
         @"看规则有效性：modules.ruleAudit.blank > 0 说明有规则只藏了视图、行还占高；ineffective > 0 说明命中后仍看得见。",
-        @"整页广告位（广告独占翻页器一页，如 UC 小说插页）也会记 blank：页槽位由 pageDataSource 决定、F6 只收 cell 行高，隐藏或把广告归零后必然整页空白。看 AI 分析包 fullPageAdSlots 确认结构；插件已在页数据链内置「整页广告页跳过」（modules.pageSlotHealer），不要再堆隐藏/归零规则。",
+        @"整页广告位（广告独占翻页器一页，如 UC 小说插页）也会记 blank：页槽位由 pageDataSource 决定、F6 只收 cell 行高，隐藏或把广告归零后必然整页空白。看 AI 分析包 fullPageAdSlots 确认结构。插件没有通用的整页跳过能力：要么针对该 App 做定向数据层剔除，要么停用隐藏该整页广告的规则让广告正常显示；不要再堆隐藏/归零规则。",
     ];
     return report;
 }

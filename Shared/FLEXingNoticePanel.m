@@ -95,10 +95,6 @@ static void FLEXingPanelDismiss(BOOL confirmed) {
     }];
 }
 
-BOOL FLEXingNoticePanelIsVisible(void) {
-    return gFLEXingPanelWindow != nil;
-}
-
 // ─── 构建 ────────────────────────────────────────────────────────────────────
 
 static UIButton *FLEXingPanelButton(NSString *title, UIColor *color) {

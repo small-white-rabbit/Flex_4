@@ -39,7 +39,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) UIView *view;
 @property (nonatomic, copy) NSString *bundleID;
 
-/// 由 FLEXingAdClassifier 写入；骨架阶段允许长期保持 None / Unknown，
+/// 由识别流程写入；骨架阶段允许长期保持 None / Unknown，
 /// 真正的场景与类型判定落在批次 1（FeedStructureAnalyzer）与批次 2
 /// （LaunchLifecycleAnalyzer），此处不猜测。
 @property (nonatomic) FLEXingAdType adType;
@@ -48,9 +48,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 已收集的全部证据，顺序即采集顺序。
 @property (nonatomic, copy, readonly) NSArray<FLEXingAdEvidence *> *evidences;
 
-/// 由 FLEXingAdClassifier 计算写入，0~100。
+/// 识别置信度，0~100（由实际识别流程计算写入）。
 @property (nonatomic) NSInteger detectionConfidence;
-/// 分类器识别到证据冲突（强证据与负面证据同时命中）时的说明；无冲突为 nil。
+/// 证据冲突（强证据与负面证据同时命中）时的说明；无冲突为 nil。
 @property (nonatomic, copy, nullable) NSString *conflictNote;
 
 /// 结构分析阶段（批次 1 / 2 的 FeedStructureAnalyzer / LaunchLifecycleAnalyzer）

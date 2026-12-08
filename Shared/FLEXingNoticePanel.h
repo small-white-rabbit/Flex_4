@@ -33,7 +33,4 @@ void FLEXingShowConfirm(NSString * _Nullable title,
                         BOOL destructive,
                         void (^ _Nullable onConfirm)(void));
 
-/// 当前是否已有面板在显示（避免同一时刻叠加多层）。
-BOOL FLEXingNoticePanelIsVisible(void);
-
 NS_ASSUME_NONNULL_END

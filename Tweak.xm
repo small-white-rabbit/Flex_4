@@ -14,7 +14,6 @@
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
 #import "Patches/FLEXingLazyLoadController.h"
-#import "Patches/FLEXingLaunchGuard.h"
 #import "Patches/FLEXingViewEngine.h"
 #import <rootless.h>
 #import <HBLog.h>
@@ -220,8 +219,8 @@ inline BOOL isSpringBoardProcess() {
     // SpringBoard used to bypass the per-app allowlist so the status-bar entry
     // point always worked. With the allowlist in place it obeys the same rule as
     // every other process: FLEX loads only when SpringBoard is selected in
-    // Settings -> FLEX 4 Beta. The function name is kept because the build-time
-    // patch scripts anchor on the call sites in %ctor.
+    // Settings -> FLEX 4 Beta. 保留函数名：构建期 flex4-autoflex-option-a.py
+    // 的 %ctor 补丁按这些调用点做锚点匹配。
     return NO;
 }
 
@@ -266,565 +265,6 @@ static NSString *FLEXingCurrentBundleIdentifier(void) {
     return currentBundleIdentifier.length ? currentBundleIdentifier : (NSBundle.mainBundle.bundleIdentifier ?: @"");
 }
 
-static BOOL FLEXingSaveCurrentAppSettings(BOOL enabled, BOOL autoShow, NSString *note) {
-    NSString *bundleIdentifier = FLEXingCurrentBundleIdentifier();
-    BOOL saved = FLEXingSaveSettingsForBundle(bundleIdentifier, enabled, autoShow, note ?: FLEXingAdjustmentsForBundle(bundleIdentifier));
-    currentBundleAllowsFLEX = enabled;
-    currentBundleShouldAutoShow = autoShow;
-    return saved;
-}
-
-@interface FLEXingBrowserItem : NSObject
-@property (nonatomic, copy) NSString *title;
-@property (nonatomic, copy) NSString *subtitle;
-@property (nonatomic, copy) NSString *section;
-@property (nonatomic, copy) NSString *kind;
-@property (nonatomic, copy) NSString *searchText;
-+ (instancetype)itemWithTitle:(NSString *)title subtitle:(NSString *)subtitle section:(NSString *)section kind:(NSString *)kind;
-@end
-
-@implementation FLEXingBrowserItem
-+ (instancetype)itemWithTitle:(NSString *)title subtitle:(NSString *)subtitle section:(NSString *)section kind:(NSString *)kind {
-    FLEXingBrowserItem *item = [FLEXingBrowserItem new];
-    item.title = title ?: @"";
-    item.subtitle = subtitle ?: @"";
-    item.section = section ?: @"";
-    item.kind = kind ?: @"";
-    item.searchText = [NSString stringWithFormat:@"%@ %@ %@ %@", item.title ?: @"", item.subtitle ?: @"", item.section ?: @"", item.kind ?: @""].lowercaseString;
-    return item;
-}
-@end
-
-@interface FLEXingBrowserViewController : UITableViewController <UISearchBarDelegate>
-@property (nonatomic, strong) UISearchBar *searchBar;
-@property (nonatomic, strong) NSArray<FLEXingBrowserItem *> *allItems;
-@property (nonatomic, strong) NSArray<FLEXingBrowserItem *> *filteredItems;
-@property (nonatomic, strong) NSArray<FLEXingBrowserItem *> *asyncGlobalItems;
-@property (nonatomic, copy) NSString *query;
-@property (nonatomic, assign) NSUInteger asyncSearchGeneration;
-@end
-
-@implementation FLEXingBrowserViewController
-
-- (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
-    if (self) {
-        self.title = @"FLEX 4 Beta";
-        self.query = @"";
-        self.asyncGlobalItems = @[];
-    }
-    return self;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
-    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-
-    self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 56.0)];
-    self.searchBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    self.searchBar.delegate = self;
-    self.searchBar.placeholder = @"Search class, library, setting...";
-    self.tableView.tableHeaderView = self.searchBar;
-
-    // FLEXingFastVisualGlobalSearchPatchMarker: use subtitle cells like FLEX native panels.
-    [self reloadItems];
-}
-
-- (void)reloadItems {
-    NSMutableArray<FLEXingBrowserItem *> *items = [NSMutableArray array];
-    NSString *bundleIdentifier = FLEXingCurrentBundleIdentifier();
-    BOOL enabled = FLEXingIsBundleEnabled(bundleIdentifier);
-    BOOL autoShow = FLEXingShouldAutoShowBundle(bundleIdentifier);
-    BOOL globalAutoShow = FLEX4BetaGlobalAutoShowEnabled();
-    NSString *adjustments = FLEXingAdjustmentsForBundle(bundleIdentifier);
-
-    [items addObject:[FLEXingBrowserItem itemWithTitle:FLEXingDisplayNameForCurrentProcess() subtitle:bundleIdentifier.length ? bundleIdentifier : @"No bundle identifier" section:@"Current App" kind:@"info"]];
-    [items addObject:[FLEXingBrowserItem itemWithTitle:(enabled ? @"Enabled: On" : @"Enabled: Off") subtitle:@"Tap to toggle FLEX for this app on next launch" section:@"Settings" kind:@"toggleEnabled"]];
-    [items addObject:[FLEXingBrowserItem itemWithTitle:(autoShow ? @"Auto Show: On" : @"Auto Show: Off") subtitle:@"Tap to toggle automatic opening on next launch" section:@"Settings" kind:@"toggleAutoShow"]];
-    [items addObject:[FLEXingBrowserItem itemWithTitle:@"Saved Adjustments" subtitle:(adjustments.length ? adjustments : @"None. Tap to edit saved text for this app.") section:@"Settings" kind:@"editAdjustments"]];
-
-    NSArray *flex4OverriddenKeys = [NSUserDefaults.standardUserDefaults arrayForKey:@"FLEX4BetaOverriddenUserDefaultsKeys"] ?: @[];
-    NSString *overrideSubtitle = flex4OverriddenKeys.count == 0
-        ? @"No overridden values"
-        : [NSString stringWithFormat:@"%lu overridden value%@. Tap to inspect/edit.", (unsigned long)flex4OverriddenKeys.count, flex4OverriddenKeys.count == 1 ? @"" : @"s"];
-    [items addObject:[FLEXingBrowserItem itemWithTitle:@"Overrides" subtitle:overrideSubtitle section:@"FLEX 4 Beta" kind:@"overridesBucket"]];
-
-    [items addObject:[FLEXingBrowserItem itemWithTitle:(globalAutoShow ? @"Default Auto Show: On" : @"Default Auto Show: Off") subtitle:@"Controls automatic opening for apps without a saved per-app Auto Show setting" section:@"FLEX 4 Beta" kind:@"toggleGlobalAutoShow"]];
-
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t index = 0; index < imageCount; index++) {
-        const char *imageName = _dyld_get_image_name(index);
-        if (!imageName) {
-            continue;
-        }
-        NSString *path = [NSString stringWithUTF8String:imageName];
-        NSString *name = path.lastPathComponent.stringByDeletingPathExtension;
-        if (name.length == 0) {
-            name = path.lastPathComponent;
-        }
-        [items addObject:[FLEXingBrowserItem itemWithTitle:name subtitle:path section:@"Libraries" kind:@"library"]];
-    }
-
-    int classCount = objc_getClassList(NULL, 0);
-    if (classCount > 0) {
-        Class *classes = (Class *)calloc((NSUInteger)classCount, sizeof(Class));
-        int actualCount = objc_getClassList(classes, classCount);
-        NSMutableArray<NSString *> *classNames = [NSMutableArray arrayWithCapacity:(NSUInteger)actualCount];
-        for (int index = 0; index < actualCount; index++) {
-            const char *name = class_getName(classes[index]);
-            if (name) {
-                [classNames addObject:[NSString stringWithUTF8String:name]];
-            }
-        }
-        free(classes);
-
-        [classNames sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-        for (NSString *className in classNames) {
-            [items addObject:[FLEXingBrowserItem itemWithTitle:className subtitle:@"Obj-C Class" section:@"Obj-C Classes" kind:@"class"]];
-        }
-    }
-
-    self.allItems = items;
-    [self applyFilter];
-}
-
-- (void)applyFilter {
-    NSString *trimmed = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (trimmed.length == 0) {
-        self.filteredItems = self.allItems;
-    } else {
-        NSString *lower = trimmed.lowercaseString;
-        NSMutableArray<FLEXingBrowserItem *> *matches = [NSMutableArray array];
-        NSUInteger displayLimit = 400;
-
-        for (FLEXingBrowserItem *item in self.allItems) {
-            if ([(item.searchText ?: @"") containsString:lower]) {
-                [matches addObject:item];
-                if (matches.count >= displayLimit) { break; }
-            }
-        }
-
-        if (matches.count < displayLimit) {
-            for (FLEXingBrowserItem *item in self.asyncGlobalItems ?: @[]) {
-                if ([(item.searchText ?: @"") containsString:lower]) {
-                    [matches addObject:item];
-                    if (matches.count >= displayLimit) { break; }
-                }
-            }
-        }
-
-        self.filteredItems = matches;
-    }
-    [self.tableView reloadData];
-}
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    NSMutableOrderedSet<NSString *> *sections = [NSMutableOrderedSet orderedSet];
-    for (FLEXingBrowserItem *item in self.filteredItems) {
-        [sections addObject:item.section ?: @""];
-    }
-    return sections.count;
-}
-
-- (NSString *)sectionTitleAtIndex:(NSInteger)sectionIndex {
-    NSMutableOrderedSet<NSString *> *sections = [NSMutableOrderedSet orderedSet];
-    for (FLEXingBrowserItem *item in self.filteredItems) {
-        [sections addObject:item.section ?: @""];
-    }
-    if (sectionIndex < 0 || sectionIndex >= (NSInteger)sections.count) {
-        return @"";
-    }
-    return sections[(NSUInteger)sectionIndex];
-}
-
-- (NSArray<FLEXingBrowserItem *> *)itemsForSection:(NSInteger)sectionIndex {
-    NSString *section = [self sectionTitleAtIndex:sectionIndex];
-    NSMutableArray<FLEXingBrowserItem *> *items = [NSMutableArray array];
-    for (FLEXingBrowserItem *item in self.filteredItems) {
-        if ([item.section isEqualToString:section]) {
-            [items addObject:item];
-        }
-    }
-    return items;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [self itemsForSection:section].count;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return [self sectionTitleAtIndex:section];
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"FLEXingCell"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"FLEXingCell"];
-    }
-
-    FLEXingBrowserItem *item = [self itemsForSection:indexPath.section][(NSUInteger)indexPath.row];
-
-    cell.textLabel.text = item.title;
-    cell.detailTextLabel.text = item.subtitle;
-    cell.textLabel.numberOfLines = 2;
-    cell.detailTextLabel.numberOfLines = 2;
-    cell.textLabel.textColor = UIColor.labelColor;
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-
-    // FLEX4BetaImmediateDefaultsPatchMarker: highlight values changed directly from FLEX 4 Beta.
-    if ([item.kind isEqualToString:@"userDefault"]) {
-        NSString *key = nil;
-        NSRange firstSpace = [item.title rangeOfString:@" "];
-        if (firstSpace.location != NSNotFound && firstSpace.location + 1 < item.title.length) {
-            key = [item.title substringFromIndex:firstSpace.location + 1];
-        }
-
-        NSArray *overriddenKeys = [NSUserDefaults.standardUserDefaults arrayForKey:@"FLEX4BetaOverriddenUserDefaultsKeys"] ?: @[];
-        if (key.length > 0 && [overriddenKeys containsObject:key]) {
-            cell.textLabel.textColor = UIColor.systemOrangeColor;
-            cell.detailTextLabel.textColor = UIColor.systemOrangeColor;
-        }
-    }
-    cell.accessoryType = ([item.kind isEqualToString:@"toggleEnabled"] || [item.kind isEqualToString:@"toggleAutoShow"] || [item.kind isEqualToString:@"toggleGlobalAutoShow"] || [item.kind isEqualToString:@"editAdjustments"] || [item.kind isEqualToString:@"overridesBucket"]) ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
-
-    BOOL runtimeRow = [item.kind isEqualToString:@"method"] || [item.kind isEqualToString:@"classMethod"] || [item.kind isEqualToString:@"property"] || [item.kind isEqualToString:@"ivar"] || [item.kind isEqualToString:@"userDefault"];
-    if (runtimeRow) {
-        cell.textLabel.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightRegular];
-        cell.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
-    } else {
-        cell.textLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightRegular];
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
-    }
-
-    return cell;
-}
-
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    FLEXingBrowserItem *item = [self itemsForSection:indexPath.section][(NSUInteger)indexPath.row];
-    NSString *bundleIdentifier = FLEXingCurrentBundleIdentifier();
-    BOOL enabled = FLEXingIsBundleEnabled(bundleIdentifier);
-    BOOL autoShow = FLEXingShouldAutoShowBundle(bundleIdentifier);
-    NSString *adjustments = FLEXingAdjustmentsForBundle(bundleIdentifier);
-
-    if ([item.kind isEqualToString:@"toggleGlobalAutoShow"]) {
-        BOOL nextGlobalAutoShow = !FLEX4BetaGlobalAutoShowEnabled();
-        FLEX4BetaSaveGlobalAutoShowEnabled(nextGlobalAutoShow);
-        [self reloadItems];
-        return;
-    }
-
-    if ([item.kind isEqualToString:@"overridesBucket"]) {
-        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        NSMutableArray *overriddenKeys = [[defaults arrayForKey:@"FLEX4BetaOverriddenUserDefaultsKeys"] mutableCopy] ?: [NSMutableArray array];
-        NSMutableDictionary *originalValues = [[defaults dictionaryForKey:@"FLEX4BetaOriginalUserDefaultsValues"] mutableCopy] ?: [NSMutableDictionary dictionary];
-
-        if (overriddenKeys.count == 0) {
-            UIAlertController *empty = [UIAlertController alertControllerWithTitle:@"Overrides" message:@"No overridden values yet." preferredStyle:UIAlertControllerStyleAlert];
-            [empty addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-            [self presentViewController:empty animated:YES completion:nil];
-            return;
-        }
-
-        NSString *(^displayValue)(id) = ^NSString *(id value) {
-            if (!value || value == (id)kCFNull) { return @"<not set>"; }
-            if ([value isKindOfClass:NSNumber.class]) { return [value boolValue] ? @"1" : @"0"; }
-            if ([value isKindOfClass:NSString.class]) { return (NSString *)value; }
-            return [NSString stringWithFormat:@"%@", value];
-        };
-
-        void (^persistOverrideState)(void) = ^{
-            [defaults setObject:overriddenKeys forKey:@"FLEX4BetaOverriddenUserDefaultsKeys"];
-            [defaults setObject:originalValues forKey:@"FLEX4BetaOriginalUserDefaultsValues"];
-            [defaults synchronize];
-            [self reloadItems];
-        };
-
-        void (^resetKey)(NSString *) = ^(NSString *keyToReset) {
-            if (keyToReset.length == 0) { return; }
-            id originalValue = originalValues[keyToReset];
-            if (originalValue) {
-                [defaults setObject:originalValue forKey:keyToReset];
-            } else {
-                [defaults removeObjectForKey:keyToReset];
-            }
-            [overriddenKeys removeObject:keyToReset];
-            [originalValues removeObjectForKey:keyToReset];
-            persistOverrideState();
-        };
-
-        void (^setBoolOverride)(NSString *, BOOL) = ^(NSString *keyToSet, BOOL boolValue) {
-            if (keyToSet.length == 0) { return; }
-            if (![overriddenKeys containsObject:keyToSet]) {
-                id originalValue = [defaults objectForKey:keyToSet];
-                if (originalValue) { originalValues[keyToSet] = originalValue; }
-                [overriddenKeys addObject:keyToSet];
-            }
-            [defaults setBool:boolValue forKey:keyToSet];
-            persistOverrideState();
-        };
-
-        void (^showDetailForKey)(NSString *) = ^(NSString *keyToInspect) {
-            id originalValue = originalValues[keyToInspect];
-            id overrideValue = [defaults objectForKey:keyToInspect];
-            NSString *message = [NSString stringWithFormat:@"Original: %@\nOverride: %@", displayValue(originalValue), displayValue(overrideValue)];
-            UIAlertController *detail = [UIAlertController alertControllerWithTitle:keyToInspect message:message preferredStyle:UIAlertControllerStyleActionSheet];
-
-            [detail addAction:[UIAlertAction actionWithTitle:@"Set True" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                setBoolOverride(keyToInspect, YES);
-            }]];
-            [detail addAction:[UIAlertAction actionWithTitle:@"Set False" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                setBoolOverride(keyToInspect, NO);
-            }]];
-            [detail addAction:[UIAlertAction actionWithTitle:@"Reset to Original" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-                resetKey(keyToInspect);
-            }]];
-            [detail addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-            detail.popoverPresentationController.sourceView = self.view;
-            detail.popoverPresentationController.sourceRect = self.view.bounds;
-            [self presentViewController:detail animated:YES completion:nil];
-        };
-
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Overrides" message:@"Select an override to inspect, change, or reset." preferredStyle:UIAlertControllerStyleActionSheet];
-
-        NSUInteger visibleLimit = MIN((NSUInteger)overriddenKeys.count, (NSUInteger)24);
-        for (NSUInteger index = 0; index < visibleLimit; index++) {
-            NSString *keyToInspect = overriddenKeys[index];
-            id originalValue = originalValues[keyToInspect];
-            id overrideValue = [defaults objectForKey:keyToInspect];
-            NSString *summary = [NSString stringWithFormat:@"%@  %@ → %@", keyToInspect, displayValue(originalValue), displayValue(overrideValue)];
-            [sheet addAction:[UIAlertAction actionWithTitle:summary style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                showDetailForKey(keyToInspect);
-            }]];
-        }
-
-        if (overriddenKeys.count > visibleLimit) {
-            [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%lu more hidden. Use search to find the key.", (unsigned long)(overriddenKeys.count - visibleLimit)] style:UIAlertActionStyleDefault handler:nil]];
-        }
-
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Reset All Overrides" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-            for (NSString *keyToReset in [overriddenKeys copy]) {
-                id originalValue = originalValues[keyToReset];
-                if (originalValue) {
-                    [defaults setObject:originalValue forKey:keyToReset];
-                } else {
-                    [defaults removeObjectForKey:keyToReset];
-                }
-            }
-            [defaults removeObjectForKey:@"FLEX4BetaOverriddenUserDefaultsKeys"];
-            [defaults removeObjectForKey:@"FLEX4BetaOriginalUserDefaultsValues"];
-            [defaults synchronize];
-            [self reloadItems];
-        }]];
-
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        sheet.popoverPresentationController.sourceView = self.view;
-        sheet.popoverPresentationController.sourceRect = self.view.bounds;
-        [self presentViewController:sheet animated:YES completion:nil];
-        return;
-    }
-
-    if ([item.kind isEqualToString:@"toggleEnabled"]) {
-        BOOL nextEnabled = !enabled;
-        FLEXingSaveCurrentAppSettings(nextEnabled, autoShow, adjustments);
-        [self reloadItems];
-        return;
-    }
-
-    if ([item.kind isEqualToString:@"toggleAutoShow"]) {
-        BOOL nextAutoShow = !autoShow;
-        FLEXingSaveCurrentAppSettings(enabled, nextAutoShow, adjustments);
-        [self reloadItems];
-        return;
-    }
-
-    if ([item.kind isEqualToString:@"editAdjustments"]) {
-        UIAlertController *editor = [UIAlertController alertControllerWithTitle:@"Saved Adjustments" message:@"Stored for this app. Execution support can use this field later." preferredStyle:UIAlertControllerStyleAlert];
-        [editor addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-            textField.placeholder = @"Adjustment text";
-            textField.text = adjustments ?: @"";
-        }];
-        [editor addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [editor addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *saveAction) {
-            NSString *text = editor.textFields.firstObject.text ?: @"";
-            FLEXingSaveCurrentAppSettings(enabled, autoShow, text);
-            [self reloadItems];
-        }]];
-        [self presentViewController:editor animated:YES completion:nil];
-        return;
-    }
-
-    // Tap BOOL NSUserDefaults rows to toggle immediately, persist, and mark as overridden.
-    if ([item.kind isEqualToString:@"userDefault"] && [item.title hasPrefix:@"BOOL "]) {
-        NSString *key = [item.title substringFromIndex:5];
-        if (key.length > 0) {
-            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-            NSMutableArray *overriddenKeys = [[defaults arrayForKey:@"FLEX4BetaOverriddenUserDefaultsKeys"] mutableCopy] ?: [NSMutableArray array];
-            NSMutableDictionary *originalValues = [[defaults dictionaryForKey:@"FLEX4BetaOriginalUserDefaultsValues"] mutableCopy] ?: [NSMutableDictionary dictionary];
-
-            if (![overriddenKeys containsObject:key]) {
-                id originalValue = [defaults objectForKey:key];
-                if (originalValue) {
-                    originalValues[key] = originalValue;
-                }
-                [overriddenKeys addObject:key];
-            }
-
-            BOOL nextValue = ![defaults boolForKey:key];
-            [defaults setBool:nextValue forKey:key];
-            [defaults setObject:overriddenKeys forKey:@"FLEX4BetaOverriddenUserDefaultsKeys"];
-            [defaults setObject:originalValues forKey:@"FLEX4BetaOriginalUserDefaultsValues"];
-            [defaults synchronize];
-
-            item.subtitle = nextValue ? @"1" : @"0";
-            [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
-        }
-        return;
-    }
-}
-
-- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
-    self.query = searchText ?: @"";
-    self.asyncSearchGeneration++;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flexingRunDeferredGlobalSearch) object:nil];
-
-    NSString *trimmed = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (trimmed.length < 2) {
-        self.asyncGlobalItems = @[];
-    } else {
-        [self performSelector:@selector(flexingRunDeferredGlobalSearch) withObject:nil afterDelay:0.25];
-    }
-
-    [self applyFilter];
-}
-
-- (void)flexingRunDeferredGlobalSearch {
-    NSString *trimmed = [self.query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (trimmed.length < 2) {
-        self.asyncGlobalItems = @[];
-        [self applyFilter];
-        return;
-    }
-
-    NSUInteger generation = self.asyncSearchGeneration;
-    NSString *lower = trimmed.lowercaseString;
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
-            NSMutableArray<FLEXingBrowserItem *> *matches = [NSMutableArray array];
-            NSUInteger limit = 350;
-
-            void (^addIfMatch)(NSString *, NSString *, NSString *, NSString *) = ^(NSString *title, NSString *subtitle, NSString *section, NSString *kind) {
-                if (matches.count >= limit) { return; }
-                NSString *searchText = [NSString stringWithFormat:@"%@ %@ %@ %@", title ?: @"", subtitle ?: @"", section ?: @"", kind ?: @""].lowercaseString;
-                if ([searchText containsString:lower]) {
-                    [matches addObject:[FLEXingBrowserItem itemWithTitle:title subtitle:subtitle section:section kind:kind]];
-                }
-            };
-
-            NSDictionary *defaults = NSUserDefaults.standardUserDefaults.dictionaryRepresentation;
-            for (NSString *key in [defaults.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)]) {
-                if (matches.count >= limit) { break; }
-                id value = defaults[key];
-                NSString *displayType = value ? NSStringFromClass([value class]).uppercaseString : @"NIL";
-                if ([value isKindOfClass:NSNumber.class]) {
-                    const char *objCType = [(NSNumber *)value objCType];
-                    NSString *type = objCType ? [NSString stringWithUTF8String:objCType] : @"";
-                    displayType = ([type containsString:@"B"] || [type containsString:@"c"]) ? @"BOOL" : @"NUMBER";
-                } else if ([value isKindOfClass:NSString.class]) {
-                    displayType = @"STRING";
-                } else if ([value isKindOfClass:NSArray.class]) {
-                    displayType = @"ARRAY";
-                } else if ([value isKindOfClass:NSDictionary.class]) {
-                    displayType = @"DICTIONARY";
-                }
-                NSString *valueString = value ? [value description] : @"nil";
-                if (valueString.length > 120) { valueString = [[valueString substringToIndex:120] stringByAppendingString:@"…"]; }
-                addIfMatch([NSString stringWithFormat:@"%@ %@", displayType, key], valueString, @"Values / NSUserDefaults", @"userDefault");
-            }
-
-            int classCount = objc_getClassList(NULL, 0);
-            if (classCount > 0 && matches.count < limit) {
-                Class *classes = (Class *)calloc((NSUInteger)classCount, sizeof(Class));
-                int actualCount = objc_getClassList(classes, classCount);
-                for (int classIndex = 0; classIndex < actualCount && matches.count < limit; classIndex++) {
-                    Class cls = classes[classIndex];
-                    const char *classNameC = class_getName(cls);
-                    if (!classNameC) { continue; }
-                    NSString *className = [NSString stringWithUTF8String:classNameC];
-
-                    unsigned int propertyCount = 0;
-                    objc_property_t *properties = class_copyPropertyList(cls, &propertyCount);
-                    for (unsigned int i = 0; i < propertyCount && matches.count < limit; i++) {
-                        const char *propertyName = property_getName(properties[i]);
-                        const char *attributes = property_getAttributes(properties[i]);
-                        if (!propertyName) { continue; }
-                        NSString *name = [NSString stringWithUTF8String:propertyName];
-                        NSString *attrs = attributes ? [NSString stringWithUTF8String:attributes] : @"";
-                        addIfMatch(name, attrs.length ? [NSString stringWithFormat:@"%@ • %@", className, attrs] : className, @"Properties", @"property");
-                    }
-                    if (properties) { free(properties); }
-
-                    unsigned int ivarCount = 0;
-                    Ivar *ivars = class_copyIvarList(cls, &ivarCount);
-                    for (unsigned int i = 0; i < ivarCount && matches.count < limit; i++) {
-                        const char *ivarName = ivar_getName(ivars[i]);
-                        const char *ivarType = ivar_getTypeEncoding(ivars[i]);
-                        if (!ivarName) { continue; }
-                        NSString *name = [NSString stringWithUTF8String:ivarName];
-                        NSString *encoding = ivarType ? [NSString stringWithUTF8String:ivarType] : @"";
-                        addIfMatch(name, encoding.length ? [NSString stringWithFormat:@"%@ • %@", className, encoding] : className, @"Ivars", @"ivar");
-                    }
-                    if (ivars) { free(ivars); }
-
-                    unsigned int methodCount = 0;
-                    Method *methods = class_copyMethodList(cls, &methodCount);
-                    for (unsigned int i = 0; i < methodCount && matches.count < limit; i++) {
-                        SEL selector = method_getName(methods[i]);
-                        if (!selector) { continue; }
-                        const char *typeEncoding = method_getTypeEncoding(methods[i]);
-                        NSString *selectorName = NSStringFromSelector(selector);
-                        NSString *encoding = typeEncoding ? [NSString stringWithUTF8String:typeEncoding] : @"";
-                        addIfMatch([NSString stringWithFormat:@"- %@", selectorName], encoding.length ? [NSString stringWithFormat:@"%@ • %@", className, encoding] : className, @"Obj-C Methods", @"method");
-                    }
-                    if (methods) { free(methods); }
-
-                    Class metaClass = object_getClass(cls);
-                    unsigned int classMethodCount = 0;
-                    Method *classMethods = class_copyMethodList(metaClass, &classMethodCount);
-                    for (unsigned int i = 0; i < classMethodCount && matches.count < limit; i++) {
-                        SEL selector = method_getName(classMethods[i]);
-                        if (!selector) { continue; }
-                        const char *typeEncoding = method_getTypeEncoding(classMethods[i]);
-                        NSString *selectorName = NSStringFromSelector(selector);
-                        NSString *encoding = typeEncoding ? [NSString stringWithUTF8String:typeEncoding] : @"";
-                        addIfMatch([NSString stringWithFormat:@"+ %@", selectorName], encoding.length ? [NSString stringWithFormat:@"%@ • %@", className, encoding] : className, @"Class Methods", @"classMethod");
-                    }
-                    if (classMethods) { free(classMethods); }
-                }
-                free(classes);
-            }
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (generation != self.asyncSearchGeneration) { return; }
-                self.asyncGlobalItems = matches;
-                [self applyFilter];
-            });
-        }
-    });
-}
-
-- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
-    [searchBar resignFirstResponder];
-}
-
-@end
-
-// FLEX4BetaForceOpenAppsPatchMarker
 static id FLEX4BetaPerformNoArg(id target, NSString *selectorName) {
     SEL selector = NSSelectorFromString(selectorName);
     if (!target || ![target respondsToSelector:selector]) {
@@ -999,7 +439,6 @@ static id FLEX4BetaPerformNoArg(id target, NSString *selectorName) {
 
 @end
 
-// FLEX4BetaForceOpenLogsPatchMarker
 static void FLEX4BetaLogForceOpenLaunch(NSString *event, NSString *detail) {
     NSString *bundleIdentifier = FLEXingCurrentBundleIdentifier();
     if (!FLEX4BetaIsForceOpenBundle(bundleIdentifier)) {
@@ -1156,17 +595,7 @@ static void FLEX4BetaOpenForceOpenAppsMenu(__kindof UITableViewController *host)
     }
 }
 
-static void FLEXingOpenPanelMenu(__kindof UITableViewController *host) {
-    FLEXingBrowserViewController *browser = [[FLEXingBrowserViewController alloc] init];
-    if (host.navigationController) {
-        [host.navigationController pushViewController:browser animated:YES];
-    } else {
-        UINavigationController *navigationController = [[UINavigationController alloc] initWithRootViewController:browser];
-        [(UIViewController *)host presentViewController:navigationController animated:YES completion:nil];
-    }
-}
-
-// ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次，不影响 py 脚本锚点）────
+// ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次）────────────────────────
 static void FLEXingInstallExplorerQuickAddHook(void);
 
 static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
@@ -1212,9 +641,7 @@ static void FLEXingRegisterPanelEntryIfPossible(void) {
     if (flexingPanelEntryRegistered || !manager) {
         return;
     }
-    // FlexPatch 新版：FLEX 面板入口已由 FLEXingRuleBridge 统一注册（见 FLEXingBootstrapNewModules）。
-    // 保留此函数供 py 构建脚本锚点使用，不再重复注册旧的 FLEXingBrowserViewController 入口。
-
+    // 通用面板入口由 FLEXingRuleBridge 统一注册；这里只补 Force Open 两个调试行。
     SEL registerSelector = NSSelectorFromString(@"registerGlobalEntryWithName:action:");
     if (![manager respondsToSelector:registerSelector]) {
         HBLogInfo(@"FLEXing: FLEX manager does not support panel entry registration.");
@@ -1232,7 +659,7 @@ static void FLEXingRegisterPanelEntryIfPossible(void) {
     ((void (*)(id, SEL, NSString *, FLEXingGlobalsRowAction))[manager methodForSelector:registerSelector])(manager, registerSelector, @"Force Open Logs", forceOpenLogsAction);
 
     flexingPanelEntryRegistered = YES;
-    HBLogInfo(@"FLEXing: Registered FLEX 4 Beta, Force Open Apps, and Force Open Logs panel rows.");
+    HBLogInfo(@"FLEXing: Registered Force Open Apps / Force Open Logs panel rows.");
 }
 
 
@@ -1375,7 +802,6 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
 %ctor {
     currentBundleIdentifier = NSBundle.mainBundle.bundleIdentifier ?: @"";
 
-    // FLEX4BetaEarlyConstructorLogPatchMarker
     BOOL FLEX4BetaEarlyForceOpenSelected = FLEX4BetaIsForceOpenBundle(currentBundleIdentifier);
     if (FLEX4BetaEarlyForceOpenSelected) {
         NSString *earlyExecutable = NSProcessInfo.processInfo.arguments.firstObject ?: @"";
@@ -1386,7 +812,6 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEX4BetaAppendForceOpenLaunchLog(currentBundleIdentifier, FLEXingDisplayNameForCurrentProcess(), @"Constructor Reached", earlyDetail);
     }
 
-    // FLEX4BetaShareServiceGuardMarker
     // 分享扩展 / 分享面板宿主 / 系统 XPC 服务：立刻退出，不写 trace、不读共享偏好、
     // 不 dlopen libFLEX。Logos 的 %hook 在 %ctor 之前就装上了，但所有钩子都有
     // initialized / flexpatchRulesActive 门禁，这里先行返回即可保证进程内完全惰性。
@@ -1431,10 +856,15 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEX4BetaLogForceOpenLaunch(@"Settings Loaded", [NSString stringWithFormat:@"allows=%@ autoShow=%@", currentBundleAllowsFLEX ? @"YES" : @"NO", currentBundleShouldAutoShow ? @"YES" : @"NO"]);
     }
 
-    // 补丁（规则）与 FLEX UI 解耦：取消勾选「启用 FLEX」只关闭调试面板，
-    // 只要「去广告 / Hook 规则」开着，该 App 的规则仍要安装并生效。
+    // 1.7.28：补丁准入从「默认 YES」改成「必须显式授权」。
+    // FLEXingIsPatchesEnabled 对 Applications 里没有条目的 bundle 返回 YES，
+    // 会让每个被注入的 UIKit 进程都跑完整规则安装链（后台全类表扫描、
+    // hook、通知监听），哪怕用户从没在「应用加载」里勾选过它、也没有规则。
+    // 现在未登记 = 未授权，下面的 skip.disabled 分支会让 %ctor 直接 return，
+    // 连 libFLEX 都不 dlopen。ForceOpen / SpringBoard / 备用跳过仍按原样放行。
     BOOL currentBundleAllowsPatches =
-        springBoardProcess || currentBundleForceOpen || FLEXingIsPatchesEnabled(currentBundleIdentifier);
+        springBoardProcess || currentBundleForceOpen ||
+        FLEXingIsBundleAdmittedForPatches(currentBundleIdentifier);
     // 「启动广告备用跳过」是独立开关：用户可能只为某 App 打开它而关掉 FLEX UI
     // 与规则。此时下面这道门禁会直接 return，installer 根本不被调用，而 watcher
     // 位于 installForCurrentBundle 最开头——错过启动窗口等于功能完全不运行。
@@ -1442,11 +872,12 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEXingIsAdSkipFallbackEnabledForBundle(currentBundleIdentifier);
 
     FLEXingTraceLaunch(@"settings",
-        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ forceOpen=%@ autoShow=%@ adSkipFallback=%@",
+        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ admitted=%@ forceOpen=%@ autoShow=%@ adSkipFallback=%@",
             FLEXingPreferencesPath(),
             [[NSFileManager defaultManager] fileExistsAtPath:FLEXingPreferencesPath()] ? @"YES" : @"NO",
             FLEXingIsBundleEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
             FLEXingIsPatchesEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
+            FLEXingIsBundleAdmittedForPatches(currentBundleIdentifier) ? @"YES" : @"NO",
             currentBundleForceOpen ? @"YES" : @"NO",
             FLEXingShouldAutoShowBundle(currentBundleIdentifier) ? @"YES" : @"NO",
             currentBundleAllowsAdSkipFallback ? @"YES" : @"NO"]);

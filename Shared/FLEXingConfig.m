@@ -330,15 +330,6 @@ static NSDictionary *FLEXingApplicationsDictionary(void) {
     return [applications isKindOfClass:NSDictionary.class] ? applications : @{};
 }
 
-BOOL FLEXingHasSettingsForBundle(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) {
-        return NO;
-    }
-
-    NSDictionary *settings = FLEXingApplicationsDictionary()[bundleIdentifier];
-    return [settings isKindOfClass:NSDictionary.class];
-}
-
 NSDictionary *FLEXingSettingsForBundle(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) {
         return @{};
@@ -370,20 +361,6 @@ BOOL FLEX4BetaGlobalAutoShowEnabled(void) {
     NSDictionary *preferences = FLEXingLoadPreferences();
     NSNumber *enabled = preferences[FLEX4BetaGlobalAutoShowKey];
     return [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : YES;
-}
-
-BOOL FLEX4BetaSaveGlobalAutoShowEnabled(BOOL enabled) {
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
-    preferences[FLEX4BetaGlobalAutoShowKey] = @(enabled);
-
-    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-
-    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (saved) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
-    }
-    return saved;
 }
 
 NSArray<NSString *> *FLEX4BetaForceOpenBundleIdentifiers(void) {

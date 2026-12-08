@@ -881,7 +881,8 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
                                   @"· 若命中的是「整页广告位」（广告独占翻页器一页，如 UC 小说插页），"
                                   @"页槽位由 pageDataSource 决定、F6 只收 cell 行高，加隐藏/归零规则都不会让空白页消失；"
                                   @"把广告视图压成 0 高也一样（1.7.26 已能识别这种被归零的覆盖视图）。"
-                                  @"看分析包 fullPageAdSlots；插件已在页数据链内置「整页广告页跳过」，"
+                                  @"看分析包 fullPageAdSlots；插件不提供通用的整页跳过能力，"
+                                  @"没有通用解法：要么针对该 App 做定向数据层剔除，要么停用隐藏规则让广告正常显示；"
                                   @"FilterAdItems 挂在 pageDataSource 上是空转（它返回单个对象，不是数组）。\n"];
             }
             if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {

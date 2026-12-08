@@ -9,7 +9,6 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingPlaceholderHealer.h"
-#import "FLEXingPageSlotHealer.h"
 #import "FLEXingFeedAdHider.h"
 #import "FLEXingFeedAdDataFilter.h"
 #import "FLEXingPullPosterGuard.h"
@@ -172,16 +171,18 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 内部 dispatch_once，ctor 里两个调用点重复触发也不会重复武装。
     FLEXingStartLaunchSkipWatcher(bundleID);
 
-    // ── 序 1：补丁开关判断（与 FLEX UI 启用状态无关）─────────────────────────
-    // 取消勾选「启用 FLEX」只关闭调试面板，该 App 的规则仍要安装生效。
-    if (!FLEXingIsPatchesEnabled(bundleID)) {
-        NSLog(@"[FlexPatch] %@ 未启用补丁规则，跳过规则安装（FLEX UI 不受影响）", bundleID);
+    // ── 序 1：总准入（1.7.28 显式授权）────────────────────────────────────
+    // 这里必须用 FLEXingIsBundleAdmittedForPatches 而不是
+    // FLEXingIsPatchesEnabled：后者对「从未在应用加载里登记过」的 App 默认 YES，
+    // 会让所有注入进程都装 hook。未授权时只保留已武装的备用跳过 watcher，
+    // 不装规则、不启后台扫描、不注册窗口监听；运行中授权后再靠热重载恢复。
+    if (!FLEXingIsBundleAdmittedForPatches(bundleID)) {
+        NSLog(@"[FlexPatch] %@ 未在「应用加载」里授权或已关闭规则，跳过全部规则安装", bundleID);
         // 清掉上一次运行遗留的命中统计，避免管理 App 显示过期数据。
         [FLEXingHitReporter stop];
         // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
         [[FLEXingFeedAdHider sharedHider] stop];
         [[FLEXingFeedAdDataFilter sharedFilter] stop];
-        [[FLEXingPageSlotHealer sharedHealer] stop];
         [self _registerDarwinListener];
         return;
     }
@@ -193,13 +194,6 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 刻意放在 PatchesEnabled 门禁之后：没有规则时「整行空白」多半是 App 自己的
     // 空状态占位，不该由自愈去猜测和收掉。内部自带开关与幂等保护。
     [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
-
-    // 整页广告页跳过（1.7.26）：F6 只能收「一行」的高度；UC 小说这类把广告
-    // 做成翻页器里独占一「页」的结构，页槽位由 pageDataSource 决定，
-    // 视图层 hidden / 归零 / F6 都改变不了页数，去掉广告必然整页空白。
-    // 这里在页数据链上把整页广告 VC 沿原链跳过去，不改 contentOffset。
-    // 与 F6 同一门禁（去广告规则开着才启用），内部另有 App / 全局开关。
-    [[FLEXingPageSlotHealer sharedHealer] startForBundle:bundleID];
 
     // 信息流广告兜底隐藏：把「cell 内的广告视图」直接 hidden，行高回收交给 F6
     // （隐藏后整行不可见 → 尺寸层归零 → 内容回来自动还原）。与规则解耦：
@@ -372,15 +366,15 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     NSString *bundleID = self.currentBundleID;
     if (!bundleID) return;
 
-    // 运行中关掉「去广告 / Hook 规则」时立即卸载，而不是等下次启动。
-    if (!FLEXingIsPatchesEnabled(bundleID)) {
+    // 运行中撤销授权（关闭规则开关 / 取消应用加载勾选）时立即卸载，
+    // 而不是等下次启动。门禁与 installForCurrentBundle 保持一致。
+    if (!FLEXingIsBundleAdmittedForPatches(bundleID)) {
         [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
         [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
         [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
         [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
         [[FLEXingFeedAdHider sharedHider] stop];
         [[FLEXingFeedAdDataFilter sharedFilter] stop];
-        [[FLEXingPageSlotHealer sharedHealer] stop];
         [FLEXingHitReporter stop];
         // 补丁开关关闭后，排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
         @synchronized (self) {
@@ -444,10 +438,13 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
 
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
+    // 1.7.28：运行中在「应用加载」里勾选授权后走的是热重载分支，这里要补齐
+    // 冷启动 installForCurrentBundle 里的两个常驻模块，否则 F6 / 海报拦截
+    // 要等下次冷启动才生效。两者内部都幂等。
+    [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+    [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
     [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
     [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
-    // 规则热重载时把整页广告页跳过一并恢复（内部幂等，已装钩子只补扫一次）。
-    [[FLEXingPageSlotHealer sharedHealer] startForBundle:bundleID];
     [self _applyNetworkAdBlockRules:adHostRules];
     [FLEXingHitReporter startForBundle:bundleID];
 
@@ -520,7 +517,6 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
     [[FLEXingFeedAdHider sharedHider] stop];
     [[FLEXingFeedAdDataFilter sharedFilter] stop];
-    [[FLEXingPageSlotHealer sharedHealer] stop];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }
@@ -633,7 +629,7 @@ static void _flexpatch_rules_changed(CFNotificationCenterRef center, void *obser
 }
 
 - (void)_flushOnViewAppearQueue {
-    if (self.currentBundleID && !FLEXingIsPatchesEnabled(self.currentBundleID)) {
+    if (self.currentBundleID && !FLEXingIsBundleAdmittedForPatches(self.currentBundleID)) {
         @synchronized (self) {
             [self.onViewAppearQueue removeAllObjects];
         }

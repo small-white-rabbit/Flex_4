@@ -8,10 +8,6 @@ else
 	export TARGET = iphone:latest:15.0
 endif
 
-ifneq ($(wildcard tools/flex4-app-injection-fix.py),)
-$(shell python3 tools/flex4-app-injection-fix.py >/dev/null 2>&1 || true)
-endif
-
 # FLEX 子模块的本地改动（元素详情页批量选取条目）无法推到上游 FLEXTool/FLEX，
 # 子模块指针固定在上游可拉取的 dac6130，构建时用 patch 补回来。
 # --check 保证幂等：已应用过就跳过。
@@ -34,64 +30,10 @@ ifneq ($(wildcard $(FLEX_GLOBAL_AD_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_GLOBAL_AD_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_GLOBAL_AD_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 只保留 plist 生成脚本：其余历史兼容脚本的效果已固化进源码，
+# 构建期不再对 Tweak.xm / Shared 做文本注入（1.7.29 清理）。
 ifneq ($(wildcard tools/flex4-autoflex-option-a.py),)
 $(shell python3 tools/flex4-autoflex-option-a.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/add-setter-value-search.py),)
-$(shell python3 tools/add-setter-value-search.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/flex4-global-autoshow-default.py),)
-$(shell python3 tools/flex4-global-autoshow-default.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/flex4-beta-polish.py),)
-$(shell python3 tools/flex4-beta-polish.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/flex4-flextest-inprocess-fallback.py),)
-$(shell python3 tools/flex4-flextest-inprocess-fallback.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/flex4-force-open-apps.py),)
-$(shell python3 tools/flex4-force-open-apps.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-reload.py),)
-$(shell python3 tools/fix-force-open-reload.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-duplicate-block.py),)
-$(shell python3 tools/fix-force-open-duplicate-block.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/flex4-force-open-logs.py),)
-$(shell python3 tools/flex4-force-open-logs.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-logs-row-registration.py),)
-$(shell python3 tools/fix-force-open-logs-row-registration.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-logs-newline.py),)
-$(shell python3 tools/fix-force-open-logs-newline.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-logs-runtime.py),)
-$(shell python3 tools/fix-force-open-logs-runtime.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-logs-duplicate-block.py),)
-$(shell python3 tools/fix-force-open-logs-duplicate-block.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-force-open-early-constructor-log.py),)
-$(shell python3 tools/fix-force-open-early-constructor-log.py >/dev/null 2>&1 || true)
-endif
-
-ifneq ($(wildcard tools/fix-override-message-newline.py),)
-$(shell python3 tools/fix-override-message-newline.py >/dev/null 2>&1 || true)
 endif
 
 INSTALL_TARGET_PROCESSES = SpringBoard
@@ -111,7 +53,6 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingViewEngine.m \
 	Patches/FLEXingPlaceholderHealer.m \
-	Patches/FLEXingPageSlotHealer.m \
 	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingFeedAdDataFilter.m \
 	Patches/FLEXingAdDiagnostics.m \

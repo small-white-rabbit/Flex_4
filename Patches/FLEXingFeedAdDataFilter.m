@@ -67,13 +67,6 @@ static NSMutableSet<NSString *> *FLEXingDFHookKeys(void) {
     return keys;
 }
 
-static NSMutableSet<NSString *> *FLEXingDFLoggedDrops(void) {
-    static NSMutableSet *set;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
-    return set;
-}
-
 static NSMutableSet<NSString *> *FLEXingDFNotedExports(void) {
     static NSMutableSet *set;
     static dispatch_once_t once;
@@ -486,10 +479,9 @@ static NSUInteger FLEXingDFInstallHooksForClass(Class cls) {
         NSUInteger argc = 0;
         if (!FLEXingDFMethodIsSupported(method, &argc)) continue;
 
-        // 关键：只对「实现在这个类自身」的方法动手。方法继承自父类时我们已经在
-        // 父类那一轮处理过了，再改一次会把父类的实现改成指向子类记录的钩子，
-        // 子类实例走父类钩子却按 [self class] 找不到对应记录 → 原实现丢失。
-        if (class_getInstanceMethod(cls, method_getName(method)) != method) continue;
+        // class_copyMethodList 只返回本类实现的方法，天然不会重复装继承来的钩子。
+        // 不要再加 class_getInstanceMethod 复核：后台逐类探测 selector 会走
+        // lookUpImpOrForward / resolveInstanceMethod: 触发 +initialize。
 
         NSString *key = [NSString stringWithFormat:@"%s.%@", class_getName(cls), selector];
         [FLEXingDFLock() lock];

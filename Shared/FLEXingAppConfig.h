@@ -37,6 +37,19 @@ extern "C" {
 /// 去广告/Hook规则是否启用（独立于 FLEXingIsBundleEnabled，未设置时默认 YES）
 BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier);
 
+/// 1.7.28 注入侧总准入：只有「应用加载」里登记过、且规则开关没被关掉的 App
+/// 才允许安装任何 hook。未登记的 App 在 %ctor 里直接返回，完全惰性。
+/// 优先级：显式 PatchesEnabled > 应用加载勾选 Enabled > 拒绝。
+/// 注意与 FLEXingIsPatchesEnabled 的区别：后者是「开关显示值」，默认 YES；
+/// 本函数是「是否授权」，默认 NO。UI 显示用前者，运行时门禁一律用后者。
+BOOL FLEXingIsBundleAdmittedForPatches(NSString *bundleIdentifier);
+
+/// 管理 App 侧的一次性兼容迁移：把这些 bundle 中「Applications 里没有条目」的
+/// 补登记为已授权（Enabled=NO / PatchesEnabled=YES），保证升级到显式准入后
+/// 历史上「有规则但没在应用加载里勾选过」的 App 规则不会突然失效。
+/// 只补不覆盖，绝不改动已有条目；返回实际新增条数。
+NSUInteger FLEXingRegisterBundlesForPatches(NSArray<NSString *> *bundleIdentifiers);
+
 /// FLEX UI识别是否启用（默认：继承 FLEXingIsBundleEnabled）
 BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier);
 
@@ -105,7 +118,6 @@ NSString *FLEXingAdSkipLearnedPointDiagnostics(NSString * _Nullable bundleIdenti
 NSArray<NSString *> *FLEXingCustomBlockedHosts(void);
 BOOL FLEXingSaveCustomBlockedHosts(NSArray<NSString *> *hosts);
 BOOL FLEXingIsCustomDomainBlockEnabled(void);
-BOOL FLEXingSaveCustomDomainBlockEnabled(BOOL enabled);
 /// 把用户输入整理成可匹配的 host 关键词；非法输入返回 nil。
 /// 只接受形如 example.com / sub.example.com 的纯域名，不接受 URL、路径、通配符。
 NSString * _Nullable FLEXingNormalizeBlockedHost(NSString *raw);
@@ -124,18 +136,7 @@ BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled);
 /// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
 NSNumber * _Nullable FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier);
 BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled);
-BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
-
-// ─── 整页广告页跳过（1.7.26，默认 YES）─────────────────────────────────────────
-// 接管翻页器「取相邻页 VC」的出口，把整页广告 VC 从页序列里跳过去。
-// 与 F6 分开：F6 收的是「一行」的尺寸，这里决定「一页」是否存在。
-// 优先级：App 覆盖 > 全局总开关 > 默认 YES。
-BOOL FLEXingGetPageSlotSkipEnabled(void);
-BOOL FLEXingSavePageSlotSkipEnabled(BOOL enabled);
-NSNumber * _Nullable FLEXingGetPageSlotSkipOverride(NSString *bundleIdentifier);
-BOOL FLEXingSavePageSlotSkipOverride(NSString *bundleIdentifier, BOOL enabled);
-BOOL FLEXingIsPageSlotSkipEnabledForBundle(NSString *bundleIdentifier);
 
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 

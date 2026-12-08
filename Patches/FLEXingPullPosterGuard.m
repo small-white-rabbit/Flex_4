@@ -197,7 +197,7 @@ static void FLEXingPPPresentViewController(id self, SEL _cmd, UIViewController *
     NSString *bundle = [bundleIdentifier copy] ?: @"";
     @synchronized (self) {
         self.bundleIdentifier = bundle;
-        self.enabled = FLEXingIsPatchesEnabled(bundle);
+        self.enabled = FLEXingIsBundleAdmittedForPatches(bundle);
         if (self.started) return;
         self.started = YES;
     }

@@ -891,15 +891,6 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 
 #pragma mark - 阶段 2：运行时类索引
 
-/// Swift 类的 ObjC 名带模块前缀（HCADManager.HCMainListADBaseView），
-/// ObjC 类只有叶子名。取叶子名做语义判定，避免模块名把整模块都判成广告。
-static NSString *FLEXingAILeafClassName(NSString *className) {
-    if (className.length == 0) return @"";
-    NSRange dot = [className rangeOfString:@"." options:NSBackwardsSearch];
-    if (dot.location == NSNotFound) return className;
-    return [className substringFromIndex:NSMaxRange(dot)] ?: className;
-}
-
 /// 广告链路类：一条信息流广告横跨「请求 → ViewModel → SectionController → 视图样式子类」。
 /// 只导出「关注类」的话，包里往往只有当下采样到的那一种样式视图，族里其它样式和数据层
 /// 一个都没有，于是既改不了插入点、也覆盖不了换素材后冒出来的同族类。这里按两条线索补齐：
@@ -1511,7 +1502,7 @@ static NSArray<NSDictionary *> *FLEXingAIFullPageAdSlotRows(NSArray *windowNodes
                 @"ancestorSignature": targeting[@"ancestorSignature"] ?: @"",
                 @"diagnosis": diagnosis,
                 @"f6Applicable": @NO,
-                @"remedy": @"插件已在页数据链上内置「整页广告页跳过」：接管翻页器取相邻页 VC 的出口，整页广告 VC 沿原链直接取下一页，不改 contentOffset、不动阅读进度记账。不要再为此加 Hidden / frame 归零规则；pageDataSource 返回的是单个数据源对象而非数组，FilterAdItems 挂在它上面是空转。"
+                @"remedy": @"这是结构性留白：页槽位由 pageDataSource 决定，视图层 Hidden / 归零 / F6 行高坍陷都改不了页数，FilterAdItems 挂在 pageDataSource 上也是空转（返回单个对象而非数组）。插件不提供通用的整页跳过能力，可行方向只有两类：① 针对该 App 的页序列方法做定向数据层剔除（不通用，需逐 App 单独分析）；② 停用「隐藏该整页广告视图」的规则，让广告正常渲染 —— 至少不会翻到整页空白。"
             }];
         }
     }
@@ -2098,7 +2089,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
                 ? mutableCoverage[@"recommendations"] : @[];
             NSMutableArray *recs = [NSMutableArray arrayWithArray:old];
             [recs addObject:[NSString stringWithFormat:
-                @"检测到 %lu 个「整页广告位」（fullPageAdSlots）：广告独占翻页器一页，隐藏 / 归零广告后页槽位仍由 pageDataSource 占位，必然整页空白。F6 只收 cell 行高、对页槽位无效；FilterAdItems 挂在 pageDataSource 上也是空转（返回的是单个数据源对象，不是数组）。插件已在页数据链内置「整页广告页跳过」，不要再为此加 Hidden / 归零规则。",
+                @"检测到 %lu 个「整页广告位」（fullPageAdSlots）：广告独占翻页器一页，隐藏 / 归零广告后页槽位仍由 pageDataSource 占位，必然整页空白。F6 只收 cell 行高、对页槽位无效；FilterAdItems 挂在 pageDataSource 上也是空转（返回的是单个数据源对象，不是数组）。插件没有通用的整页跳过能力，不要再为此加 Hidden / 归零规则：要么针对该 App 做定向数据层剔除，要么停用隐藏规则让广告正常显示，避免整页空白。",
                 (unsigned long)fullPageAdSlots.count]];
             mutableCoverage[@"recommendations"] = recs;
             coverage = mutableCoverage;

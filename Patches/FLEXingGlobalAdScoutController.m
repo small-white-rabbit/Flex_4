@@ -1887,16 +1887,6 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
     return NO;
 }
 
-/// 沿父类链判断是否 UIView 子类；不向类对象发消息，避免触发 +initialize。
-static BOOL FLEXingScoutClassIsView(Class cls) {
-    Class cursor = cls;
-    while (cursor) {
-        if (cursor == [UIView class]) return YES;
-        cursor = class_getSuperclass(cursor);
-    }
-    return NO;
-}
-
 /// 类名推断的广告类型（几何判不出时的兜底 / 静态类专用）。
 static FLEXingAdType FLEXingScoutClassAdType(NSString *className) {
     NSString *lower = className.lowercaseString;
@@ -1916,17 +1906,6 @@ static FLEXingAdType FLEXingScoutClassAdType(NSString *className) {
         [lower containsString:@"stream"] || [lower containsString:@"cell"] ||
         [lower containsString:@"card"]) return FLEXingAdTypeFeed;
     return FLEXingAdTypeEmbedded;
-}
-
-static NSInteger FLEXingScoutStaticClassPriority(NSString *className) {
-    NSString *lower = className.lowercaseString;
-    if ([lower containsString:@"splash"] || [lower containsString:@"launch"] ||
-        [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
-        [lower containsString:@"welcome"]) return 0;
-    if ([lower containsString:@"feed"] || [lower containsString:@"native"] ||
-        [lower containsString:@"banner"] || [lower containsString:@"cell"] ||
-        [lower containsString:@"stream"]) return 1;
-    return 2;
 }
 
 static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {

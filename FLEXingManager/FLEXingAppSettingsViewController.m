@@ -42,7 +42,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
-@property (nonatomic, strong) UISwitch *pageSlotSkipSwitch;
 /// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
 /// 让每次滚动都重扫。清除后主动重算。
 @property (nonatomic, copy) NSString *adSkipLearnedSummary;
@@ -232,12 +231,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
     FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
-}
-
-- (void)pageSlotSkipSwitchChanged:(UISwitch *)sender {
-    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    if (bundleID.length == 0) return;
-    FLEXingSavePageSlotSkipOverride(bundleID, sender.isOn);
 }
 
 - (void)confirmClearLearnedPoint {
@@ -651,8 +644,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch: {
             // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈
-            // 5 广告类族记忆（自学习结果 + 撤销入口）/ 6 整页广告页跳过
-            return 7;
+            // 5 广告类族记忆（自学习结果 + 撤销入口）
+            return 6;
         }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -778,23 +771,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.numberOfLines = 2;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 6) {
-            NSNumber *slotOverride = FLEXingGetPageSlotSkipOverride(bundleID);
-            cell.textLabel.text = @"整页广告页跳过";
-            cell.detailTextLabel.text = slotOverride
-                ? [NSString stringWithFormat:@"本 App 覆盖：%@（翻页器里广告独占的一页，在页数据链上跳过）",
-                   slotOverride.boolValue ? @"开启" : @"关闭"]
-                : [NSString stringWithFormat:@"跟随全局默认：%@（消除隐藏广告后的整页空白，不改 contentOffset）",
-                   FLEXingGetPageSlotSkipEnabled() ? @"开启" : @"关闭"];
-            cell.detailTextLabel.numberOfLines = 2;
-            if (!self.pageSlotSkipSwitch) {
-                self.pageSlotSkipSwitch = [[UISwitch alloc] init];
-                [self.pageSlotSkipSwitch addTarget:self
-                                            action:@selector(pageSlotSkipSwitchChanged:)
-                                  forControlEvents:UIControlEventValueChanged];
-            }
-            self.pageSlotSkipSwitch.on = FLEXingIsPageSlotSkipEnabledForBundle(bundleID);
-            cell.accessoryView = self.pageSlotSkipSwitch;
         }
         return cell;
     }

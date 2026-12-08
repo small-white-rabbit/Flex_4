@@ -171,15 +171,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Makefile runs tools/*.py through $(shell ... >/dev/null 2>&1 || true), so a failed
-          # patch is silent. Assert that the marker each patch injects is present in Tweak.xm.
+          # 1.7.29 起构建期只剩 flex4-autoflex-option-a.py 一个注入脚本（生成 plist），
+          # 其余历史兼容脚本的效果已固化进 Tweak.xm；这里校验关键启动链标记仍在。
           for marker in \
             FLEX4BetaAppInjectionPathFixMarker \
             FLEX4BetaAutoFlexOptionAMarker \
-            FLEX4BetaImmediateDefaultsPatchMarker \
-            FLEXingFastVisualGlobalSearchPatchMarker \
-            FLEX4BetaForceOpenAppsPatchMarker \
-            FLEX4BetaForceOpenLogsPatchMarker \
             FLEX4BetaResolveInProcessFLEXManagerIfPossible ; do
             if ! grep -q "$marker" Tweak.xm; then
               echo "::error::Build-time patch marker missing from Tweak.xm: $marker"

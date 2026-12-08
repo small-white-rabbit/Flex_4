@@ -26,9 +26,6 @@ static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
 static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
 // 列表占位自愈（F6）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
 static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
-// 整页广告页跳过（1.7.26）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
-// 与 F6 分开：F6 管「一行」的尺寸，这里管「一页」在页序列里是否存在。
-static NSString * const kPageSlotSkip           = @"PageSlotSkipEnabled";
 static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
 static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
@@ -144,6 +141,29 @@ BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier) {
     // 规则本身按 bundleIdentifier 保存，没有规则就不会有任何效果；
     // 这样取消勾选「启用 FLEX」只关闭 FLEX 面板，不会连带停掉补丁。
     return YES;
+}
+
+BOOL FLEXingIsBundleAdmittedForPatches(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return NO;
+    // Force Open 是用户在设置里显式强制的调试入口，等同于授权，保持原行为。
+    if (FLEX4BetaIsForceOpenBundle(bundleIdentifier)) return YES;
+    NSDictionary *app = _appDict(bundleIdentifier);
+    // ─── 1.7.28：注入进程默认完全惰性 ───────────────────────────────────
+    // 旧逻辑的问题：FLEXingIsPatchesEnabled 对「Applications 里没有条目」的
+    // bundle 返回 YES，于是每个被注入的 UIKit 进程（菜鸟 / 静听 / 茄子 / 微信…）
+    // 都会跑完整规则安装链，后台全类表扫描、hook、通知监听一个不少，即使
+    // 用户从没在「应用加载」里勾选过它、也没有任何规则。1.7.28 的多 App
+    // 启动闪退就是这个「默认放行」把风险扩散到全系统的。
+    // 现在：没登记 = 没授权，%ctor 直接 return，连 libFLEX 都不 dlopen。
+    if (app.count == 0) return NO;
+
+    id patches = app[kPatchesEnabled];
+    if ([patches respondsToSelector:@selector(boolValue)]) return [patches boolValue];
+
+    // 没有单独的 PatchesEnabled 时，以「应用加载」的勾选为准。
+    id enabled = app[@"Enabled"];
+    if ([enabled respondsToSelector:@selector(boolValue)]) return [enabled boolValue];
+    return NO;
 }
 
 BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier) {
@@ -283,6 +303,39 @@ static BOOL _adSkipWriteShared(NSMutableDictionary *prefs) {
             (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
     }
     return ok;
+}
+
+NSUInteger FLEXingRegisterBundlesForPatches(NSArray<NSString *> *bundleIdentifiers) {
+    if (bundleIdentifiers.count == 0) return 0;
+    FLEXingBackupCorruptedPreferencesIfNeeded();
+    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+    NSMutableDictionary *apps = [prefs[kApplicationsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (![apps isKindOfClass:NSMutableDictionary.class]) apps = [NSMutableDictionary dictionary];
+
+    NSUInteger added = 0;
+    NSTimeInterval now = [NSDate.date timeIntervalSince1970];
+    for (NSString *bundleID in bundleIdentifiers) {
+        if (![bundleID isKindOfClass:NSString.class] || bundleID.length == 0) continue;
+        NSDictionary *existing = apps[bundleID];
+        if ([existing isKindOfClass:NSDictionary.class] && existing.count > 0) continue;
+        // 只补「显式授权」，不擅自打开 FLEX 面板（Enabled/AutoShow 保持 NO），
+        // 这样升级后规则继续生效，调试面板的行为也不变。
+        apps[bundleID] = @{
+            @"Enabled": @NO,
+            @"AutoShow": @NO,
+            @"PatchesEnabled": @YES,
+            @"Adjustments": @"",
+            @"Updated": @(now + (double)added),
+        };
+        added++;
+    }
+    if (added == 0) return 0;
+
+    prefs[kApplicationsKey] = apps;
+    BOOL ok = _adSkipWriteShared(prefs);
+    NSLog(@"[FlexPatch] 显式准入迁移：补登记 %lu 个有规则的 App（只补不覆盖）%@",
+          (unsigned long)added, ok ? @"" : @"（写盘失败）");
+    return ok ? added : 0;
 }
 
 NSDictionary *FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier) {
@@ -558,10 +611,6 @@ BOOL FLEXingIsCustomDomainBlockEnabled(void) {
     return [value isKindOfClass:NSNumber.class] ? [value boolValue] : NO;
 }
 
-BOOL FLEXingSaveCustomDomainBlockEnabled(BOOL enabled) {
-    return _saveRootKey(kCustomDomainBlock, @(enabled));
-}
-
 // ─── 写入 ─────────────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled) {
@@ -652,62 +701,6 @@ BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled) {
 BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled) {
     if (bundleIdentifier.length == 0) return NO;
     return _saveBundleKey(bundleIdentifier, kPlaceholderHeal, @(enabled));
-}
-
-BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) return NO;
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *apps = prefs[kApplicationsKey];
-    if (![apps isKindOfClass:NSDictionary.class]) return YES; // 本就没有覆盖
-    NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
-    if (!app || ![app objectForKey:kPlaceholderHeal]) return YES;
-    [app removeObjectForKey:kPlaceholderHeal];
-    NSMutableDictionary *mutableApps = [apps mutableCopy];
-    mutableApps[bundleIdentifier] = app;
-    prefs[kApplicationsKey] = mutableApps;
-
-    NSError *err = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
-                                                              format:NSPropertyListBinaryFormat_v1_0
-                                                             options:0 error:&err];
-    if (!data) return NO;
-    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (ok) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-            (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
-    }
-    return ok;
-}
-
-// ─── 整页广告页跳过（1.7.26）──────────────────────────────────────────────────
-// 与 F6 同一套开关形态，默认 YES：它只在「翻页器返回的 VC 确实是整页广告页」
-// 时沿原链多取一页，不会改动任何正常内容页，也不会改 contentOffset。
-
-BOOL FLEXingGetPageSlotSkipEnabled(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSNumber *value = preferences[kPageSlotSkip];
-    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : YES;
-}
-
-NSNumber *FLEXingGetPageSlotSkipOverride(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) return nil;
-    id value = _appDict(bundleIdentifier)[kPageSlotSkip];
-    return [value isKindOfClass:NSNumber.class] ? value : nil;
-}
-
-BOOL FLEXingIsPageSlotSkipEnabledForBundle(NSString *bundleIdentifier) {
-    NSNumber *override = FLEXingGetPageSlotSkipOverride(bundleIdentifier);
-    if (override) return override.boolValue;
-    return FLEXingGetPageSlotSkipEnabled();
-}
-
-BOOL FLEXingSavePageSlotSkipEnabled(BOOL enabled) {
-    return _saveRootKey(kPageSlotSkip, @(enabled));
-}
-
-BOOL FLEXingSavePageSlotSkipOverride(NSString *bundleIdentifier, BOOL enabled) {
-    if (bundleIdentifier.length == 0) return NO;
-    return _saveBundleKey(bundleIdentifier, kPageSlotSkip, @(enabled));
 }
 
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────

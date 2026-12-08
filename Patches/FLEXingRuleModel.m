@@ -506,19 +506,6 @@ FLEXingRuleValueType FLEXingRuleValueTypeForTypeEncoding(NSString *encoding) {
     }
 }
 
-NSString *FLEXingRuleValueTypeDisplayName(FLEXingRuleValueType type) {
-    switch (type) {
-        case FLEXingRuleValueTypeVoid:     return @"void";
-        case FLEXingRuleValueTypeObject:   return @"对象";
-        case FLEXingRuleValueTypeBoolean:  return @"BOOL";
-        case FLEXingRuleValueTypeInteger:  return @"整数";
-        case FLEXingRuleValueTypeFloating: return @"小数";
-        case FLEXingRuleValueTypeString:   return @"字符串";
-        case FLEXingRuleValueTypeNull:     return @"nil";
-        default:                           return @"void";
-    }
-}
-
 NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type) {
     switch (type) {
         case FLEXingRuleValueTypeVoid:     return @"void";
@@ -578,25 +565,6 @@ NSString *FLEXingAdTypeDisplayName(FLEXingAdType type) {
         case FLEXingAdTypeFloating:     return @"浮窗广告";
         case FLEXingAdTypeEmbedded:     return @"正文内嵌广告";
         default:                        return @"未判定";
-    }
-}
-
-NSString *FLEXingAdScenarioDisplayName(FLEXingAdScenario scenario) {
-    switch (scenario) {
-        case FLEXingAdScenarioUnknown:      return @"场景未知";
-        case FLEXingAdScenarioLaunchWindow: return @"启动时间窗";
-        case FLEXingAdScenarioFeedScroll:   return @"列表滚动中";
-        case FLEXingAdScenarioAfterAction:  return @"操作触发后";
-        default:                            return @"场景未知";
-    }
-}
-
-NSString *FLEXingAdExecutionSafetyDisplayName(FLEXingAdExecutionSafety safety) {
-    switch (safety) {
-        case FLEXingAdExecutionSafetyPass:        return @"可执行";
-        case FLEXingAdExecutionSafetyConditional: return @"需确认";
-        case FLEXingAdExecutionSafetyBlocked:     return @"已拦截";
-        default:                                  return @"已拦截";
     }
 }
 
