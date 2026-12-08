@@ -482,7 +482,12 @@
 
     __weak typeof(self) weakSelf = self;
     FLEXingAICancelToken *token = self.cancelToken;
-    self.progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+    // 1.7.32（审查 F2-15）：scheduledTimerWithTimeInterval: 已经把定时器加进了
+    // default mode，再 addTimer:forMode:NSRunLoopCommonModes 会让它在 default mode
+    // 下每周期触发两次（elapsed 走得飞快、20 秒上限提前命中）。
+    // 改用 timerWithTimeInterval:（不自动入 RunLoop），只手动加一次 CommonModes ——
+    // default 与 scroll tracking 都能触发，且每周期只触发一次。
+    self.progressTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
         NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:strongSelf.startDate];

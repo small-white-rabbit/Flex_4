@@ -51,6 +51,11 @@ NSString *FLEXingLaunchTracePath(void);
 void FLEXingTraceLaunch(NSString *event, NSString *detail);
 NSString *FLEXingLaunchTraceContents(void);
 BOOL FLEXingClearLaunchTrace(void);
+/// 1.7.32（审查 F1-4）：注入诊断 trace 总开关。默认开；关闭后注入侧不再往任何
+/// App 容器写 trace 文件（含设置 / 信息等未准入进程）。进程内缓存，运行中切换
+/// 下次冷启动生效。
+BOOL FLEXingDiagnosticsEnabled(void);
+void FLEXingSetDiagnosticsEnabled(BOOL enabled);
 /// 诊断页专用：逐条列出 trace 候选路径的「存在 / 可写 / errno」。
 /// 让「一条 trace 都没写成功」与「tweak 根本没注入」两种情况能被区分开。
 NSString *FLEXingLaunchTraceWriteTestReport(void);

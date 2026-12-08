@@ -327,6 +327,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
+@property (nonatomic, strong) UISwitch *diagnosticsSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -426,6 +427,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     // 占位自愈：广告藏起来之后那块空白由尺寸层收掉（table 自适应行高 /
     // collection self-sizing / IGListKit 都覆盖）。默认开，可通过这里关闭。
     FLEXingSavePlaceholderHealEnabled(sender.isOn);
+}
+
+- (void)diagnosticsSwitchChanged:(UISwitch *)sender {
+    // 1.7.32（审查 F1-4）：注入诊断 trace 总开关。走共享 plist + Darwin 通知；
+    // 各被注入进程内有缓存，下次冷启动生效（沙盒 App 读不到共享偏好时按默认开）。
+    FLEXingSetDiagnosticsEnabled(sender.isOn);
 }
 
 - (void)confirmClearLearnedPoints {
@@ -560,7 +567,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     switch (section) {
         case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
         case 1: return 3;
-        case 2: return 7;
+        case 2: return 8;   // 1.7.32：末尾新增「注入诊断 trace」开关行
         case 3: return 3;
         default: return 0;
     }
@@ -699,6 +706,20 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
+            case 7: {
+                // 1.7.32（审查 F1-4）：注入诊断 trace 总开关
+                cell.textLabel.text = @"注入诊断 trace";
+                cell.detailTextLabel.text = @"关闭后不再往各 App 容器写启动 trace（默认开）";
+                if (!self.diagnosticsSwitch) {
+                    self.diagnosticsSwitch = [[UISwitch alloc] init];
+                    [self.diagnosticsSwitch addTarget:self
+                                               action:@selector(diagnosticsSwitchChanged:)
+                                     forControlEvents:UIControlEventValueChanged];
+                }
+                self.diagnosticsSwitch.on = FLEXingDiagnosticsEnabled();
+                cell.accessoryView = self.diagnosticsSwitch;
+                break;
+            }
             default:
                 break;
         }

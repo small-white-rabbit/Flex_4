@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.31-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.32-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.31**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.32**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.32 审查收尾（验证 + 补完未修复项）**：复核 `FlexPatch_代码审查_2026-12-08.md` 第 6 节标记的「已修」项均已真实落地（F1-1 / F1-2 / F1-3 / F1-5 / F1-7 / F1-8、F2-1～F2-11、F3-1～F3-3），补完三处此前未修复的问题。① **采集页进度定时器双触发（F2-15）**：`scheduledTimerWithTimeInterval:` 已把定时器加进 default mode，再 `addTimer:forMode:NSRunLoopCommonModes` 会让它在 default 下每周期触发两次——「已用时」走得飞快、20 秒上限提前命中。改用 `timerWithTimeInterval:`（不自动入 RunLoop）只手动加一次 CommonModes，default 与滚动 tracking 都能触发且每周期只触发一次。② **海报拦截 present 热路径零分配（F2-14）**：`shouldSuppressViewController` 装在 `UIViewController` 上、每次 present 都判一次，原用 `NSStringFromClass` + `lowercaseString` + `containsString` 每周期分配两个临时 NSString；类名是纯 ASCII，改为拿 `class_getName` 的 C 字符串做大小写不敏感子串匹配，行为不变、零分配。③ **注入诊断 trace 总开关（F1-4）**：此前设置 / 信息等每个被注入的 UIKit 进程（含未准入）都会往自己容器写启动 trace；新增 `FLEXingDiagnosticsEnabled`（默认开、进程内缓存、运行中切换下次冷启动生效；沙盒 App 读不到共享偏好时按默认开），`FLEXingTraceLaunch` 关闭时零 IO 直接返回，设置页「数据与诊断」末尾加对应开关。control / 两个 Info.plist / README 同步升版 1.7.32。
 
   **1.7.31 全量代码审查修复（注入范围 / Hook 写法 / 越狱兼容）**：按审查报告的严重度逐条处理。① **Logos 钩子分组**：`Tweak.xm` / `SpringBoard.xm` 的 `%hook` 全部收进 `%group`，不再在 `%ctor` 之前就装进进程；`%ctor` 第一条语句就是 `FLEX4BetaIsShareServiceProcess()` 判定并直接返回，其余钩子只在通过准入门禁后由幂等的 `…HooksOnce` 函数 `%init`（重复 `%init` 会让 `%orig` 指向自身而无限递归），FLEX 延迟载入的路径同样走这几个入口。② **网页广告钩子不再在 `+load` 里装**：`FLEXingNetworkAdBlocker` 的 WKWebView init 替换移到 `+initialize` 之后的 `armHooksIfAllowed`，进程范围（`.appex` / `PlugIns` / `.xpc` / 未授权 bundle）统一由 `Shared/FLEXingProcessIdentity.h` 判定，注入侧与管理侧共用一份语义。③ **热重载 / 停机全部回主线程**：规则重载改为「后台队列只读盘 + 分类，主线程做钩子翻转」，`FLEXingPullPosterGuard` / `FLEXingPlaceholderHealer` / `FLEXingViewEngine` 的 `stop` / 还原钩子自动切主线程；钩子入口把原始 IMP 读进局部变量再调用，持久规则的查表放进 `_lock`。④ **注入进程绝不 read-modify-write 共享偏好**：Force Open 启动日志、元素选取消费标记、启动守卫状态全部改写本进程容器 `~/Library/Preferences/`，管理 App 通过容器镜像读取；安全模式带 10 分钟自动过期（`safeModeEnteredAt`），避免沙盒里首次写失败被当成「反复崩溃」锁死。⑤ **Hook 写法**：`OBJC_ASSOCIATION_ASSIGN` 裸挂视图改为弱引用盒；`object_getIvar` 解引用改为 KVC + `@try`；给类装方法先 `class_addMethod` 再替换，绝不改到父类；广告 SDK 预设校验用 `class_copyMethodList` 沿父链比对，不再触发 `+initialize`；dyld 新镜像回调去抖 0.3 秒，挂起规则不再有「最大重试次数」上限。⑥ **越狱兼容**：`postinst` 优先 `uicache -p /Applications/FLEXingManager.app` 精确注册（失败才回退 `-a`），`lsd` / `SpringBoard` 用 SIGTERM 而非 `-9`，探测 `JBROOT`、每步失败原因打到 stderr；`Makefile` 在打包前核对 `control` 的 `Architecture` 与 scheme 一致。审查报告见 `FlexPatch_代码审查_2026-12-08.md`。
 

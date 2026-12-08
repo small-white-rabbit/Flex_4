@@ -20,25 +20,40 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <ctype.h>
 #import "FLEXingAppConfig.h"
 
 #pragma mark - 类名判定
 
+/// 1.7.32（审查 F2-14）：present 兜底钩子装在 UIViewController 上，每次 present 都要判一次。
+/// 原来用 NSStringFromClass + lowercaseString + containsString，每周期分配两个临时 NSString。
+/// 类名是纯 ASCII，直接拿 class_getName 的 C 字符串做大小写不敏感子串匹配，零分配。
+static BOOL FLEXingPPCStrContainsCI(const char *hay, const char *needle) {
+    if (!hay || !needle) return NO;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return YES;
+    for (const char *p = hay; *p; p++) {
+        const char *h = p, *n = needle;
+        while (*h && *n && tolower((unsigned char)*h) == tolower((unsigned char)*n)) { h++; n++; }
+        if (!*n) return YES;
+    }
+    return NO;
+}
+
 /// 海报广告 VC 的类名特征（小写子串，容忍模块前缀与版本后缀）：
 ///   HCADManager.HCPullPosterADV2ViewController   ← 虎扑推荐页「下拉二楼」
 ///   HCADManager.HCSDKPosterADViewController      ← 同族 SDK 版本
-static BOOL FLEXingPPClassNameLooksLikePosterAd(NSString *className) {
-    if (className.length == 0) return NO;
-    NSString *lower = [className lowercaseString];
-    if ([lower containsString:@"pullposterad"]) return YES;
-    if ([lower containsString:@"posteradviewcontroller"]) return YES;
+static BOOL FLEXingPPClassNameLooksLikePosterAd(const char *className) {
+    if (!className || className[0] == '\0') return NO;
+    if (FLEXingPPCStrContainsCI(className, "pullposterad")) return YES;
+    if (FLEXingPPCStrContainsCI(className, "posteradviewcontroller")) return YES;
     return NO;
 }
 
 static BOOL FLEXingPPClassChainLooksLikePosterAd(Class cls) {
     NSInteger guard = 0;
     while (cls && guard++ < 4) {   // 兼容 KVO / 运行时动态子类
-        if (FLEXingPPClassNameLooksLikePosterAd(NSStringFromClass(cls))) return YES;
+        if (FLEXingPPClassNameLooksLikePosterAd(class_getName(cls))) return YES;
         cls = class_getSuperclass(cls);
     }
     return NO;

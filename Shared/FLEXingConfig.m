@@ -174,7 +174,48 @@ static NSObject *FLEXingLaunchTraceStateLock(void) {
     return lock;
 }
 
+// 1.7.32（审查 F1-4）：注入诊断 trace 总开关。默认开（保持现有诊断能力与诊断页可用）。
+// 关掉后 FLEXingTraceLaunch 立即返回，不再往任何 App 容器写 trace 文件 —— 设置 / 信息
+// 等未准入进程也不会多出 trace 文件；已准入进程的 trace 也一并停写。
+// 进程内缓存：首次调用读一次共享偏好，之后零 IO；运行中切换下次冷启动生效（与其它
+// 偏好的进程内缓存策略一致，见 F2-12）。沙盒 App 读不到共享偏好时按默认开处理。
+static NSString * const FLEXingDiagnosticsEnabledKey = @"FLEXingDiagnosticsEnabled";
+static BOOL gFLEXingDiagnosticsLoaded = NO;
+static BOOL gFLEXingDiagnosticsEnabled = YES;
+
+BOOL FLEXingDiagnosticsEnabled(void) {
+    @synchronized (FLEXingLaunchTraceStateLock()) {
+        if (gFLEXingDiagnosticsLoaded) return gFLEXingDiagnosticsEnabled;
+        gFLEXingDiagnosticsLoaded = YES;
+        NSDictionary *prefs = FLEXingLoadPreferences();
+        id v = prefs[FLEXingDiagnosticsEnabledKey];
+        gFLEXingDiagnosticsEnabled = [v isKindOfClass:[NSNumber class]] ? [v boolValue] : YES;
+        return gFLEXingDiagnosticsEnabled;
+    }
+}
+
+void FLEXingSetDiagnosticsEnabled(BOOL enabled) {
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences() ?: [NSMutableDictionary dictionary];
+    preferences[FLEXingDiagnosticsEnabledKey] = @(enabled);
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
+    if (saved) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
+                                             NULL, NULL, true);
+    }
+    // 同步刷新本进程缓存：Manager 切完开关后再进诊断页要立刻看到最新状态。
+    @synchronized (FLEXingLaunchTraceStateLock()) {
+        gFLEXingDiagnosticsEnabled = enabled;
+        gFLEXingDiagnosticsLoaded = YES;
+    }
+}
+
 void FLEXingTraceLaunch(NSString *event, NSString *detail) {
+    // 诊断开关关闭：零 IO，直接返回（审查 F1-4）。
+    if (!FLEXingDiagnosticsEnabled()) return;
     NSCharacterSet *newlines = [NSCharacterSet newlineCharacterSet];
     NSString *cleanEvent = [[event ?: @"event" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
     NSString *cleanDetail = [[detail ?: @"" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
