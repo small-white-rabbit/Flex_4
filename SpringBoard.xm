@@ -111,7 +111,9 @@ static BOOL gFLEXingStatusBarAppHookInstalled = NO;
 /// · %ctor 在 Tweak.xm 的 %ctor 之后调用：SpringBoard 侧按 currentBundleAllowsFLEX 判，
 ///   App 侧按「FLEX 已载入」判；
 /// · FLEXingLazyLoadController 在运行中延迟载入 FLEX 后再调一次：App 侧此时才满足条件。
-void FLEXingInstallStatusBarEntryHooksOnce(void) {
+// 1.7.33（CI 链接修复）：FLEXingLazyLoadController.m（C 链接）以裸 extern 引用，
+// 本函数定义在 .xm（C++ 链接），必须 extern "C" 才能匹配，否则 C 侧报 Undefined symbol。
+extern "C" void FLEXingInstallStatusBarEntryHooksOnce(void) {
     if (@available(iOS 13, *)) {
         if (FLEXingIsSpringBoardHostProcess()) {
             if (!gFLEXingStatusBarHostHookInstalled &&

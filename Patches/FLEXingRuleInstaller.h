@@ -11,12 +11,23 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// 1.7.33（CI 链接修复）：FLEXingSetPatchRulesActive 定义在 Tweak.xm（C++ 链接），
+// 被 FLEXingRuleInstaller.m（C 链接）以 weak 引用。声明必须 extern "C"，否则两边
+// 名字修饰不一致，C 侧找不到 C++ 侧的定义 → Undefined symbol。
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /// 注入入口（Tweak.xm）实现的「本进程是否在跑规则」开关：
 /// 置 YES 时打开 UIView didMoveToSuperview 的 L2/L3 匹配并补扫一次视图树；
 /// 置 NO 时热路径直接返回。
 /// 声明为 weak —— 管理 App 目标不编译 Tweak.xm，只有注入侧才有实现。
 /// 调用前请判空：`if (FLEXingSetPatchRulesActive) FLEXingSetPatchRulesActive(YES);`
 extern void FLEXingSetPatchRulesActive(BOOL active) __attribute__((weak));
+
+#ifdef __cplusplus
+}
+#endif
 
 @interface FLEXingRuleInstaller : NSObject
 

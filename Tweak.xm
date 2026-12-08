@@ -706,7 +706,9 @@ static void FLEXingAttachEntryGestureToWindowIfNeeded(UIWindow *window) {
 
 /// 供 FLEXingLazyLoadController 在延迟载入 FLEX 之后调用（主线程）：
 /// 补装 FLEX UI 钩子，并把入口手势挂到已经存在的窗口上。
-void FLEXingFLEXUIDidBecomeAvailable(void) {
+/// 1.7.33（CI 链接修复）：FLEXingLazyLoadController.m（C 链接）以裸 extern 引用本函数，
+/// 这里定义在 .xm（C++ 链接），必须 extern "C" 才能匹配，否则 C 侧报 Undefined symbol。
+extern "C" void FLEXingFLEXUIDidBecomeAvailable(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ FLEXingFLEXUIDidBecomeAvailable(); });
         return;

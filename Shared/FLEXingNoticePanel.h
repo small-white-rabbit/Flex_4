@@ -21,6 +21,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// 1.7.33（CI 链接修复）：本头被 Tweak.xm（Objective-C++，C++ 链接）与各 .m（C 链接）
+// 同时 include。自由函数声明必须用 extern "C" 包裹，否则 .xm 引用的是 C++ mangled 名、
+// .m 定义的是 C 名，链接时报 "Undefined symbols / declaration possibly missing extern C"。
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /// 单按钮提示（按钮恒为「好」）。
 void FLEXingShowNotice(NSString * _Nullable title, NSString * _Nullable message);
 
@@ -32,5 +39,9 @@ void FLEXingShowConfirm(NSString * _Nullable title,
                         NSString * _Nullable cancelTitle,
                         BOOL destructive,
                         void (^ _Nullable onConfirm)(void));
+
+#ifdef __cplusplus
+}
+#endif
 
 NS_ASSUME_NONNULL_END
