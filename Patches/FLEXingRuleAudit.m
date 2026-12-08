@@ -278,8 +278,15 @@ static BOOL FLEXingAuditViewInFullPageAdSlot(UIView *view) {
     if (!hostPage) return NO;
 
     CGRect b = view.bounds;
-    if (CGRectGetWidth(b) < CGRectGetWidth(hostPage.bounds) * 0.6 ||
-        CGRectGetHeight(b) < CGRectGetHeight(hostPage.bounds) * 0.5) return NO;
+    CGFloat hostW = CGRectGetWidth(hostPage.bounds), hostH = CGRectGetHeight(hostPage.bounds);
+    if (hostW <= 0 || hostH <= 0) return NO;
+    // 1.7.26：规则把整页广告视图压成 0 高 / hidden 后，原来「高度铺满半页」的
+    // 门槛会让判据自己失效 —— 规则检查反过来把「去掉广告却整页空白」判成
+    // effective，给空白背书。放宽为「宽度仍占整页」+（铺满 或 隐藏后被归零）。
+    BOOL wideEnough = (CGRectGetWidth(b) >= hostW * 0.6);
+    BOOL fullHeight = (CGRectGetHeight(b) >= hostH * 0.5);
+    BOOL zeroedAfterHide = (CGRectGetHeight(b) <= 1.0) && (view.hidden || view.alpha <= 0.01);
+    if (!wideEnough || !(fullHeight || zeroedAfterHide)) return NO;
     // 用本文件自带的窄口径判据（SDK 前缀 + Ad 整词，不含 recommend 弱词），
     // 不引 FLEXingAdControlHeuristics.m —— 它没进 Manager 编译目标，
     // 规则检查却是 tweak / Manager 共用文件，跨文件调用会链接失败。
@@ -872,8 +879,10 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
                 [text appendString:@"· 空白：视图藏住了，但列表行仍占高度。这一行应由 F6 占位自愈在尺寸层收掉；"
                                   @"若 F6 没生效，看识别诊断的 exitCalls / protectedBy，或在数据层剔掉这一条。\n"
                                   @"· 若命中的是「整页广告位」（广告独占翻页器一页，如 UC 小说插页），"
-                                  @"页槽位由数据源决定、F6 只收 cell 行高，加隐藏/归零规则都不会让空白页消失；"
-                                  @"看分析包 fullPageAdSlots，解法在数据层剔除该页或跳过空白页。\n"];
+                                  @"页槽位由 pageDataSource 决定、F6 只收 cell 行高，加隐藏/归零规则都不会让空白页消失；"
+                                  @"把广告视图压成 0 高也一样（1.7.26 已能识别这种被归零的覆盖视图）。"
+                                  @"看分析包 fullPageAdSlots；插件已在页数据链内置「整页广告页跳过」，"
+                                  @"FilterAdItems 挂在 pageDataSource 上是空转（它返回单个对象，不是数组）。\n"];
             }
             if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {
                 [text appendString:@"· 无效：命中后仍然看得见（多半被列表复用重新显示，"

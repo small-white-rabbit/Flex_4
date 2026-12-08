@@ -327,6 +327,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
+@property (nonatomic, strong) UISwitch *pageSlotSkipSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -426,6 +427,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     // 占位自愈：广告藏起来之后那块空白由尺寸层收掉（table 自适应行高 /
     // collection self-sizing / IGListKit 都覆盖）。默认开，可通过这里关闭。
     FLEXingSavePlaceholderHealEnabled(sender.isOn);
+}
+
+- (void)pageSlotSkipSwitchChanged:(UISwitch *)sender {
+    // 整页广告页跳过：广告独占翻页器一页时，在页数据链上把该页跳过去。
+    // 只改「取相邻页 VC」的返回值，不改 contentOffset / 阅读进度。
+    FLEXingSavePageSlotSkipEnabled(sender.isOn);
 }
 
 - (void)confirmClearLearnedPoints {
@@ -558,7 +565,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
+        case 0: return 6;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈；6：整页广告页跳过
         case 1: return 3;
         case 2: return 7;
         case 3: return 3;
@@ -621,6 +628,18 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             }
             self.placeholderHealSwitch.on = FLEXingGetPlaceholderHealEnabled();
             cell.accessoryView = self.placeholderHealSwitch;
+        } else if (indexPath.row == 5) {
+            cell.textLabel.text = @"整页广告页跳过";
+            cell.detailTextLabel.text = @"默认开：UC 小说这类把广告做成翻页器里独占一页时，在页数据链上把该页跳过去，消除「隐藏广告后整页空白」。不改 contentOffset、不动阅读进度；F6 只收行高，对页槽位无效";
+            cell.detailTextLabel.numberOfLines = 3;
+            if (!self.pageSlotSkipSwitch) {
+                self.pageSlotSkipSwitch = [[UISwitch alloc] init];
+                [self.pageSlotSkipSwitch addTarget:self
+                                            action:@selector(pageSlotSkipSwitchChanged:)
+                                  forControlEvents:UIControlEventValueChanged];
+            }
+            self.pageSlotSkipSwitch.on = FLEXingGetPageSlotSkipEnabled();
+            cell.accessoryView = self.pageSlotSkipSwitch;
         }
         return cell;
     }

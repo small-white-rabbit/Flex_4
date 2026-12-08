@@ -1383,8 +1383,18 @@ static void FLEXingAIScanPageForOverlays(NSDictionary *node, BOOL inAdSubtree, N
     BOOL nameAd = FLEXingAILooksLikeAdClass(cn);
     NSDictionary *f = [node[@"frame"] isKindOfClass:NSDictionary.class] ? node[@"frame"] : nil;
     CGFloat w = (CGFloat)[f[@"width"] doubleValue], h = (CGFloat)[f[@"height"] doubleValue];
-    if (!inAdSubtree && nameAd && w >= pageW * 0.8 && h >= pageH * 0.7) {
-        [overlays addObject:node];
+    // 1.7.26：广告视图被「置 0 / Hidden」类规则压成 0 高之后，原来「铺满整页」
+    // 的尺寸门槛会把整页广告位整个漏掉 —— fullPageAdSlots 变空、规则检查反过来
+    // 给空白背书（UC 小说 1527 包就是这种情况）。放宽为「整页宽」+
+    // （铺满整页 或 高度已被归零），并把 collapsed 标进节点供诊断区分。
+    // 仍要求整页宽：页内的小 banner / 角标广告不会被当成整页覆盖视图。
+    BOOL pageWide = (w >= pageW * 0.8);
+    BOOL fullPage = (h >= pageH * 0.7);
+    BOOL zeroed = (h <= 1.0);
+    if (!inAdSubtree && nameAd && pageWide && (fullPage || zeroed)) {
+        NSMutableDictionary *row = [node mutableCopy];
+        row[@"collapsedByRules"] = @(!fullPage);
+        [overlays addObject:row];
     }
     NSArray *kids = [node[@"children"] isKindOfClass:NSArray.class] ? node[@"children"] : @[];
     for (NSDictionary *kid in kids) {
@@ -1470,13 +1480,20 @@ static NSArray<NSDictionary *> *FLEXingAIFullPageAdSlotRows(NSArray *windowNodes
 
             if (overlays.count == 0) continue;
             NSMutableArray *overlayIds = [NSMutableArray array], *overlayNames = [NSMutableArray array];
-            NSUInteger hiddenOverlays = 0;
+            NSUInteger hiddenOverlays = 0, collapsedOverlays = 0;
             for (NSDictionary *ov in overlays) {
                 [overlayIds addObject:ov[@"nodeId"] ?: @""];
                 NSString *on = ov[@"className"] ?: @"";
                 if (![overlayNames containsObject:on]) [overlayNames addObject:on];
                 if ([ov[@"hidden"] boolValue]) hiddenOverlays++;
+                if ([ov[@"collapsedByRules"] boolValue]) collapsedOverlays++;
             }
+            // 1.7.26：广告视图被压成 0 高 / hidden 之后，空白页槽位依旧在 ——
+            // 这时候诊断必须明确说「规则已经生效，但方向错了」，而不是沉默。
+            BOOL alreadyCleared = (collapsedOverlays + hiddenOverlays) > 0;
+            NSString *diagnosis = alreadyCleared
+                ? @"整页广告位：广告覆盖视图已经被规则隐藏 / 归零，但页槽位仍由 pageDataSource 占位、页内没有正文 —— 这正是「广告去掉了，整页还是空白」。视图层已经做到头，再加隐藏 / 归零 / F6 都不会让页数减少。"
+                : @"整页广告位：广告视图独占翻页器的一页，页内没有对应正文；隐藏广告后页槽位仍由数据源占位，必然留下整页空白。";
             NSDictionary *targeting = [page[@"targeting"] isKindOfClass:NSDictionary.class] ? page[@"targeting"] : @{};
             [rows addObject:@{
                 @"nodeId": page[@"nodeId"] ?: @"",
@@ -1488,12 +1505,13 @@ static NSArray<NSDictionary *> *FLEXingAIFullPageAdSlotRows(NSArray *windowNodes
                 @"adOverlayNodeIds": overlayIds,
                 @"adOverlayClasses": overlayNames,
                 @"adOverlayHiddenCount": @(hiddenOverlays),
+                @"adOverlayCollapsedCount": @(collapsedOverlays),
                 @"bodyContainerCount": @(bodyCount),
                 @"bodyContainerClasses": bodyClasses,
                 @"ancestorSignature": targeting[@"ancestorSignature"] ?: @"",
-                @"diagnosis": @"整页广告位：广告视图独占翻页器的一页，页内没有对应正文；隐藏广告后页槽位仍由数据源占位，必然留下整页空白。",
+                @"diagnosis": diagnosis,
                 @"f6Applicable": @NO,
-                @"remedy": @"视图层 hidden / F6 行高坍陷都收不掉页槽位。只能数据层把该页从页序列剔除，或让翻页器跳过空白页（改 contentOffset，有阅读进度风险）。"
+                @"remedy": @"插件已在页数据链上内置「整页广告页跳过」：接管翻页器取相邻页 VC 的出口，整页广告 VC 沿原链直接取下一页，不改 contentOffset、不动阅读进度记账。不要再为此加 Hidden / frame 归零规则；pageDataSource 返回的是单个数据源对象而非数组，FilterAdItems 挂在它上面是空转。"
             }];
         }
     }
@@ -2080,7 +2098,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
                 ? mutableCoverage[@"recommendations"] : @[];
             NSMutableArray *recs = [NSMutableArray arrayWithArray:old];
             [recs addObject:[NSString stringWithFormat:
-                @"检测到 %lu 个「整页广告位」（fullPageAdSlots）：广告独占翻页器一页，隐藏后必然整页空白。F6 只收 cell 行高、对页槽位无效，不要再为此加 Hidden / frame 归零规则；解法是数据层把该页从页序列剔除，或让翻页器跳过空白页。",
+                @"检测到 %lu 个「整页广告位」（fullPageAdSlots）：广告独占翻页器一页，隐藏 / 归零广告后页槽位仍由 pageDataSource 占位，必然整页空白。F6 只收 cell 行高、对页槽位无效；FilterAdItems 挂在 pageDataSource 上也是空转（返回的是单个数据源对象，不是数组）。插件已在页数据链内置「整页广告页跳过」，不要再为此加 Hidden / 归零规则。",
                 (unsigned long)fullPageAdSlots.count]];
             mutableCoverage[@"recommendations"] = recs;
             coverage = mutableCoverage;

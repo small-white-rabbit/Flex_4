@@ -26,6 +26,9 @@ static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
 static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
 // 列表占位自愈（F6）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
 static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
+// 整页广告页跳过（1.7.26）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
+// 与 F6 分开：F6 管「一行」的尺寸，这里管「一页」在页序列里是否存在。
+static NSString * const kPageSlotSkip           = @"PageSlotSkipEnabled";
 static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
 static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
@@ -674,6 +677,37 @@ BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier) {
             (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
     }
     return ok;
+}
+
+// ─── 整页广告页跳过（1.7.26）──────────────────────────────────────────────────
+// 与 F6 同一套开关形态，默认 YES：它只在「翻页器返回的 VC 确实是整页广告页」
+// 时沿原链多取一页，不会改动任何正常内容页，也不会改 contentOffset。
+
+BOOL FLEXingGetPageSlotSkipEnabled(void) {
+    NSDictionary *preferences = FLEXingLoadPreferences();
+    NSNumber *value = preferences[kPageSlotSkip];
+    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : YES;
+}
+
+NSNumber *FLEXingGetPageSlotSkipOverride(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    id value = _appDict(bundleIdentifier)[kPageSlotSkip];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+BOOL FLEXingIsPageSlotSkipEnabledForBundle(NSString *bundleIdentifier) {
+    NSNumber *override = FLEXingGetPageSlotSkipOverride(bundleIdentifier);
+    if (override) return override.boolValue;
+    return FLEXingGetPageSlotSkipEnabled();
+}
+
+BOOL FLEXingSavePageSlotSkipEnabled(BOOL enabled) {
+    return _saveRootKey(kPageSlotSkip, @(enabled));
+}
+
+BOOL FLEXingSavePageSlotSkipOverride(NSString *bundleIdentifier, BOOL enabled) {
+    if (bundleIdentifier.length == 0) return NO;
+    return _saveBundleKey(bundleIdentifier, kPageSlotSkip, @(enabled));
 }
 
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────

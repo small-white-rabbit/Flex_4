@@ -127,6 +127,15 @@ BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled
 BOOL FLEXingClearPlaceholderHealOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
 
+// ─── 整页广告页跳过（1.7.26，默认 YES）─────────────────────────────────────────
+// 接管翻页器「取相邻页 VC」的出口，把整页广告 VC 从页序列里跳过去。
+// 与 F6 分开：F6 收的是「一行」的尺寸，这里决定「一页」是否存在。
+// 优先级：App 覆盖 > 全局总开关 > 默认 YES。
+BOOL FLEXingGetPageSlotSkipEnabled(void);
+BOOL FLEXingSavePageSlotSkipEnabled(BOOL enabled);
+NSNumber * _Nullable FLEXingGetPageSlotSkipOverride(NSString *bundleIdentifier);
+BOOL FLEXingSavePageSlotSkipOverride(NSString *bundleIdentifier, BOOL enabled);
+BOOL FLEXingIsPageSlotSkipEnabledForBundle(NSString *bundleIdentifier);
 
 // ─── 写入函数 ─────────────────────────────────────────────────────────────────
 

@@ -9,6 +9,7 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingPlaceholderHealer.h"
+#import "FLEXingPageSlotHealer.h"
 #import "FLEXingFeedAdHider.h"
 #import "FLEXingFeedAdDataFilter.h"
 #import "FLEXingPullPosterGuard.h"
@@ -180,6 +181,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
         [[FLEXingFeedAdHider sharedHider] stop];
         [[FLEXingFeedAdDataFilter sharedFilter] stop];
+        [[FLEXingPageSlotHealer sharedHealer] stop];
         [self _registerDarwinListener];
         return;
     }
@@ -191,6 +193,13 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 刻意放在 PatchesEnabled 门禁之后：没有规则时「整行空白」多半是 App 自己的
     // 空状态占位，不该由自愈去猜测和收掉。内部自带开关与幂等保护。
     [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+
+    // 整页广告页跳过（1.7.26）：F6 只能收「一行」的高度；UC 小说这类把广告
+    // 做成翻页器里独占一「页」的结构，页槽位由 pageDataSource 决定，
+    // 视图层 hidden / 归零 / F6 都改变不了页数，去掉广告必然整页空白。
+    // 这里在页数据链上把整页广告 VC 沿原链跳过去，不改 contentOffset。
+    // 与 F6 同一门禁（去广告规则开着才启用），内部另有 App / 全局开关。
+    [[FLEXingPageSlotHealer sharedHealer] startForBundle:bundleID];
 
     // 信息流广告兜底隐藏：把「cell 内的广告视图」直接 hidden，行高回收交给 F6
     // （隐藏后整行不可见 → 尺寸层归零 → 内容回来自动还原）。与规则解耦：
@@ -371,6 +380,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
         [[FLEXingFeedAdHider sharedHider] stop];
         [[FLEXingFeedAdDataFilter sharedFilter] stop];
+        [[FLEXingPageSlotHealer sharedHealer] stop];
         [FLEXingHitReporter stop];
         // 补丁开关关闭后，排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
         @synchronized (self) {
@@ -436,6 +446,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
     [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
     [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
+    // 规则热重载时把整页广告页跳过一并恢复（内部幂等，已装钩子只补扫一次）。
+    [[FLEXingPageSlotHealer sharedHealer] startForBundle:bundleID];
     [self _applyNetworkAdBlockRules:adHostRules];
     [FLEXingHitReporter startForBundle:bundleID];
 
@@ -508,6 +520,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
     [[FLEXingFeedAdHider sharedHider] stop];
     [[FLEXingFeedAdDataFilter sharedFilter] stop];
+    [[FLEXingPageSlotHealer sharedHealer] stop];
     [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }

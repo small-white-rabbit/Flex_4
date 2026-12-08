@@ -111,6 +111,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingUnitEngine.m \
 	Patches/FLEXingViewEngine.m \
 	Patches/FLEXingPlaceholderHealer.m \
+	Patches/FLEXingPageSlotHealer.m \
 	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingFeedAdDataFilter.m \
 	Patches/FLEXingAdDiagnostics.m \
