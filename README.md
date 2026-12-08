@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.33-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.34-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.33**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.34**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.34 多 App 主线程闪退修复（FLEX 符号冲突）**：用户反馈多个 App 闪退，崩溃日志（UC 浏览器等）主线程 `EXC_BAD_ACCESS / SIGBUS / KERN_PROTECTION_FAILURE`，栈顶 `FLXWindowClass + 0` ← `FLEXingAttachEntryGestureToWindowIfNeeded` ← `FLEXingFLEXUIDidBecomeAvailable`。根因是**动态符号冲突**：`Tweak.xm` 的 `FLXWindowClass` 为能被 `FLEXingLazyLoadController` 跨编译单元 `extern` 而声明成非 `static`，随之被导出进动态符号表；当 FLEX 已被其他 tweak 预先加载时，`%ctor` 的 `flexAlreadyLoaded` 分支与 LazyLoad 的 `alreadyLoaded` 分支都以 `dlsym(RTLD_DEFAULT, "FLXWindowClass")`（`handle==NULL` 时等价）解析符号，全局搜索**先命中本 dylib 自己的同名变量（数据对象）而非 libFLEX 的函数**，把变量地址当函数指针，调用即跳到数据页触发 NX 保护。`FLXGetManager`/`FLXRevealSEL` 因是 `static` 不导出而幸免（故 `manager`/`show` 正常、未先崩）。修复：给 `FLXWindowClass` 加 `__attribute__((visibility("hidden")))`——保留同 dylib 内跨编译单元链接，但不导出，`dlsym` 只会命中 libFLEX 真函数；改一处，`%ctor` 与 LazyLoad 两条路径同时根治。control / 两个 Info.plist / README 同步升版 1.7.34。
 
   **1.7.33 CI 链接修复（.m/.xm 跨语言符号）**：1.7.32 推送后 arm64 链接失败，4 个 undefined symbols 全是 `.m`（C 链接）与 `.xm`（C++ 链接）跨编译单元引用自由函数、声明/定义缺 `extern "C"` 导致名字修饰不一致（链接器对 `FLEXingShowNotice` 已明确提示 "declaration possibly missing extern C"）。修复：① `Shared/FLEXingNoticePanel.h` 的 `FLEXingShowNotice` / `FLEXingShowConfirm` 声明加 `extern "C"` 包裹（`Tweak.xm` 以 C++ 引用、`FLEXingNoticePanel.m` 以 C 定义）；② `Patches/FLEXingRuleInstaller.h` 的 `FLEXingSetPatchRulesActive`（weak）声明加 `extern "C"`（定义在 `Tweak.xm`，被 `FLEXingRuleInstaller.m` 以 weak 引用）；③ `Tweak.xm` 中 `FLEXingFLEXUIDidBecomeAvailable` 定义、④ `SpringBoard.xm` 中 `FLEXingInstallStatusBarEntryHooksOnce` 定义加 `extern "C"`（两者均被 `FLEXingLazyLoadController.m` 以裸 `extern` 引用，无公共头）。写法对齐项目已有的 `FLEXingConfig.h` / `FLEXingAppConfig.h`。其余被 `Tweak.xm` 引入的头（UIStyle / RuleBridge / RuleStore / LaunchGuard / LazyLoadController / ViewEngine）经核查无顶层自由函数声明，`FLEXingProcessIdentity.h` 全是 `static inline`（不产生外部符号），故无同类隐患。control / 两个 Info.plist / README 同步升版 1.7.33。
 

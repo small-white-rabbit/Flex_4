@@ -88,7 +88,12 @@ static id (*FLXGetManager)();
 static SEL (*FLXRevealSEL)();
 // 1.7.31：不再是文件级 static —— FLEXingLazyLoadController 运行中延迟载入 FLEX 时要填它，
 // 否则延迟路径下 FLEX 窗口识别不到自己（安全窗口标记 / 手势排除都失效）。
-Class (*FLXWindowClass)(void) = NULL;
+// 1.7.34（多 App 主线程 SIGBUS 修复）：非 static 让它能跨编译单元 extern，但也会被导出进动态
+// 符号表。%ctor 的 flexAlreadyLoaded 分支与 LazyLoad 的 alreadyLoaded 分支都用
+// dlsym(RTLD_DEFAULT, "FLXWindowClass")（handle==NULL 时等价），会在全局符号表先命中本 dylib
+// 的这个「变量」（数据对象），把变量地址当函数指针，调用即跳到数据页 → KERN_PROTECTION_FAILURE。
+// 加 visibility("hidden")：保留同 dylib 内跨编译单元链接，但不导出，dlsym 只会命中 libFLEX 真函数。
+Class (*FLXWindowClass)(void) __attribute__((visibility("hidden"))) = NULL;
 
 typedef void (^FLEXingGlobalsRowAction)(__kindof UITableViewController *host);
 
