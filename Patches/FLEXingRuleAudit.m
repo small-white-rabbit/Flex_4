@@ -661,10 +661,21 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     NSDictionary *snapshot = [self snapshotForBundle:bundleID];
     NSMutableArray *problems = [NSMutableArray array];
     NSInteger total = 0, sampled = 0, effective = 0, blank = 0, ineffective = 0;
+    NSMutableArray<NSDictionary *> *superseded = [NSMutableArray array];
 
     for (NSString *uuid in snapshot) {
         NSDictionary *entry = snapshot[uuid];
         total++;
+        FLEXingRuleAction act = (FLEXingRuleAction)[entry[@"action"] integerValue];
+        if (FLEXingRuleActionIsSuperseded(act) && superseded.count < 40) {
+            NSString *advice = FLEXingRuleActionAdvisory(act);
+            [superseded addObject:@{
+                @"ruleUUID": uuid,
+                @"className": entry[@"lastClass"] ?: entry[@"className"] ?: @"",
+                @"action": @(act),
+                @"advisory": advice ?: @"",
+            }];
+        }
         if ([entry[@"samples"] integerValue] > 0) sampled++;
         effective   += [entry[FLEXingRuleAuditVerdictKeyEffective] integerValue];
         blank       += [entry[FLEXingRuleAuditVerdictKeyBlank] integerValue];
@@ -689,7 +700,10 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         @"blank": @(blank),
         @"ineffective": @(ineffective),
         @"problems": problems,
-        @"reading": @"blank = 视图藏住了但行还占高（该行只能靠数据层或占位自愈）；ineffective = 命中后仍看得见。",
+        @"supersededActionCount": @(superseded.count),
+        @"supersededActions": [superseded copy],
+        @"reading": @"blank = 视图藏住了但行还占高（交给 F6 占位自愈或数据层）；ineffective = 命中后仍看得见；"
+                    "supersededActions = F6 接管后已无必要 / 已下线的旧动作，建议停用但不会自动改规则。",
     };
 }
 
@@ -747,6 +761,13 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         }
         [text appendFormat:@"状态：%@\n", FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled)];
         [text appendFormat:@"UUID：%@\n", rule.ruleUUID ?: @"—"];
+        NSString *advisory = FLEXingRuleActionAdvisory(rule.action);
+        if (advisory.length > 0) {
+            [text appendFormat:@"\n─── 动作取舍 ───\n%@\n", advisory];
+            if (FLEXingRuleActionIsSuperseded(rule.action)) {
+                [text appendString:@"这个动作只保留兼容旧规则，插件不会自动停用或修改它。\n"];
+            }
+        }
     } else {
         [text appendString:@"（规则已不在本地列表中，只剩检查记录）\n"];
     }
@@ -785,8 +806,8 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         if (FLEXingRuleAuditEntryHasProblem(entry)) {
             [text appendString:@"\n这条为什么算有问题：\n"];
             if ([entry[FLEXingRuleAuditVerdictKeyBlank] integerValue] > 0) {
-                [text appendString:@"· 空白：视图藏住了，但列表行仍占高度。改用「坍陷广告 Cell」/"
-                                  @"「行高归零」，或在数据层剔掉这一条。\n"];
+                [text appendString:@"· 空白：视图藏住了，但列表行仍占高度。这一行应由 F6 占位自愈在尺寸层收掉；"
+                                  @"若 F6 没生效，看识别诊断的 exitCalls / protectedBy，或在数据层剔掉这一条。\n"];
             }
             if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {
                 [text appendString:@"· 无效：命中后仍然看得见（多半被列表复用重新显示，"
@@ -1061,10 +1082,12 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         NSString *classB = [entry[@"className"] isKindOfClass:[NSString class]] ? entry[@"className"] : nil;
         cell.textLabel.text = (name.length > 0 ? name : (classA.length > 0 ? classA
                               : (classB.length > 0 ? classB : @"—")));
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@",
-                                     row[@"bundle"],
-                                     FLEXingRuleActionDisplayName((FLEXingRuleAction)[entry[@"action"] integerValue]),
-                                     [FLEXingRuleAudit summaryLineForEntry:entry]];
+        FLEXingRuleAction rowAction = (FLEXingRuleAction)[entry[@"action"] integerValue];
+        NSString *rowDetail = [NSString stringWithFormat:@"%@ · %@ · %@%@",
+                               row[@"bundle"], FLEXingRuleActionDisplayName(rowAction),
+                               [FLEXingRuleAudit summaryLineForEntry:entry],
+                               FLEXingRuleActionIsSuperseded(rowAction) ? @" · ⚠ 旧动作" : @""];
+        cell.detailTextLabel.text = rowDetail;
         [self decorateBadge:cell entry:entry];
         return cell;
     }
@@ -1096,6 +1119,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         !FLEXingAuditClassNameLooksLikeAd(self.bundleIdentifier ?: @"", auditedClass)) {
         [detail appendString:@" · 类名不含广告语义"];
     }
+    if (FLEXingRuleActionIsSuperseded(rule.action)) [detail appendString:@" · ⚠ 旧动作"];
     cell.detailTextLabel.text = detail;
     [self decorateBadge:cell entry:entry];
     return cell;
@@ -1128,8 +1152,9 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 - (NSString *)overviewText {
     NSInteger total = self.rules.count;
-    NSInteger sampled = 0, effective = 0, blank = 0, ineffective = 0;
+    NSInteger sampled = 0, effective = 0, blank = 0, ineffective = 0, superseded = 0;
     for (FLEXingRule *rule in self.rules) {
+        if (FLEXingRuleActionIsSuperseded(rule.action)) superseded++;
         NSDictionary *entry = [self displayEntryForUUID:rule.ruleUUID fallback:self.entries[rule.ruleUUID ?: @""]];
         if (![entry isKindOfClass:[NSDictionary class]]) continue;
         if ([entry[@"samples"] integerValue] > 0) sampled++;
@@ -1138,14 +1163,21 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         ineffective += [entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue];
     }
 
+    NSString *supersededNote = superseded > 0
+        ? [NSString stringWithFormat:@"⚠ %ld 条用了 F6 接管后已无必要的旧动作（标记「⚠ 旧动作」），点开看取舍建议。\n",
+                                     (long)superseded]
+        : @"";
     if (sampled == 0) {
         return [NSString stringWithFormat:@"规则 %ld 条 · 还没有可核查的命中。\n在目标 App 里滑动/切换页面，"
-                                          @"让规则真的作用到视图上，再回来看这里。",
-                (long)total];
+                                          @"让规则真的作用到视图上，再回来看这里。\n%@",
+                (long)total, supersededNote];
     }
-    return [NSString stringWithFormat:@"规则 %ld 条 · 已核查 %ld 条\n有效 %ld · 空白 %ld · 无效 %ld\n"
-                                      @"点一行看这条规则具体做了什么。",
-            (long)total, (long)sampled, (long)effective, (long)blank, (long)ineffective];
+    NSMutableString *overview = [NSMutableString stringWithFormat:
+        @"规则 %ld 条 · 已核查 %ld 条\n有效 %ld · 空白 %ld · 无效 %ld\n",
+        (long)total, (long)sampled, (long)effective, (long)blank, (long)ineffective];
+    [overview appendString:supersededNote];
+    [overview appendString:@"点一行看这条规则具体做了什么。"];
+    return overview;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

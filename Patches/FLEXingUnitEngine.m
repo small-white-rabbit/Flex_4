@@ -753,6 +753,19 @@ static NSArray<NSString *> *FLEXingCleanupKeywordsForRule(FLEXingRule *rule) {
     return keys;
 }
 
+/// 类名判定的结果由「类名 + 自定义关键词」唯一决定，与视图实例、内容、时序无关。
+/// AutoClean 的 layoutSubviews 钩子每次布局要判上千个子视图，NSStringFromClass +
+/// CamelCase 分词重复做几十万次就是滚动掉帧的来源；NSCache 线程安全且自带上限。
+static NSCache<NSString *, NSNumber *> *FLEXingAdClassNameVerdictCache(void) {
+    static NSCache<NSString *, NSNumber *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 512;
+    });
+    return cache;
+}
+
 static BOOL FLEXingClassNameLooksLikeAd(NSString *className, NSArray<NSString *> *extraKeywords) {
     if (className.length == 0) return NO;
     if ([className hasPrefix:@"FLEXing"] || [className hasPrefix:@"FlexPatch"] ||
@@ -761,14 +774,28 @@ static BOOL FLEXingClassNameLooksLikeAd(NSString *className, NSArray<NSString *>
     if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||
         [className hasPrefix:@"WK"] || [className hasPrefix:@"NS"]) return NO;
 
+    NSString *key = extraKeywords.count > 0
+        ? [NSString stringWithFormat:@"%@|%@", className,
+                                     [extraKeywords componentsJoinedByString:@","]]
+        : className;
+    NSCache<NSString *, NSNumber *> *cache = FLEXingAdClassNameVerdictCache();
+    NSNumber *cached = [cache objectForKey:key];
+    if (cached) return cached.boolValue;
+
+    BOOL verdict = NO;
     for (NSString *keyword in extraKeywords) {
         if ([className rangeOfString:keyword options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return YES;
+            verdict = YES;
+            break;
         }
     }
-    // 复用智能分析的先验表：AdCell / GADBanner / 穿山甲 / 优量汇等，
-    // 同时排除 LoadView / ShadowView / AddressView 这类误判。
-    return [FLEXingElementPriors isSuspiciousClassName:className];
+    if (!verdict) {
+        // 复用智能分析的先验表：AdCell / GADBanner / 穿山甲 / 优量汇等，
+        // 同时排除 LoadView / ShadowView / AddressView 这类误判。
+        verdict = [FLEXingElementPriors isSuspiciousClassName:className];
+    }
+    [cache setObject:@(verdict) forKey:key];
+    return verdict;
 }
 
 static void FLEXingSweepAdSubviews(UIView *container, NSArray<NSString *> *extraKeywords,
@@ -908,6 +935,17 @@ static NSLock *FLEXingKVCFailureLogLock(void) {
 static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *specs) {
     if (!item || [item isKindOfClass:[NSNull class]]) return NO;
 
+    // Swift 模型不暴露 KVC 时，每个条目的每个键都会抛一次 NSException 再被 @catch。
+    // 结论只由类决定：确认过一次之后，同类条目直接走类名兜底，避免数组一长就
+    // 在主线程连抛几百个异常（这正是「影响 App 使用」的那类热路径开销）。
+    NSString *itemClassName = NSStringFromClass([item class]);
+    if (specs.count > 0 && itemClassName.length > 0) {
+        [FLEXingKVCFailureLogLock() lock];
+        BOOL knownFallback = [FLEXingKVCFailureLoggedClasses() containsObject:itemClassName];
+        [FLEXingKVCFailureLogLock() unlock];
+        if (knownFallback) return FLEXingClassNameLooksLikeAd(itemClassName, @[]);
+    }
+
     NSInteger failedKeys = 0;
     for (FLEXingAdFilterKeySpec *spec in specs) {
         @try {
@@ -944,7 +982,8 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
     // 全部字段 KVC 均失败：很可能是 Swift 模型不支持 KVC。按类名限流打印一次
     // 诊断日志，再做类名兜底——既不能静默放过广告条目，也不能刷屏。
     if (specs.count > 0 && failedKeys == (NSInteger)specs.count) {
-        NSString *className = NSStringFromClass([item class]);
+        NSString *className = itemClassName.length > 0 ? itemClassName
+                                                       : NSStringFromClass([item class]);
         [FLEXingKVCFailureLogLock() lock];
         BOOL alreadyLogged = [FLEXingKVCFailureLoggedClasses() containsObject:className];
         if (!alreadyLogged) [FLEXingKVCFailureLoggedClasses() addObject:className];

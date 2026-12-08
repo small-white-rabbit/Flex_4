@@ -123,6 +123,18 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
             className:(NSString *)className
                 extra:(NSDictionary<NSString *, id> *)extra {
     if (kind.length == 0 || className.length == 0) return;
+    // 隐藏动作每次命中都会调到这里；已记过的类不必再重建 6 层父类链、
+    // 也不必再分配 detail 字典 —— noteKind 会负责累加 count / lastAt。
+    NSString *signature = [NSString stringWithFormat:@"%@|%@", kind, className];
+    [FLEXingAdDiagnosticsLock() lock];
+    NSMutableDictionary *existing = FLEXingAdDiagnosticsIndex()[signature];
+    if (existing) {
+        existing[@"count"] = @([existing[@"count"] unsignedIntegerValue] + 1);
+        existing[@"lastAt"] = @([NSDate date].timeIntervalSince1970);
+    }
+    [FLEXingAdDiagnosticsLock() unlock];
+    if (existing) return;
+
     NSMutableDictionary *detail = [extra mutableCopy] ?: [NSMutableDictionary dictionary];
     detail[@"classChain"] = FLEXingAdDiagnosticsClassChain(NSClassFromString(className), 6);
     [self noteKind:kind summary:className detail:detail];

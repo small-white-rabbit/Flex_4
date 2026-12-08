@@ -19,6 +19,9 @@ static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
 static NSString * const kFLEXingCollapseHeightIdentifier = @"flexpatch.collapse.height";
 /// 同一视图实例是否已经执行过占位回收（防止 layoutSubviews 反复调用死循环）。
 static const void *kFLEXingCollapseAppliedKey = &kFLEXingCollapseAppliedKey;
+/// 同一实例「已排队但还没执行」的占位回收：layoutSubviews 在滚动时每秒会来几十次，
+/// 不能每次都往主队列塞一个 block（1.7.7~1.7.10 卡顿的同类热路径）。
+static const void *kFLEXingCollapsePendingKey = &kFLEXingCollapsePendingKey;
 /// 实际被压扁的容器（可能是目标视图自身，也可能是广告专用槽位父容器）。
 static const void *kFLEXingCollapsedContainerKey = &kFLEXingCollapsedContainerKey;
 /// 被归零高度约束的原始 constant（挂在约束对象上，恢复时写回）。
@@ -268,9 +271,16 @@ static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
     }
     if ([self isKindOfClass:[UIView class]]) {
         UIView *view = (UIView *)self;
-        view.hidden = YES;
+        if (!view.hidden) view.hidden = YES;
         // 约束变更不放在 layoutSubviews 内部做，避免触发二次布局；下一轮主循环回收占位。
+        // 合并同一实例在 block 执行前的所有重复排队：判定语义完全不变（每次布局后
+        // 仍会执行一次占位回收），只是不再让主队列堆满内容相同的 block。
+        if (objc_getAssociatedObject(view, kFLEXingCollapsePendingKey)) return;
+        objc_setAssociatedObject(view, kFLEXingCollapsePendingKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dispatch_async(dispatch_get_main_queue(), ^{
+            objc_setAssociatedObject(view, kFLEXingCollapsePendingKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             FLEXingCollapseSpaceForViewDepth(view, 0);
         });
     }

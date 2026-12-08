@@ -1043,7 +1043,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 - (NSArray<NSArray *> *)_actionCatalog {
     return @[
         // ── 方法层（L1）：作用在 Objective-C 方法上 ──
-        @[@(FLEXingRuleActionSkip),                 @"跳过原实现", @"整个方法不执行；最彻底，但跳过生命周期/析构方法容易出问题", @"方法"],
+        @[@(FLEXingRuleActionSkip),                 @"跳过原实现", @"整个方法不执行；⚠ 勿用于生命周期/析构方法（1.7.8 卡顿根因）", @"方法"],
         @[@(FLEXingRuleActionReturnValue),          @"覆盖返回值", @"不调用原实现，直接返回指定值（如 nil / NO / 0）", @"方法"],
         @[@(FLEXingRuleActionSetArgument),          @"修改参数", @"调用原实现前改掉第 N 个参数；0 参数方法不适用", @"方法"],
         @[@(FLEXingRuleActionCallOrigThenOverride), @"调用后覆盖", @"先执行原实现，再覆盖它的返回值", @"方法"],
@@ -1055,19 +1055,20 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @[@(FLEXingRuleActionFilterAdItems),        @"过滤广告条目", @"拦截返回的数组，按 isAd 等字段剔除广告 model", @"信息流"],
         @[@(FLEXingRuleActionSkipAdInsertion),      @"拦截广告插入点", @"在 insert/atIndex 处条件跳过，广告 model 根本不进列表", @"信息流"],
         @[@(FLEXingRuleActionAutoCleanAdSubviews),  @"自动清扫广告子视图", @"布局后按类名关键词清扫子视图，适合广告 SDK 模板视图", @"信息流"],
-        @[@(FLEXingRuleActionCollapseAdCell),       @"广告 Cell 受控坍陷", @"把已确认的广告 cell 高度收到 0；要求置信度≥80 且可恢复", @"信息流"],
+        @[@(FLEXingRuleActionCollapseAdCell),       @"广告 Cell 受控坍陷", @"把已确认的广告 cell 高度收到 0；⚠ 只支持 UITableView，其余交给 F6", @"信息流"],
         // ── 网页 DOM ──
         @[@(FLEXingRuleActionHideWebAd),            @"隐藏网页广告元素", @"WKWebView DOM 广告；adFilterKeys 填精确 CSS 选择器，只隐藏不拦域名", @"网页"],
         // ── 视图层（L2）：作用在 UIView 实例 ──
         @[@(FLEXingRuleActionHidden),               @"隐藏元素", @"hidden=YES 并回收占位，最常用；顺带去掉广告留下的空白", @"视图"],
-        @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏", @"类级 layoutSubviews 钩子，抗 cell 复用，适合独立广告视图", @"视图"],
-        @[@(FLEXingRuleActionAlphaZero),            @"设为透明", @"alpha=0 且禁用交互；元素仍在视图树，占位不会消失", @"视图"],
+        @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏", @"类级钩子抗复用；⚠ 绝不要装在可复用 Cell 类上，会隐藏普通行", @"视图"],
+        @[@(FLEXingRuleActionAlphaZero),            @"设为透明", @"alpha=0 且禁交互；⚠ F6 现在会连带收掉这一行的行高", @"视图"],
         @[@(FLEXingRuleActionDisableInteraction),   @"禁用交互", @"只关掉点击/手势，广告仍然可见", @"视图"],
         @[@(FLEXingRuleActionRemoveFromSuperview),  @"从父视图移除", @"直接摘掉视图，不可恢复，高风险", @"视图"],
         // ── 布局回收（L3）──
-        @[@(FLEXingRuleActionReclaimConstraints),   @"约束归零", @"容器约束归零并 layoutIfNeeded，回收隐藏后的空白", @"布局"],
-        @[@(FLEXingRuleActionReclaimFrame),         @"frame 归零", @"容器 frame 归零并 layoutIfNeeded", @"布局"],
-        @[@(FLEXingRuleActionReclaimRowHeight),     @"行高归零", @"列表行高代理返回 0；必须配对一条数量规则", @"布局"],
+        // ── 旧版布局回收：F6 已在尺寸层接管，保留仅为兼容旧规则 ──
+        @[@(FLEXingRuleActionReclaimConstraints),   @"约束归零（旧）", @"⚠ F6 已接管；它还会改 App 自己的约束，新建请选「隐藏元素」", @"旧布局·不推荐"],
+        @[@(FLEXingRuleActionReclaimFrame),         @"frame 归零（旧）", @"⚠ 与「隐藏元素」的占位回收完全重复，新建无需再用", @"旧布局·不推荐"],
+        @[@(FLEXingRuleActionReclaimRowHeight),     @"行高归零（旧）", @"⚠ 与 F6 抢同一个 heightForRow 钩子，建议停用", @"旧布局·不推荐"],
     ];
 }
 
@@ -1248,7 +1249,8 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     if (rec != (FLEXingRuleAction)-1 && [self _unavailableReasonForAction:rec]) recText = @"智能推荐：当前无适用动作";
 
     NSString *message = [NSString stringWithFormat:
-        @"当前：%@ · %@\n%@\n%@\n已隐藏 %ld 个不适用动作；不适用的只看不能选。",
+        @"当前：%@ · %@\n%@\n%@\n已隐藏 %ld 个不适用动作；不适用的只看不能选。\n"
+        @"⚠ = 有使用限制或已被 F6 接管，取舍建议在「规则检查」里点开该条查看。",
         layerText, target, sigText, recText, (long)(showAll ? 0 : hiddenCount)];
 
     UIAlertController *sheet = [UIAlertController
@@ -1263,11 +1265,14 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 
         NSString *mark = (act == _rule.action) ? @"✓ " : @"";
         NSString *star = (act == rec && !reason && !showAll) ? @"★ " : @"";
+        // 与规则检查 / 识别诊断包共用同一份动作取舍口径（FLEXingRuleModel.h）。
+        NSString *advisoryFlag = (FLEXingRuleActionAdvisory(act) != nil) ? @"⚠ " : @"";
         NSString *title;
         if (reason) {
             title = [NSString stringWithFormat:@"〔%@〕%@\n⚠ %@", item[3], item[1], reason];
         } else {
-            title = [NSString stringWithFormat:@"%@%@〔%@〕%@\n%@", mark, star, item[3], item[1], item[2]];
+            title = [NSString stringWithFormat:@"%@%@%@〔%@〕%@\n%@",
+                     mark, star, advisoryFlag, item[3], item[1], item[2]];
         }
         UIAlertAction *alertAction = [UIAlertAction actionWithTitle:title
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {

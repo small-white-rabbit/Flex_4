@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.22-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.23-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.22**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.23**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -55,7 +55,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
 - **L1 方法层**：跳过方法、覆盖返回值、修改参数、先调用原实现再覆盖返回值。
 - **L2 视图层**：隐藏、透明、禁用交互、移出视图树、倒计时归零、触发跳过控件、持久隐藏（抗 cell 复用）、坍陷信息流广告 cell 的 `contentView`（F5）。
-- **L3 布局层**：约束归零、frame 归零、列表行高归零。
+- **L3 布局层（旧版，仅兼容保留）**：约束归零、frame 归零、列表行高归零 —— F6 已在尺寸层接管行高，新建规则不要再选，详见[动作复核](#f6-完善后动作还留着哪些1723-复核)。
 - **条件拦截**：通过 `conditionKeyPath` / `conditionValue` 只在指定条件下生效，避免误伤。
 - **规则管理**：启用/停用、置顶、搜索筛选、批量删除、批量设置动作、单条详情编辑、安装状态回显。
 
@@ -72,6 +72,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **列表占位自愈（F6）**：广告藏起来之后那块空白由它在**尺寸层**收掉——不识别广告、也不依赖规则，只看「整行确实什么都看不到却仍占高度」。四条尺寸通道：`preferredLayoutAttributesFittingAttributes:`（collection self-sizing）、`systemLayoutSizeFitting:`（UITableView 自适应行高）、`collectionView:layout:sizeForItemAtIndexPath:`（IGListKit `IGListCollectionViewLayout` / 固定尺寸 FlowLayout 这类**根本不问 cell 要尺寸**的布局）、`tableView:heightForRowAtIndexPath:`（delegate 直接给行高的 UITableView —— 此时 cell 的 self-sizing 完全不参与布局，只装 cell 钩子收不掉，必须接管 delegate）。后两条按列表实例 + indexPath 记账，确认后返回 0 高并主动让布局重排，数据快照变化时逐条验下标，宁可短暂还原也不误收真实内容。**隐藏即收**：规则 / 兜底隐藏亲手藏掉某行内容的瞬间，会直接把这一行登记成「已确认空白」（扫描只看可见 cell，被藏掉的行走完 3 次确认要 1.8s，滚过去就先看到一块空白），下一帧布局高度就归零（1.7.21 起表格行也走这条，之前遇到 `UITableViewCell` 会直接跳过，白等一轮扫描）。绝不压 `contentView`；连续判空才收紧、内容一出现立刻还原，可重新播放/滚动不闪烁；启动后先按 0.2s 连扫 6 轮压缩首屏空窗；扫描按容器去抖、列表容器带弱引用缓存（不再每 0.6s 重走整棵视图树），重排请求也按列表去抖并延到下一 runloop，避免信息流滚动掉帧。默认开启，总开关在「设置 → 默认规则」，单 App 可在应用设置里覆盖。**整屏单页不碰**：照片浏览器 / 全屏翻页器刚弹出时，图片还在下载，内部 `scrollView` 尺寸为 0，这一行与「空白占位」长得一模一样；一旦被收成 0.01 高，图片加载完也没有机会再长回来（表现为「点开大图，全屏显示一秒后自己消失」）。所以这一行只要「高度接近整屏」或「所在列表是满屏横向翻页器（`pagingEnabled` + 横向 FlowLayout / 只有一屏内容）」就一律放行；cell 子树里带可缩放 `scrollView`（捏合放大）的也放行——空白只代表图片还没下载完。
 
   **1.7.22 严密性收敛**：把「什么行不许收」收进**唯一准入闸门**，五条尺寸出口 + 三条记账入口一律先过它（此前判据散在八处，每加一条通道都可能漏复制，1.7.20 的照片浏览器误收就是这么来的）；修掉「收成 0.01 后子视图被压成 0 高、判空把坍陷结果当成没内容、行再也长不回来」的自锁；行记录补 45 秒存活期 + cell 类名校验（下拉刷新 / 顶部插入导致 indexPath 错位时立刻撤销旧记录，不会把正常帖子收掉）；诊断包新增 `protectedBy`，写明这一轮被哪条判据放行了几次。尺寸来源钩子改为先登记记录再换 IMP，并校验方法参数个数，避免接管瞬间退到父类尺寸或 ABI 不匹配。
+
+  **1.7.23 性能护栏（针对 1.7.7~1.7.10 那类「影响 App 使用」的卡顿）**：那次的根因是主线程定时器跑全类表扫描 + 批量替换第三方 SDK 的通用动词方法，叠加高频布局遍历，且**没有任何上限**，只能靠用户反馈发现。现在给所有热路径加了预算与可观测性：单轮 F6 扫描超过 4ms 就自动跳过接下来 2 轮（快扫阶段不跳，首屏消闪不受影响），用户正在拖动/惯性滚动时绝不重走整棵视图树（沿用弱引用容器缓存），扫描抛异常只记账不把宿主 App 带崩；诊断包 `modules.placeholderHealer.perf` 输出 `lastTickMs` / `maxTickMs` / `overBudgetTicks` / `budgetSkips` / `scrollSkips` / `tickExceptions`。另外三处纯性能修复：`PersistentHidden` 的类级 `layoutSubviews` 钩子把同一实例重复排队的占位回收合并成一个主队列任务（滚动时每秒几十次 layout 不再堆满相同 block）；`AutoCleanAdSubviews` 与 `FilterAdItems` 的类名判定按「类名 + 关键词」缓存（原来每次布局对上千子视图重复做 `NSStringFromClass` + 分词）；Swift 模型 KVC 全失败的类确认一次后直接走类名兜底，不再为每个条目连抛 7 个 `NSException`。整类枚举（视图兜底 / 数据层过滤）本来就在专用串行后台队列，不在主线程。
 - **下拉海报广告拦截**：下拉刷新越过阈值后弹出的全屏海报广告（虎扑推荐页 `HCADManager.HCPullPosterADV2ViewController`，自带「摇一摇」跳转）会被直接拦掉——刷新保留，广告不展示。两层拦截：类级把 `showFromViewWithSourceView:` 变成空实现，另有 `presentViewController:animated:completion:` 兜底，类还没加载也拦得住；拦下后调用广告自己的 `closeClosure`，让下拉头 / 刷新态正常复原。跟随「去广告 / Hook 规则」总开关，关掉补丁就不拦。
 - **网页广告**：WKWebView DOM 坐标探测生成精确 CSS 选择器 + document-start UserScript / evaluate 双路径隐藏；**进程启动 3 秒内绝不调用 `evaluateJavaScript:`**（已验证的崩溃防护）。域名拦截动作与自定义域名设置入口已下线，只为兼容旧规则保留枚举与 API，不再注册任何拦截；详见 [网页广告](#网页广告)。
 - **常见广告 SDK 一键预设**、按 App 归类规则与命中统计。
@@ -123,9 +125,30 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 | --- | --- | --- |
 | L1 | Objective-C 方法 | 跳过方法、覆盖返回值、修改参数、先调用原实现再覆盖、数组广告过滤、自动清扫广告子视图、持久隐藏、WKWebView CSS 隐藏（虚拟类 `FLEXingWebAdHider`） |
 | L2 | UIView | 隐藏、透明、禁用交互、从视图树移除、倒计时归零、触发原生跳过控件、坍陷 `contentView`（F5） |
-| L3 | Auto Layout / frame / 行高 | 约束归零、frame 归零、列表行高归零 |
+| L3 | Auto Layout / frame / 行高 | 约束归零、frame 归零、列表行高归零（**旧版，仅兼容保留**） |
 
 L1 规则需要填写类名、selector、是否类方法，以及返回值类型（BOOL / 整数 / 小数 / 字符串 / 对象 / nil）。带条件的规则在不满足条件时会走原实现，适合「只处理某一种数据」的去广告场景。
+
+### F6 完善后：动作还留着哪些（1.7.23 复核）
+
+F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐藏视图、不删数据、不拦方法。所以只有**同样在争行高**的旧动作失去意义，其余照旧。判定口径统一放在 `FLEXingRuleModel.h` 的两个内联函数里（`FLEXingRuleActionIsSuperseded` / `FLEXingRuleActionAdvisory`），编辑器、规则检查、识别诊断包三处共用，不会出现一处说弃用、另一处还在推荐。
+
+| 结论 | 动作 | 理由 |
+| --- | --- | --- |
+| **弃用，仅兼容旧规则** | `ReclaimFrame`（frame 归零） | 实现就是 `FLEXingCollapseSpaceForViewDepth` + `layoutIfNeeded`，与「隐藏元素」自带的占位回收**完全重复** |
+| | `ReclaimConstraints`（约束归零） | F6 已在尺寸层收行高；它还会改 App 自己的约束并同步布局，对可复用 cell 风险更高 |
+| | `ReclaimRowHeight`（行高归零） | 配对的 L1 规则与 F6 的 `tableView:heightForRowAtIndexPath:` **抢同一个方法**，会互相覆盖 IMP；且它把所有行返回 0，F6 只收已确认空白行 |
+| | `BlockAdHosts`（域名拦截） | 本就下线，installer 恒传空名单 + NO |
+| **保留，但有限定** | `PersistentHidden`（隐藏抗复用） | F6 不隐藏视图，抗复用仍需要；**绝不能装在可复用 Cell 类上**（类级钩子每帧写 hidden，复用到普通行会整行消失） |
+| | `CollapseAdCell`（F5） | 只对 `UITableView` 有效；`UICollectionView` / IGListKit 由 layout 决定尺寸，结构性无效，交给 F6 |
+| | `AlphaZero` | `alpha=0` 被 F6 判为内容不可见，现在会**连带收掉行高**，不再「保留占位」 |
+| | `Skip`（跳过原实现） | 只用于确认无副作用的广告专用方法；跳过 SDK 生命周期/析构方法会让状态机错乱（1.7.8 卡顿根因） |
+| **保留，核心路径** | `Hidden` | 隐藏视图 + 顺带压掉非列表的专用槽位；列表行高交 F6 |
+| | `FilterAdItems` / `SkipAdInsertion` / `AutoCleanAdSubviews` / `HideWebAd` | 数据层 / 清扫 / 网页 DOM，F6 完全不覆盖 |
+| | `FinishCountdown` / `ActivateControl` / `InvokeAdFinish` / `DisableInteraction` / `RemoveFromSuperview` | 启动广告跳过、禁误触、摘视图，职责不重叠 |
+| | `ReturnValue` / `SetArgument` / `CallOrigThenOverride` | 方法层基础能力 |
+
+**兼容第一**：插件不会自动停用、改写或删除任何旧规则；规则检查页给这些行标「⚠ 旧动作」，点开有取舍建议，识别诊断包的 `modules.ruleAudit.supersededActions` 会逐条列出。想清理就自己停用/删除。快捷菜单「对当前视图创建规则」的「隐藏 + 回收第 N 层占位」组合已降级为「旧版（不推荐）」入口，默认只提交一条 `Hidden`，不再批量制造冗余的 L3 规则。
 
 > `FLEXingRuleActionBlockAdHosts`（域名拦截）与自定义域名名单入口已下线：installer 每次都传空名单 + NO，保留 API 只为兼容旧规则 / 旧配置。**不要再向用户承诺域名拦截可用。**
 
@@ -302,7 +325,7 @@ Flex_4/
 ├── SpringBoard.xm               # SpringBoard 相关注入
 ├── Interfaces.h                 # 私有接口声明
 ├── FLEXing.plist                # 构建期由 tools/flex4-autoflex-option-a.py 生成
-├── control                      # Debian 包信息（版本号单一来源，当前 1.7.22）
+├── control                      # Debian 包信息（版本号单一来源，当前 1.7.23）
 ├── Makefile                     # tweak + FLEXingManager 双目标构建
 ├── Patches/                     # 规则引擎、安装器、命中统计、广告探索与评分
 │   ├── FLEXingGlobalAdScoutController.m   # 全局广告探索（扫描 / 清单 / 清扫 / 深度扫描）

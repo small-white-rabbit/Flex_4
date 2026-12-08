@@ -1221,13 +1221,25 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         }]];
     }
 
-    // 隐藏目标本身后，父链里的纯包裹容器仍会占住空间；这里提供一步到位的
-    // "隐藏 + 回收第 N 层占位" 组合动作。
+    // F6 完善后：Hidden 自己就会沿父链压掉「专用广告槽位」的占位，列表行高由 F6
+    // 在尺寸层收掉。旧的「Hidden + L3 回收」里的第二条规则因此完全重复，而且它会
+    // 改 App 自己的约束 / frame，与 F6 叠加反而容易出问题。默认只提交一条 Hidden；
+    // 旧组合降级为高级入口，仅为兼容已有习惯，不再作为推荐路径。
     UIView *reclaimView = reclaimNode.view;
     if (reclaimView) {
-        NSString *title = [NSString stringWithFormat:@"隐藏并回收第 %ld 层 %@ 占位",
-                           (long)reclaimNode.depth, NSStringFromClass(reclaimView.class)];
-        [sheet addAction:[UIAlertAction actionWithTitle:title
+        [sheet addAction:[UIAlertAction actionWithTitle:@"隐藏元素（占位由 F6 自动回收，推荐）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *alertAction) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            draft.action = FLEXingRuleActionHidden;
+            draft.preciseTargeting = YES;
+            [strongSelf _commitQuickRule:draft sourceView:view host:host];
+        }]];
+        NSString *legacyTitle = [NSString stringWithFormat:
+            @"旧版：隐藏 + 回收第 %ld 层 %@ 占位（不推荐）",
+            (long)reclaimNode.depth, NSStringFromClass(reclaimView.class)];
+        [sheet addAction:[UIAlertAction actionWithTitle:legacyTitle
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *alertAction) {
             __strong typeof(weakSelf) strongSelf = weakSelf;

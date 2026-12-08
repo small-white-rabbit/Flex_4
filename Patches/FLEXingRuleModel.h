@@ -295,4 +295,45 @@ extern NSString * const FLEXingRuleScopeLaunchOnly;
 
 FOUNDATION_EXPORT NSString *FLEXingRuleInstallStatusDisplayText(NSString * _Nullable status, BOOL enabled);
 
+// ─── F6（列表占位自愈）完善后的动作取舍 ─────────────────────────────────────
+// 纯函数、头文件内联：编辑器 / 规则检查 / 诊断包共用同一份口径，零编译单元。
+// 只给建议，不改变旧规则的运行行为 —— 已有规则必须继续能跑（兼容优先）。
+/// 已被 F6 取代、或已下线的动作：新建规则不该再选，旧规则建议停用/迁移。
+static inline BOOL FLEXingRuleActionIsSuperseded(FLEXingRuleAction action) {
+    return action == FLEXingRuleActionReclaimConstraints ||
+           action == FLEXingRuleActionReclaimFrame ||
+           action == FLEXingRuleActionReclaimRowHeight ||
+           action == FLEXingRuleActionBlockAdHosts;
+}
+
+/// nil = 当前推荐路径；否则返回给用户 / 诊断包看的取舍建议。
+static inline NSString * _Nullable FLEXingRuleActionAdvisory(FLEXingRuleAction action) {
+    switch (action) {
+        case FLEXingRuleActionReclaimConstraints:
+            return @"旧版布局动作：F6 已在尺寸层收行高。它会改 App 自己的约束并同步 layoutIfNeeded，"
+                    "对可复用 cell 风险更高；新建请选「隐藏元素」，旧规则建议停用。";
+        case FLEXingRuleActionReclaimFrame:
+            return @"与「隐藏元素」自带的占位回收完全重复（实现就是同一个函数），F6 又接管了列表行高；"
+                    "新建不需要它，旧规则可直接停用。";
+        case FLEXingRuleActionReclaimRowHeight:
+            return @"与 F6 的 tableView:heightForRowAtIndexPath: 通道抢同一个方法，两者会互相覆盖 IMP；"
+                    "配对规则把所有行返回 0 也可能让整表塌掉。建议停用，交给 F6 只收已确认空白行。";
+        case FLEXingRuleActionBlockAdHosts:
+            return @"域名拦截已下线，仅为兼容旧规则保留；网页广告改走 WKWebView CSS 选择器隐藏。";
+        case FLEXingRuleActionCollapseAdCell:
+            return @"F5 只对 UITableView 有效；UICollectionView / IGListKit 由尺寸决定行高，"
+                    "结构性无效，那类场景请交给 F6。";
+        case FLEXingRuleActionPersistentHidden:
+            return @"抗复用仍有用，但绝不要装在可复用 Cell 类上：类级钩子会每帧写 hidden，"
+                    "复用到普通行时整行消失。只对独立广告视图使用。";
+        case FLEXingRuleActionAlphaZero:
+            return @"F6 把 alpha=0 视为内容不可见，会顺带把整行行高收掉 —— 现在它不再「保留占位」。";
+        case FLEXingRuleActionSkip:
+            return @"跳过第三方 SDK 的生命周期 / 析构方法会让状态机错乱（1.7.8 卡顿的根因），"
+                    "只用于确认无副作用的广告专用方法。";
+        default:
+            return nil;
+    }
+}
+
 NS_ASSUME_NONNULL_END

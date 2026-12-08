@@ -73,6 +73,11 @@ static const NSInteger kHealerKnownClassConfirmTicks = 2;
 // 等下次某个 indexPath 复用时把完全无关的正常内容收成 0 高。
 // 每轮扫描都会刷新仍在观察的行的 lastSeen，超过这个时长没再见过就作废。
 static const NSTimeInterval kHealerRowTTL      = 45.0;
+// 主线程护栏：单轮扫描超过这个耗时就主动跳轮。1.7.7~1.7.10 的卡顿教训是
+// 「热路径没有上限，靠人肉发现」；这里给 F6 一个可观测、会自动退让的硬预算。
+// 4ms 约为 60fps 一帧的 1/4，正常轮次（缓存命中、≤120 cell）远低于它。
+static const NSTimeInterval kHealerTickBudget   = 0.004;
+static const NSUInteger   kHealerBudgetSkipRounds = 2;   // 超预算后跳过几轮
 
 /// 实例级「已确认是空占位」标记（存 CFAbsoluteTime）。
 /// 钩子只对带这个标记、且当前仍判空的实例生效：cell 复用成普通行后，
@@ -934,6 +939,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 最近一轮找到的列表容器（弱引用，销毁自动出表）。整棵视图树的遍历是扫描里最贵的一步，
 /// 不能每 0.6s 重来一次。
 @property (nonatomic, strong) NSHashTable<UIScrollView *> *containerCache;
+/// 主线程护栏的诊断计数（只在本模块的主线程轮询里写，无需加锁）。
+@property (nonatomic, assign) NSTimeInterval lastTickMs;
+@property (nonatomic, assign) NSTimeInterval maxTickMs;
+@property (nonatomic, assign) NSUInteger overBudgetTicks;
+@property (nonatomic, assign) NSUInteger budgetSkips;
+@property (nonatomic, assign) NSUInteger scrollSkips;
+@property (nonatomic, assign) NSUInteger skipRounds;
+@property (nonatomic, assign) NSUInteger tickExceptions;
 
 // 私有方法原型：ObjC 对「先调用后定义」的实例方法会假定返回 id，
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
@@ -941,6 +954,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_armTimerIfNeeded;
 - (void)_restartTimerWithInterval:(NSTimeInterval)interval;
 - (void)_tick:(NSTimer *)timer;
+- (void)_tickBody:(NSTimer *)timer;
 - (BOOL)_probeCell:(id)cell;
 - (BOOL)_installHooksForClass:(Class)cls className:(NSString *)className;
 - (BOOL)_installSizeSourceHookForCollectionView:(UICollectionView *)collectionView;
@@ -1052,7 +1066,39 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
 #pragma mark 扫描
 
+/// 计时包装：无论 _tickBody 从哪个分支返回，都要记下这一轮真实占用主线程多久。
+/// 超预算就跳过接下来几轮（快扫阶段不跳，避免拖慢首屏消闪），诊断包里能看到
+/// lastTickMs / maxTickMs / overBudgetTicks —— 不用再靠「感觉卡不卡」来定位。
 - (void)_tick:(NSTimer *)timer {
+    // 稳态超预算后的退让轮次；快扫阶段不跳过，保证首屏空白照常收掉。
+    if (self.skipRounds > 0 && self.tickCount > kHealerFastTickCount) {
+        self.skipRounds--;
+        self.budgetSkips++;
+        return;
+    }
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    @try {
+        [self _tickBody:timer];
+    } @catch (NSException *exception) {
+        // 轮询里碰到第三方数据源抛异常，绝不让它把宿主 App 带崩；
+        // 记进诊断包，下一版按异常名定点修。
+        self.tickExceptions++;
+        NSLog(@"[FlexPatch] 占位自愈：本轮扫描被异常中断（%@）：%@",
+              exception.name, exception.reason);
+    } @finally {
+        NSTimeInterval ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+        self.lastTickMs = ms;
+        if (ms > self.maxTickMs) self.maxTickMs = ms;
+        if (ms > kHealerTickBudget * 1000.0) {
+            self.overBudgetTicks++;
+            if (self.tickCount > kHealerFastTickCount) {
+                self.skipRounds = kHealerBudgetSkipRounds;
+            }
+        }
+    }
+}
+
+- (void)_tickBody:(NSTimer *)timer {
     BOOL enabled = FLEXingIsPlaceholderHealEnabledForBundle(self.bundleIdentifier ?: @"");
     if (!enabled) {
         if (!self.hooksReverted) {
@@ -1088,6 +1134,18 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     BOOL refreshCache = (self.containerCache.count == 0) ||
                         (self.tickCount <= 8) ||
                         (self.tickCount % 3 == 0);
+    // 用户正在拖动/惯性滚动时，绝不重走整棵视图树（1.7.7~1.7.10 的卡顿就是
+    // 高频全树遍历叠在滚动上）。已有缓存就继续用缓存里的容器判可见 cell ——
+    // 滚动中新出现的 list 最多晚一轮（≤1.8s）被发现，不影响已收掉的行。
+    if (refreshCache && self.containerCache.count > 0) {
+        for (UIScrollView *cached in [self _liveCachedContainers]) {
+            if (cached.isDragging || cached.isDecelerating || cached.isTracking) {
+                refreshCache = NO;
+                self.scrollSkips++;
+                break;
+            }
+        }
+    }
     if (!refreshCache) containers = [self _liveCachedContainers];
 
     if (containers.count == 0) {
@@ -2017,6 +2075,16 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         if (name.length > 0) exitCalls[name] = @(hits);
     }
     info[@"exitCalls"] = [exitCalls copy];
+    info[@"perf"] = @{
+        @"tickCount": @(self.tickCount),
+        @"tickBudgetMs": @(kHealerTickBudget * 1000.0),
+        @"lastTickMs": @(self.lastTickMs),
+        @"maxTickMs": @(self.maxTickMs),
+        @"overBudgetTicks": @(self.overBudgetTicks),
+        @"budgetSkips": @(self.budgetSkips),
+        @"scrollSkips": @(self.scrollSkips),
+        @"tickExceptions": @(self.tickExceptions),
+    };
     if (self.lastProbeSummary) info[@"lastProbe"] = self.lastProbeSummary;
 
     // 固定尺寸通道的「已经收掉哪些行」，每项形如 "列表类名#s-i=高度@确认次数"（含表格）。
