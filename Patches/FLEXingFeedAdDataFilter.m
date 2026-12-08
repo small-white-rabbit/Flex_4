@@ -88,12 +88,14 @@ static NSMutableSet<NSString *> *FLEXingDFConfirmedClasses(void) {
     return set;
 }
 
-/// 「答案表」：className -> @[ @(整链结论), @(当时的记忆版本号) ]。
+/// 第 2 层答案（整链结论）：className -> @[ @(结论), @(当时的记忆版本号) ]。
 /// 2、9、1、0、3 比大小，比熟了就不用逐个比 —— 只要数字没变，直接取上次那个答案。
-/// 这里「数字」= 类名 + 记忆快照（白名单 / 已确认类族），两者都不变时结论必然相同：
-/// 类名硬证据是纯字符串判定，记忆判定只查这两个集合，与实例内容、时序、滚动位置无关。
+/// 这里「数字」= 类名 + 记忆快照（白名单 / 已确认类族），两者都不变时结论必然相同，
+/// 与实例内容、时序、滚动位置无关。
 /// 记忆一变（用户标记「这不是广告」、撤销、插件新学到族根）版本号自增，
 /// 所有旧答案立刻作废重算 —— 否则新学到的族对「已经判过一次 NO 的类」永远不生效。
+/// 重算只重走「白名单 / 记忆查表」，第 1 层的类名硬证据直接套用，不重复分词。
+/// 这层结论依赖本 App 的记忆，所以要按 bundle 隔离；第 1 层不用。
 static NSCache<NSString *, NSArray *> *FLEXingDFAnswers(void) {
     static NSCache<NSString *, NSArray *> *cache;
     static dispatch_once_t once;
@@ -182,11 +184,36 @@ static BOOL FLEXingDFClassNameLooksLikeAd(NSString *name) {
     return FLEXingDFHasAdWord(raw) || FLEXingDFHasSDKHint(raw);
 }
 
-/// 类名硬证据（自身 + 父类链 3 层，广告语义常只在基类上）：纯计算，不带缓存。
-/// 缓存统一由外层「答案表」做 —— 以前这里也缓存一层，但那一层不随记忆失效，
-/// 会和「白名单 / 新学到的族根」打架，等于套了一个永不过期的旧答案。
+/// 第 1 层答案：**纯类名硬证据**，输入只有「类名 + 父类链」。词表是编译期
+/// 写死的、继承链在进程内不变，所以这部分答案**永不失效**，也不跟随 App
+/// （"HCADxxx" 在哪个 App 都像广告）。它不参与白名单 / 记忆判断，因此就算
+/// 用户改了白名单、插件学到了新族，也不必把分词重做一遍 —— 只有第 2 层
+/// 的「整链结论」需要随记忆版本号失效。
+static NSCache<NSString *, NSNumber *> *FLEXingDFNameAnswers(void) {
+    static NSCache<NSString *, NSNumber *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = kDFAnswerTableLimit;
+    });
+    return cache;
+}
+static volatile int32_t gDFNameAnswerHits = 0;
+static volatile int32_t gDFNameAnswerMisses = 0;
+
 static BOOL FLEXingDFClassLooksLikeAd(Class cls) {
     if (!cls) return NO;
+    NSString *className = NSStringFromClass(cls);
+    if (className.length == 0) return NO;
+
+    NSCache<NSString *, NSNumber *> *cache = FLEXingDFNameAnswers();
+    NSNumber *cached = [cache objectForKey:className];
+    if (cached) {
+        __sync_fetch_and_add(&gDFNameAnswerHits, 1);
+        return cached.boolValue;
+    }
+    __sync_fetch_and_add(&gDFNameAnswerMisses, 1);
+
     BOOL verdict = NO;
     NSInteger guard = 0;
     Class cursor = cls;
@@ -198,6 +225,7 @@ static BOOL FLEXingDFClassLooksLikeAd(Class cls) {
         }
         cursor = class_getSuperclass(cursor);
     }
+    [cache setObject:@(verdict) forKey:className];
     return verdict;
 }
 
@@ -250,7 +278,8 @@ static BOOL FLEXingDFItemLooksLikeAd(id item) {
         }
         __sync_fetch_and_add(&gDFAnswerMisses, 1);
 
-        // ── 没有答案 / 答案已失效，才跑完整判定链 ───────────────────────────
+        // ── 没有答案 / 答案已失效，才重走白名单 + 记忆两步 ──────────────────
+        // 类名硬证据走第 1 层答案，不重复分词；这里只处理「会变的那部分输入」。
         // 证据口径不变：白名单最优先；只有「类名硬证据」和「用户手动标记过的
         // 记忆」算数，规则安装、命中次数都不写记忆（否则批量测试规则会固化误判）。
         BOOL verdict = NO;
@@ -548,10 +577,17 @@ static void FLEXingDFScheduleScans(void) {
         }
         gDFInstalled = YES;
     }
+    NSString *previousBundle = gDFBundleID;
     gDFBundleID = [bundleIdentifier copy];
-    // 答案表的 key 只有类名，但结论还依赖这个 bundle 的记忆集合。
-    // 换 App / 重新启用时先清表，绝不能把 A App 的答案套到 B App 上。
-    [FLEXingDFAnswers() removeAllObjects];
+    // 注入进程是「一个进程一个 App」：管理 App 是独立进程、不编译本文件，
+    // 所以在管理 App 里切换目标 App 根本不会走到这里。真换 bundle 才清第 2 层
+    // 答案表（它依赖这个 App 的记忆集合，绝不能把 A 的答案套到 B 上）。
+    // 关掉再打开数据层开关属于同一个 App，答案要**原样留着** —— 否则每次
+    // 开关都要把攒下的答案全丢掉，就享受不到「越用越顺手」了。
+    // 第 1 层（纯类名硬证据）与 App 无关，任何时候都不清。
+    if (previousBundle.length > 0 && ![previousBundle isEqualToString:gDFBundleID]) {
+        [FLEXingDFAnswers() removeAllObjects];
+    }
     NSLog(@"[FlexPatch] 信息流广告数据层过滤：%@ 启动，开始接管列表数据出口", bundleIdentifier);
     if (gDFBundleID.length > 0) {
         // 预热：把记忆集合读进内存，避免第一帧列表在主线程做磁盘 IO。
@@ -594,6 +630,10 @@ static void FLEXingDFScheduleScans(void) {
     int32_t hits = __sync_fetch_and_add(&gDFAnswerHits, 0);
     int32_t misses = __sync_fetch_and_add(&gDFAnswerMisses, 0);
     NSInteger hitRate = (hits + misses) > 0 ? (NSInteger)(hits * 100 / (hits + misses)) : 0;
+    int32_t nameHits = __sync_fetch_and_add(&gDFNameAnswerHits, 0);
+    int32_t nameMisses = __sync_fetch_and_add(&gDFNameAnswerMisses, 0);
+    NSInteger nameRate = (nameHits + nameMisses) > 0
+        ? (NSInteger)(nameHits * 100 / (nameHits + nameMisses)) : 0;
     return @{
         @"installed": @(gDFInstalled),
         @"enabled": @(gDFEnabled),
@@ -606,6 +646,9 @@ static void FLEXingDFScheduleScans(void) {
             @"misses": @(misses),
             @"hitRatePercent": @(hitRate),
             @"memoryGeneration": @(FLEXingAdMemoryGeneration()),
+            @"nameAnswerHits": @(nameHits),
+            @"nameAnswerMisses": @(nameMisses),
+            @"nameAnswerHitRatePercent": @(nameRate),
         },
     };
 }
