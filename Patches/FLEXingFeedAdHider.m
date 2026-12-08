@@ -9,6 +9,7 @@
 #import <string.h>
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingPlaceholderHealer.h"
+#import "FLEXingRuleStore.h"
 #import "FLEXingAdMemory.h"
 #import "FLEXingAdDiagnostics.h"
 
@@ -346,6 +347,23 @@ static NSArray<NSString *> *FLEXingFeedAdCollectClassNames(void) {
 
     // 记忆按 App 存，重复启动时也要更新（用户可能先开别的 App 再切回来）。
     gFeedAdBundleID = [bundleIdentifier copy];
+
+    // ─── 1.7.30：本模块依赖占位自愈（F6）回收行高，两者必须同生共死 ─────────
+    // 这里只负责把「cell 里的广告视图」hidden，被藏出来的那块高度没人收 —
+    // 行高回收完全交给 F6。而 F6 自己要求「确实有启用规则」才启动（零规则时
+    // 被判成空白的行是 App 自己的骨架屏，收掉会打乱分页记账）。
+    // 于是出现了一个更隐蔽的同款问题：零规则 App 里本模块照旧启动、藏掉广告，
+    // F6 却没跑 → 留下一个永久空白洞（且视口高度变了，宿主的懒加载阈值照样错位）。
+    // 所以闸门与 F6 完全对齐：没有启用规则就不接管任何类。
+    NSString *gateBundle = bundleIdentifier ?: @"";
+    if (![[FLEXingRuleStore sharedStore] hasEnabledRulesForBundle:gateBundle]) {
+        NSLog(@"[FlexPatch] 信息流广告兜底隐藏：%@ 没有启用规则，不接管（行高无人回收会留空白洞）",
+              gateBundle);
+        // 已经装过（运行中把规则删空）时必须真停：光「拒绝启动」不会撤掉已装的
+        // 类级钩子，广告照样被 hidden，而 F6 已经停了。
+        [self stop];
+        return;
+    }
 
     @synchronized (self) {
         gFeedAdEnabled = YES;

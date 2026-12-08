@@ -23,7 +23,22 @@ static const void *kFLEXingCollapseAppliedKey = &kFLEXingCollapseAppliedKey;
 /// 不能每次都往主队列塞一个 block（1.7.7~1.7.10 卡顿的同类热路径）。
 static const void *kFLEXingCollapsePendingKey = &kFLEXingCollapsePendingKey;
 /// 实际被压扁的容器（可能是目标视图自身，也可能是广告专用槽位父容器）。
+/// 1.7.31：不再用 OBJC_ASSOCIATION_ASSIGN 裸挂视图 —— 容器先于 view 释放时它就是悬垂
+/// 指针，FLEXingRestoreCollapsedSpace 对它发消息直接 use-after-free。改用弱引用盒子
+/// （OBJC_ASSOCIATION_WEAK_* 要 iOS 17+，低版本没有；盒子在全部部署目标上都成立）。
 static const void *kFLEXingCollapsedContainerKey = &kFLEXingCollapsedContainerKey;
+
+@interface FLEXingWeakViewBox : NSObject
+@property (nonatomic, weak) UIView *view;
+@end
+
+@implementation FLEXingWeakViewBox
+@end
+
+static FLEXingWeakViewBox *FLEXingCollapsedContainerBox(UIView *view) {
+    id box = objc_getAssociatedObject(view, kFLEXingCollapsedContainerKey);
+    return [box isKindOfClass:[FLEXingWeakViewBox class]] ? box : nil;
+}
 /// 被归零高度约束的原始 constant（挂在约束对象上，恢复时写回）。
 static const void *kFLEXingOriginalConstantKey = &kFLEXingOriginalConstantKey;
 /// 被降优先级的最小高度约束（height >= N）的原始 priority。
@@ -81,6 +96,13 @@ static NSMutableDictionary<NSString *, FLEXingPersistentHideRecord *> *FLEXingCo
     dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
     return map;
 }
+
+// 类级 layoutSubviews 钩子是文件内 static C 函数，定义在 @implementation 之前；
+// ARC 要求调用点能看到选择器声明，所以查表方法在这里先行声明。
+@interface FLEXingViewEngine (FLEXingPersistentHookLookup)
+- (FLEXingPersistentHideRecord *)_matchedPersistentRecordForClass:(Class)cls
+                                                      collapseCell:(BOOL)collapseCell;
+@end
 
 /// 在给定视图子树里查找广告相关类名（最多 2 层）。F5 是类级钩子，只有
 /// 当前这个 cell 确实含有广告 SDK 视图时才坍陷，避免同一 cell 类被普通行复用时误伤。
@@ -205,14 +227,16 @@ static BOOL FLEXingContentViewHasAdSignal(UIView *contentView,
 }
 
 static void FLEXingPersistentCollapseCellLayoutSubviews(id self, SEL _cmd) {
-    FLEXingPersistentHideRecord *matched = nil;
-    Class cursor = [self class];
-    while (cursor && !matched) {
-        matched = FLEXingCollapseCellMap()[NSStringFromClass(cursor)];
-        cursor = class_getSuperclass(cursor);
-    }
+    // 1.7.31：查表在 _lock 内完成（卸载清表同样持 _lock）。以前这里无锁直读
+    // NSMutableDictionary，热重载在后台队列上 removeAllObjects 时并发读写可崩。
+    // 记录对象在安装后不再改写，拿到引用后可在锁外安全使用。
+    FLEXingPersistentHideRecord *matched =
+        [[FLEXingViewEngine sharedEngine] _matchedPersistentRecordForClass:[self class]
+                                                              collapseCell:YES];
     // 映射表已被清空（卸载/热重载）但钩子尚未恢复时，绝不能再继续坍陷——
     // 否则所有 cell 的 contentView 会被永久压扁，列表直接不可用。
+    // 此时也调不到原实现（orig 只记在记录里）：清表与还原 IMP 现在同在主线程一次完成，
+    // 中间不会插入布局，这里只是防御。
     if (!matched) return;
     if (matched.originalIMP) {
         ((void (*)(id, SEL))matched.originalIMP)(self, _cmd);
@@ -260,15 +284,16 @@ static void FLEXingPersistentCollapseCellLayoutSubviews(id self, SEL _cmd) {
 
 static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
     // 找到 self 最近的被 Hook 类，保证子类自己的 layoutSubviews 不被跳过。
-    FLEXingPersistentHideRecord *matched = nil;
-    Class cursor = [self class];
-    while (cursor && !matched) {
-        matched = FLEXingPersistentHideMap()[NSStringFromClass(cursor)];
-        cursor = class_getSuperclass(cursor);
-    }
+    // 查表同样在 _lock 内（见 FLEXingPersistentCollapseCellLayoutSubviews）。
+    FLEXingPersistentHideRecord *matched =
+        [[FLEXingViewEngine sharedEngine] _matchedPersistentRecordForClass:[self class]
+                                                              collapseCell:NO];
     if (matched && matched.originalIMP) {
         ((void (*)(id, SEL))matched.originalIMP)(self, _cmd);
     }
+    // 记录已不在：规则被卸载，绝不能再把视图 hidden（之前这里无视记录继续隐藏，
+    // 卸载窗口期藏掉的视图再也没人恢复）。
+    if (!matched) return;
     if ([self isKindOfClass:[UIView class]]) {
         UIView *view = (UIView *)self;
         if (!view.hidden) view.hidden = YES;
@@ -528,9 +553,11 @@ static void FLEXingCollapseSpaceForViewDepth(UIView *view, NSInteger depth) {
         FLEXingInstallZeroHeightConstraint(container);
     }
 
-    // 记下实际被压扁的容器，恢复时用它摘约束。ASSIGN 避免关联对象持有视图。
-    objc_setAssociatedObject(view, kFLEXingCollapsedContainerKey, container,
-                             OBJC_ASSOCIATION_ASSIGN);
+    // 记下实际被压扁的容器，恢复时用它摘约束。弱引用盒子：不延长容器寿命。
+    FLEXingWeakViewBox *box = [FLEXingWeakViewBox new];
+    box.view = container;
+    objc_setAssociatedObject(view, kFLEXingCollapsedContainerKey, box,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     [container setNeedsLayout];
     [container.superview setNeedsLayout];
@@ -539,7 +566,9 @@ static void FLEXingCollapseSpaceForViewDepth(UIView *view, NSInteger depth) {
 /// 撤销占位回收（恢复隐藏/规则时调用，主线程）。
 static void FLEXingRestoreCollapsedSpace(UIView *view) {
     if (!view) return;
-    UIView *container = objc_getAssociatedObject(view, kFLEXingCollapsedContainerKey) ?: view;
+    // 容器已释放（弱引用归零）时退回 view 自身：view 还活着，对它摘约束是安全的。
+    FLEXingWeakViewBox *box = FLEXingCollapsedContainerBox(view);
+    UIView *container = box.view ?: view;
     FLEXingRemoveCollapseConstraints(container);
     FLEXingRestoreCollapsedConstraints(container);
 
@@ -550,7 +579,8 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    objc_setAssociatedObject(view, kFLEXingCollapsedContainerKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(view, kFLEXingCollapsedContainerKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, kFLEXingCollapseAppliedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -599,6 +629,23 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     _ruleLastHitTimes = [NSMutableDictionary dictionary];
     _lock            = [NSLock new];
     return self;
+}
+
+/// 类级 layoutSubviews 钩子的入口查表：沿父类链找最近一条记录，全程持 _lock。
+/// 两张映射表（PersistentHidden / CollapseAdCell）都只在这里和各自安装、卸载处访问。
+- (FLEXingPersistentHideRecord *)_matchedPersistentRecordForClass:(Class)cls
+                                                      collapseCell:(BOOL)collapseCell {
+    NSMutableDictionary<NSString *, FLEXingPersistentHideRecord *> *map =
+        collapseCell ? FLEXingCollapseCellMap() : FLEXingPersistentHideMap();
+    FLEXingPersistentHideRecord *matched = nil;
+    [_lock lock];
+    Class cursor = cls;
+    while (cursor && !matched) {
+        matched = map[NSStringFromClass(cursor)];
+        cursor = class_getSuperclass(cursor);
+    }
+    [_lock unlock];
+    return matched;
 }
 
 // ─── 应用规则到视图 ───────────────────────────────────────────────────────────
@@ -1154,6 +1201,13 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 }
 
 - (void)uninstallAllPersistentRules {
+    // 1.7.31：还原 layoutSubviews 的 IMP 必须在主线程 —— 清表与还原之间若插入一次布局，
+    // 钩子会拿不到记录而跳过原实现，整张列表停止布局。调用方（_teardownAllModules /
+    // 热重载）已在主线程，这里兜底。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self uninstallAllPersistentRules]; });
+        return;
+    }
     // 两类钩子可能在同一个类上叠加安装（PersistentHidden + CollapseAdCell）：
     // 后安装者的 originalIMP 会指向前一个钩子。若仍按旧逻辑“先恢复持久隐藏、
     // 再恢复坍陷”，最终 layoutSubviews 会被恢复成另一个钩子函数，而其映射表

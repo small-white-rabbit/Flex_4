@@ -129,6 +129,7 @@ static BOOL FLEXingPPInstallNoop(Class cls, SEL selector, IMP hook) {
 - (void)startResolveRetry;
 - (void)_resolveTick:(NSTimer *)timer;
 - (void)revertAllHooks;
+- (void)_stopOnMain;
 @end
 
 #pragma mark - 钩子实现
@@ -161,8 +162,17 @@ static void FLEXingPPPresentViewController(id self, SEL _cmd, UIViewController *
         }
         return;
     }
-    ((void (*)(id, SEL, id, BOOL, id))gPPPresentOriginal)(self, _cmd, viewController,
-                                                          animated, completion);
+    // 先把 orig 读到局部变量再调用：还原与钩子同在主线程，这里只是防御性兜底，
+    // 绝不在调用点解引用可能已置空的全局 IMP。
+    IMP original = gPPPresentOriginal;
+    if (!original) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(); });
+        }
+        return;
+    }
+    ((void (*)(id, SEL, id, BOOL, id))original)(self, _cmd, viewController,
+                                                animated, completion);
 }
 
 #pragma mark - 实现
@@ -212,12 +222,27 @@ static void FLEXingPPPresentViewController(id self, SEL _cmd, UIViewController *
 }
 
 - (void)stop {
-    [self.resolveTimer invalidate];
-    self.resolveTimer = nil;
-    [self revertAllHooks];
+    // started 先同步翻回去：调用方（热重载）常在同一线程上紧接着 startForBundle，
+    // 否则那次 start 会被「already started」吞掉。
     @synchronized (self) {
         self.started = NO;
     }
+    // 1.7.31：停机只能在主线程 —— resolveTimer 挂在主 RunLoop 上，gPPRecords /
+    // gPPPresentOriginal 与 present 钩子、resolveOnce 全在主线程读写。以前热重载在
+    // 后台队列上清表、置 NULL，与主线程的 addObject: / 解引用并发。
+    // 串行队列 → 主队列 FIFO：随后同线程发起的 start 排在本块之后，顺序不乱。
+    if ([NSThread isMainThread]) {
+        [self _stopOnMain];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self _stopOnMain]; });
+    }
+}
+
+- (void)_stopOnMain {
+    [self.resolveTimer invalidate];
+    self.resolveTimer = nil;
+    self.resolveAttempts = 0;
+    [self revertAllHooks];
 }
 
 #pragma mark 安装
@@ -348,7 +373,12 @@ static void FLEXingPPPresentViewController(id self, SEL _cmd, UIViewController *
 
 #pragma mark 还原
 
+/// 只在主线程调用（_stopOnMain）：与 installPresentGuard / resolveOnce 串行。
 - (void)revertAllHooks {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self revertAllHooks]; });
+        return;
+    }
     if (gPPPresentOriginal) {
         Method method = class_getInstanceMethod([UIViewController class],
                                                 @selector(presentViewController:animated:completion:));

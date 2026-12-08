@@ -23,11 +23,17 @@ extern BOOL initialized;
 extern id   manager;
 extern SEL  show;
 extern BOOL didAutoShowExplorer;
+// 1.7.31：Tweak.xm 里 FLEX 窗口类的 provider（延迟载入后由这里填，钩子才能认出自己的窗口）
+extern Class (*FLXWindowClass)(void);
+// 1.7.31：Logos 钩子改为按组、准入门禁之后才 %init。延迟载入 FLEX 的进程在构造期
+// 还没装 FLEX UI 组与状态栏入口，载入成功后必须补装（两函数都幂等、只在主线程做）。
+extern void FLEXingFLEXUIDidBecomeAvailable(void);
+extern void FLEXingInstallStatusBarEntryHooksOnce(void);
 
 // dlsym 函数指针类型（与 Tweak.xm 相同）
 static id  (*FLXGetManager)(void)  = NULL;
 static SEL (*FLXRevealSEL)(void)   = NULL;
-static Class (*FLXWindowClass)(void) = NULL;
+static Class (*LazyFLXWindowClass)(void) = NULL;
 
 // ─── FLEXingLazyLoadController ────────────────────────────────────────────────
 
@@ -180,7 +186,7 @@ static Class (*FLXWindowClass)(void) = NULL;
     // 取函数指针（与 Tweak.xm 相同的 dlsym 路径）
     FLXGetManager  = (id(*)(void))dlsym(handle ?: RTLD_DEFAULT, "FLXGetManager");
     FLXRevealSEL   = (SEL(*)(void))dlsym(handle ?: RTLD_DEFAULT, "FLXRevealSEL");
-    FLXWindowClass = (Class(*)(void))dlsym(handle ?: RTLD_DEFAULT, "FLXWindowClass");
+    LazyFLXWindowClass = (Class(*)(void))dlsym(handle ?: RTLD_DEFAULT, "FLXWindowClass");
 
     if (!FLXGetManager || !FLXRevealSEL) {
         NSLog(@"[FlexPatch] LazyLoad：dlsym 取 FLXGetManager/FLXRevealSEL 失败");
@@ -190,9 +196,16 @@ static Class (*FLXWindowClass)(void) = NULL;
     // 填充 Tweak.xm 的全局变量（让其 %hook UIWindow 逻辑可以接管）
     manager     = FLXGetManager();
     show        = FLXRevealSEL();
+    FLXWindowClass = LazyFLXWindowClass;
     initialized = YES;
 
     NSLog(@"[FlexPatch] ✓ FLEX UI 已延迟加载（%@）", bundleID);
+
+    // 1.7.31：Logos 钩子按组、准入门禁之后才 %init。延迟载入的进程在构造期就装好了
+    // FLEX UI 组（%ctor 在准入门禁之后统一安装），这里兜底幂等再调一次，并把入口手势
+    // 挂到已经成为 key 的窗口上；状态栏长按入口在构造期 FLEX 还没载入时没装，这里补上。
+    FLEXingFLEXUIDidBecomeAvailable();
+    FLEXingInstallStatusBarEntryHooksOnce();
 
     // 通知 FLEXingRuleBridge 注册 FLEX 面板入口
     [[FLEXingRuleBridge sharedBridge] registerFLEXEntryIfNeeded:manager];

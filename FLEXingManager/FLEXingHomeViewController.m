@@ -319,9 +319,17 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
         return [left compare:right];
     }];
 
-    NSMutableArray<NSString *> *orderedBundles = [checkedBundles mutableCopy];
+    NSMutableArray<NSString *> *candidateBundles = [checkedBundles mutableCopy];
     for (NSString *bundleID in ruleBundles) {
-        if (![orderedBundles containsObject:bundleID]) [orderedBundles addObject:bundleID];
+        if (![candidateBundles containsObject:bundleID]) [candidateBundles addObject:bundleID];
+    }
+
+    // 1.7.30：首页 = 「注入侧真的会生效的 App」。开关关掉的（PatchesEnabled=NO 或
+    // 只登记了 Enabled=NO）一律不列出来 —— 它们不会注入运行，留在列表里只会让人
+    // 以为「我明明关了它，怎么还在动我的列表」。规则仍保留在磁盘上，重新勾选即恢复。
+    NSMutableArray<NSString *> *orderedBundles = [NSMutableArray array];
+    for (NSString *bundleID in candidateBundles) {
+        if (FLEXingIsBundleAdmittedForPatches(bundleID)) [orderedBundles addObject:bundleID];
     }
 
     // 「已授权 App」= 列表里注入侧会真正工作的 App 数（与列表口径一致）。

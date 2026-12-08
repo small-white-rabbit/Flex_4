@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.29-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.31-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.29**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.31**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -84,6 +84,12 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.31 全量代码审查修复（注入范围 / Hook 写法 / 越狱兼容）**：按审查报告的严重度逐条处理。① **Logos 钩子分组**：`Tweak.xm` / `SpringBoard.xm` 的 `%hook` 全部收进 `%group`，不再在 `%ctor` 之前就装进进程；`%ctor` 第一条语句就是 `FLEX4BetaIsShareServiceProcess()` 判定并直接返回，其余钩子只在通过准入门禁后由幂等的 `…HooksOnce` 函数 `%init`（重复 `%init` 会让 `%orig` 指向自身而无限递归），FLEX 延迟载入的路径同样走这几个入口。② **网页广告钩子不再在 `+load` 里装**：`FLEXingNetworkAdBlocker` 的 WKWebView init 替换移到 `+initialize` 之后的 `armHooksIfAllowed`，进程范围（`.appex` / `PlugIns` / `.xpc` / 未授权 bundle）统一由 `Shared/FLEXingProcessIdentity.h` 判定，注入侧与管理侧共用一份语义。③ **热重载 / 停机全部回主线程**：规则重载改为「后台队列只读盘 + 分类，主线程做钩子翻转」，`FLEXingPullPosterGuard` / `FLEXingPlaceholderHealer` / `FLEXingViewEngine` 的 `stop` / 还原钩子自动切主线程；钩子入口把原始 IMP 读进局部变量再调用，持久规则的查表放进 `_lock`。④ **注入进程绝不 read-modify-write 共享偏好**：Force Open 启动日志、元素选取消费标记、启动守卫状态全部改写本进程容器 `~/Library/Preferences/`，管理 App 通过容器镜像读取；安全模式带 10 分钟自动过期（`safeModeEnteredAt`），避免沙盒里首次写失败被当成「反复崩溃」锁死。⑤ **Hook 写法**：`OBJC_ASSOCIATION_ASSIGN` 裸挂视图改为弱引用盒；`object_getIvar` 解引用改为 KVC + `@try`；给类装方法先 `class_addMethod` 再替换，绝不改到父类；广告 SDK 预设校验用 `class_copyMethodList` 沿父链比对，不再触发 `+initialize`；dyld 新镜像回调去抖 0.3 秒，挂起规则不再有「最大重试次数」上限。⑥ **越狱兼容**：`postinst` 优先 `uicache -p /Applications/FLEXingManager.app` 精确注册（失败才回退 `-a`），`lsd` / `SpringBoard` 用 SIGTERM 而非 `-9`，探测 `JBROOT`、每步失败原因打到 stderr；`Makefile` 在打包前核对 `control` 的 `Architecture` 与 scheme 一致。审查报告见 `FlexPatch_代码审查_2026-12-08.md`。
+
+  **1.7.30 控制范围回到开关 + F6 三道护栏**（用户实测：中国移动「插件开关关着、零规则」仍跑起了列表占位自愈，空白被收回后继续下滑即闪退）：两个独立缺陷。**一是准入**：`FLEXingIsBundleAdmittedForPatches` 把 `Force Open` 当成补丁授权直接 `return YES`，于是在 Force Open 列表里点过一次的 App 永久准入 —— 之后再关开关也照旧注入；现在 Force Open 只负责「把 FLEX 面板压进去」，补丁必须走 `Applications` 条目（`FLEX4BetaSetForceOpenBundle(YES)` 本身会写 `Enabled=YES`，所以 Force Open 过又没动过开关的 App 仍走 `Enabled` 兜底被准入）；trace 的 `settings` 增加 `admitReason=`（`granted:PatchesEnabled` / `denied:Enabled=NO` …），下次「开关关着还在注入」不用再猜是哪道闸门开的。首页列表改为**只列已准入的 App**（`Enabled=NO` 且 `PatchesEnabled=NO` 的不再出现在「已添加应用」里，规则仍在磁盘上，重新勾选即恢复）。**二是 F6 的启动时序**：自愈原先在「规则快照」之前启动，注释写的是「没有规则不该由自愈去猜测」，代码却把调用放在了 `snapshot.rules.count == 0` 早退之前。现在冷启动与热重载两条路径都改成**有启用规则才启动、规则清空即 `stop` 并还原尺寸钩子**；自愈内部再加一道自己的规则闸（`_bundleHasEnabledRules`，启动时判一次、每 3s 复查），调用方漏了也跑不起来。**三是自愈判据**：① **加载中豁免** —— 子树里有 `UIActivityIndicatorView` / `UIRefreshControl`、有正在运行的图层动画（shimmer 扫光）、或类名带 skeleton/shimmer/loading/placeholder 的行一律放行，收到就撤销旧记录。这类「整行看不到内容」是内容还没到，不是广告被藏出来的空位，收掉它等于骗宿主「这行没人要」，分页阈值与插入记账随之错位，正是「空白收掉了、继续下滑就崩」的成因；② **单容器坍陷上限 12 行** —— 撞到上限说明判据已经把正常内容当空白，此时停手而不是继续收；③ **表格空更新不再在滚动中执行** —— `beginUpdates/endUpdates` 与宿主分页插入交错会搅乱 UIKit 的批量更新事务（`@try` 只能兜住异常、兜不住被污染的更新状态），现在拖动/惯性期一律延后到停稳后重试。诊断新增 `ruleGate`（`passed` / `stops`）与 `guards`（`loadingSkips` / `rowLimitHits` / `maxConfirmedRowsPerContainer`）。
+
+  **1.7.30 同轮排查（举一反三：同构缺陷一共 6 处，一起收掉）**：修完上面两条后按同一套判据把整个注入链过了一遍 ——「门禁只做在一条路径上」「改了宿主状态却没人负责收尾」「在非主线程 / 非窗口 / 批量更新中动 UIKit」。① **门禁顺序**：兜底隐藏、数据层过滤、海报拦截三处启动排在「启动守卫检查」**之前**，于是安全模式的语义（暂停该 App 全部规则）刚判出来就 `return`，三个模块已经武装完毕 —— 进安全模式照样藏广告、照样删列表条目。现在安全模式先判先退，模块一个都不启动。② **停机清单只有一份**：抽出 `_teardownAllModules`（卸 L1/L2/L3、关网络层、停自愈 / 兜底隐藏 / 数据层过滤 / 海报拦截 / 命中统计、清 onViewAppear 队列），撤销授权、安全模式、全部卸载三条路径共用；此前撤销授权忘了停海报拦截，安全模式根本没停过任何模块，零规则时忘了停兜底隐藏。③ **热重载也判安全模式**：原来只有冷启动判，运行中任意一次 Darwin 通知（保存规则 / 切订阅 / 改设置）都会把规则整套装回去，等于进安全模式后随手改条规则就回到「可能继续崩」。④ **兜底隐藏与 F6 同生共死**：视图层只做 `hidden`，被藏出来的高度**只有 F6 会收**；F6 一旦按「有规则才启动」收紧，零规则 App 里就会「广告没了、位置还在」留一个永久空白洞（视口高度变了，宿主懒加载阈值照样错位）。现在两者同门槛启动、同门槛停止，模块内部也各有一道同样的规则闸（`FLEXingRuleStore hasEnabledRulesForBundle:` 统一口径）。⑤ **F6 的恢复路径**：`stop` / 卸载后要把收掉的行「长回去」，原实现直接对每个容器 `beginUpdates/endUpdates`／`invalidateLayout` —— 而 `stop` 常常从**后台串行队列**进来（热重载、撤授权），容器可能已离开窗口、宿主可能正在分页插入、手指可能正在拖。这与「收行把宿主弄崩」完全同源，现在统一改走 `_requestInvalidate:`（入口即保证主线程 + 容器在窗口上，表格空更新滚动中延后 + `@try`）。⑥ **网页广告钩子的进程范围**：`FLEXingNetworkAdBlocker +load` 无条件替换 `WKWebView` 的两个 init IMP，**任何**被注入进程都动到宿主 WebView 创建路径，哪怕未授权、一条网页规则都没有。加进程闸（`.appex` / `PlugIns` / `Extensions` / `.xpc` / 未授权 bundle 一概不装）。⑦ **`flexpatchRulesActive` 不再是「走到这里就 YES」**：改为「授权 + 非安全模式 + 确有启用规则」三条件计算，并新增 weak 回调 `FLEXingSetPatchRulesActive(BOOL)` 供 installer 在热重载 / 卸载时同步翻转（否则零规则启动的进程在运行中加规则后，L2/L3 要等重启才生效）。诊断与日志口径不变，`admitReason=` / `ruleGate` / `guards` 继续可用。
 
   **1.7.25 整页广告位 + 两处稳定性修复**：UC 小说翻页时某些页夹全屏广告，即使隐藏广告仍整页空白。分析包给出的证据是 `NBSmoothTurningViewController` 的 `containerScrollView` 用 ~60000pt 超宽 contentSize + 3 个复用页容器（x=58890 / 59278 / 59670）做虚拟无限翻页；中间那页 `NBContentPageView` 的正文容器是空的，整页由 `UCNBExtendTouchAdView`（390×696）+ `NANativeTemplateView` 穿山甲素材铺满，`NBContentViewController.isFullAdOrCommentPage` / `isContentFullPageModel` 也在旁佐证。**根源是广告独占一「页」，不是列表里的一「行」**：页槽位由 `pageDataSource` 决定，视图层 `hidden` 与 F6 的 cell 行高坍陷都碰不到它，所以隐藏广告必然留下空白页。为此新增**整页广告位索引**：分析包顶层 `fullPageAdSlots`（页容器 / 滚动容器 / 广告覆盖视图 / `bodyContainerCount` / `f6Applicable:false` / `remedy`），`coverage.recommendations` 直接写明「不要再为此加隐藏 / 归零规则」；规则检查把落在整页广告位上的隐藏判为 `blank`（结构性留白，不再误报「有效」），详情页与识别诊断同步说明。**明确的边界**：插件不改 `contentOffset` 做自动跳页 —— UC 翻页器有 `itemBeginPoint` / `resetScrollViewContentSize` 等进度记账，强改偏移可能跳章或来回弹，收益不抵风险；真正解法是数据层把该页从页序列剔除；插件不提供通用整页跳过能力，目前只能逐 App 定向分析或让用户自行使用 App 内「免广告」。另修两处稳定性：FLEX 的 `FLEXTabList` 在转场中把 nil 快照塞进 `NSMutableArray`（`replaceObjectAtIndex:withObject:`）导致 UCWEB 的 `SIGABRT` —— `flex-snapshot-nil-fix.patch` 补上 `FLEXUtility.previewImageForView:` 与 `FLEXTabList` 双保险（含 index 越界）；采集页「一句话描述」是多行 `UITextView`、键盘没有收起入口，底部导出按钮被遮住，现加「完成」工具条、点空白 / 拖动收键盘、键盘高度补进 `contentInset`。
 
@@ -224,9 +230,9 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 - **为什么不是只有系统面板**：点开后的「更多」一层由系统 ShareSheetUI 自己渲染，是本机最容易崩的一层（管理 App 是 `platform-application` + `no-sandbox` 的非常规 App，没有沙盒容器也没有 Scene 清单）。所以分享改成先出一个自绘的不透明菜单（`FLEXingPresentShareMenu`），把三条通道都摆出来；菜单窗口完全收起后才 `dispatch_async` 去弹系统面板，避免两层窗口同时转场。面板弹不出来时用 `FLEXingShowNotice` 明确告知并给出替代通道，不静默失败。
 - **分享进（Share Extension）**：`FLEXingShare.appex` 编进 `FLEXingManager.app/PlugIns/`，`NSExtensionPointIdentifier = com.apple.share-services`，接受文件 / 图片 / 视频 / 文本 / 网页链接。其它 App 里「分享 → 更多 → 分享到 FLEXing」后，内容落进 `<jbroot>/var/mobile/Library/Preferences/FLEXingShareInbox`，管理 App「导入导出 → 分享收件箱」列出文件、逐条预览导入（复用现成的 JSON / Flex3 plist 导入链路），也可一键清空。
 - **扩展与 App 写同一份数据**：扩展用 `FLEXingShare.entitlements`（`platform-application` + `no-sandbox`）签名，并且用 `-DFLEXING_MANAGER_APP=1` 编译——扩展也在 App 包里，硬链 `libroothide.dylib` 会和 P7 一样在启动瞬间 abort；jbroot 由 `FLEXingResolveRootPath` 运行时解析（解析器已支持剥离 `/PlugIns/` 一层）。
-- **注入侧不再碰分享进程**：`%ctor` 在 `isLikelyUIProcess()` 之前先跑 `FLEX4BetaIsShareServiceProcess()`（`.appex` / `/PlugIns/` / `.xpc` / `com.apple.share*` / `com.apple.ShareSheet*` / `com.apple.UIKit.activityviewservice` / `com.apple.FileProvider*` 等）直接返回，不读共享偏好、不写 trace、不 `dlopen` FLEX。Logos 的 `%hook` 虽然已在 `%ctor` 之前装好，但全部钩子都有 `initialized` / `flexpatchRulesActive` 门禁，进程内保持完全惰性。
+- **注入侧不再碰分享进程**：`%ctor` 在 `isLikelyUIProcess()` 之前先跑 `FLEX4BetaIsShareServiceProcess()`（`.appex` / `/PlugIns/` / `.xpc` / `com.apple.share*` / `com.apple.ShareSheet*` / `com.apple.UIKit.activityviewservice` / `com.apple.FileProvider*` 等）直接返回，不读共享偏好、不写 trace、不 `dlopen` FLEX。Logos 的 `%hook` 全部收进 `%group`，只在 `%ctor` 通过上述判定与准入门禁之后由幂等的 `…HooksOnce` 函数 `%init` —— 分享进程里一个钩子都不会装；其余钩子也都有 `initialized` / `flexpatchRulesActive` 门禁。
 - **崩溃可定位**：管理 App 启动即装 `NSSetUncaughtExceptionHandler`，异常名 / reason / 前 12 帧调用栈写进「设置 → 注入诊断」同一条 trace（`crash.exception`）；分享面板弹出 / 结束也各埋一条（`share.sheet.present` / `share.sheet.finish`）。「更多」闪退已按崩溃日志定点修掉（见 FAQ）：没有 GPU 的进程里由 `FLEXingCIContextGuard` 接管 `_MI_sharedIconCompositorContext` 并强制软件渲染，日志里会留下 `ci.iconctx` / `ci.guard` / `ci.guard.soft` 三条状态。
-- 安装包带 `postinst`：`uicache -a` + 重启 `lsd` / `SpringBoard`，否则分享面板里发现不了新扩展。
+- 安装包带 `postinst`：优先 `uicache -p /Applications/FLEXingManager.app` 精确注册（不可用或失败才回退 `uicache -a`），再以 SIGTERM 重启 `lsd` / `SpringBoard`（不用 `killall -9`，避免打断 LaunchServices 写注册表），否则分享面板里发现不了新扩展。每一步的失败原因都打到 stderr，脚本整体仍以 0 退出（注册失败不该让 dpkg 判安装失败，按日志手动 `uicache -p` 即可）。
 
 ---
 
@@ -317,11 +323,15 @@ git submodule update --init --recursive
 # 2. 指向你的 Theos
 export THEOS=/opt/theos
 
-# 3. 构建 rootless 包（默认）
+# 3. 构建 rootless 包（Makefile 默认 scheme，产物 iphoneos-arm64，安装到 /var/jb）
 make clean package FINALPACKAGE=1
 
-# 4. 或构建 roothide 包
+# 4. 或构建 roothide 包（必须显式传 scheme，产物 iphoneos-arm64e，装到 roothide 设备用这个）
 make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64
+
+# 注意：两种设备各装各的包：本地 make 不带参数只会出 rootless 包，装到 roothide 设备路径对不上。
+#   control 里的 `Architecture: iphoneos-arm64` 只是 Theos 占位符，打包时按 scheme 覆盖成
+#   iphoneos-arm64 / iphoneos-arm64e，不要手改它来切换包格式（打包日志会打印 scheme 与最终 Architecture）。
 
 # 5. 模拟器构建（可选）
 make clean package SIMULATOR=1
@@ -374,7 +384,7 @@ Flex_4/
 ├── FLEXingShare/                # 分享扩展（FLEXingManager.app/PlugIns/FLEXingShare.appex）
 │   ├── FLEXingShareViewController.m       # 「分享到 FLEXing」落盘 UI
 │   └── Resources/Info.plist     # NSExtension（com.apple.share-services）
-├── postinst                     # 安装后注册扩展：uicache -a + 重启 lsd / SpringBoard
+├── postinst                     # 安装后注册扩展：uicache -p（回退 -a）+ SIGTERM 重启 lsd / SpringBoard
 ├── tools/                       # 三个 FLEX .patch、plist 生成脚本、CI 辅助
 ├── libflex/                     # FLEX 子模块（vendored）
 ├── libreflex/                   # Reflex 子模块
@@ -424,7 +434,7 @@ Flex_4/
 **分享面板点「更多」就闪退？**
 已定位到确切原因（1.7.17 起修复）。崩溃日志显示：点「更多」后系统要列出全部分享目标，每条都带 App 图标，于是第一次触发本进程的 MobileIcons 图标合成器 —— `+[CIContext _MI_sharedIconCompositorContext]` → `-[CIContext initWithOptions:]` → `CI::GLContext::GLContext()`，而管理 App 是 `platform-application` + `no-sandbox` 的非常规 App，`IOServiceOpen` 打开 IOAccelDevice 返回 `kIOReturnNotPermitted`（日志里 `No Metal renderer available.`），CoreImage 退回 EAGL 后在系统构造函数里调空指针（`pc=0`）直接段错误 —— 这段全在系统代码里，`@try` 抓不到。
 现在的做法（`FLEXingManager/FLEXingCIContextGuard`）：进程拿不到 Metal 设备时，① 接管 `+[CIContext _MI_sharedIconCompositorContext]` 返回自建的软件渲染 CIContext；② 兜底给所有 `CIContext` 补 `kCIContextUseSoftwareRenderer`，不再走 EAGL。有 GPU 的进程两层都不生效，行为不变。
-若仍闪退，打开「设置 → 注入诊断」拉到末尾，把 `ci.iconctx` / `ci.guard` 的 `state=` 与 `share.sheet.present` 之后有没有 `share.sheet.finish`、`crash.exception` 的 reason 发出来即可定位。日常仍可优先用「存储到文件」「拷贝到剪贴板」，不依赖系统面板。分享面板里看不到「分享到 FLEXing」时，确认安装后已重启 `SpringBoard`（包的 `postinst` 会执行 `uicache -a` 并重启 `lsd` / `SpringBoard`）。
+若仍闪退，打开「设置 → 注入诊断」拉到末尾，把 `ci.iconctx` / `ci.guard` 的 `state=` 与 `share.sheet.present` 之后有没有 `share.sheet.finish`、`crash.exception` 的 reason 发出来即可定位。日常仍可优先用「存储到文件」「拷贝到剪贴板」，不依赖系统面板。分享面板里看不到「分享到 FLEXing」时，确认安装后已重启 `SpringBoard`（包的 `postinst` 会执行 `uicache -p` 注册 App 并重启 `lsd` / `SpringBoard`）。
 
 **找不到「自定义域名拦截」设置？**
 已下线。域名拦截动作与名单入口不再注册拦截，网页广告改走 WKWebView CSS 选择器隐藏；旧规则 / 旧配置仅为兼容保留。

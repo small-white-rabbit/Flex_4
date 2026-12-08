@@ -11,6 +11,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 注入入口（Tweak.xm）实现的「本进程是否在跑规则」开关：
+/// 置 YES 时打开 UIView didMoveToSuperview 的 L2/L3 匹配并补扫一次视图树；
+/// 置 NO 时热路径直接返回。
+/// 声明为 weak —— 管理 App 目标不编译 Tweak.xm，只有注入侧才有实现。
+/// 调用前请判空：`if (FLEXingSetPatchRulesActive) FLEXingSetPatchRulesActive(YES);`
+extern void FLEXingSetPatchRulesActive(BOOL active) __attribute__((weak));
+
 @interface FLEXingRuleInstaller : NSObject
 
 + (instancetype)sharedInstaller;

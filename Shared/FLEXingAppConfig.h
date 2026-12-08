@@ -44,6 +44,11 @@ BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier);
 /// 本函数是「是否授权」，默认 NO。UI 显示用前者，运行时门禁一律用后者。
 BOOL FLEXingIsBundleAdmittedForPatches(NSString *bundleIdentifier);
 
+/// 准入来源描述（诊断用，形如 "granted:PatchesEnabled" / "denied:Enabled=NO"）。
+/// 只解释「为什么」，不改任何状态；写 trace 时带上它，排查「开关关着还在注入」
+/// 就不用再靠猜。
+NSString *FLEXingPatchesAdmissionReason(NSString *bundleIdentifier);
+
 /// 管理 App 侧的一次性兼容迁移：把这些 bundle 中「Applications 里没有条目」的
 /// 补登记为已授权（Enabled=NO / PatchesEnabled=YES），保证升级到显式准入后
 /// 历史上「有规则但没在应用加载里勾选过」的 App 规则不会突然失效。

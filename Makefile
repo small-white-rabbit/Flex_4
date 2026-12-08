@@ -2,6 +2,10 @@ ifeq ($(SIMULATOR),1)
 	export ARCHS = arm64 x86_64
 	export TARGET = simulator:clang::15.0
 else
+	# 1.7.31（审查 F3-3）：本地 `make package` 默认出 rootless 包（/var/jb）。要装到 roothide
+	# 设备必须显式传 THEOS_PACKAGE_SCHEME=roothide（两个 CI 都显式传参，不受这里影响）。
+	# 注意 control 里的 `Architecture: iphoneos-arm64` 只是占位符：Theos 打包时按 scheme
+	# 覆盖成 iphoneos-arm64 / iphoneos-arm64e，不要手改它来切换包格式（见下方 before-package 核对）。
 	THEOS_PACKAGE_SCHEME ?= rootless
 	export THEOS_PACKAGE_SCHEME
 	export ARCHS = arm64 arm64e
@@ -209,6 +213,24 @@ before-package::
 	@if otool -L "$(THEOS_STAGING_DIR)/Applications/FLEXingManager.app/FLEXingManager" 2>/dev/null | grep -q 'libroothide'; then \
 		echo "ERROR: FLEXingManager binary hard-links libroothide (would crash at launch on roothide)"; \
 		exit 1; \
+	fi
+
+# 防回归（1.7.31，审查 F3-3）：control 的 Architecture 是 Theos 占位符，打包时按
+# scheme 改写。这里核对暂存区 control 与本次 scheme 一致，本地 make 出错格式的包时
+# 至少能在构建日志里看到。只告警不失败：不同 Theos 分支生成 DEBIAN/control 的时机略有差异。
+before-package::
+	@ctrl="$(THEOS_STAGING_DIR)/DEBIAN/control"; \
+	if [ -f "$$ctrl" ]; then \
+		arch=$$(awk -F': *' '/^Architecture:/ {print $$2}' "$$ctrl"); \
+		case "$(THEOS_PACKAGE_SCHEME)" in \
+			roothide) want=iphoneos-arm64e ;; \
+			*) want=iphoneos-arm64 ;; \
+		esac; \
+		if [ "$$arch" = "$$want" ]; then \
+			echo "OK: scheme=$(THEOS_PACKAGE_SCHEME), DEBIAN/control Architecture=$$arch"; \
+		else \
+			echo "WARNING: DEBIAN/control Architecture='$$arch' but scheme=$(THEOS_PACKAGE_SCHEME) expects '$$want'"; \
+		fi; \
 	fi
 
 # 版本号单一来源：control 的 Version 必须同步到 App 的 Info.plist，

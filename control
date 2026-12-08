@@ -1,12 +1,12 @@
 Package: com.roothide.flexpatch
 Name: FlexPatch Beta
 Pre-Depends: firmware (>= 15.0)
-Version: 1.7.29
+Version: 1.7.31
 Architecture: iphoneos-arm64
 Depends: ellekit
 Conflicts: libflex
 Replaces: libflex
-Description: FlexPatch: FLEX4 UI explorer + Flex3-style method hooks + ad blocking, roothide edition.
+Description: FlexPatch: FLEX4 UI explorer + Flex3-style method hooks + ad blocking (roothide / rootless).
 Maintainer: FlexPatch
 Author: FlexPatch
 Section: Tweaks

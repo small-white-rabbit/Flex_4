@@ -145,8 +145,14 @@ BOOL FLEXingIsPatchesEnabled(NSString *bundleIdentifier) {
 
 BOOL FLEXingIsBundleAdmittedForPatches(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return NO;
-    // Force Open 是用户在设置里显式强制的调试入口，等同于授权，保持原行为。
-    if (FLEX4BetaIsForceOpenBundle(bundleIdentifier)) return YES;
+    // ─── 1.7.30：Force Open 不再等同于补丁授权 ────────────────────────────
+    // Force Open 解决的是「FLEX 面板压不进这个 App」，而补丁授权解决的是
+    // 「要不要在目标进程里装 hook、扫类表、收行高」。旧逻辑把两者合并，于是
+    // 在 Force Open 列表里点过一次的 App 就永久准入 —— 用户之后把「去广告
+    // 规则」开关关掉，它照样注入运行。实测中国移动就是在这个状态下（开关关闭、
+    // 零规则）跑起了列表占位自愈，滚两下就崩。
+    // 注意 FLEX4BetaSetForceOpenBundle(YES) 本身会写入 Enabled=YES，所以
+    // 「Force Open 过、但没动过开关」的 App 仍会走下面的 Enabled 兜底被准入。
     NSDictionary *app = _appDict(bundleIdentifier);
     // ─── 1.7.28：注入进程默认完全惰性 ───────────────────────────────────
     // 旧逻辑的问题：FLEXingIsPatchesEnabled 对「Applications 里没有条目」的
@@ -170,6 +176,23 @@ BOOL FLEXingIsExplorerEnabled(NSString *bundleIdentifier) {
     NSDictionary *app = _appDict(bundleIdentifier);
     if (app[kExplorerEnabled]) return [app[kExplorerEnabled] boolValue];
     return FLEXingIsBundleEnabled(bundleIdentifier);
+}
+
+/// 准入来源（诊断用）：把「为什么这个 App 被准入 / 被拒绝」写进 trace，
+/// 下次再看到「开关明明是关的却还在注入」，一眼定位是哪道闸门开的。
+NSString *FLEXingPatchesAdmissionReason(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return @"no-bundle-id";
+    NSDictionary *app = _appDict(bundleIdentifier);
+    if (app.count == 0) return @"denied:no-entry";
+    id patches = app[kPatchesEnabled];
+    if ([patches respondsToSelector:@selector(boolValue)]) {
+        return [patches boolValue] ? @"granted:PatchesEnabled" : @"denied:PatchesEnabled=NO";
+    }
+    id enabled = app[@"Enabled"];
+    if ([enabled respondsToSelector:@selector(boolValue)]) {
+        return [enabled boolValue] ? @"granted:Enabled(fallback)" : @"denied:Enabled=NO";
+    }
+    return @"denied:no-explicit-permission";
 }
 
 FLEXingHookEngine FLEXingGetHookEngine(NSString *bundleIdentifier) {

@@ -2,23 +2,93 @@
 # FLEXing 安装后脚本
 #
 # 分享扩展（FLEXingManager.app/PlugIns/FLEXingShare.appex）装进 App 包以后，
-# 系统不会自己发现新扩展：uicache 重建 App 注册表 + 重启 lsd / SpringBoard
-# 之后，「分享」面板里才会出现「分享到 FLEXing」。
+# 系统不会自己发现新扩展：需要刷新 LaunchServices 注册表并重启 lsd / SpringBoard，
+# 「分享」面板里才会出现「分享到 FLEXing」。
+#
+# 1.7.31（审查 F3-1）：
+#   · 优先 `uicache -p <FLEXingManager.app>` 精确注册，不再默认 `uicache -a` 全量扫描
+#     （几百个 App 逐个重建注册，安装一次要等很久）；-p 不可用 / 失败时才回退到 -a；
+#   · lsd / SpringBoard 一律 SIGTERM（killall 默认），不再 -9：-9 杀 lsd 时若
+#     LaunchServices 正在写注册表，可能把刚注册的扩展丢掉；
+#   · killall 显式探测路径，不依赖 PATH；每一步的失败原因打到 stderr
+#     （以前全部 `>/dev/null 2>&1` + `exit 0`，失败时什么都看不到）。
+#     脚本整体仍以 0 退出：注册失败不该让 dpkg 把整个安装判为失败。
+#   · respring 保留：注入侧 dylib 更新后，SpringBoard 本身也需要重载。
 
 set +e
 
-for candidate in \
-    /usr/bin/uicache \
-    /var/jb/usr/bin/uicache \
-    /var/containers/Bundle/Application/.jbroot-*/usr/bin/uicache
-do
-    if [ -x "$candidate" ]; then
-        "$candidate" -a >/dev/null 2>&1 && break
+log() { echo "FlexPatch postinst: $*" >&2; }
+
+# ─── 定位 jbroot 与 uicache ───────────────────────────────────────────────────
+JBROOT=""
+for candidate in /var/jb /var/containers/Bundle/Application/.jbroot-*; do
+    if [ -x "$candidate/usr/bin/uicache" ]; then
+        JBROOT="$candidate"
+        break
     fi
 done
 
+UICACHE=""
+if [ -n "$JBROOT" ]; then
+    UICACHE="$JBROOT/usr/bin/uicache"
+elif [ -x /usr/bin/uicache ]; then
+    UICACHE=/usr/bin/uicache
+fi
+if [ -z "$UICACHE" ]; then
+    log "uicache not found (looked in \$JBROOT/usr/bin, /usr/bin); extension registration skipped"
+fi
+
+KILLALL=""
+for candidate in "$JBROOT/usr/bin/killall" /usr/bin/killall /bin/killall; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        KILLALL="$candidate"
+        break
+    fi
+done
+
+# ─── 注册 App（含 PlugIns 里的分享扩展）──────────────────────────────────────
+# /Applications 在 rootless / roothide 下都指向 jbroot 里的 Applications。
+APP=""
+for candidate in /Applications/FLEXingManager.app "$JBROOT/Applications/FLEXingManager.app"; do
+    if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+        APP="$candidate"
+        break
+    fi
+done
+
+REGISTERED=0
+if [ -n "$UICACHE" ]; then
+    if [ -n "$APP" ]; then
+        "$UICACHE" -p "$APP" >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            log "registered $APP (uicache -p)"
+            REGISTERED=1
+        else
+            log "uicache -p $APP failed (exit $rc); falling back to uicache -a"
+        fi
+    else
+        log "FLEXingManager.app not found under /Applications; falling back to uicache -a"
+    fi
+    if [ "$REGISTERED" -eq 0 ]; then
+        "$UICACHE" -a >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            log "registered all applications (uicache -a)"
+            REGISTERED=1
+        else
+            log "uicache -a failed (exit $rc); run 'uicache -p /Applications/FLEXingManager.app' manually after install"
+        fi
+    fi
+fi
+
+# ─── 刷新扩展列表与桌面 ───────────────────────────────────────────────────────
 # 扩展列表有进程内缓存，只刷新注册表不重启仍然是旧列表。
-killall -9 lsd >/dev/null 2>&1
-killall -9 SpringBoard >/dev/null 2>&1
+if [ -n "$KILLALL" ]; then
+    "$KILLALL" lsd >/dev/null 2>&1 || log "killall lsd returned $?"
+    "$KILLALL" SpringBoard >/dev/null 2>&1 || log "killall SpringBoard returned $?"
+else
+    log "killall not found; please respring manually for the tweak and share extension to take effect"
+fi
 
 exit 0

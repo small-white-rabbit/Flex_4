@@ -162,6 +162,18 @@ static BOOL FLEXingAppendLaunchTraceLine(NSString *path, NSString *line, int *ou
     return ok;
 }
 
+// 1.7.31（审查 F1-4）：记下第一个写成功的路径。%ctor 里十几次 trace 每次都对 4 个候选
+// 逐一 open()（含共享 Preferences 与 /tmp），在**每个**被注入的 UIKit 进程里都这样；
+// 现在只在首次探测时全试，之后只写容器里那一条。文件被外部清掉时自动回退到全试。
+static NSString *gFLEXingLaunchTraceWorkingPath = nil;
+
+static NSObject *FLEXingLaunchTraceStateLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
 void FLEXingTraceLaunch(NSString *event, NSString *detail) {
     NSCharacterSet *newlines = [NSCharacterSet newlineCharacterSet];
     NSString *cleanEvent = [[event ?: @"event" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
@@ -173,12 +185,36 @@ void FLEXingTraceLaunch(NSString *event, NSString *detail) {
                       NSProcessInfo.processInfo.processName ?: @"(none)",
                       cleanEvent, cleanDetail];
 
-    // 全部候选都写：容器路径保证沙盒内可写，其余作为跨进程可见性的补充。
-    // 任何一条成功即可，全部失败时把 errno 落到 NSLog，至少系统日志里还有痕迹。
+    // 已探明可写路径：只写这一条。
+    NSString *cached = nil;
+    @synchronized (FLEXingLaunchTraceStateLock()) {
+        cached = gFLEXingLaunchTraceWorkingPath;
+    }
+    if (cached.length > 0) {
+        int failure = 0;
+        if (FLEXingAppendLaunchTraceLine(cached, line, &failure)) {
+            return;
+        }
+        @synchronized (FLEXingLaunchTraceStateLock()) {
+            if ([gFLEXingLaunchTraceWorkingPath isEqualToString:cached]) {
+                gFLEXingLaunchTraceWorkingPath = nil;
+            }
+        }
+    }
+
+    // 首次（或路径失效后）：全部候选都试，容器路径保证沙盒内可写，其余作为兜底。
+    // 记住第一条成功的；全部失败时把 errno 落到 NSLog，至少系统日志里还有痕迹。
     BOOL anySucceeded = NO;
     for (NSString *path in FLEXingLaunchTraceWritePaths()) {
         int failure = 0;
         if (FLEXingAppendLaunchTraceLine(path, line, &failure)) {
+            if (!anySucceeded) {
+                @synchronized (FLEXingLaunchTraceStateLock()) {
+                    if (gFLEXingLaunchTraceWorkingPath.length == 0) {
+                        gFLEXingLaunchTraceWorkingPath = path;
+                    }
+                }
+            }
             anySucceeded = YES;
         } else if (!anySucceeded) {
             NSLog(@"[FLEXing] launch trace write failed: %@ errno=%d (%s) event=%@",
@@ -408,13 +444,18 @@ BOOL FLEX4BetaSetForceOpenBundle(NSString *bundleIdentifier, BOOL enabled) {
         }
 
         NSDictionary *existingSettings = [applications[bundleIdentifier] isKindOfClass:NSDictionary.class] ? applications[bundleIdentifier] : @{};
-        NSString *adjustments = [existingSettings[FLEXingAdjustmentsKey] isKindOfClass:NSString.class] ? existingSettings[FLEXingAdjustmentsKey] : @"Force Open";
-        applications[bundleIdentifier] = @{
-            FLEXingEnabledKey: @YES,
-            FLEXingAutoShowKey: @YES,
-            FLEXingAdjustmentsKey: adjustments.length ? adjustments : @"Force Open",
-            FLEXingUpdatedKey: @([[NSDate date] timeIntervalSince1970])
-        };
+        // 1.7.30：只合并 FLEX 面板相关的键，绝不再整块替换。
+        // 旧实现直接赋一个全新字典，等于把这个 App 的 PatchesEnabled / HookEngine /
+        // ExplorerLoadTrigger / 占位自愈与备用跳过覆盖全部静默擦掉 —— 表现就是
+        // 「我明明关了它的补丁开关，Force Open 一次又自己开了」。
+        NSMutableDictionary *settings = [existingSettings mutableCopy] ?: [NSMutableDictionary dictionary];
+        settings[FLEXingEnabledKey] = @YES;
+        settings[FLEXingAutoShowKey] = @YES;
+        NSString *adjustments = [existingSettings[FLEXingAdjustmentsKey] isKindOfClass:NSString.class]
+            ? existingSettings[FLEXingAdjustmentsKey] : @"";
+        settings[FLEXingAdjustmentsKey] = adjustments.length ? adjustments : @"Force Open";
+        settings[FLEXingUpdatedKey] = @([[NSDate date] timeIntervalSince1970]);
+        applications[bundleIdentifier] = settings;
         preferences[FLEXingApplicationsKey] = applications;
     } else {
         [forceOpenApplications removeObject:bundleIdentifier];
@@ -442,13 +483,10 @@ static NSString *FLEX4BetaLogSafeString(id value) {
     return @"";
 }
 
-NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSArray *logs = preferences[FLEX4BetaForceOpenLaunchLogsKey];
+static NSArray<NSDictionary *> *FLEX4BetaValidLogEntries(id logs) {
     if (![logs isKindOfClass:NSArray.class]) {
         return @[];
     }
-
     NSMutableArray<NSDictionary *> *validLogs = [NSMutableArray array];
     for (id entry in logs) {
         if ([entry isKindOfClass:NSDictionary.class]) {
@@ -458,13 +496,39 @@ NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void) {
     return validLogs;
 }
 
-BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail) {
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
-    NSMutableArray<NSDictionary *> *logs = [preferences[FLEX4BetaForceOpenLaunchLogsKey] mutableCopy];
-    if (!logs) {
-        logs = [NSMutableArray array];
-    }
+// ─── Force Open 启动日志（1.7.31：注入侧只写本进程容器）──────────────────────
+// 以前注入进程把日志 read-modify-write 进共享偏好 plist：
+//   · 沙盒 App 里写必然失败（被静默吞掉），日志永远空；
+//   · SpringBoard 这类非沙盒进程里写成功，却与 Manager 并发改同一个文件 → 丢更新，
+//     而且 key 名 FLEX4BetaForceOpenLaunchLogsKey 与 Applications 平级，Manager 一保存
+//     设置就把日志整块覆盖掉；
+//   · 每写一条还 post 一次 FLEXingPreferencesChangedNotification，让**所有**注入进程
+//     同时热重载规则 —— 一条诊断日志触发全系统重装钩子。
+// 日志只在写入它的那个进程里被查看（FLEX 面板 → Force Open Logs），所以落到本进程
+// 容器（沙盒内一定可写，与启动 trace 同一思路）最合适，也不再需要发通知。
+static NSString * const FLEX4BetaForceOpenLogContainerFileName =
+    @"com.github.devnoname120.flexing.forceopen.launchlog.plist";
 
+#ifndef FLEXING_MANAGER_APP
+static NSString *FLEX4BetaForceOpenLogContainerPath(void) {
+    NSString *home = NSHomeDirectory();
+    if (home.length == 0) return nil;
+    return [[[home stringByAppendingPathComponent:@"Library"]
+             stringByAppendingPathComponent:@"Preferences"]
+            stringByAppendingPathComponent:FLEX4BetaForceOpenLogContainerFileName];
+}
+#endif
+
+NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void) {
+#ifdef FLEXING_MANAGER_APP
+    return FLEX4BetaValidLogEntries(FLEXingLoadPreferences()[FLEX4BetaForceOpenLaunchLogsKey]);
+#else
+    NSDictionary *container = [NSDictionary dictionaryWithContentsOfFile:FLEX4BetaForceOpenLogContainerPath()];
+    return FLEX4BetaValidLogEntries(container[FLEX4BetaForceOpenLaunchLogsKey]);
+#endif
+}
+
+BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail) {
     NSDictionary *entry = @{
         @"Time": @([[NSDate date] timeIntervalSince1970]),
         @"Bundle": FLEX4BetaLogSafeString(bundleIdentifier),
@@ -473,6 +537,12 @@ BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *app
         @"Detail": FLEX4BetaLogSafeString(detail)
     };
 
+#ifdef FLEXING_MANAGER_APP
+    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+    NSMutableArray<NSDictionary *> *logs = [preferences[FLEX4BetaForceOpenLaunchLogsKey] mutableCopy];
+    if (!logs) {
+        logs = [NSMutableArray array];
+    }
     [logs insertObject:entry atIndex:0];
     while (logs.count > 120) {
         [logs removeLastObject];
@@ -487,9 +557,34 @@ BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *app
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
     }
     return saved;
+#else
+    // 注入侧：只写本进程容器，不碰共享 plist、不发 Darwin 通知。
+    NSString *path = FLEX4BetaForceOpenLogContainerPath();
+    if (path.length == 0) return NO;
+    NSMutableDictionary *container = [[NSMutableDictionary dictionaryWithContentsOfFile:path] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *logs = [container[FLEX4BetaForceOpenLaunchLogsKey] mutableCopy];
+    if (!logs) {
+        logs = [NSMutableArray array];
+    }
+    [logs insertObject:entry atIndex:0];
+    while (logs.count > 120) {
+        [logs removeLastObject];
+    }
+    container[FLEX4BetaForceOpenLaunchLogsKey] = logs;
+
+    NSString *directory = path.stringByDeletingLastPathComponent;
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL saved = [container writeToFile:path atomically:YES];
+    if (!saved) {
+        NSLog(@"[FLEXing] force-open launch log write failed: %@", path);
+    }
+    return saved;
+#endif
 }
 
 BOOL FLEX4BetaClearForceOpenLaunchLogs(void) {
+#ifdef FLEXING_MANAGER_APP
     NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
     [preferences removeObjectForKey:FLEX4BetaForceOpenLaunchLogsKey];
 
@@ -501,6 +596,17 @@ BOOL FLEX4BetaClearForceOpenLaunchLogs(void) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
     }
     return saved;
+#else
+    NSString *path = FLEX4BetaForceOpenLogContainerPath();
+    if (path.length == 0) return NO;
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return YES;
+    BOOL removed = [[NSFileManager defaultManager] removeItemAtPath:path error:&error];
+    if (!removed) {
+        NSLog(@"[FLEXing] force-open launch log clear failed: %@ (%@)", path, error.localizedDescription);
+    }
+    return removed;
+#endif
 }
 
 BOOL FLEXingNetworkMonitoringEnabled(void) {
@@ -600,11 +706,33 @@ BOOL FLEXingConsumeElementPickRequestForBundle(NSString *bundleIdentifier) {
         return NO;
     }
 
+#ifdef FLEXING_MANAGER_APP
     // 一次性请求；注入进程可能没有写权限，失败也不影响本次选取。
     NSMutableDictionary *mutable = FLEXingLoadMutablePreferences();
     [mutable removeObjectForKey:FLEXingElementPickRequestKey];
     [mutable writeToFile:FLEXingPreferencesPath() atomically:YES];
     return YES;
+#else
+    // 1.7.31：注入侧绝不回写共享 plist（沙盒里必失败；SpringBoard 这类非沙盒进程里
+    // 会与 Manager 并发写同一文件丢更新，还会把刚保存的其它键整块覆盖回去）。
+    // 「一次性」改由本进程容器里的已消费标记保证：同一请求（bundleID + createdAt）
+    // 只会被消费一次；Manager 下发新请求时 createdAt 变化，自然重新命中。
+    // 过期请求留在共享文件里无害（300 秒窗口 + 标记双重过滤，Manager 下次写入即覆盖）。
+    static NSString * const consumedFileName = @"com.github.devnoname120.flexing.elementpick.consumed.plist";
+    NSString *home = NSHomeDirectory();
+    if (home.length == 0) return YES;
+    NSString *path = [[[home stringByAppendingPathComponent:@"Library"]
+                       stringByAppendingPathComponent:@"Preferences"]
+                      stringByAppendingPathComponent:consumedFileName];
+    NSDictionary *consumed = [NSDictionary dictionaryWithContentsOfFile:path];
+    if ([consumed isKindOfClass:NSDictionary.class] &&
+        [consumed[@"bundleID"] isEqual:target] &&
+        [consumed[@"createdAt"] isEqual:createdAt]) {
+        return NO;
+    }
+    [@{@"bundleID": target, @"createdAt": createdAt} writeToFile:path atomically:YES];
+    return YES;
+#endif
 }
 
 #ifdef FLEXING_MANAGER_APP

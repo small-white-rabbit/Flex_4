@@ -34,6 +34,7 @@
 #import <string.h>
 #import "FLEXingAppConfig.h"
 #import "FLEXingAdControlHeuristics.h"
+#import "FLEXingRuleStore.h"
 
 // 尺寸来源选择器（通道 3）。
 // 必须是宏而不是 `static SEL const`：@selector 不是编译期常量，
@@ -78,6 +79,23 @@ static const NSTimeInterval kHealerRowTTL      = 45.0;
 // 4ms 约为 60fps 一帧的 1/4，正常轮次（缓存命中、≤120 cell）远低于它。
 static const NSTimeInterval kHealerTickBudget   = 0.004;
 static const NSUInteger   kHealerBudgetSkipRounds = 2;   // 超预算后跳过几轮
+
+// ─── 1.7.30：三道新护栏 ──────────────────────────────────────────────────────
+// 起因：中国移动（零规则、开关关闭）被误收行后「继续下滑即闪退」。
+//   ① 规则闸：没有启用规则的 App 一律不猜空白（它藏不出广告，只会误收骨架屏）；
+//   ② 加载中豁免：骨架屏 / 下拉刷新 / 转圈动画的行一律放行 —— 那不是「广告残留的
+//      空白」，而是「内容还没来」，收掉它等于骗宿主说这行没人要，分页与布局记账
+//      随之错位；
+//   ③ 每容器坍陷上限：广告位再多也不会在同一个列表里连着收几十行。超过上限说明
+//      判据已经把正常内容当成空白了，此时必须停手，而不是继续收下去。
+static const NSTimeInterval kHealerRuleRecheckInterval   = 3.0;  // 规则闸复查间隔
+static const NSInteger kHealerMaxConfirmedRowsPerContainer = 12; // 单容器最多收几行
+// 加载中特征：类名命中这些词根的视图（骨架屏三方库的常规命名）。
+// 只做子串匹配，不做分词 —— 这些词根不会出现在正常内容类名里。
+static NSString * const kFLEXingHealerLoadingClassMarkers[] = {
+    @"skeleton", @"Skeleton", @"shimmer", @"Shimmer",
+    @"loading", @"Loading", @"placeholder", @"Placeholder",
+};
 
 /// 实例级「已确认是空占位」标记（存 CFAbsoluteTime）。
 /// 钩子只对带这个标记、且当前仍判空的实例生效：cell 复用成普通行后，
@@ -721,6 +739,51 @@ static BOOL FLEXingHealerCellHasZoomableScrollView(id cell) {
     return FLEXingHealerViewHasZoomableScrollView(contentView, 0, &visited);
 }
 
+/// 这一行是不是「正在加载」：骨架屏 / 下拉刷新 / 转圈动画。
+/// 这类空白不是「广告被藏掉后留下的空位」，而是内容还没到。把它收成 0 高等于
+/// 骗宿主「这行没人要」—— 分页阈值、插入位置、contentOffset 恢复全都会跟着错位，
+/// 表现就是「空白收掉了，继续下滑 App 崩了」。
+/// 三个廉价信号即可判定，不需要认识具体是哪家骨架屏库：
+///   ① 子树里有 UIActivityIndicatorView / UIRefreshControl；
+///   ② 某个视图的图层带正在运行的动画（shimmer 扫光、呼吸动画都是 CA 动画）；
+///   ③ 类名带骨架屏/加载的常规词根。
+static BOOL FLEXingHealerViewLooksLoading(UIView *view, NSInteger depth, NSInteger *visited) {
+    if (!view || depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
+    (*visited)++;
+
+    // 隐藏 / 几乎透明的子树不算「正在加载」：它的动画不参与渲染，也不构成可见内容。
+    // 这一条很关键 —— 否则「App 自己 hidden 的一行」只要里面残留着一个带 CA 动画的
+    // 视图，就会被当成加载中放行，而它恰恰是 F6 该收的那种「占高度的隐藏行」。
+    if (view.hidden || view.alpha < 0.01) return NO;
+
+    if ([view isKindOfClass:[UIActivityIndicatorView class]] ||
+        [view isKindOfClass:[UIRefreshControl class]]) {
+        return YES;
+    }
+    if (view.layer.animationKeys.count > 0) return YES;
+
+    NSString *className = NSStringFromClass([view class]);
+    if (className.length > 0) {
+        static const size_t markerCount =
+            sizeof(kFLEXingHealerLoadingClassMarkers) / sizeof(*kFLEXingHealerLoadingClassMarkers);
+        for (size_t i = 0; i < markerCount; i++) {
+            if ([className rangeOfString:kFLEXingHealerLoadingClassMarkers[i]].location != NSNotFound) {
+                return YES;
+            }
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        if (FLEXingHealerViewLooksLoading(subview, depth + 1, visited)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingHealerCellLooksLoading(id cell) {
+    if (![cell isKindOfClass:[UIView class]]) return NO;
+    NSInteger visited = 0;
+    return FLEXingHealerViewLooksLoading((UIView *)cell, 0, &visited);
+}
+
 /// F6 的唯一准入闸门：所有「把某行收成 0.01」的出口都必须先过它。
 /// 以前这些判据散在五个尺寸出口 + 三个记账入口里，每加一条通道都要人工记得
 /// 复制一遍 —— 1.7.20 的照片浏览器误收就是漏了一处，1.7.21 又新增了表格通道。
@@ -983,6 +1046,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 @property (nonatomic, assign) NSUInteger scrollSkips;
 @property (nonatomic, assign) NSUInteger skipRounds;
 @property (nonatomic, assign) NSUInteger tickExceptions;
+/// 规则闸状态：本 App 是否确实有启用规则。没有规则的 App 里「整行空白」只可能
+/// 是它自己的骨架屏/懒加载，收掉必误伤 —— 所以这里不是优化，是硬门禁。
+@property (nonatomic, assign) BOOL ruleGatePassed;
+@property (nonatomic, assign) NSTimeInterval lastRuleCheck;
+/// 1.7.30 新增护栏的诊断计数
+@property (nonatomic, assign) NSUInteger loadingSkips;     // 因「正在加载」放行的行数
+@property (nonatomic, assign) NSUInteger rowLimitHits;     // 因单容器上限停手的次数
+@property (nonatomic, assign) NSUInteger ruleGateStops;    // 因规则闸关闭而停机的次数
 
 // 私有方法原型：ObjC 对「先调用后定义」的实例方法会假定返回 id，
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
@@ -991,6 +1062,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_restartTimerWithInterval:(NSTimeInterval)interval;
 - (void)_tick:(NSTimer *)timer;
 - (void)_tickBody:(NSTimer *)timer;
+- (BOOL)_bundleHasEnabledRules;
 - (BOOL)_probeCell:(id)cell;
 - (BOOL)_installHooksForClass:(Class)cls className:(NSString *)className;
 - (BOOL)_installSizeSourceHookForCollectionView:(UICollectionView *)collectionView;
@@ -1011,6 +1083,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_requestInvalidate:(UIScrollView *)collectionView minInterval:(NSTimeInterval)interval;
 - (NSArray<UIScrollView *> *)_liveCachedContainers;
 - (void)_revertAllHooks;
+- (void)_stopOnMain;
 @end
 
 @implementation FLEXingPlaceholderHealer
@@ -1049,6 +1122,17 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
 #pragma mark 启动 / 停止
 
+/// 本 App 当前是否有启用规则（合并快照，含订阅规则）。
+/// 快照是内存态、只做过滤，但仍然会拷贝数组，所以只在启动与低频复查时调。
+- (BOOL)_bundleHasEnabledRules {
+    NSString *bundleID = self.bundleIdentifier;
+    if (bundleID.length == 0) return NO;
+    // 统一走仓库的口径（含订阅规则、已过滤 !enabled）：信息流兜底隐藏、
+    // 占位自愈、安装器三处必须用同一个答案，否则会出现「A 认为有规则、
+    // B 认为没有」的半启动状态。
+    return [[FLEXingRuleStore sharedStore] hasEnabledRulesForBundle:bundleID];
+}
+
 - (void)startForBundle:(NSString *)bundleIdentifier {
     @synchronized (self) {
         if (self.started) return;
@@ -1057,6 +1141,22 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
     if (!FLEXingIsPlaceholderHealEnabledForBundle(self.bundleIdentifier)) {
         NSLog(@"[FlexPatch] 占位自愈：%@ 未开启（可在设置中启用）", self.bundleIdentifier);
+        return;
+    }
+    // ─── 1.7.30 规则闸：没有规则就没有「被藏出来的空白」 ────────────────────
+    // 自愈的判据是「整行什么都看不到却还占高度」。在没有任何规则的 App 里，
+    // 这种行只可能是它自己的骨架屏 / 懒加载 / 空状态占位 —— 收掉之后宿主的分页
+    // 与布局记账错位，继续下滑就崩（中国移动实测：开关关着、零规则，仍在收行）。
+    // 所以这里不看调用方是谁，自己再判一次；调用方漏了也跑不起来。
+    self.lastRuleCheck = CFAbsoluteTimeGetCurrent();
+    self.ruleGatePassed = [self _bundleHasEnabledRules];
+    if (!self.ruleGatePassed) {
+        self.ruleGateStops++;
+        NSLog(@"[FlexPatch] 占位自愈：%@ 没有任何启用规则，不启动（避免误收骨架屏/空状态占位）",
+              self.bundleIdentifier);
+        @synchronized (self) {
+            self.started = NO;
+        }
         return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1092,12 +1192,25 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 }
 
 - (void)stop {
+    // started / ruleGatePassed 先同步翻回去（热重载常在同一线程紧接着 startForBundle）。
+    @synchronized (self) {
+        self.started = NO;
+        self.ruleGatePassed = NO;
+    }
+    // 1.7.31：timer 挂在主 RunLoop、尺寸钩子记录由主线程钩子读取，停机只能在主线程。
+    // 以前热重载在后台队列上直接 invalidate 主线程 NSTimer 并还原钩子。
+    // 串行队列 → 主队列 FIFO：随后同线程发起的 start 排在本块之后。
+    if ([NSThread isMainThread]) {
+        [self _stopOnMain];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self _stopOnMain]; });
+    }
+}
+
+- (void)_stopOnMain {
     [self.timer invalidate];
     self.timer = nil;
     [self _revertAllHooks];
-    @synchronized (self) {
-        self.started = NO;
-    }
 }
 
 #pragma mark 扫描
@@ -1151,6 +1264,25 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
             Class cls = NSClassFromString(className);
             if (cls) [self _installHooksForClass:cls className:className];
         }
+    }
+
+    // 规则闸低频复查（1.7.30）：运行中把规则删光/禁用后，守护必须自己停手，
+    // 不能指望调用方一定记得调 stop —— 之前就是这样在零规则的 App 里一直收行。
+    CFAbsoluteTime nowCheck = CFAbsoluteTimeGetCurrent();
+    if (nowCheck - self.lastRuleCheck >= kHealerRuleRecheckInterval) {
+        self.lastRuleCheck = nowCheck;
+        self.ruleGatePassed = [self _bundleHasEnabledRules];
+        if (!self.ruleGatePassed) {
+            self.ruleGateStops++;
+            NSLog(@"[FlexPatch] 占位自愈：%@ 的启用规则已清空，停止自愈并还原尺寸钩子",
+                  self.bundleIdentifier ?: @"");
+            [self stop];
+            return;
+        }
+    }
+    if (!self.ruleGatePassed) {
+        [self stop];
+        return;
     }
 
     self.tickCount++;
@@ -1321,6 +1453,17 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         return NO;
     }
 
+    // 1.7.30：正在加载（骨架屏 / 转圈 / 下拉刷新）的行一律放行。
+    // 它「整行看不到内容」是内容还没到，不是广告被藏出来的空位；收掉它就等于
+    // 骗宿主「这行没人要」，分页阈值与插入记账随之错位，继续下滑必崩。
+    if (FLEXingHealerCellLooksLoading(cell)) {
+        self.loadingSkips++;
+        [self.probeCounts removeObjectForKey:className];
+        objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return NO;
+    }
+
     BOOL looksEmpty = FLEXingHealerCellLooksEmpty(cell);
     if (!looksEmpty) {
         [self.probeCounts removeObjectForKey:className];
@@ -1476,6 +1619,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         [self _dropRowForKey:key inCollectionView:collectionView];
         return;
     }
+    // 1.7.30：正在加载（骨架屏 / 转圈 / 下拉刷新）的行绝不收，之前误记的还要撤掉。
+    if (FLEXingHealerCellLooksLoading(cell)) {
+        self.loadingSkips++;
+        [self _dropRowForKey:key inCollectionView:collectionView];
+        return;
+    }
     BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
 
     // 内容看得见：这已经不是空白行，撤销记录（包括我们自己收成 0.01 的行）。
@@ -1533,6 +1682,19 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         return;
     }
     if (!row) {
+        // 1.7.30 单容器坍陷上限：广告位再多也不会在同一个列表里连着收十几行。
+        // 到了上限还在命中「空白」，说明判据已经把正常内容（骨架屏残余、空状态、
+        // 懒加载占位）当成广告位 —— 此时必须停手，否则越滚越收，宿主布局与分页
+        // 记账越偏，最后整页崩掉。上限只挡「新行」，已收的行照常自动还原。
+        NSUInteger confirmedRows = 0;
+        for (FLEXingHealerBlankRow *existingRow in state.rows.allValues) {
+            if (existingRow.confirms >= kHealerConfirmTicks) confirmedRows++;
+        }
+        if (confirmedRows >= (NSUInteger)kHealerMaxConfirmedRowsPerContainer) {
+            [gStateLock unlock];
+            self.rowLimitHits++;
+            return;
+        }
         row = [FLEXingHealerBlankRow new];
         // 藏掉的是广告类子视图：确定性信号，直接到阈值，第一轮就收掉这一行。
         // 否则（内容还没加载、骨架屏、纯空壳）仍按确认次数走，避免误收真实内容。
@@ -1717,6 +1879,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         [self _dropRowForKey:key inCollectionView:tableView];
         return;
     }
+    // 1.7.30：表格侧同样豁免「正在加载」的行（下拉刷新、骨架 cell、转圈行）。
+    if (FLEXingHealerCellLooksLoading(cell)) {
+        self.loadingSkips++;
+        [self _dropRowForKey:key inCollectionView:tableView];
+        return;
+    }
     BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
     if (!contentInvisible) {
         [self _dropRowForKey:key inCollectionView:tableView];
@@ -1764,6 +1932,16 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         return;
     }
     if (!row) {
+        // 与 collection 侧对称的单容器上限（见 _trackCell）。
+        NSUInteger confirmedRows = 0;
+        for (FLEXingHealerBlankRow *existingRow in state.rows.allValues) {
+            if (existingRow.confirms >= kHealerConfirmTicks) confirmedRows++;
+        }
+        if (confirmedRows >= (NSUInteger)kHealerMaxConfirmedRowsPerContainer) {
+            [gStateLock unlock];
+            self.rowLimitHits++;
+            return;
+        }
         row = [FLEXingHealerBlankRow new];
         row.confirms = hiddenAdSignal ? kHealerConfirmTicks
                                       : (knownClass ? kHealerKnownClassConfirmTicks : 1);
@@ -1829,6 +2007,17 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// IGListCollectionViewLayout 更是整表重算 —— 一帧里被要求几次就是肉眼可见的卡顿。
 - (void)_requestInvalidate:(UIScrollView *)collectionView minInterval:(NSTimeInterval)interval {
     if (!collectionView) return;
+    // 1.7.30：唯一的重排入口，必须自己保证「主线程 + 容器还在窗口上」。
+    // 之前只有表格分支检查 window，collection 分支和调用方（尤其是 stop /
+    // 还原钩子这类可能从后台队列进来的路径）都没有 —— 那是在后台线程改 UIKit
+    // 布局，属于同一类「布局记账被弄坏」的问题。统一收到这里，调用方不用再记。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _requestInvalidate:collectionView minInterval:interval];
+        });
+        return;
+    }
+    if (collectionView.window == nil) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
@@ -1848,10 +2037,25 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         // 表格的行高来自 delegate 的 heightForRowAtIndexPath:，没有 invalidateLayout。
         // 一次「空更新」会让 tableView 重新逐行问高度，不重建 cell、不播动画。
         UITableView *tableView = (UITableView *)collectionView;
+        __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             // 页面已经被 pop / 窗口已摘掉时不要再动它；数据源正在批量更新期间
             // 空更新会抛 NSInternalInconsistencyException —— 自愈绝不能把宿主 App 弄崩。
             if (tableView.window == nil) return;
+            // ─── 1.7.30：滚动中绝不做空更新 ────────────────────────────────
+            // 「收掉空白 → 继续下滑就崩」的最短路径在这里：手指还在拖/惯性滑动时，
+            // 宿主往往正在分页插入行（beginUpdates 还没 endUpdates），此刻我们插一次
+            // 空更新，UIKit 的批量更新事务被搅乱 —— 轻则抛异常留下「更新进行中」的
+            // 坏状态，重则后续任何插入都直接崩。停稳几帧之后再重排。
+            if (tableView.isTracking || tableView.isDragging || tableView.isDecelerating) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [strongSelf _requestInvalidate:tableView minInterval:0];
+                });
+                return;
+            }
             @try {
                 [tableView beginUpdates];
                 [tableView endUpdates];
@@ -2059,15 +2263,28 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         if (container) [containers addObject:container];
     }
     [gStateLock unlock];
-    for (UIScrollView *container in containers) {
-        if ([container isKindOfClass:[UICollectionView class]]) {
-            [[(UICollectionView *)container collectionViewLayout] invalidateLayout];
-        } else if ([container isKindOfClass:[UITableView class]]) {
-            UITableView *tableView = (UITableView *)container;
-            [tableView beginUpdates];
-            [tableView endUpdates];
+
+    // ─── 1.7.30：恢复路径的所有 UIKit 动作必须回主线程，且走同一套护栏 ───────
+    // stop 会被谁调用？规则热重载（后台串行队列，删光规则 / 关开关 / 进安全模式）、
+    // 安装器零规则分支、用户改设置 —— 大部分不是主线程。原来的实现直接在这里
+    // 对每个容器 beginUpdates/endUpdates：那是在后台线程改 UIKit 的批量更新事务，
+    // 且容器可能已经离开窗口、宿主可能正在分页插入、滚动中也可能此刻被问到高度。
+    // 这与「自愈收行把宿主弄崩」是同一类问题（同一个 _requestInvalidate 里的三条
+    // 护栏，这条路径一条都没走），所以这里统一改道，不再自己调 UIKit。
+    NSArray<UIScrollView *> *redo = [containers copy];
+    void (^reflow)(void) = ^{
+        for (UIScrollView *container in redo) {
+            // _requestInvalidate 内部已做：去抖 / window 检查 / 滚动中延后 /
+            // 表格空更新 @try 兜底。interval 传 0 表示这次必须执行。
+            [self _requestInvalidate:container minInterval:0];
         }
+    };
+    if ([NSThread isMainThread]) {
+        reflow();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), reflow);
     }
+
     [self.sizeSourceClasses removeAllObjects];
 }
 
@@ -2111,6 +2328,18 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         if (name.length > 0) exitCalls[name] = @(hits);
     }
     info[@"exitCalls"] = [exitCalls copy];
+    // 1.7.30 三道护栏：先看 ruleGate（没规则就不该有自愈），再看 loadingSkips
+    // （豁免了多少「正在加载」的行），最后看 rowLimitHits（是否撞到单容器上限，
+    // 撞到说明判据开始把正常内容当空白了）。
+    info[@"ruleGate"] = @{
+        @"passed": @(self.ruleGatePassed),
+        @"stops": @(self.ruleGateStops),
+    };
+    info[@"guards"] = @{
+        @"loadingSkips": @(self.loadingSkips),
+        @"rowLimitHits": @(self.rowLimitHits),
+        @"maxConfirmedRowsPerContainer": @(kHealerMaxConfirmedRowsPerContainer),
+    };
     info[@"perf"] = @{
         @"tickCount": @(self.tickCount),
         @"tickBudgetMs": @(kHealerTickBudget * 1000.0),

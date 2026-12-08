@@ -32,6 +32,12 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 @interface FLEXingUnitRecord : NSObject
 @property (nonatomic, copy)   NSString *ruleUUID;
 @property (nonatomic, copy)   NSString *idempotentKey;
+// 1.7.31（审查 F2-5）：卸载时直接按记录还原，不再从 idempotentKey 反解 —— 选择器含
+// `+` / `-`（set-frame:、foo+bar:、带连字符的 Swift 桥接名）时字符串拆分会错位，
+// objc_getClass 失败 → 钩子没还原但记录已清空，热重载后旧钩子残留。
+@property (nonatomic, copy)   NSString *className;
+@property (nonatomic, copy)   NSString *selector;
+@property (nonatomic)         BOOL      isClassMethod;
 @property (nonatomic)         IMP       originalIMP;
 @property (nonatomic, strong) FLEXingUnitIMPHolder *impHolder;
 @property (nonatomic, assign) NSInteger hitCount;
@@ -41,11 +47,13 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 @end
 
 // ─── 待安装记录（类未加载时登记） ─────────────────────────────────────────────
-
-static const NSInteger kMaxRescanRetries = 5;
+// 1.7.31（审查 F2-2）：不再有「最大重试次数」。条目数以规则数为上限，每轮重扫只是对
+// 每个类名 objc_getClass 一次；类什么时候加载进来就什么时候装上。规则被卸载 / 热重载
+// 重建时整表清空，不会跨代残留（见 uninstallAllRules）。
 
 @interface FLEXingPendingRule : NSObject
 @property (nonatomic, strong) FLEXingRule *rule;
+/// 诊断用：这条规则经历过了多少轮重扫。
 @property (nonatomic) NSInteger retryCount;
 @end
 
@@ -298,6 +306,9 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     FLEXingUnitRecord *record = [FLEXingUnitRecord new];
     record.ruleUUID       = rule.ruleUUID;
     record.idempotentKey  = iKey;
+    record.className      = rule.className;
+    record.selector       = rule.selector;
+    record.isClassMethod  = rule.isClassMethod;
     record.originalIMP    = originalIMP;
     record.impHolder      = impHolder;
     record.hitCount       = 0;
@@ -1269,6 +1280,12 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 - (BOOL)uninstallRule:(FLEXingRule *)rule needsReboot:(BOOL *)needsReboot {
     NSString *iKey = idempotentKey(rule.className, rule.selector, rule.isClassMethod);
     [_lock lock];
+    // 规则被撤销时，它在「类未加载」队列里的登记也要一起走 —— 否则类之后加载进来
+    // 会把一条已删除的规则装回去。
+    NSIndexSet *pendingIndexes = [_pending indexesOfObjectsPassingTest:^BOOL(FLEXingPendingRule *p, NSUInteger idx, BOOL *stop) {
+        return [p.rule.ruleUUID isEqualToString:rule.ruleUUID];
+    }];
+    [_pending removeObjectsAtIndexes:pendingIndexes];
     FLEXingUnitRecord *record = _installed[iKey];
     if (!record) {
         [_lock unlock];
@@ -1301,14 +1318,22 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 
 - (void)uninstallAllRules {
     [_lock lock];
-    // 迭代已安装记录，逐一恢复（尽力而为）
+    // 迭代已安装记录，逐一恢复（尽力而为）。按记录里保存的类名 / 选择器还原，
+    // 不再反解 idempotentKey（见 FLEXingUnitRecord）。
     for (NSString *iKey in _installed.allKeys) {
         FLEXingUnitRecord *record = _installed[iKey];
-        if (record.originalIMP) {
-            // 解析 iKey（格式：className[+-]selector）
-            NSRange pmRange = [iKey rangeOfString:@"+"];
-            if (pmRange.location == NSNotFound) pmRange = [iKey rangeOfString:@"-"];
-            if (pmRange.location != NSNotFound) {
+        if (record.originalIMP && record.className.length > 0 && record.selector.length > 0) {
+            Class c = objc_getClass(record.className.UTF8String);
+            if (c) {
+                Class lc = record.isClassMethod ? object_getClass(c) : c;
+                Method m = class_getInstanceMethod(lc, NSSelectorFromString(record.selector));
+                if (m) method_setImplementation(m, record.originalIMP);
+            }
+        } else if (record.originalIMP) {
+            // 兜底（理论上不会再有）：按原键格式 className[+-]selector 拆最后一个符号位。
+            NSRange pmRange = [iKey rangeOfString:@"+" options:NSBackwardsSearch];
+            if (pmRange.location == NSNotFound) pmRange = [iKey rangeOfString:@"-" options:NSBackwardsSearch];
+            if (pmRange.location != NSNotFound && pmRange.location > 0 && pmRange.location + 1 < iKey.length) {
                 NSString *cls = [iKey substringToIndex:pmRange.location];
                 NSString *sel = [iKey substringFromIndex:pmRange.location + 1];
                 BOOL isCls = [[iKey substringWithRange:pmRange] isEqualToString:@"+"];
@@ -1325,6 +1350,8 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     FLEXingCumulativeStoreRecords(_installed);
     [_installed removeAllObjects];
     [_byUUID removeAllObjects];
+    // 「类未加载」队列一并清空：热重载紧接着按最新快照重新登记，被删除的规则不会残留。
+    [_pending removeAllObjects];
     [_lock unlock];
 }
 
@@ -1343,32 +1370,35 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 // ─── 类延迟加载重扫 ───────────────────────────────────────────────────────────
 
 - (void)rescanPendingRules {
+    // 1.7.31（审查 F2-2）：整轮在锁内完成。以前「锁内拷快照 → 锁外 retryCount++ →
+    // 锁内整体重建 _pending」在并发重扫时互相覆盖；而且 _dyld_register_func_for_add_image
+    // 注册时会对已加载的每个 image 立即回调（数百次），kMaxRescanRetries=5 在目标类
+    // 还没加载时就被烧完，延迟加载的类的规则被永久标「未生效」并丢弃。
     [_lock lock];
-    NSArray<FLEXingPendingRule *> *snapshot = [_pending copy];
-    [_lock unlock];
-
+    if (_pending.count == 0) {
+        [_lock unlock];
+        return;
+    }
+    NSMutableArray<FLEXingPendingRule *> *ready = [NSMutableArray array];
     NSMutableArray<FLEXingPendingRule *> *stillPending = [NSMutableArray array];
-
-    for (FLEXingPendingRule *p in snapshot) {
+    for (FLEXingPendingRule *p in _pending) {
         p.retryCount++;
-        if (p.retryCount > kMaxRescanRetries) {
-            p.rule.installStatus = @"未生效（超过最大重试次数）";
-            NSLog(@"[FlexPatch] ⚠ 规则 %@ 超过重试上限，标记未生效", p.rule.ruleUUID);
-            continue;
-        }
         Class c = objc_getClass(p.rule.className.UTF8String);
         if (c) {
-            [self installRule:p.rule]; // 类已加载，尝试安装
+            [ready addObject:p];
         } else {
             [stillPending addObject:p];
         }
     }
-
-    [_lock lock];
-    // 重建 pending 列表：移除已超限的，保留仍未加载的
-    [_pending removeAllObjects];
-    [_pending addObjectsFromArray:stillPending];
+    // 先原子地换掉队列：安装期间再来的重扫不会重复处理同一批。
+    _pending = stillPending;
     [_lock unlock];
+
+    // installRule 自己要拿锁，必须在锁外调用。安装失败（方法不存在等）的规则不再回队列，
+    // 状态由 installRule 写在 rule.installStatus 上。
+    for (FLEXingPendingRule *p in ready) {
+        [self installRule:p.rule];
+    }
 }
 
 // ─── 查询 ─────────────────────────────────────────────────────────────────────

@@ -21,6 +21,10 @@ typedef void (^FLEXingAdProbeCompletion)(NSArray<NSDictionary *> *candidates,
 
 @interface FLEXingNetworkAdBlocker : NSObject
 
+/// 1.7.31：由 installer 在准入门禁之后显式调用 —— +load 不再读盘/装钩子，
+/// 改在授权进程里、App 创建任何 WKWebView 之前把两条透明钩子装好（幂等）。
++ (void)armHooksIfAllowed;
+
 /// 已下线：installer 恒传 NO；保留 API 用于兼容旧规则/旧配置，不再注册拦截。
 + (void)setEnabled:(BOOL)enabled hostKeywords:(nullable NSArray<NSString *> *)keywords;
 + (BOOL)isEnabled;

@@ -11,8 +11,12 @@
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
 #import "Shared/FLEXingUIStyle.h"
+#import "Shared/FLEXingNoticePanel.h"
+#import "Shared/FLEXingProcessIdentity.h"
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
+#import "Patches/FLEXingRuleStore.h"
+#import "Patches/FLEXingLaunchGuard.h"
 #import "Patches/FLEXingLazyLoadController.h"
 #import "Patches/FLEXingViewEngine.h"
 #import <rootless.h>
@@ -41,6 +45,18 @@ static BOOL flexingPanelEntryRegistered = NO;
 // 避免对未启用 FLEX 的进程产生任何额外开销。
 static BOOL flexpatchRulesActive = NO;
 
+/// 规则在本进程「真的会生效」吗？三条件缺一不可：允许装补丁、没进安全模式、
+/// 库里确实有启用中的规则。
+/// 之前这条判断在各处被简化成「走到这里就 = YES」（bootstrap 里直接赋值 YES），
+/// 于是零规则 / 安全模式的进程也把 UIView didMoveToSuperview 的钩子点亮，
+/// 每秒还在视图树上做全量补扫 —— 与「开关关着还在跑」是同一类越界。
+static BOOL FLEXingRulesShouldBeActiveForBundle(NSString *bundleID) {
+    if (bundleID.length == 0) return NO;
+    if (!FLEXingIsBundleAdmittedForPatches(bundleID)) return NO;
+    if ([[FLEXingLaunchGuard sharedGuard] shouldSkipAllRulesForBundle:bundleID]) return NO;
+    return [[FLEXingRuleStore sharedStore] hasEnabledRulesForBundle:bundleID];
+}
+
 // 递归遍历已存在的视图树，补上 didMoveToSuperview hook 覆盖不到的早期视图。
 static void FLEXingApplyDeferredRulesToViewTree(UIView *view) {
     if (!flexpatchRulesActive || !view) return;
@@ -50,9 +66,29 @@ static void FLEXingApplyDeferredRulesToViewTree(UIView *view) {
     }
 }
 
+/// 供 installer 在热重载 / 卸载后调用（声明见 FLEXingRuleInstaller.h，weak）。
+/// 规则是运行中加进来的时候，注入入口早已跑完，标志还停在「没有规则」的 NO，
+/// 必须由这里翻回来，否则新加的 L2/L3 规则要等下次冷启动才生效。
+static void FLEXingInstallRuleViewHooksOnce(void);
+
+void FLEXingSetPatchRulesActive(BOOL active) {
+    flexpatchRulesActive = active;
+    if (!active) return;
+    // 1.7.31：运行中才授权的进程（%ctor 走的是 skip.disabled / 仅备用跳过分支）在构造期
+    // 没装 UIView 钩子；这里补装，否则 L2/L3 热路径永远不触发（幂等，只装一次）。
+    FLEXingInstallRuleViewHooksOnce();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (UIWindow *window in UIApplication.sharedApplication.windows) {
+            FLEXingApplyDeferredRulesToViewTree(window);
+        }
+    });
+}
+
 static id (*FLXGetManager)();
 static SEL (*FLXRevealSEL)();
-static Class (*FLXWindowClass)();
+// 1.7.31：不再是文件级 static —— FLEXingLazyLoadController 运行中延迟载入 FLEX 时要填它，
+// 否则延迟路径下 FLEX 窗口识别不到自己（安全窗口标记 / 手势排除都失效）。
+Class (*FLXWindowClass)(void) = NULL;
 
 typedef void (^FLEXingGlobalsRowAction)(__kindof UITableViewController *host);
 
@@ -64,108 +100,30 @@ inline BOOL isFLEXingManagerProcess() {
 // FLEX4BetaAutoFlexOptionAMarker
 // AutoFLEX-style runtime guard: allow the framework filter to reach UIKit apps,
 // then stop immediately unless the process looks like a foreground app bundle.
+//
+// 1.7.31：三个判定函数的实现统一收口到 Shared/FLEXingProcessIdentity.h（F3-2）——
+// 以前这里与 FLEXingNetworkAdBlocker 各有一份「扩展 / 服务进程」判据，一份多认
+// /Extensions/、一份多认 bundle id 黑名单。函数名保留：构建期
+// flex4-autoflex-option-a.py 按调用点做锚点匹配。
 static BOOL FLEX4BetaPathIsAppExtension(NSString *path) {
-    return path.length > 0 && ([path containsString:@".appex/"] || [path hasSuffix:@".appex"] || [path containsString:@"/PlugIns/"]);
+    return FLEXingProcessPathIsAppExtension(path);
 }
 
 static BOOL FLEX4BetaPathLooksLikeAppBundle(NSString *path) {
-    if (path.length == 0 || FLEX4BetaPathIsAppExtension(path)) {
-        return NO;
-    }
-
-    if ([path hasSuffix:@".app"] || [path containsString:@".app/"]) {
-        return YES;
-    }
-
-    NSArray<NSString *> *appContainerFragments = @[
-        @"/Bundle/Application/",
-        @"/Containers/Bundle/Application/",
-        @"/var/containers/Bundle/Application/",
-        @"/private/var/containers/Bundle/Application/",
-        @"/var/mobile/Containers/Bundle/Application/",
-        @"/private/var/mobile/Containers/Bundle/Application/"
-    ];
-
-    for (NSString *fragment in appContainerFragments) {
-        if ([path containsString:fragment]) {
-            return YES;
-        }
-    }
-
-    return NO;
+    return FLEXingProcessPathLooksLikeAppBundle(path);
 }
 
 static BOOL FLEX4BetaBundleIdentifierLooksUnsafe(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) {
-        return YES;
-    }
-
-    NSArray<NSString *> *unsafePrefixes = @[
-        @"com.apple.WebKit.",
-        @"com.apple.runningboard",
-        @"com.apple.backboard",
-        @"com.apple.frontboard.systemappservices",
-        @"com.apple.mobileactivationd",
-        @"com.apple.mobileassetd",
-        @"com.apple.networkextension",
-        @"com.apple.security",
-        @"com.apple.xpc.",
-        // 系统分享面板 / 分享服务 / 文档服务：它们会承载「更多」活动列表，
-        // 被注入后一旦加载 FLEX 或写共享偏好，就是「点更多直接闪退」的现场。
-        @"com.apple.share",
-        @"com.apple.ShareSheet",
-        @"com.apple.UIKit.activityviewservice",
-        @"com.apple.UIKit.ActivityViewService",
-        @"com.apple.FileProvider",
-        @"com.apple.DocumentManager",
-        @"com.apple.MobileSMS.MessagesViewService"
-    ];
-
-    for (NSString *prefix in unsafePrefixes) {
-        if ([bundleIdentifier hasPrefix:prefix]) {
-            return YES;
-        }
-    }
-
-    return NO;
+    return FLEXingProcessBundleIdentifierLooksUnsafe(bundleIdentifier);
 }
 
-// 分享扩展 / 分享面板宿主 / XPC 服务进程判定：只用 Foundation 的路径与 bundle id，
-// 不读共享偏好、不碰 jbroot。命中后 %ctor 立刻 return —— 这类进程是系统自己的
-// UI 服务，注入侧任何动作（加载 FLEX、装钩子、写共享 plist）都可能让它崩，
-// 用户看到的现象就是「分享面板点『更多』闪退」。
+// 分享扩展 / 分享面板宿主 / XPC 服务 / 远程视图宿主 / FLEXingManager 自身：只用
+// Foundation 的路径与 bundle id，不读共享偏好、不碰 jbroot。命中后 %ctor 立刻 return
+// —— 这类进程是系统自己的 UI 服务，注入侧任何动作（加载 FLEX、装钩子、写共享
+// plist、落 trace）都可能让它崩，用户看到的现象就是「分享面板点『更多』闪退」。
+// 它必须是 %ctor 的第一行（F1-3），早于任何 Force Open 日志 / trace / 偏好读取。
 static BOOL FLEX4BetaIsShareServiceProcess(void) {
-    NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
-    NSString *executablePath = NSProcessInfo.processInfo.arguments.firstObject ?: @"";
-
-    if (FLEX4BetaPathIsAppExtension(bundlePath) || FLEX4BetaPathIsAppExtension(executablePath)) {
-        return YES;
-    }
-    if ([bundlePath containsString:@".xpc"] || [executablePath containsString:@".xpc"]) {
-        return YES;
-    }
-
-    NSString *bundleIdentifier = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    if (FLEX4BetaBundleIdentifierLooksUnsafe(bundleIdentifier)) {
-        return YES;
-    }
-
-    NSArray<NSString *> *servicePrefixes = @[
-        @"com.apple.share",
-        @"com.apple.ShareSheet",
-        @"com.apple.UIKit.activityviewservice",
-        @"com.apple.UIKit.ActivityViewService",
-        @"com.apple.FileProvider",
-        @"com.apple.DocumentManager",
-        @"com.apple.MobileSMS.MessagesViewService"
-    ];
-    for (NSString *prefix in servicePrefixes) {
-        if ([bundleIdentifier hasPrefix:prefix]) {
-            return YES;
-        }
-    }
-
-    return NO;
+    return FLEXingProcessIsServiceOrExtension();
 }
 
 inline bool isLikelyUIProcess() {
@@ -424,7 +382,13 @@ static id FLEX4BetaPerformNoArg(id target, NSString *selectorName) {
     }
 
     BOOL next = !FLEX4BetaIsForceOpenBundle(bundle);
-    FLEX4BetaSetForceOpenBundle(bundle, next);
+    // 1.7.31：Force Open 列表在共享偏好里，沙盒 App 进程写不进去。以前写失败被静默
+    // 吞掉，用户点了没有任何反馈；现在失败就明确提示去 Manager 里设置。
+    if (!FLEX4BetaSetForceOpenBundle(bundle, next)) {
+        FLEXingShowNotice(@"无法保存 Force Open",
+                          @"当前进程没有共享偏好的写权限（沙盒 App）。请在 FLEXingManager 的「应用加载」里为该 App 打开「启用 FLEX」。");
+        return;
+    }
     [self.tableView reloadData];
 }
 
@@ -611,13 +575,17 @@ static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
     [[FLEXingLazyLoadController sharedController] startForBundle:bundleID];
 
     // 4. 允许 UIView 在进入父视图时匹配 L2/L3 规则（元素隐藏/透明/回收）
-    flexpatchRulesActive = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        for (UIWindow *window in UIApplication.sharedApplication.windows) {
-            FLEXingApplyDeferredRulesToViewTree(window);
-        }
-    });
+    //    1.7.30：不再无条件点亮 —— 零规则 / 安全模式 / 未授权时钩子和补扫都是纯开销，
+    //    而且会让「本进程在跑规则」这个判断与真实情况不符（后续按它做的决策全歪）。
+    flexpatchRulesActive = FLEXingRulesShouldBeActiveForBundle(bundleID);
+    if (flexpatchRulesActive) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            for (UIWindow *window in UIApplication.sharedApplication.windows) {
+                FLEXingApplyDeferredRulesToViewTree(window);
+            }
+        });
+    }
 
     // 5. FLEX 视图选择器：选中元素后显示「＋ 添加到规则」
     //    必须在 libFLEX 载入之后安装，Logos 的 %hook 此时才找得到 FLEX 的类。
@@ -703,6 +671,53 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     [manager performSelector:show];
 }
 
+// ─── 1.7.31：Logos 钩子分组（审查 F1-2）────────────────────────────────────────
+// 未分组的 %hook 由 Logos 在用户 %ctor 之前自动 %init，等于装进**每一个**被注入的
+// UIKit 进程（SpringBoard、设置/信息等系统 App、分享面板宿主）。现在全部进组，
+// 由 %ctor 在准入门禁之后显式 %init：
+//   · FLEXingUI   —— FLEX 面板相关（窗口手势、状态栏入口、sheet 半高、FLEX 窗口外观归一）；
+//   · FLEXingRules—— L2/L3 元素规则的 didMoveToSuperview 热路径，运行中授权时按需补装。
+// 每组只能 %init 一次（重复 %init 会让 %orig 链指向自己的钩子 → 无限递归），
+// 统一经 FLEXingInstall*HooksOnce 安装。
+static void FLEXingInstallFLEXUIHooksOnce(void);
+
+// 已经是 key 的窗口不会再触发 becomeKeyWindow：FLEX 在运行中才延迟载入时，
+// 入口手势要在这里补挂到现有窗口上（主线程）。
+static NSHashTable<UIWindow *> *FLEXingWindowsWithGestures(void) {
+    if (!windowsWithGestures) {
+        windowsWithGestures = [NSHashTable weakObjectsHashTable];
+    }
+    return windowsWithGestures;
+}
+
+static void FLEXingAttachEntryGestureToWindowIfNeeded(UIWindow *window) {
+    if (!initialized || !manager || !show || !window) return;
+    BOOL isFLEXWindow = FLXWindowClass && [window isKindOfClass:FLXWindowClass()];
+    if (isFLEXWindow || [window isKindOfClass:[UIStatusBarWindow class]]) return;
+    if ([FLEXingWindowsWithGestures() containsObject:window]) return;
+    [FLEXingWindowsWithGestures() addObject:window];
+
+    // Add 3-finger long-press gesture for apps without a status bar
+    UILongPressGestureRecognizer *tap = [[UILongPressGestureRecognizer alloc] initWithTarget:manager action:show];
+    tap.minimumPressDuration = .5;
+    tap.numberOfTouchesRequired = 3;
+    [window addGestureRecognizer:tap];
+}
+
+/// 供 FLEXingLazyLoadController 在延迟载入 FLEX 之后调用（主线程）：
+/// 补装 FLEX UI 钩子，并把入口手势挂到已经存在的窗口上。
+void FLEXingFLEXUIDidBecomeAvailable(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ FLEXingFLEXUIDidBecomeAvailable(); });
+        return;
+    }
+    FLEXingInstallFLEXUIHooksOnce();
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        FLEXingAttachEntryGestureToWindowIfNeeded(window);
+    }
+}
+
+%group FLEXingUI
 %hook UIWindow
 - (BOOL)_shouldCreateContextAsSecure {
     if (isFLEXingManagerProcess()) {
@@ -718,9 +733,7 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         return;
     }
 
-    BOOL needsGesture = ![windowsWithGestures containsObject:self];
     BOOL isFLEXWindow = FLXWindowClass && [self isKindOfClass:FLXWindowClass()];
-    BOOL isStatusBar  = [self isKindOfClass:[UIStatusBarWindow class]];
     BOOL shouldAutoShow = !didAutoShowExplorer && !isSpringBoardProcess() && currentBundleAllowsFLEX && currentBundleShouldAutoShow;
 
     if (shouldAutoShow && !isFLEXWindow && manager && show) {
@@ -740,16 +753,7 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         });
     }
 
-    if (needsGesture && !isFLEXWindow && !isStatusBar && manager && show) {
-        [windowsWithGestures addObject:self];
-
-        // Add 3-finger long-press gesture for apps without a status bar
-        UILongPressGestureRecognizer *tap = [[UILongPressGestureRecognizer alloc] initWithTarget:manager action:show];
-        tap.minimumPressDuration = .5;
-        tap.numberOfTouchesRequired = 3;
-
-        [self addGestureRecognizer:tap];
-    }
+    FLEXingAttachEntryGestureToWindowIfNeeded(self);
 }
 %end
 
@@ -769,19 +773,39 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
 %hook _UISheetPresentationController
 - (id)initWithPresentedViewController:(id)present presentingViewController:(id)presenter {
     self = %orig;
-    if (!isFLEXingManagerProcess() && [present isKindOfClass:%c(FLEXNavigationController)]) {
-        // Enable half height sheet
-        if ([self respondsToSelector:@selector(_presentsAtStandardHalfHeight)]) {
-            self._presentsAtStandardHalfHeight = YES;
-        } else {
-            self._detents = @[[%c(_UISheetDetent) _mediumDetent], [%c(_UISheetDetent) _largeDetent]];
+    // 1.7.31（审查 F2-6）：检查的是 getter、发的是 setter，且兜底数组在类缺失时会是 @[nil]
+    // （直接抛异常）。这些私有 selector / 类随 iOS 版本会消失，而 FLEX 每次以 sheet 弹出
+    // 都会走这里 —— 整段包 @try，每个 setter 单独 respondsToSelector，类取不到就跳过。
+    if (!isFLEXingManagerProcess() && initialized && [present isKindOfClass:%c(FLEXNavigationController)]) {
+        @try {
+            // Enable half height sheet
+            if ([self respondsToSelector:@selector(_setPresentsAtStandardHalfHeight:)]) {
+                [self _setPresentsAtStandardHalfHeight:YES];
+            } else {
+                Class detentClass = %c(_UISheetDetent);
+                if (detentClass && [self respondsToSelector:@selector(_setDetents:)]) {
+                    id medium = [(id)detentClass _mediumDetent];
+                    id large = [(id)detentClass _largeDetent];
+                    if (medium && large) {
+                        [self _setDetents:@[medium, large]];
+                    }
+                }
+            }
+            // Start fullscreen, 0 for half height
+            if ([self respondsToSelector:@selector(_setIndexOfCurrentDetent:)]) {
+                [self _setIndexOfCurrentDetent:1];
+            }
+            // Don't expand unless dragged up
+            if ([self respondsToSelector:@selector(_setPrefersScrollingExpandsToLargerDetentWhenScrolledToEdge:)]) {
+                [self _setPrefersScrollingExpandsToLargerDetentWhenScrolledToEdge:NO];
+            }
+            // Don't dim first detent
+            if ([self respondsToSelector:@selector(_setIndexOfLastUndimmedDetent:)]) {
+                [self _setIndexOfLastUndimmedDetent:1];
+            }
+        } @catch (__unused NSException *exception) {
+            // 私有 API 与当前系统版本不匹配：放弃半高 sheet 配置，FLEX 仍以默认样式弹出。
         }
-        // Start fullscreen, 0 for half height
-        self._indexOfCurrentDetent = 1;
-        // Don't expand unless dragged up
-        self._prefersScrollingExpandsToLargerDetentWhenScrolledToEdge = NO;
-        // Don't dim first detent
-        self._indexOfLastUndimmedDetent = 1;
     }
     
     return self;
@@ -799,8 +823,84 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
 }
 %end
 
+// FLEX 窗口内每一个新入窗的视图都过一次轻量归一：只处理 UILabel / UITextField /
+// UITextView / UIButton 自身（O(1)，不递归），把宿主 App 通过 UIAppearance 塞进来的
+// 自定义字体换成同字号系统字体、把透明文字色换成统一主文字色。宿主 App 自己的
+// 窗口一律直接 return，不改动任何东西。表格滚动时复用的新 cell 也会在这里被覆盖。
+%hook UIView
+- (void)didMoveToWindow {
+    %orig;
+
+    // 热路径守卫：FLEX UI 还没载入时直接返回，不给宿主 App 的视图入窗
+    // 增加任何额外开销。
+    if (!initialized) return;
+
+    // 再判断窗口是不是 FLEX 自己的：只做 class_getName 前缀比较，零字符串分配；
+    // 管理 App 自己的窗口（类名不以 FLEX 开头）同样在这里被挡掉。
+    UIWindow *window = self.window;
+    if (!FLEXingIsFLEXWindow(window)) return;
+    if (isFLEXingManagerProcess()) return;
+
+    if ([self isKindOfClass:[UINavigationBar class]]) {
+        FLEXingStyleNavigationBar((UINavigationBar *)self);
+    } else if ([self isKindOfClass:[UIToolbar class]]) {
+        FLEXingStyleToolbarView((UIToolbar *)self);
+    }
+    FLEXingNormalizeTextView(self);
+}
+%end
+%end // FLEXingUI
+
+// ─── L2/L3 元素规则：视图进入父视图时匹配 class 并应用 ────────────────────────
+// 之前 FLEXingViewEngine 只把 L2/L3 规则登记为 deferredRules，却没有触发点，
+// 导致「隐藏元素 / 透明 / 移除交互」这类规则永远不生效。这里在 UIView 的
+// didMoveToSuperview 上做一次廉价匹配（仅在目标 App 且存在规则时执行）。
+%group FLEXingRules
+%hook UIView
+- (void)didMoveToSuperview {
+    %orig;
+
+    if (!flexpatchRulesActive || self.superview == nil) {
+        return;
+    }
+    FLEXingViewEngine *engine = [FLEXingViewEngine sharedEngine];
+    if (!engine.hasDeferredRules) {
+        return;
+    }
+    [engine applyDeferredRulesToView:self];
+}
+%end
+%end // FLEXingRules
+
+// 两组钩子的唯一安装入口（幂等）。%ctor 在准入门禁之后调用；运行中才授权 / 才载入
+// FLEX 的进程由 FLEXingSetPatchRulesActive / FLEXingLazyLoadController 补调。
+static void FLEXingInstallFLEXUIHooksOnce(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    %init(FLEXingUI);
+}
+
+static void FLEXingInstallRuleViewHooksOnce(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    %init(FLEXingRules);
+}
+
 %ctor {
     currentBundleIdentifier = NSBundle.mainBundle.bundleIdentifier ?: @"";
+
+    // ─── 第一道闸（1.7.31，审查 F1-3）：分享扩展 / 分享面板宿主 / 系统 XPC 服务 /
+    // 远程视图宿主 / FLEXingManager 自身 —— 立刻退出，不写 trace、不读共享偏好、
+    // 不写 Force Open 日志、不 dlopen libFLEX。
+    // 它必须排在所有事情之前：以前 Force Open 的「Constructor Reached」日志先于它执行，
+    // 而那是对共享 plist 的 read-modify-write —— 与「注入进程绝不写共享 plist」相悖。
+    // Logos 钩子现在全在 %group 里、由本 %ctor 在准入门禁之后才 %init，
+    // 这里先行返回即保证进程内零钩子、零 IO。
+    if (FLEX4BetaIsShareServiceProcess()) {
+        return;
+    }
 
     BOOL FLEX4BetaEarlyForceOpenSelected = FLEX4BetaIsForceOpenBundle(currentBundleIdentifier);
     if (FLEX4BetaEarlyForceOpenSelected) {
@@ -812,21 +912,15 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEX4BetaAppendForceOpenLaunchLog(currentBundleIdentifier, FLEXingDisplayNameForCurrentProcess(), @"Constructor Reached", earlyDetail);
     }
 
-    // 分享扩展 / 分享面板宿主 / 系统 XPC 服务：立刻退出，不写 trace、不读共享偏好、
-    // 不 dlopen libFLEX。Logos 的 %hook 在 %ctor 之前就装上了，但所有钩子都有
-    // initialized / flexpatchRulesActive 门禁，这里先行返回即可保证进程内完全惰性。
-    if (FLEX4BetaIsShareServiceProcess()) {
-        return;
-    }
-
     FLEXingTraceLaunch(@"ctor.reached",
         [NSString stringWithFormat:@"exec=%@ bundlePath=%@ mainExec=%@",
             NSProcessInfo.processInfo.arguments.firstObject ?: @"",
             NSBundle.mainBundle.bundlePath ?: @"",
             NSBundle.mainBundle.executablePath ?: @""]);
 
+    // Manager 的 bundle id 已在 FLEXingProcessBundleIdentifierLooksUnsafe 里（上面已早退），
+    // 这里保留一道兜底：救援控制台必须零注入副作用。
     if (isFLEXingManagerProcess()) {
-        FLEXingTraceLaunch(@"skip.manager", @"FLEXingManager process; tweak intentionally inactive.");
         HBLogInfo(@"FLEXing: Skipping manager app process.");
         return;
     }
@@ -862,8 +956,12 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     // hook、通知监听），哪怕用户从没在「应用加载」里勾选过它、也没有规则。
     // 现在未登记 = 未授权，下面的 skip.disabled 分支会让 %ctor 直接 return，
     // 连 libFLEX 都不 dlopen。ForceOpen / SpringBoard / 备用跳过仍按原样放行。
+    // 1.7.30：Force Open 只负责「把 FLEX 面板压进这个 App」，不再顺带授予补丁准入。
+    // 否则在 Force Open 列表里点过一次的 App 会永久准入 —— 用户把规则开关关掉也
+    // 照样注入运行（中国移动就是这样在零规则状态下跑起了占位自愈）。Force Open
+    // 会写入 Enabled=YES，所以「Force Open 过、没动过开关」的 App 仍会被准入。
     BOOL currentBundleAllowsPatches =
-        springBoardProcess || currentBundleForceOpen ||
+        springBoardProcess ||
         FLEXingIsBundleAdmittedForPatches(currentBundleIdentifier);
     // 「启动广告备用跳过」是独立开关：用户可能只为某 App 打开它而关掉 FLEX UI
     // 与规则。此时下面这道门禁会直接 return，installer 根本不被调用，而 watcher
@@ -872,12 +970,13 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         FLEXingIsAdSkipFallbackEnabledForBundle(currentBundleIdentifier);
 
     FLEXingTraceLaunch(@"settings",
-        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ admitted=%@ forceOpen=%@ autoShow=%@ adSkipFallback=%@",
+        [NSString stringWithFormat:@"prefs=%@ exists=%@ enabled=%@ patches=%@ admitted=%@ admitReason=%@ forceOpen=%@ autoShow=%@ adSkipFallback=%@",
             FLEXingPreferencesPath(),
             [[NSFileManager defaultManager] fileExistsAtPath:FLEXingPreferencesPath()] ? @"YES" : @"NO",
             FLEXingIsBundleEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
             FLEXingIsPatchesEnabled(currentBundleIdentifier) ? @"YES" : @"NO",
             FLEXingIsBundleAdmittedForPatches(currentBundleIdentifier) ? @"YES" : @"NO",
+            FLEXingPatchesAdmissionReason(currentBundleIdentifier),
             currentBundleForceOpen ? @"YES" : @"NO",
             FLEXingShouldAutoShowBundle(currentBundleIdentifier) ? @"YES" : @"NO",
             currentBundleAllowsAdSkipFallback ? @"YES" : @"NO"]);
@@ -895,6 +994,13 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         HBLogInfo(@"FLEXing: Disabled for %@. Enable FLEX or patches for this app and restart it.", currentBundleIdentifier);
         return;
     }
+
+    // ─── 准入已过：此时才装 Logos 钩子（F1-2）──────────────────────────────────
+    // FLEX UI 组覆盖窗口手势 / 状态栏入口 / sheet / FLEX 窗口外观（含 FLEXingLazyLoadController
+    // 运行中延迟载入 FLEX 的路径 —— 那条路径只会从下面或 installForCurrentBundle 启动）；
+    // 规则组覆盖 L2/L3 热路径（运行中才生效时由 FLEXingSetPatchRulesActive 兜底补装）。
+    FLEXingInstallFLEXUIHooksOnce();
+    FLEXingInstallRuleViewHooksOnce();
 
 #if TARGET_OS_SIMULATOR
     NSString *standardPath = realPath(@"/Library/MobileSubstrate/DynamicLibraries/libFLEX.dylib");
@@ -975,15 +1081,17 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
         }
     }
 
-    if (handle || flexAlreadyLoaded()) {
+    // 1.7.31（审查 F1-8）：FLEX 被别的 tweak 预先加载过时，也要尊重本 App 的「启用 FLEX」
+    // 开关 —— 否则用户只开了补丁、关了 FLEX UI 的 App 照样初始化 manager、注册手势、开网络监控。
+    if ((handle || flexAlreadyLoaded()) && currentBundleAllowsFLEX) {
         // FLEXing.dylib itself does not hard-link against libFLEX.dylib,
         // instead libFLEX.dylib provides getters for the relevant class
         // objects so that it can be updated independently of THIS tweak.
-        FLXGetManager = (id(*)())dlsym(handle, "FLXGetManager");
-        FLXRevealSEL = (SEL(*)())dlsym(handle, "FLXRevealSEL");
-        FLXWindowClass = (Class(*)())dlsym(handle, "FLXWindowClass");
+            FLXGetManager = (id(*)())dlsym(handle, "FLXGetManager");
+            FLXRevealSEL = (SEL(*)())dlsym(handle, "FLXRevealSEL");
+            FLXWindowClass = (Class(*)())dlsym(handle, "FLXWindowClass");
 
-        FLEXingTraceLaunch(@"flex.symbols",
+            FLEXingTraceLaunch(@"flex.symbols",
             [NSString stringWithFormat:@"getManager=%@ revealSEL=%@ windowClass=%@",
                 FLXGetManager ? @"OK" : @"NULL", FLXRevealSEL ? @"OK" : @"NULL", FLXWindowClass ? @"OK" : @"NULL"]);
         if (FLXGetManager && FLXRevealSEL) {
@@ -992,7 +1100,7 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
             enableNetworkMonitoringIfPossible();
             FLEXingRegisterPanelEntryIfPossible();
 
-            windowsWithGestures = [NSHashTable weakObjectsHashTable];
+            FLEXingWindowsWithGestures();
             initialized = YES;
             if (currentBundleForceOpen) {
                 FLEX4BetaLogForceOpenLaunch(@"Initialized", @"FLEX manager and reveal selector resolved.");
@@ -1025,18 +1133,19 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     // 「去广告 / Hook 规则」开着，规则仍要安装生效：走一条不依赖 FLEX 的规则路径。
     if (!initialized && currentBundleAllowsPatches) {
         [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
-        flexpatchRulesActive = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            for (UIWindow *window in UIApplication.sharedApplication.windows) {
-                FLEXingApplyDeferredRulesToViewTree(window);
-            }
-        });
+        // 同上：装载结果决定热路径要不要开，而不是「走到这里就开」。
+        flexpatchRulesActive = FLEXingRulesShouldBeActiveForBundle(currentBundleIdentifier);
+        if (flexpatchRulesActive) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                for (UIWindow *window in UIApplication.sharedApplication.windows) {
+                    FLEXingApplyDeferredRulesToViewTree(window);
+                }
+            });
+        }
         HBLogInfo(@"[FlexPatch] 未启用 FLEX UI，已按补丁开关安装规则（%@）", currentBundleIdentifier);
     }
-}
 
-%ctor {
 #if TARGET_OS_SIMULATOR
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!isFLEXingManagerProcess() && initialized && manager && show) {
@@ -1045,50 +1154,6 @@ static void FLEX4BetaShowExplorerFromAppActiveIfNeeded(void) {
     });
 #endif
 }
-
-// ─── L2/L3 元素规则：视图进入父视图时匹配 class 并应用 ────────────────────────
-// 之前 FLEXingViewEngine 只把 L2/L3 规则登记为 deferredRules，却没有触发点，
-// 导致「隐藏元素 / 透明 / 移除交互」这类规则永远不生效。这里在 UIView 的
-// didMoveToSuperview 上做一次廉价匹配（仅在目标 App 且存在规则时执行）。
-%hook UIView
-- (void)didMoveToSuperview {
-    %orig;
-
-    if (!flexpatchRulesActive || self.superview == nil) {
-        return;
-    }
-    FLEXingViewEngine *engine = [FLEXingViewEngine sharedEngine];
-    if (!engine.hasDeferredRules) {
-        return;
-    }
-    [engine applyDeferredRulesToView:self];
-}
-
-// FLEX 窗口内每一个新入窗的视图都过一次轻量归一：只处理 UILabel / UITextField /
-// UITextView / UIButton 自身（O(1)，不递归），把宿主 App 通过 UIAppearance 塞进来的
-// 自定义字体换成同字号系统字体、把透明文字色换成统一主文字色。宿主 App 自己的
-// 窗口一律直接 return，不改动任何东西。表格滚动时复用的新 cell 也会在这里被覆盖。
-- (void)didMoveToWindow {
-    %orig;
-
-    // 热路径守卫：FLEX UI 还没载入时直接返回，不给宿主 App 的视图入窗
-    // 增加任何额外开销（这个 hook 会作用在所有被注入的进程里）。
-    if (!initialized) return;
-
-    // 再判断窗口是不是 FLEX 自己的：只做 class_getName 前缀比较，零字符串分配；
-    // 管理 App 自己的窗口（类名不以 FLEX 开头）同样在这里被挡掉。
-    UIWindow *window = self.window;
-    if (!FLEXingIsFLEXWindow(window)) return;
-    if (isFLEXingManagerProcess()) return;
-
-    if ([self isKindOfClass:[UINavigationBar class]]) {
-        FLEXingStyleNavigationBar((UINavigationBar *)self);
-    } else if ([self isKindOfClass:[UIToolbar class]]) {
-        FLEXingStyleToolbarView((UIToolbar *)self);
-    }
-    FLEXingNormalizeTextView(self);
-}
-%end
 
 // ─── FLEX 视图选择器：选中元素后一键添加规则 ─────────────────────────────────
 // FLEX 是在运行时 dlopen 进来的，Logos 的 %hook 在 tweak 加载时找不到
@@ -1199,6 +1264,28 @@ static void FLEXingHandleSelectionTapHook(id self, SEL _cmd, UITapGestureRecogni
 }
 
 // 必须在 libFLEX.dylib 载入之后调用（见 FLEXingBootstrapNewModules）。
+
+/// 给 cls **自身**装实例方法钩子，绝不改到父类（1.7.31，审查 F2-8）。
+/// class_getInstanceMethod 可能返回父类上的 Method：FLEX 升级后若
+/// FLEXExplorerViewController 不再自己实现这个选择器，直接 setImplementation 会改到
+/// 父类（UIViewController 一级），波及全 App。所以先 class_addMethod：
+///   · 成功 = 本类原本没有自己的实现 → 新增零波及，原实现取父类链上的（没有则 NULL，钩子里跳过）；
+///   · 失败 = 本类已有实现 → 此时拿到的 Method 一定属于本类，替换即安全。
+static BOOL FLEXingReplaceOwnInstanceMethod(Class cls, SEL sel, IMP hook, const char *typeEncoding, IMP *outOrig) {
+    if (!cls || !sel || !hook) return NO;
+    if (class_addMethod(cls, sel, hook, typeEncoding)) {
+        Class superclass = class_getSuperclass(cls);
+        Method inherited = superclass ? class_getInstanceMethod(superclass, sel) : NULL;
+        if (outOrig) *outOrig = inherited ? method_getImplementation(inherited) : NULL;
+        return YES;
+    }
+    Method own = class_getInstanceMethod(cls, sel);
+    if (!own) return NO;
+    if (outOrig) *outOrig = method_getImplementation(own);
+    method_setImplementation(own, hook);
+    return YES;
+}
+
 static void FLEXingInstallExplorerQuickAddHook(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -1208,17 +1295,12 @@ static void FLEXingInstallExplorerQuickAddHook(void) {
             return;
         }
 
-        Method setter = class_getInstanceMethod(explorerClass, @selector(setSelectedView:));
-        if (setter) {
-            FLEXingOrigSetSelectedView = method_getImplementation(setter);
-            method_setImplementation(setter, (IMP)FLEXingSetSelectedViewHook);
-        }
-
-        Method tapHandler = class_getInstanceMethod(explorerClass, NSSelectorFromString(@"handleSelectionTap:"));
-        if (tapHandler) {
-            FLEXingOrigHandleSelectionTap = method_getImplementation(tapHandler);
-            method_setImplementation(tapHandler, (IMP)FLEXingHandleSelectionTapHook);
-        }
+        FLEXingReplaceOwnInstanceMethod(explorerClass, @selector(setSelectedView:),
+                                        (IMP)FLEXingSetSelectedViewHook, "v@:@",
+                                        &FLEXingOrigSetSelectedView);
+        FLEXingReplaceOwnInstanceMethod(explorerClass, NSSelectorFromString(@"handleSelectionTap:"),
+                                        (IMP)FLEXingHandleSelectionTapHook, "v@:@",
+                                        &FLEXingOrigHandleSelectionTap);
 
         HBLogInfo(@"[FlexPatch] 已挂载 FLEX 视图选择器快捷添加按钮");
     });

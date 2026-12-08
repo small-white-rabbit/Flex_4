@@ -290,21 +290,54 @@ static void FLEXingLoadRuntimeSnapshot(void) {
     return nil;
 }
 
+/// 只读方法列表找方法（本类）。
+static Method FLEXingPresetOwnMethod(Class cls, SEL sel) {
+    if (!cls) return NULL;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    Method found = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) {
+            found = methods[i];
+            break;
+        }
+    }
+    free(methods);
+    return found;
+}
+
+/// 沿继承链找方法。全程只用 class_copyMethodList / class_getSuperclass：
+/// 绝不在后台线程调用 class_getInstanceMethod / class_getClassMethod —— 它们会走
+/// lookUpImpOrForward → resolveInstanceMethod: → +initialize（§8 铁律；静听/茄子/菜鸟的
+/// watchdog 0x8BADF00D 事故根因之一就是后台线程抢跑 +initialize / dispatch_once）。
+static Method FLEXingPresetMethodUpChain(Class cls, SEL sel) {
+    NSInteger guard = 0;
+    while (cls && guard++ < 16) {
+        Method found = FLEXingPresetOwnMethod(cls, sel);
+        if (found) return found;
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
 /// 校验单个预设：类 + 方法 + 签名都可用时才返回可安装条目。
 + (NSDictionary<NSString *, id> *)_validatedPreset:(NSDictionary<NSString *, id> *)preset {
     NSString *className = preset[@"className"];
     NSString *selectorName = preset[@"selector"];
     if (className.length == 0 || selectorName.length == 0) return nil;
 
+    // NSClassFromString 只查类表，不触发 +initialize。
     Class cls = NSClassFromString(className);
     if (!cls) return nil;
 
     SEL sel = NSSelectorFromString(selectorName);
-    // 不要用 [cls respondsToSelector:]，它会向类对象发消息并触发 +initialize；
-    // 智能分析在后台队列调用本方法，若 SDK 类的 +initialize 里创建了 UIKit 视图，
-    // 会因主队列断言直接闪退。直接查方法列表即可，语义与类方法判断一致。
-    Method classMethod = class_getClassMethod(cls, sel);
-    Method instanceMethod = class_getInstanceMethod(cls, sel);
+    // 不要用 [cls respondsToSelector:] / class_get*Method —— 它们会触发 +initialize 与
+    // resolveInstanceMethod:；智能分析在后台队列调用本方法，若 SDK 类的 +initialize 里
+    // 创建了 UIKit 视图，会因主队列断言直接闪退。只读方法列表（含父类链）。
+    // 1.7.31：原注释声称「直接查方法列表」，实际调用的仍是 class_getClassMethod /
+    // class_getInstanceMethod，这里把实现改成与注释一致。
+    Method classMethod = FLEXingPresetMethodUpChain(object_getClass(cls), sel);
+    Method instanceMethod = FLEXingPresetMethodUpChain(cls, sel);
     BOOL isClassMethod = (classMethod != NULL);
     Method method = isClassMethod ? classMethod : instanceMethod;
     if (!method) return nil;

@@ -23,11 +23,13 @@
 #import "FLEXingNetworkAdBlocker.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <stdatomic.h>
 #import <WebKit/WebKit.h>
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleModel.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
+#import "Shared/FLEXingProcessIdentity.h"
 
 static NSString * const kFLEXingAdBlockHandledKey = @"FLEXingAdBlockHandled";
 /// 旧版探测把选择器藏在 NSUserDefaults 里（规则库看不到），现已废弃，仅用于一次性清理。
@@ -442,12 +444,18 @@ static void FLEXingInstallNavigationDelegateHook(void);
 ///   · navigationDelegate：包一层代理，页面每次提交/完成都补一次注入。
 /// 运行中新增规则时，旧 WebView 的 configuration 已复制、无法补脚本，但它的
 /// navigationDelegate 在启动时就被代理接管了，后续页面仍能持续隐藏。
-static BOOL gFLEXingWebAdHooksInstalled = NO;
+static _Atomic(BOOL) gFLEXingWebAdHooksInstalled = NO;
 
 static void FLEXingInstallWebAdHooks(void) {
-    if (gFLEXingWebAdHooksInstalled) return;
+    // 1.7.31：原子「抢占」安装权。原来是非原子 BOOL：+load 与后台线程触发的 +initialize
+    // 并发时可能各装一次，第二次 gFLEXingOrig* 捕获到的是自己的钩子 → 原实现链成环 → 无限递归。
+    // WKWebView 类暂时取不到时把标志还回去，之后仍可重试。
+    if (atomic_exchange(&gFLEXingWebAdHooksInstalled, YES)) return;
     Class cls = NSClassFromString(@"WKWebView");
-    if (!cls) return;
+    if (!cls) {
+        atomic_store(&gFLEXingWebAdHooksInstalled, NO);
+        return;
+    }
 
     SEL designated = @selector(initWithFrame:configuration:);
     if (FLEXingClassDefinesSelector(cls, designated)) {
@@ -466,7 +474,6 @@ static void FLEXingInstallWebAdHooks(void) {
         }
     }
     FLEXingInstallNavigationDelegateHook();
-    gFLEXingWebAdHooksInstalled = YES;
     FLEXingTraceLaunch(@"webad.userScript.hook",
         [NSString stringWithFormat:@"designated=%@ frameOnly=%@",
             gFLEXingOrigInitWithFrameConfiguration ? @"YES" : @"NO",
@@ -671,30 +678,64 @@ static void FLEXingInstallNavigationDelegateHook(void) {
     });
 }
 
+/// 1.7.30：控制范围 —— 这个进程本来就该装补丁吗？
+/// +load 早于一切门禁（%ctor、share 扩展早退、未授权早退），原来它无条件替换
+/// WKWebView 的两个 init IMP：**任何**被注入的进程都会动到宿主的 WebView 创建路径，
+/// 哪怕这个 App 从没在「应用加载」里授权、一条网页广告规则都没有。
+/// 这与「开关关着还在跑」是同一类问题（门禁只做在 ctor 里，而更早的钩子漏掉了）。
+/// 现在：扩展 / XPC / 未授权 bundle 一概不碰，钩子推迟到确实有网页广告规则时再装
+/// （installer 的 setWebAdSelectors: 走同一条路径，仍然早于 App 创建 WebView）。
+///
+/// 1.7.31：进程类型判据统一走 Shared/FLEXingProcessIdentity.h（F3-2，与 Tweak.xm 的
+/// %ctor 第一道闸同一份实现）；授权判定不再 dispatch_once 永久缓存 —— 以前第一次
+/// 调用发生在未授权的 %ctor 里，之后运行中打开开关也永远装不上 WKWebView 钩子。
+/// 调用点只有 +initialize 与 installer 的热重载，频次极低，每次重读偏好即可。
+static BOOL FLEXingWebAdHooksAllowedInThisProcess(void) {
+    if (FLEXingProcessIsServiceOrExtension()) {
+        return NO;
+    }
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    return FLEXingIsBundleAdmittedForPatches(bundleID);
+}
+
 @implementation FLEXingNetworkAdBlocker
 
 + (void)load {
+    // 1.7.31：+load 只记时间戳，绝不读盘、绝不装钩子。它早于 %ctor 的 share-service
+    // 早退与准入门禁，在被注入的**每一个** UIKit 进程里都会跑；在这里读偏好 plist
+    // 等于让系统 App / 分享面板宿主也替我们做一次 IO。装钩子推迟到 +initialize
+    // （installer 在准入门禁之后显式触发 armHooksIfAllowed，仍早于 App 创建任何 WKWebView）。
     // 进程刚加载时记录真实起点；这样运行中才创建规则时，安全窗口已经过去，
     // 当前页可以立即 evaluate，不会把「首次使用类的时刻」误当成进程起点。
     if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
-    // +load 早于 App 创建任何 WKWebView：先把 init 与 navigationDelegate 两条
-    // 透明钩子装好，运行中新增规则也能覆盖到已经存在的旧 WebView。
-    FLEXingInstallWebAdHooks();
 }
 
 + (void)initialize {
     if (self == FLEXingNetworkAdBlocker.class) {
         // 首次类方法调用（constructor 安装链）时记录进程起点，用于 WebKit 安全窗口。
         if (!gFLEXingProcessBootDate) gFLEXingProcessBootDate = [NSDate date];
-        // +load 未命中时（极少数加载顺序差异）在这里补装；内部保证只装一次。
-        FLEXingInstallWebAdHooks();
+        [self armHooksIfAllowed];
         // 旧域名清理可能改写规则文件并触发 Darwin 热重载通知；constructor 阶段做这件事
         // 等于在 App 启动最脆弱的时刻制造IO与重入，推迟到主线程安全窗口之后再跑。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(kFLEXingWebKitSafeWindow * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
+            // 未授权进程（撤销授权路径的 _teardownAllModules 也会触发 +initialize）
+            // 绝不碰规则文件：清理只属于确实在跑补丁的进程。
+            if (!FLEXingWebAdHooksAllowedInThisProcess()) return;
             FLEXingCleanupLegacyProbeHostsIfNeeded();
         });
+    }
+}
+
+/// 1.7.31：由 installer 在准入门禁之后显式调用，保证零规则进程也在 App 创建
+/// WebView 之前装好两条透明钩子（运行中新增网页广告规则时旧 WebView 才能被接管）。
++ (void)armHooksIfAllowed {
+    // +load 早于 App 创建任何 WKWebView：授权进程里先把 init 与 navigationDelegate
+    // 两条透明钩子装好，运行中新增规则也能覆盖到已经存在的旧 WebView。
+    // 未授权 / 扩展进程什么都不装（见 FLEXingWebAdHooksAllowedInThisProcess 注释）。
+    if (FLEXingWebAdHooksAllowedInThisProcess()) {
+        FLEXingInstallWebAdHooks();
     }
 }
 

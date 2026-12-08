@@ -575,9 +575,14 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
             const char *type = ivar_getTypeEncoding(ivars[i]);
             if (!type || type[0] != '@') continue;
             if (type[1] == '?') continue; // block 不展开
+            // 1.7.31（审查 F2-9）：不再 object_getIvar 解引用（weak / 未初始化 ivar 直接
+            // SIGSEGV，@try 拦不住）。改走 KVC，按 ivar 名取值；与上面 KVC 段偶有重复，
+            // 代价只是一次取值，结果由 seen 去重。
+            const char *ivarName = ivar_getName(ivars[i]);
+            if (!ivarName) continue;
             id value = nil;
             @try {
-                value = object_getIvar(object, ivars[i]);
+                value = [object valueForKey:[NSString stringWithUTF8String:ivarName]];
             } @catch (NSException *exception) {
                 value = nil;
             }

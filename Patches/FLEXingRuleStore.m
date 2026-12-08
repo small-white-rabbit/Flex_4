@@ -1732,6 +1732,12 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
     return [self mergedSnapshotForBundle:bundleID];
 }
 
+- (BOOL)hasEnabledRulesForBundle:(NSString *)bundleID {
+    if (bundleID.length == 0) return NO;
+    // mergedSnapshotForBundle 已过滤 !enabled 并按 layer 排序，这里只关心有无。
+    return [self mergedSnapshotForBundle:bundleID].rules.count > 0;
+}
+
 // ─── Flex3 patches.plist 导入 ────────────────────────────────────────────────
 
 static NSString *FLEXingFlex3ValueString(NSDictionary *override, BOOL objectValue) {

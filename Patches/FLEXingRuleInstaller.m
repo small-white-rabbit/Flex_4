@@ -26,9 +26,31 @@
 
 // ─── dyld image 通知（用于类延迟加载重扫） ────────────────────────────────────
 
+static dispatch_queue_t FLEXingRuleReloadQueue(void);
+
 static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide) {
-    // 在后台队列触发重扫，不阻塞 dyld 回调
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    // 1.7.31（审查 F2-2）：注册 _dyld_register_func_for_add_image 的那一刻，dyld 会对
+    // **已加载的每个 image** 立即同步回调一次（数百次），之后每加载一个 image 再回调一次。
+    // 以前每次回调都往并发全局队列丢一个重扫，几百个重扫在启动瞬间并发跑、互相重建
+    // pending 表。现在只做去抖：任意 0.3 秒窗口内的全部回调合并成一次重扫，落到热重载
+    // 同一条串行队列上（与读盘阶段互斥，不会撞上热重载中间态）。
+    static NSLock *scheduleLock = nil;
+    static BOOL rescanScheduled = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ scheduleLock = [NSLock new]; });
+
+    [scheduleLock lock];
+    BOOL schedule = !rescanScheduled;
+    rescanScheduled = YES;
+    [scheduleLock unlock];
+    if (!schedule) return;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   FLEXingRuleReloadQueue(), ^{
+        [scheduleLock lock];
+        rescanScheduled = NO;
+        [scheduleLock unlock];
+        // 回调处于 dyld 内部锁内，绝不在回调线程上碰 ObjC 运行时；重扫只在有 pending 规则时才做事。
         [[FLEXingUnitEngine sharedEngine] rescanPendingRules];
     });
 }
@@ -126,6 +148,14 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
 @property (nonatomic) NSUInteger reloadGeneration;
 - (void)_applyNetworkAdBlockRules:(NSArray<FLEXingRule *> *)rules;
 - (void)_performReloadRules;
+- (void)_applyReloadedRulesOnMainWithBundleID:(NSString *)bundleID
+                                       engine:(FLEXingHookEngine)engine
+                                     l1Rules:(NSArray<FLEXingRule *> *)l1Rules
+                                   l2l3Rules:(NSArray<FLEXingRule *> *)l2l3Rules
+                                 adHostRules:(NSArray<FLEXingRule *> *)adHostRules
+                             onViewAppearRules:(NSArray<FLEXingRule *> *)onViewAppearRules
+                              totalRuleCount:(NSUInteger)totalRuleCount;
+- (void)_teardownAllModulesOnMain;
 - (void)_registerWindowVisibleListenerIfNeeded;
 - (void)_flushOnViewAppearQueue;
 - (void)_flushOnViewAppearQueueIfWindowAlreadyVisible;
@@ -133,7 +163,9 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
 - (void)_disableLaunchOnlyRulesForBundle:(NSString *)bundleID fromRules:(NSArray<FLEXingRule *> *)rules;
 @end
 
-// 规则热重载专用串行队列：卸载/重装全部 hook 是重活，绝不能放在主线程。
+// 规则热重载专用串行队列：读盘 / 合并快照 / 规则分拣是重活，放在这里；
+// 真正「翻钩子」的阶段（卸载、重装、启停常驻模块）由 _applyReloadedRules 切回主线程
+// 执行 —— 那些操作改的是主线程钩子每帧在读的映射表与 NSTimer，见 _teardownAllModules。
 static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t onceToken;
@@ -178,38 +210,21 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 不装规则、不启后台扫描、不注册窗口监听；运行中授权后再靠热重载恢复。
     if (!FLEXingIsBundleAdmittedForPatches(bundleID)) {
         NSLog(@"[FlexPatch] %@ 未在「应用加载」里授权或已关闭规则，跳过全部规则安装", bundleID);
-        // 清掉上一次运行遗留的命中统计，避免管理 App 显示过期数据。
-        [FLEXingHitReporter stop];
+        // 与热重载的撤销分支共用同一份停机清单（含命中统计、海报拦截、自愈），
+        // 以前这里只停两个模块，剩下几个要等到重启才自然消失。
+        [self _teardownAllModules];
         // 运行中打开「去广告 / Hook 规则」开关后仍能热重载。
-        [[FLEXingFeedAdHider sharedHider] stop];
-        [[FLEXingFeedAdDataFilter sharedFilter] stop];
         [self _registerDarwinListener];
         return;
     }
 
-    // 列表占位自愈（F6）：只有在「去广告规则开着」之后才启动。
-    // 规则负责把广告藏起来，自愈负责把藏起来之后那块空白在尺寸层收掉
-    // （table 自适应行高走 contentView，collection/IGListKit 走 self-sizing，
-    // 两者尺寸来源不同，所以不能只靠 F5 压 contentView）。
-    // 刻意放在 PatchesEnabled 门禁之后：没有规则时「整行空白」多半是 App 自己的
-    // 空状态占位，不该由自愈去猜测和收掉。内部自带开关与幂等保护。
-    [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
-
-    // 信息流广告兜底隐藏：把「cell 内的广告视图」直接 hidden，行高回收交给 F6
-    // （隐藏后整行不可见 → 尺寸层归零 → 内容回来自动还原）。与规则解耦：
-    // 规则锚点只覆盖采样到的那一种广告样式类，这里按「广告类族」整族覆盖，
-    // 解决「同一广告位换素材后偶尔又冒出来」的问题。
-    [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
-
-    // 数据层过滤：直接把「列表数据出口」返回数组里的广告条目剔掉，列表根本不会
-    // 为它建行 —— 不给 F6 留收行高的活，也不会有隐藏后又复用的时序问题。
-    // 与视图层互补：视图层管不带广告语义、或数据层没覆盖到的样式。
-    [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
-
-    // 下拉海报广告拦截：虎扑推荐页下拉越过阈值会弹全屏海报广告（HCPullPosterADV2ViewController），
-    // 广告自带「摇一摇」跳转，摇一下就跳去别的 App。刷新本身要保留，广告要拦掉。
-    // 与 F6 同一处启动：都在 PatchesEnabled 门禁之后，关掉补丁就不拦。
-    [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
+    // ─── 1.7.30：门禁顺序 = 先「能不能跑」，再「要不要跑」，最后才启动模块 ────
+    // 之前这三处启动（兜底隐藏 / 数据层过滤 / 海报拦截）排在启动守卫检查之前：
+    // 安全模式的语义是「连续未到稳定点，暂停这个 App 的全部规则」，但代码在判定
+    // 安全模式**之前**就已经把会改宿主视图与数据的模块武装完毕，然后 return。
+    // 表现就是「进了安全模式，广告照旧被藏、列表照旧被删条目」—— 与准入绕过
+    // 是同一类问题：门禁只做在某一条路径上，换一条路径就漏。
+    // 现在安全模式先判、先退，模块一个都不启动。
 
     // ── 启动守卫检查 ───────────────────────────────────────────────────────────
     FLEXingLaunchGuard *guard = [FLEXingLaunchGuard sharedGuard];
@@ -217,8 +232,31 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     if (guardState == FLEXingLaunchGuardStateSafeMode) {
         NSLog(@"[FlexPatch] 安全模式：已暂停 %@ 的全部规则（可在 FlexPatch 设置中恢复）", bundleID);
+        // 幂等停机：安全模式必须在「什么都不改宿主」的状态下运行。
+        [[FLEXingPlaceholderHealer sharedHealer] stop];
+        [[FLEXingFeedAdHider sharedHider] stop];
+        [[FLEXingFeedAdDataFilter sharedFilter] stop];
+        [[FLEXingPullPosterGuard sharedGuard] stop];
+        [FLEXingHitReporter stop];
+        [self _registerDarwinListener];   // 用户退出安全模式后仍能热重载
         return;
     }
+
+    // 1.7.31：网页广告透明钩子不再在 +load 里装（+load 早于一切门禁）。这里是准入门禁
+    // 之后、安全模式判定之后的第一站：授权进程在 App 创建任何 WKWebView 之前把它们装好，
+    // 零规则进程也不会漏（运行中新增网页规则时旧 WebView 靠它接管）。内部幂等、再判一次准入。
+    [FLEXingNetworkAdBlocker armHooksIfAllowed];
+
+    // 数据层过滤：直接把「列表数据出口」返回数组里的广告条目剔掉，列表根本不会
+    // 为它建行 —— 不给 F6 留收行高的活，也不会有隐藏后又复用的时序问题。
+    // 与视图层互补：视图层管不带广告语义、或数据层没覆盖到的样式。
+    // 它「整条不建行」，不需要任何人回收高度，所以可以与规则解耦、先启动。
+    [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
+
+    // 下拉海报广告拦截：虎扑推荐页下拉越过阈值会弹全屏海报广告（HCPullPosterADV2ViewController），
+    // 广告自带「摇一摇」跳转，摇一下就跳去别的 App。刷新本身要保留，广告要拦掉。
+    // 它是「拦一次 present」，不留空白、不改布局，同样可以独立于规则。
+    [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
 
     // ── 序 2：规则快照 ─────────────────────────────────────────────────────────
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
@@ -226,6 +264,12 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     if (snapshot.rules.count == 0) {
         NSLog(@"[FlexPatch] %@ 无可用规则", bundleID);
+        // 1.7.30：没有规则时没有任何行该被自愈收掉。除了不启动，还要主动停掉
+        // —— 运行中把规则删光时，之前启动的守护会把整个列表的空白行一直收下去。
+        [[FLEXingPlaceholderHealer sharedHealer] stop];
+        // 兜底隐藏必须与自愈同生共死：它只负责 hidden，被藏出来的高度只有 F6 会收。
+        // 零规则时单独跑它 → 广告没了但位置还在，留一个永久空白洞。
+        [[FLEXingFeedAdHider sharedHider] stop];
         // 仍要注册 Darwin 通知，方便运行中添加规则后热重载
         [self _registerDarwinListener];
         [self _registerDyldListener];
@@ -238,6 +282,23 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         });
         return;
     }
+
+    // 列表占位自愈（F6）：到这一步才启动 —— 准入已通过、且确有启用规则。
+    // 规则负责把广告藏起来，自愈负责把藏起来之后那块空白在尺寸层收掉
+    // （table 自适应行高走 contentView，collection/IGListKit 走 self-sizing，
+    // 两者尺寸来源不同，所以不能只靠 F5 压 contentView）。
+    // 它靠「整行空白」猜广告位 —— 没有规则时，列表里被藏起来的广告根本不存在，
+    // 猜到的全是 App 自己的骨架屏 / 懒加载占位；把这些行收成 0.01 之后，
+    // 宿主的分页阈值与布局记账全部错位，再滚两下就崩（中国移动实测）。
+    // 所以顺序必须是：先有规则 → 再有「被规则藏出来的空白」→ 才轮到自愈。
+    [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+
+    // 信息流广告兜底隐藏：把「cell 内的广告视图」直接 hidden，行高回收交给 F6
+    // （隐藏后整行不可见 → 尺寸层归零 → 内容回来自动还原）。与规则的锚点解耦：
+    // 规则只覆盖采样到的那一种广告样式类，这里按「广告类族」整族覆盖，
+    // 解决「同一广告位换素材后偶尔又冒出来」的问题 —— 但它与 F6 是强耦合的，
+    // 必须在 F6 之后启动（模块内部还有一道同样的规则闸兜底）。
+    [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
 
     NSLog(@"[FlexPatch] 开始为 %@ 安装 %lu 条规则", bundleID, (unsigned long)snapshot.rules.count);
     FLEXingTraceLaunch(@"install.rules.loaded",
@@ -369,28 +430,27 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 运行中撤销授权（关闭规则开关 / 取消应用加载勾选）时立即卸载，
     // 而不是等下次启动。门禁与 installForCurrentBundle 保持一致。
     if (!FLEXingIsBundleAdmittedForPatches(bundleID)) {
-        [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
-        [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
-        [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
-        [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
-        [[FLEXingFeedAdHider sharedHider] stop];
-        [[FLEXingFeedAdDataFilter sharedFilter] stop];
-        [FLEXingHitReporter stop];
-        // 补丁开关关闭后，排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
-        @synchronized (self) {
-            [self.onViewAppearQueue removeAllObjects];
-        }
+        [self _teardownAllModules];
         NSLog(@"[FlexPatch] %@ 补丁开关已关闭，已卸载全部规则", bundleID);
+        return;
+    }
+
+    // ─── 1.7.30：安全模式也要拦在热重载前面 ────────────────────────────────
+    // 之前只有冷启动 installForCurrentBundle 判安全模式；运行中任何一次 Darwin
+    // 通知（保存规则、切订阅、改设置）都会走这条热重载路径，把规则整套重新装回去
+    // —— 等于用户进安全模式后，随手改一条规则就又回到了「可能继续崩」的状态。
+    // 这与准入绕过同理：门禁只做在一条路径上。
+    if ([[FLEXingLaunchGuard sharedGuard] shouldSkipAllRulesForBundle:bundleID]) {
+        [self _teardownAllModules];
+        NSLog(@"[FlexPatch] %@ 处于安全模式，热重载已跳过并卸载全部规则", bundleID);
         return;
     }
 
     NSLog(@"[FlexPatch] 收到规则变更通知，热重载…");
 
+    // ─── 后台串行队列：只做读盘与分拣 ───────────────────────────────────────
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
     FLEXingRuleSnapshot *snapshot = [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
-
-    // 卸载全部 L1，重新按 HookEngine 策略安装（与 installForCurrentBundle 保持一致）
-    [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
 
     FLEXingHookEngine engine = FLEXingGetHookEngine(bundleID);
     NSMutableArray<FLEXingRule *> *l1Rules   = [NSMutableArray array];
@@ -408,8 +468,11 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         }
         // 热重载时同样要遵守 installPhase=onViewAppear：顶层窗口尚未出现就排队，
         // 否则运行中新增的这类规则会被立即安装，违背“等窗口出现后再装”的语义。
+        // hasSeenFirstWindowVisible 只在主线程改写，分拣在后台读它；窗口一旦出现过
+        // 就不会再变回 NO，最坏情况是本轮把规则排进队列、由主线程 flush 立即补装。
+        BOOL windowAlreadyVisible = self.hasSeenFirstWindowVisible;
         if ([r.installPhase isEqualToString:FLEXingRuleInstallPhaseOnViewAppear] &&
-            !self.hasSeenFirstWindowVisible) {
+            !windowAlreadyVisible) {
             [onViewAppearRules addObject:r];
             continue;
         }
@@ -437,14 +500,71 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         }
     }
 
-    [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
+    // ─── 主线程：翻钩子 ─────────────────────────────────────────────────────
+    // 1.7.31：这一段以前整段跑在后台串行队列上。卸载类级 layoutSubviews 钩子、清空
+    // ViewEngine 两张映射表、还原 present 钩子、invalidate 主线程 RunLoop 的 NSTimer，
+    // 与主线程钩子每帧无锁读表是同一份数据 —— 并发读写 NSMutableDictionary 可直接崩，
+    // 「Collection was mutated while being enumerated」也是这里来的。翻钩子本身很便宜
+    // （几十条规则 + 几次 method_setImplementation），重的只有上面的读盘，留在后台。
+    // 串行队列 → 主队列都是 FIFO，多次热重载在主线程上仍按发起顺序逐个落地。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self _applyReloadedRulesOnMainWithBundleID:bundleID
+                                              engine:engine
+                                            l1Rules:l1Rules
+                                          l2l3Rules:l2l3Rules
+                                        adHostRules:adHostRules
+                                    onViewAppearRules:onViewAppearRules
+                                     totalRuleCount:snapshot.rules.count];
+    });
+}
+
+/// 热重载的「翻钩子」阶段。**只允许在主线程调用**（见 _performReloadRules）。
+- (void)_applyReloadedRulesOnMainWithBundleID:(NSString *)bundleID
+                                       engine:(FLEXingHookEngine)engine
+                                     l1Rules:(NSArray<FLEXingRule *> *)l1Rules
+                                   l2l3Rules:(NSArray<FLEXingRule *> *)l2l3Rules
+                                 adHostRules:(NSArray<FLEXingRule *> *)adHostRules
+                             onViewAppearRules:(NSArray<FLEXingRule *> *)onViewAppearRules
+                              totalRuleCount:(NSUInteger)totalRuleCount {
+    if (!bundleID) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _applyReloadedRulesOnMainWithBundleID:bundleID
+                                                  engine:engine
+                                                l1Rules:l1Rules
+                                              l2l3Rules:l2l3Rules
+                                            adHostRules:adHostRules
+                                        onViewAppearRules:onViewAppearRules
+                                         totalRuleCount:totalRuleCount];
+        });
+        return;
+    }
+    // 等待期间用户可能已经撤销授权 / 进入安全模式：落地前再判一次，与冷启动同口径。
+    if (!FLEXingIsBundleAdmittedForPatches(bundleID) ||
+        [[FLEXingLaunchGuard sharedGuard] shouldSkipAllRulesForBundle:bundleID]) {
+        [self _teardownAllModulesOnMain];
+        return;
+    }
+
+    // 卸载全部 L1，重新按 HookEngine 策略安装（与 installForCurrentBundle 保持一致）
+    [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
+
     // 1.7.28：运行中在「应用加载」里勾选授权后走的是热重载分支，这里要补齐
-    // 冷启动 installForCurrentBundle 里的两个常驻模块，否则 F6 / 海报拦截
-    // 要等下次冷启动才生效。两者内部都幂等。
-    [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+    // 冷启动 installForCurrentBundle 里的几个常驻模块，否则 F6 / 海报拦截
+    // 要等下次冷启动才生效。这些模块内部都幂等。
+    // 1.7.30：自愈与兜底隐藏额外要求「快照里确实还有启用的规则」—— 运行中把规则
+    // 删空时必须立刻停掉并还原尺寸钩子，而不是继续猜空白行。兜底隐藏只负责 hidden、
+    // 高度全靠 F6 回收，所以两者必须同时停，否则留下空白洞。
+    if (totalRuleCount > 0) {
+        [[FLEXingPlaceholderHealer sharedHealer] startForBundle:bundleID];
+        [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
+    } else {
+        [[FLEXingPlaceholderHealer sharedHealer] stop];
+        [[FLEXingFeedAdHider sharedHider] stop];
+    }
     [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
-    [[FLEXingFeedAdHider sharedHider] startForBundle:bundleID];
     [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
+    [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
     [self _applyNetworkAdBlockRules:adHostRules];
     [FLEXingHitReporter startForBundle:bundleID];
 
@@ -461,9 +581,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [self.onViewAppearQueue addObjectsFromArray:onViewAppearRules];
     }
     if (onViewAppearRules.count > 0) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self _registerWindowVisibleListenerIfNeeded];
-        });
+        [self _registerWindowVisibleListenerIfNeeded];
         NSLog(@"[FlexPatch] 热重载：%lu 条 onViewAppear 规则已排队",
               (unsigned long)onViewAppearRules.count);
     }
@@ -474,13 +592,21 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     // 已经显示在屏幕上的视图不会再触发 didMoveToSuperview，必须主动重扫一遍，
     // 否则新加的“隐藏/透明/禁用交互”规则要等视图重新出现才生效。
+    //
+    // 1.7.30：先把「本进程规则生效中」的标志与真实情况对齐再扫。这个标志原来是
+    // 在注入入口无条件置 YES 的，现在按「授权 + 非安全模式 + 确有规则」计算；
+    // 不在这里跟着改，运行中新增规则后 UIView 热路径仍关着 → L2/L3 规则要等重启
+    // 才生效（升级后最常见的“加了规则没反应”）。weak 声明：管理 App 不编译 Tweak.xm。
+    BOOL rulesActive = FLEXingIsBundleAdmittedForPatches(bundleID) &&
+                       totalRuleCount > 0 &&
+                       ![[FLEXingLaunchGuard sharedGuard] shouldSkipAllRulesForBundle:bundleID];
+    if (FLEXingSetPatchRulesActive) FLEXingSetPatchRulesActive(rulesActive);
+
     [self applyRulesToVisibleViewTree];
 
     // 让 FLEX 菜单里的规则列表同步刷新：规则可能来自独立 App 的编辑或启停。
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:FLEXingRuleStoreDidReloadNotification object:nil];
-    });
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:FLEXingRuleStoreDidReloadNotification object:nil];
 }
 
 - (void)applyRulesToVisibleViewTree {
@@ -507,17 +633,47 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
 // ─── 全部卸载 ─────────────────────────────────────────────────────────────────
 
-- (void)uninstallAll {
+/// 把「会改宿主」的全部运行态模块停掉，并卸掉已装的规则。
+/// 三条路径共用同一份清单：撤销授权 / 进入安全模式 / 用户手动全部卸载。
+/// 之前每处各写一半 —— 撤销授权时忘了停海报拦截，进安全模式时根本没停过任何
+/// 模块，零规则时忘了停兜底隐藏。清单只留一份，新增模块时只有一个地方要改。
+///
+/// 1.7.31：可以在任意线程调用，但**清单只在主线程执行**。以前热重载直接在后台
+/// 串行队列上跑它：清 ViewEngine 映射表 / 还原 present 钩子与主线程钩子的无锁读表
+/// 并发，`invalidate` 主线程 RunLoop 的 NSTimer 也不在安装线程上。各模块的 stop 自身
+/// 也会兜底切主线程，这里是第一道闸。
+- (void)_teardownAllModules {
+    if ([NSThread isMainThread]) {
+        [self _teardownAllModulesOnMain];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ [self _teardownAllModulesOnMain]; });
+}
+
+- (void)_teardownAllModulesOnMain {
     [[FLEXingUnitEngine sharedEngine] uninstallAllRules];
     [[FLEXingViewEngine sharedEngine] unregisterAllDeferredRules];
     [[FLEXingViewEngine sharedEngine] uninstallAllPersistentRules];
     [FLEXingNetworkAdBlocker setEnabled:NO hostKeywords:nil];
+    [[FLEXingPlaceholderHealer sharedHealer] stop];
+    [[FLEXingFeedAdHider sharedHider] stop];
+    [[FLEXingFeedAdDataFilter sharedFilter] stop];
+    [[FLEXingPullPosterGuard sharedGuard] stop];
+    [FLEXingHitReporter stop];
+    // 排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
+    @synchronized (self) {
+        [self.onViewAppearQueue removeAllObjects];
+    }
+    // 卸载后必须把 UIView 热路径的规则匹配关掉，否则已注册规则的视图还会继续
+    // 被 deferred engine 处理（规则已 unregister，但每帧仍要白跑一次匹配）。
+    if (FLEXingSetPatchRulesActive) FLEXingSetPatchRulesActive(NO);
+}
+
+- (void)uninstallAll {
+    [self _teardownAllModules];
     // 只卸运行态，不清用户配置：下次 reloadRules 会按 plist 恢复。
     [FLEXingNetworkAdBlocker setCustomBlockedHosts:@[] enabled:NO];
     [FLEXingNetworkAdBlocker setWebAdSelectors:@[]];
-    [[FLEXingFeedAdHider sharedHider] stop];
-    [[FLEXingFeedAdDataFilter sharedFilter] stop];
-    [FLEXingHitReporter stop];
     NSLog(@"[FlexPatch] 已卸载全部规则");
 }
 

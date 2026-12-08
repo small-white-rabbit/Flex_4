@@ -49,9 +49,14 @@ static BOOL FLEXingSelectorLooksLikeFinishOrSkip(NSString *selector) {
                 const char *typeEncoding = ivar_getTypeEncoding(ivars[i]);
                 if (!typeEncoding || typeEncoding[0] != '@') continue; // 只看对象型 ivar
 
+                // 1.7.31（审查 F2-9）：不再 object_getIvar 解引用 —— weak / 未初始化的 ivar
+                // 会直接 SIGSEGV，@try 拦不住（与 AI 分析包「绝不 object_getIvar」铁律一致）。
+                // 改走 KVC：按 ivar 名取值，异常可捕获。
+                const char *ivarName = ivar_getName(ivars[i]);
+                if (!ivarName) continue;
                 id value = nil;
                 @try {
-                    value = object_getIvar(object, ivars[i]);
+                    value = [object valueForKey:[NSString stringWithUTF8String:ivarName]];
                 } @catch (__unused NSException *exception) {
                     continue;
                 }
