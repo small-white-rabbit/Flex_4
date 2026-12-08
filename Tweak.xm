@@ -1037,6 +1037,16 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
         }
 
         if (likelyUIProcess && !snapchatApp && currentBundleAllowsFLEX) {
+            // 旧版 FlexPatch 自动开启网络监控时，FLEX 会把 enableOnLaunch=YES 写进
+            // 宿主自己的 NSUserDefaults。仅删除我们的调用无法撤销它，FLEX +load
+            // 仍会自动装网络钩子。升级后一次性清掉遗留状态；之后用户手动开关不受影响。
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            static NSString * const resetKey = @"FlexPatchLegacyNetworkAutoEnableResetV1";
+            if (![defaults boolForKey:resetKey]) {
+                [defaults setBool:NO forKey:@"com.flex.FLEXNetworkObserver.enableOnLaunch"];
+                [defaults setBool:YES forKey:resetKey];
+                FLEXingTraceLaunch(@"network.legacy-autorun.reset", @"cleared before libFLEX load");
+            }
             handle = dlopen(libflex.UTF8String, RTLD_LAZY);
             if (!handle && currentBundleForceOpen) {
                 const char *loadError = dlerror();

@@ -42,8 +42,8 @@ static NSString *FLEXingHomeAppDisplayName(NSString *bundleIdentifier) {
     return [name isKindOfClass:NSString.class] && name.length > 0 ? name : bundleIdentifier;
 }
 
-/// 写入目标 App 的「去广告 / Hook 规则」开关，并广播给注入侧。
-static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enabled) {
+/// 首页总开关：同时控制 FLEX UI 与去广告 / Hook 规则，并广播给注入侧。
+static BOOL FLEXingHomeSetMasterEnabled(NSString *bundleIdentifier, BOOL enabled) {
     if (bundleIdentifier.length == 0) return NO;
 
     NSMutableDictionary *preferences = FLEXingLoadMutablePreferences()
@@ -53,6 +53,7 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
     NSMutableDictionary *settings = [applications[bundleIdentifier] isKindOfClass:NSDictionary.class]
         ? [applications[bundleIdentifier] mutableCopy]
         : [NSMutableDictionary dictionary];
+    settings[@"Enabled"] = @(enabled);
     settings[@"PatchesEnabled"] = @(enabled);
     applications[bundleIdentifier] = settings;
     preferences[@"Applications"] = applications;
@@ -68,6 +69,12 @@ static BOOL FLEXingHomeSetPatchesEnabled(NSString *bundleIdentifier, BOOL enable
                                              NULL, NULL, true);
     }
     return saved;
+}
+
+/// 只有 FLEX UI 与规则都开启时，首页总开关才显示为开。
+static BOOL FLEXingHomeMasterEnabled(NSString *bundleIdentifier) {
+    return FLEXingIsBundleEnabled(bundleIdentifier)
+        && FLEXingIsBundleAdmittedForPatches(bundleIdentifier);
 }
 
 /// 首页顺序只是管理 App 的展示偏好，不广播 Darwin 通知，避免纯排序触发目标 App 热重载。
@@ -374,15 +381,15 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
         if (![candidateBundles containsObject:bundleID]) [candidateBundles addObject:bundleID];
     }
 
-    // 1.7.35：首页展示「有规则 ∪ 应用加载勾选」。PatchesEnabled 只控制右侧开关和
-    // 真正注入准入，不再把关掉规则的 App 从首页移除，避免关掉后找不到入口重新打开。
+    // 首页展示「有规则 ∪ 应用加载勾选」。总开关关闭规则后仍保留有规则的 App，
+    // 避免用户找不到入口重新打开；开关同时控制 Enabled（FLEX UI）与 PatchesEnabled。
     // 顺序以用户拖动结果为准；首次升级沿用上面的候选顺序，新 App 固定追加末尾。
     NSArray<NSString *> *orderedBundles = FLEXingHomeOrderedBundles(candidateBundles);
 
-    // 状态卡片仍统计真正准入的 App；列表则同时保留未启用项。
+    // 状态卡片统计 FLEX UI 与规则均开启的 App；列表同时保留未启用项。
     NSUInteger enabledApplications = 0;
     for (NSString *bundleID in orderedBundles) {
-        if (FLEXingIsBundleAdmittedForPatches(bundleID)) enabledApplications += 1;
+        if (FLEXingHomeMasterEnabled(bundleID)) enabledApplications += 1;
     }
 
     self.appBundleIdentifiers = orderedBundles;
@@ -457,7 +464,7 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
 - (void)appSwitchChanged:(UISwitch *)sender {
     if (sender.tag < 0 || sender.tag >= (NSInteger)self.appBundleIdentifiers.count) return;
     NSString *bundleID = self.appBundleIdentifiers[(NSUInteger)sender.tag];
-    FLEXingHomeSetPatchesEnabled(bundleID, sender.isOn);
+    FLEXingHomeSetMasterEnabled(bundleID, sender.isOn);
     [self refreshData];
 }
 
@@ -672,8 +679,8 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
     // 1.7.28：应用加载里勾选、但还没加规则的 App 也会出现在这里，
     // 别把它显示成干巴巴的「0 条规则」，顺带标出注入侧是否真的已授权。
     NSInteger enabledCount = [self.enabledRuleCountsByBundle[bundleID] integerValue];
-    BOOL admitted = FLEXingIsBundleAdmittedForPatches(bundleID);
-    NSString *state = admitted ? @"已启用" : @"未启用";
+    BOOL masterEnabled = FLEXingHomeMasterEnabled(bundleID);
+    NSString *state = masterEnabled ? @"已启用" : @"未启用";
     if (ruleCount == 0) {
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · 尚未添加规则 · %@",
                                      state, bundleID];
@@ -686,7 +693,7 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
     cell.detailTextLabel.minimumScaleFactor = 0.8;
 
     UISwitch *toggle = [[UISwitch alloc] init];
-    toggle.on = admitted;
+    toggle.on = masterEnabled;
     toggle.tag = indexPath.row;
     [toggle addTarget:self action:@selector(appSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = toggle;
