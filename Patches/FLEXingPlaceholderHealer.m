@@ -245,6 +245,10 @@ static FLEXingHealerHookRecord *FLEXingHealerRecordForClass(Class cls) {
 
 #pragma mark - 通道 3：尺寸来源钩子
 
+// 前置声明：这几个判定定义在「空白判定」段，尺寸钩子要先用到（C 函数没有隐式声明）。
+static BOOL FLEXingHealerRowIsSinglePageMedia(UIView *container, CGFloat rowHeight);
+static UIScrollView *FLEXingHealerOwningScrollView(UIView *view);
+
 /// 尺寸来源（delegate / datasource）返回原尺寸，但若这行已被确认为空白行，则把高度收掉。
 /// 不自己搬 frame：让 layout 用 0 高重新算一遍，后续行、contentSize 都由它自己处理。
 static CGSize FLEXingHealerSizeForItem(id self, SEL _cmd,
@@ -279,6 +283,8 @@ static CGSize FLEXingHealerSizeForItem(id self, SEL _cmd,
                                                                                      indexPath);
     }
 
+    // 整屏单页（照片浏览器 / 全屏翻页）：内容还没加载完时和空白行无法区分，直接放行。
+    if (FLEXingHealerRowIsSinglePageMedia(collectionView, size.height)) return size;
     if (!FLEXingHealerRowIsBlank(collectionView, indexPath)) return size;
     if (size.height <= 0.5) return size;   // 已经是零高度，不重复收
     return CGSizeMake(size.width, 0.01);   // 极小非零值，避免被当成「未计算」
@@ -360,6 +366,66 @@ static BOOL FLEXingHealerViewInvisible(UIView *view) {
     return NO;
 }
 
+/// 「整行几乎占满屏幕」：照片浏览器 / 全屏翻页 / 全屏大图帖子。
+/// 这类行刚出现时往往还没拿到图片（内部 scrollView 尺寸为 0、imageView 还是空的），
+/// 在 F6 眼里与「空白占位」长得一模一样；一旦收成 0.01 高，图片加载完也没有机会
+/// 再长回来 —— 用户看到的就是「全屏显示一秒后自己消失」。
+/// 它们不是信息流里的占位行，不归本模块管（宁可留白，也绝不收掉可能要显示的内容）。
+static BOOL FLEXingHealerRowSpansScreen(UIView *container, CGFloat rowHeight) {
+    if (rowHeight <= 0) return NO;
+    CGFloat screenHeight = 0;
+    UIWindow *window = container.window;
+    if (window) screenHeight = CGRectGetHeight(window.bounds);
+    if (screenHeight <= 0) screenHeight = CGRectGetHeight(UIScreen.mainScreen.bounds);
+    if (screenHeight <= 0) return NO;
+    return rowHeight >= screenHeight * 0.8;
+}
+
+/// 列表本身就是「满屏横向翻页器」（照片浏览器）：一行一屏，横向翻页。
+/// 不能只看这一行当前多高 —— 转场动画开始时 cell 还是从很小的高度长出来的，
+/// 那几帧恰好会被判成「整行空白」，几轮确认下来正好卡在动画结束的那一秒。
+/// 所以再按列表自身的形态兜一层：满屏 + 横向翻页 + 只有一屏内容。
+static BOOL FLEXingHealerContainerIsFullScreenPager(UIView *container) {
+    if (![container isKindOfClass:[UICollectionView class]]) return NO;
+    UICollectionView *collectionView = (UICollectionView *)container;
+    CGFloat screenHeight = 0;
+    UIWindow *window = collectionView.window;
+    if (window) screenHeight = CGRectGetHeight(window.bounds);
+    if (screenHeight <= 0) screenHeight = CGRectGetHeight(UIScreen.mainScreen.bounds);
+    if (screenHeight <= 0) return NO;
+
+    CGSize bounds = collectionView.bounds.size;
+    if (bounds.height < screenHeight * 0.8) return NO;   // 列表本身没占满屏
+    if (!collectionView.pagingEnabled) return NO;       // 不是翻页器
+
+    UICollectionViewLayout *layout = collectionView.collectionViewLayout;
+    if ([layout isKindOfClass:[UICollectionViewFlowLayout class]] &&
+        ((UICollectionViewFlowLayout *)layout).scrollDirection ==
+            UICollectionViewScrollDirectionHorizontal) {
+        return YES;
+    }
+    // 兜底：横向内容比一屏宽、纵向只有一屏高 → 横向翻页器。
+    CGSize content = collectionView.contentSize;
+    return content.width > bounds.width * 1.2 && content.height <= bounds.height * 1.2;
+}
+
+/// F6 的统一放行判据：整屏单页 / 满屏翻页器都不归它管。
+static BOOL FLEXingHealerRowIsSinglePageMedia(UIView *container, CGFloat rowHeight) {
+    if (container && FLEXingHealerContainerIsFullScreenPager(container)) return YES;
+    return FLEXingHealerRowSpansScreen(container, rowHeight);
+}
+
+/// 从 cell / 视图往上找它所属的列表容器（table / collection）。
+static UIScrollView *FLEXingHealerOwningScrollView(UIView *view) {
+    UIView *cursor = view;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 8) {
+        if ([cursor isKindOfClass:[UIScrollView class]]) return (UIScrollView *)cursor;
+        cursor = cursor.superview;
+    }
+    return nil;
+}
+
 /// 祖先链上有没有 hidden / 全透明的视图。
 ///   includeSelf = YES：连自身一起看（用于「这个列表本身是不是在屏上」）；
 ///   includeSelf = NO ：只看祖先（用于 cell —— cell 自身被规则 hidden 也是合法信号，
@@ -426,6 +492,32 @@ static BOOL FLEXingHealerCellLooksEmpty(id cell) {
     UIView *view = (UIView *)cell;
     if (view.bounds.size.height < kHealerMinHeight) return NO;
     return FLEXingHealerCellContentInvisible(cell);
+}
+
+/// 子树里有没有「可缩放」的滚动视图：照片查看器（捏合放大）的特征。
+/// 这类 cell 的空白只说明图片还在下载，不是占位行 —— 收掉就再也长不回来。
+static BOOL FLEXingHealerViewHasZoomableScrollView(UIView *view, NSInteger depth,
+                                                   NSInteger *visited) {
+    if (!view || depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
+    (*visited)++;
+    if ([view isKindOfClass:[UIScrollView class]] &&
+        ((UIScrollView *)view).maximumZoomScale > 1.0) {
+        return YES;
+    }
+    for (UIView *subview in view.subviews) {
+        if (FLEXingHealerViewHasZoomableScrollView(subview, depth + 1, visited)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingHealerCellHasZoomableScrollView(id cell) {
+    if (![cell isKindOfClass:[UIView class]]) return NO;
+    UIView *view = (UIView *)cell;
+    if (![view respondsToSelector:@selector(contentView)]) return NO;
+    UIView *contentView = [(id)view contentView];
+    if (!contentView) return NO;
+    NSInteger visited = 0;
+    return FLEXingHealerViewHasZoomableScrollView(contentView, 0, &visited);
 }
 
 /// 「这个视图类像广告」：自身类名不命中时沿父类链向上再查至多 3 层。
@@ -510,7 +602,10 @@ static id FLEXingHealerPCAttrs(id self, SEL _cmd, id layoutAttributes) {
     UICollectionViewLayoutAttributes *attributes = (UICollectionViewLayoutAttributes *)result;
     CGRect frame = attributes.frame;
     if (frame.size.height <= 0.5) return attributes;   // 已经是零高度，不重复改
-    frame.size.height = 0.01;                           // 用极小非零值，避免被当成“未计算”
+    // 整屏单页：照片浏览器刚弹出时内部还在加载，收掉就再也长不回来。
+    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)self),
+                                          frame.size.height)) return attributes;
+    frame.size.height = 0.01;                           // 极小非零值，避免被当成“未计算”
     attributes.frame = frame;
     return attributes;
 }
@@ -523,6 +618,10 @@ static CGSize FLEXingHealerSize(id self, SEL _cmd, CGSize targetSize) {
         size = ((CGSize (*)(id, SEL, CGSize))record.origSize)(self, _cmd, targetSize);
     }
     if (!FLEXingHealerShouldCollapse(self)) return size;
+    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)self),
+                                          size.height)) {
+        return size;
+    }
     return CGSizeMake(size.width, 0.01);
 }
 
@@ -536,6 +635,10 @@ static CGSize FLEXingHealerSizePrio(id self, SEL _cmd, CGSize targetSize,
             self, _cmd, targetSize, horizontalPriority, verticalPriority);
     }
     if (!FLEXingHealerShouldCollapse(self)) return size;
+    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)self),
+                                          size.height)) {
+        return size;
+    }
     return CGSizeMake(size.width, 0.01);
 }
 
@@ -875,8 +978,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     if (height < 0.5) return NO;
     // 矮行（分隔条 / 说明行）不处理；也不清标记，避免影响已锁定的判定。
     if (height < kHealerMinHeight) return NO;
+    // 整屏单页（照片浏览器 / 全屏翻页）：不能当空白行收掉。
+    if (FLEXingHealerRowIsSinglePageMedia(FLEXingHealerOwningScrollView((UIView *)cell), height)) {
+        return NO;
+    }
 
     BOOL looksEmpty = FLEXingHealerCellLooksEmpty(cell);
+    // 可缩放的照片查看器：空白只代表图片还在下载，不是占位行。
+    if (looksEmpty && FLEXingHealerCellHasZoomableScrollView(cell)) return NO;
     if (!looksEmpty) {
         [self.probeCounts removeObjectForKey:className];
         objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
@@ -995,8 +1104,19 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
     UIView *view = (UIView *)cell;
     CGFloat height = view.bounds.size.height;
-    BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
     NSNumber *key = FLEXingHealerRowKey(indexPath);
+    // 整屏单页（照片浏览器 / 全屏翻页）不归 F6 管：它刚出现时内容往往还没加载，
+    // 收成 0.01 就再也长不回来。顺手把旧版本可能留下的行记录撤掉。
+    if (FLEXingHealerRowIsSinglePageMedia(collectionView, height)) {
+        [self _dropRowForKey:key inCollectionView:collectionView];
+        return;
+    }
+    BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
+    // 可缩放的照片查看器同理：空白只代表图片还在下载。
+    if (contentInvisible && FLEXingHealerCellHasZoomableScrollView(cell)) {
+        [self _dropRowForKey:key inCollectionView:collectionView];
+        return;
+    }
 
     // 内容看得见：这已经不是空白行，撤销记录（包括我们自己收成 0.01 的行）。
     // 先看一眼这个列表有没有记录，绝大多数正常行连锁都不用进。
