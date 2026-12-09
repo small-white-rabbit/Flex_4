@@ -13,7 +13,12 @@ static BOOL FLEXingSelectorLooksLikeFinishOrSkip(NSString *selector) {
     NSString *lower = selector.lowercaseString;
     NSArray<NSString *> *hints = @[@"finish", @"finished", @"didfinish", @"close",
                                    @"dismiss", @"skip", @"complete", @"completed",
-                                   @"stop", @"end", @"cancel"];
+                                   @"stop", @"end", @"cancel",
+                                   // 开屏倒计时走完 = 结束动作：命中这些说明它就是
+                                   // 「时间到 → 收广告」的落点，优先级高于纯 tick。
+                                   @"timeup", @"countdownend", @"endcountdown",
+                                   @"countdowncomplete", @"countdownfinish",
+                                   @"skipad", @"closead", @"hidead"];
     for (NSString *hint in hints) {
         if ([lower containsString:hint]) return YES;
     }

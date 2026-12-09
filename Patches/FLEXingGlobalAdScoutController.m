@@ -3352,7 +3352,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
             FLEXingAdControlRole role =
                 [FLEXingAdControlHeuristics roleForClassName:candidate.className];
             s.role = (role == FLEXingAdControlRoleUnknown) ? FLEXingAdControlRolePage : role;
-            s.authority = MAX(85, [FLEXingAdControlHeuristics authorityForRole:s.role]);
+            s.authority = MAX(96, [FLEXingAdControlHeuristics authorityForRole:s.role]);
             s.explanation = [NSString stringWithFormat:
                 @"启动广告结束/跳过点：%@ 的 %@%@ 命中结束/生命周期词；跳过调用可让启动广告立即结束。",
                 candidate.className, candidate.isClassMethod ? @"+" : @"-", candidate.selector];
@@ -3370,6 +3370,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
             group.className = suggestion.className;
             group.role = suggestion.role;
             group.authority = suggestion.authority;
+            // 开屏类的方法控制点固定排最前：启动广告是最需要「倒计时失效 / 不启动」
+            // 的一类，混在几十个信息流数据层建议里用户根本找不到关键点。
+            if (FLEXingScoutClassLooksLaunchRelated(suggestion.className)) {
+                group.authority = MAX(group.authority, 96);
+            }
             groupByClass[suggestion.className] = group;
         }
         [group.suggestions addObject:suggestion];
@@ -4452,6 +4457,40 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     NSInteger appliedViewCount = 0;
     NSInteger generatedPersistent = 0, generatedCollapse = 0, generatedSkip = 0;
 
+    // ── 启动广告优先「根除」──
+    // 开屏只写类级隐藏规则等于只盖住画面：广告对象照样请求、执行、占时间，换个跳过
+    // 按钮或换模板就失效。只要方法控制点里存在开屏相关类（倒计时归零 / 拦截请求 /
+    // 不启动流程），就把这些建议一并并进本次应用，落成 L1 方法规则。
+    NSMutableArray<FLEXingGlobalAdMethodGroup *> *effectiveMethodGroups = [methodGroups mutableCopy];
+    NSMutableSet<NSString *> *effectiveMethodClassNames = [NSMutableSet set];
+    for (FLEXingGlobalAdMethodGroup *g in effectiveMethodGroups) {
+        [effectiveMethodClassNames addObject:g.className];
+    }
+    BOOL launchKillAvailable = NO;
+    for (FLEXingGlobalAdMethodGroup *candidate in self.methodGroups) {
+        if (!FLEXingScoutClassLooksLaunchRelated(candidate.className)) continue;
+        // 只认真的能让开屏「不启动 / 时间归零 / 提前结束」的方法：纯埋点、纯统计
+        // 的 helper（如 xxxFrequencyADTrackHelper）拦掉不影响开屏，不能据此放弃隐藏规则。
+        BOOL killsLaunch = NO;
+        for (FLEXingAdControlSuggestion *s in candidate.suggestions) {
+            NSString *lower = s.selector.lowercaseString;
+            if ([lower containsString:@"countdown"] || [lower containsString:@"remain"] ||
+                [lower containsString:@"adtime"] || [lower containsString:@"skip"] ||
+                [lower containsString:@"dismiss"] || [lower containsString:@"close"] ||
+                [lower containsString:@"request"] || [lower containsString:@"load"] ||
+                [lower containsString:@"show"] || [lower containsString:@"finish"] ||
+                [lower containsString:@"timeup"] || [lower containsString:@"complete"]) {
+                killsLaunch = YES;
+                break;
+            }
+        }
+        if (!killsLaunch) continue;
+        launchKillAvailable = YES;
+        if ([effectiveMethodClassNames containsObject:candidate.className]) continue;
+        [effectiveMethodClassNames addObject:candidate.className];
+        [effectiveMethodGroups addObject:candidate];
+    }
+
     // ── 1) 视图类：按广告类型分级执行即时动作 + 生成对应规则 ──────────────
     // 关键约束：复用 Cell 实例绝不写 hidden / alpha / userInteractionEnabled。
     // 该实例随后会被普通行复用，这些状态会原样带过去，造成空白行 / 不可点击，
@@ -4505,6 +4544,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         if (group.action == FLEXingScoutActionTemporary ||
             group.action == FLEXingScoutActionDataLayerOnly) continue;
         if (group.conflicted) continue;
+        // 启动广告有方法级根除点时不再写类级隐藏规则：隐藏只是盖住画面，
+        // 方法控制点（倒计时归零 / 拦截请求）才是「不启动广告」。
+        if (group.adType == FLEXingAdTypeLaunch && launchKillAvailable) continue;
 
         FLEXingRule *rule = [self _draftRuleForGroup:group bundleID:bundleID];
         if (!rule) continue;
@@ -4533,7 +4575,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     }
 
     // ── 2) 方法/数据类：按学习到的选择器生成 L1 规则 ───────────────────────
-    for (FLEXingGlobalAdMethodGroup *group in methodGroups) {
+    for (FLEXingGlobalAdMethodGroup *group in effectiveMethodGroups) {
         for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
             FLEXingRule *rule = [FLEXingAdControlHeuristics draftRuleFromSuggestion:suggestion
                                                                            bundleID:bundleID];
@@ -4589,6 +4631,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         ? [NSString stringWithFormat:@"（备用跳过已开：关闭方法 %ld 次 / 跳过控件 %ld 次，失败均隐藏兜底）",
            (long)closeMethodTriggered, (long)skipTriggered]
         : @"（备用跳过未开：直接隐藏）";
+    if (launchKillAvailable) {
+        skipResult = [skipResult stringByAppendingString:
+            @"；启动广告已改为方法级根除（倒计时归零 / 拦截请求 / 不启动），未再写类级隐藏规则"];
+    }
     NSString *message = saved
         ? [NSString stringWithFormat:
             @"已处理 %ld 个视图（其中 %ld 个直接隐藏、%ld 个复用 Cell 只坍陷 contentView），生成/更新 %lu 条持久规则。\n"

@@ -264,6 +264,16 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
         @"adtype", @"adslot", @"adview", @"aditem", @"adlist", @"recommendlist",
         @"setadtype", @"setadslot", @"setadsize", @"settimeout", @"sethiderecommend",
         @"setbannerview", @"setisshowad", @"setadtime", @"setlaunchadtype",
+        // 启动广告「时间层」：跳过倒计时 / 剩余时间 / 计时器。让时间失效比盖住画面根治：
+        // 归零后下一帧倒计时自己走完就 dismiss，不需要命中那个可能被混淆的跳过按钮。
+        @"countdown", @"adcountdown", @"launchcountdown", @"skipseco", @"skiptime",
+        @"remainingtime", @"remainseconds", @"lefttime", @"leftseconds",
+        @"waitingtime", @"launchdelay", @"adinterval", @"ontick", @"tick:",
+        @"timerfire", @"starttimer", @"stoptimer", @"invalidatetimer", @"schedulertimer",
+        // 启动广告「根除层」：请求 / 预加载 / 启动流程。拦住后广告对象根本不创建。
+        @"requestlaunch", @"loadlaunch", @"launchrequest", @"launchadrequest",
+        @"fetchad", @"initad", @"setupad", @"preparead", @"startrequest",
+        @"preloadlaunchad", @"requeststartad", @"canlaunchad", @"shouldlaunchad",
         @"show", @"dismiss"
     ];
     for (NSString *hint in hints) {
@@ -288,17 +298,48 @@ static BOOL FLEXingSuggestionSelectorUnsafe(NSString *selector) {
     return NO;
 }
 
+/// 开屏命名（与探索侧 FLEXingScoutClassLooksLaunchRelated 使用同一套词表）。
+static BOOL FLEXingClassNameLooksLikeLaunch(NSString *className) {
+    NSString *lower = FLEXingLower(className);
+    NSArray<NSString *> *hints = @[@"splash", @"launch", @"openscreen", @"boot",
+                                   @"welcome", @"startup", @"startview", @"startad",
+                                   @"startpage", @"openad", @"coldstart", @"adstart"];
+    for (NSString *hint in hints) {
+        if ([lower containsString:hint]) return YES;
+    }
+    return NO;
+}
+
+/// 启动广告倒计时 / 剩余时间（「跳过倒计时」的真正控制点）。
+/// 归零类方法（setter、getter）才安全；void 的 tick / countDown 动作整体跳过原实现
+/// 会把倒计时冻住、开屏永远不结束，所以下面单独排除。
+static BOOL FLEXingSelectorLooksLikeCountdownControl(NSString *selector) {
+    NSString *lower = FLEXingLower(selector);
+    if (lower.length == 0) return NO;
+    NSArray<NSString *> *hints = @[
+        @"countdown", @"remain", @"lefttime", @"leftsecond", @"skipseco", @"skiptime",
+        @"waitingtime", @"launchdelay", @"adtime", @"adinterval", @"duration",
+        @"totaltime", @"ontick", @"tick:", @"timerfire"
+    ];
+    for (NSString *hint in hints) {
+        if ([lower containsString:hint]) return YES;
+    }
+    return NO;
+}
+
 static NSInteger FLEXingSelectorPriority(NSString *selector) {
     NSString *lower = FLEXingLower(selector);
+    // 时间层最高优先：开屏最想要的是「倒计时归零 / 跳过」，不是盖住画面。
+    if (FLEXingSelectorLooksLikeCountdownControl(selector)) return 0;
     if ([lower containsString:@"load"] || [lower containsString:@"request"] ||
-        [lower containsString:@"preload"] || [lower containsString:@"download"]) return 0;
+        [lower containsString:@"preload"] || [lower containsString:@"download"]) return 1;
     if ([lower containsString:@"show"] || [lower containsString:@"present"] ||
-        [lower containsString:@"display"] || [lower containsString:@"attemp"]) return 1;
+        [lower containsString:@"display"] || [lower containsString:@"attemp"]) return 2;
     if ([lower containsString:@"numberof"] || [lower containsString:@"array"] ||
         [lower containsString:@"list"] || [lower containsString:@"succ"] ||
-        [lower containsString:@"showad"] || [lower containsString:@"adtime"]) return 2;
-    if ([lower hasPrefix:@"set"]) return 3;
-    return 4;
+        [lower containsString:@"showad"]) return 3;
+    if ([lower hasPrefix:@"set"]) return 4;
+    return 5;
 }
 
 + (nullable FLEXingAdControlSuggestion *)_suggestionForClassName:(NSString *)className
@@ -309,6 +350,20 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
     if (className.length == 0 || selector.length == 0) return nil;
     NSString *lower = FLEXingLower(selector);
     char ret = encoding.length > 0 ? [encoding characterAtIndex:0] : 'v';
+    BOOL countdown = FLEXingSelectorLooksLikeCountdownControl(selector);
+
+    // 倒计时驱动动作（tick / countDown / timerFire 这类 void 方法）不能跳过原实现：
+    // 停掉它等于把倒计时冻住，开屏永远不结束。但 skipCountdown / endCountdown /
+    // finishCountdown 这类「立刻结束」的 void 方法应当放行（跳过 = 马上收广告）。
+    if (countdown && ret == 'v' && ![lower hasPrefix:@"set"]) {
+        BOOL isEndAction = [lower containsString:@"skip"] || [lower containsString:@"end"] ||
+                           [lower containsString:@"finish"] || [lower containsString:@"complete"] ||
+                           [lower containsString:@"stop"] || [lower containsString:@"timeup"];
+        if (!isEndAction) return nil;
+    }
+    // 倒计时若以对象形式返回（NSDate / 包装对象），置 nil 会让上层算出 NaN 时间，
+    // 同样不自动生成，留给人工在方法选择器里自行处理。
+    if (countdown && ret == '@') return nil;
 
     FLEXingAdControlSuggestion *s = [FLEXingAdControlSuggestion new];
     s.className = className;
@@ -317,6 +372,11 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
     s.isClassMethod = isClassMethod;
     s.role = role;
     s.authority = [self authorityForRole:role];
+    // 开屏类统一抬权：全局扫描有 120 条上限，开屏类若排在几十条信息流数据层建议
+    // 之后会被直接截掉，探索页就永远看不到「不启动 / 倒计时归零」这些关键点。
+    if (FLEXingClassNameLooksLikeLaunch(className)) {
+        s.authority = MAX(s.authority, 92);
+    }
     s.argumentIndex = 1;
 
     if ([lower hasPrefix:@"set"] && [selector containsString:@":"]) {
@@ -327,10 +387,25 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
         BOOL intArg = (argType == 'q' || argType == 'i' || argType == 'I' ||
                        argType == 'Q' || argType == 'l' || argType == 'L' ||
                        argType == 's' || argType == 'S');
-        if (!boolArg && !intArg) return nil;
+        BOOL floatArg = (argType == 'f' || argType == 'd');
+        if (!boolArg && !intArg && !floatArg) return nil;
+
+        if (countdown) {
+            // 开屏倒计时/剩余时间归零：最接近「让时间失效」的根除点。
+            s.action = FLEXingRuleActionSetArgument;
+            s.valueType = boolArg ? FLEXingRuleValueTypeBoolean
+                         : floatArg ? FLEXingRuleValueTypeFloating
+                                    : FLEXingRuleValueTypeInteger;
+            s.value = boolArg ? @"NO" : @"0";
+            s.explanation = @"把启动广告的倒计时 / 剩余时间写成 0：下一帧计时逻辑自己走完就结束，不用去点可能被混淆的跳过按钮（时间层，最接近根治）。";
+            s.riskText = @"低：只把时间置零，建议一次只启用 1 条";
+            return s;
+        }
 
         s.action = FLEXingRuleActionSetArgument;
-        s.valueType = boolArg ? FLEXingRuleValueTypeBoolean : FLEXingRuleValueTypeInteger;
+        s.valueType = boolArg ? FLEXingRuleValueTypeBoolean
+                    : floatArg ? FLEXingRuleValueTypeFloating
+                               : FLEXingRuleValueTypeInteger;
         if ([lower containsString:@"hide"] || [lower containsString:@"recommend"]) {
             s.value = boolArg ? @"YES" : @"1";
         } else {
@@ -373,7 +448,9 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
             return nil; // 结构体/联合体/函数指针等复杂签名不自动生成
     }
 
-    if ([lower containsString:@"load"] || [lower containsString:@"request"] ||
+    if (countdown) {
+        s.explanation = @"启动广告倒计时 / 剩余时间返回 0：跳过按钮立即可用或开屏直接走完结束（时间层，最接近根治）。";
+    } else if ([lower containsString:@"load"] || [lower containsString:@"request"] ||
         [lower containsString:@"preload"] || [lower containsString:@"download"]) {
         s.explanation = @"在广告请求阶段直接拦截：广告对象不会创建，App 内所有由它派生的广告视图都不会出现（全局）。";
     } else if ([lower containsString:@"show"] || [lower containsString:@"present"] ||
@@ -416,6 +493,9 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
     }
     NSString *className = NSStringFromClass(cls);
     if (![self classNameLooksLikeAdRelated:className]) return @[];
+    // 开屏类多留两条：请求 / 预加载、展示、倒计时、剩余时间经常同时存在，
+    // maxCount=3 会把「倒计时」这条最关键的截掉。
+    if (FLEXingClassNameLooksLikeLaunch(className)) maxCount = MAX(maxCount, 6);
     FLEXingAdControlRole role = [self roleForClassName:className];
 
     NSMutableArray<FLEXingAdControlSuggestion *> *result = [NSMutableArray array];

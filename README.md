@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.41-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.42-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.42 启动广告从「盖住画面」升级为「时间失效 / 不启动」**：① 新增时间层控制点——`countdown / remainingTime / adTime / skipSeco / tick / timerFire` 等选择器进入方法控制点识别；setter 支持浮点参数置 0，getter 返回 0，`void` 的 tick / countDown 计时驱动**不生成建议**（跳过会把倒计时冻住、开屏永不结束），但 `skipCountdown / endCountdown` 这类「立刻结束」动作保留；对象型返回也不自动生成。② 根除层补充 `requestLaunch / loadLaunch / launchAdRequest / fetchAd / startRequest / shouldLaunchAd` 等请求/预加载命名。③ 开屏类方法控制点统一抬权到 92+ 并排在最前（全局扫描有 120 条上限，旧逻辑会把开屏建议排在几十条信息流数据层建议之后直接截掉）；开屏类每个类多留 3 条建议，避免「倒计时」被 maxCount=3 截断。④ 清扫时若存在真正的开屏根除点（倒计时归零 / 拦截请求 / 结束动作），**启动广告不再写类级隐藏规则**，改为自动并入这些方法级 L1 规则并落盘——只拦埋点、纯统计的 helper 不计入，仍保留隐藏兜底。⑤ `FLEXingLaunchLifecycleAnalyzer` 增加 `timeUp / countdownEnd / countdownFinish / skipAd / closeAd` 等「倒计时走完即结束」落点。control / 两个 Info.plist / README 同步升版 1.7.42。
 
   **1.7.41 全局广告探索：开屏与明显广告优先，模糊候选降档**：① 开屏判定不再绑死「独立窗口 / 高层级」——整屏（面积 ≥0.72、不在滚动列表、不在 Cell 内）且带跳过 / 倒计时，或类名命中开屏命名，即归为 `Launch`，主 window 里铺满整屏渲染的开屏也能出现在「启动广告」分组；开屏类名补充 `StartView / StartAD / StartPage / OpenAd / ColdStart` 等国内命名。② 明显广告加成：广告 SDK 类 + 广告标识文本叠加 +6，消除 78 分卡在推荐线附近的抖动。③ 模糊候选降档：只有几何 / 形态证据（横幅尺寸、悬浮小窗、贴边、大图、异构模板）而没有任何语义 / SDK / 文本 / 跳过证据的候选钳制到 59 分以下，只留观察档，不再给推荐。④ 开屏候选不再被「混合内容宿主 / 通用复用模板 / 广告与正文混排」误扣分（主窗口整屏开屏同样满足大面积 + 含大图）。control / 两个 Info.plist / README 同步升版 1.7.41。
 
