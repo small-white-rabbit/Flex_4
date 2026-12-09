@@ -37,6 +37,8 @@ extern NSString * const FLEXingElementScoreDimensionHistory;
 @property (nonatomic, readonly) BOOL behaviorEvidenceCollected;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *reasons;
 @property (nonatomic, readonly) BOOL isProtected;
+/// UIControl 的只读 target/action 证据摘要；不会触发任何 action。
+@property (nonatomic, copy, readonly) NSString *interactionSummary;
 @end
 
 @interface FLEXingElementScorer : NSObject

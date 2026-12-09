@@ -12,15 +12,38 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingAdVerification.h"
 #import "FLEXingAdCaseStore.h"
+#import "FLEXingAdEvidenceModel.h"
+#import "FLEXingAdControlChainAnalyzer.h"
 
 typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     FLEXingSmartCenterSectionOverview = 0,
     FLEXingSmartCenterSectionMap,
+    FLEXingSmartCenterSectionControlChain,
     FLEXingSmartCenterSectionMethods,
     FLEXingSmartCenterSectionGlobalClasses,
     FLEXingSmartCenterSectionSDK,
     FLEXingSmartCenterSectionCount,
 };
+
+static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) {
+    if (!score) return @"暂无评分数据";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *key in [FLEXingAdDimensionEvidence allDimensionKeys]) {
+        NSNumber *value = score.multiDimensionScores[key];
+        if (!value) {
+            [parts addObject:[NSString stringWithFormat:@"%@：未采集",
+                              [FLEXingAdDimensionEvidence displayNameForDimension:key]]];
+            continue;
+        }
+        [parts addObject:[NSString stringWithFormat:@"%@：%.0f",
+                          [FLEXingAdDimensionEvidence displayNameForDimension:key],
+                          value.doubleValue * 100.0]];
+    }
+    if (score.multiDimensionReasons.count > 0) {
+        [parts addObjectsFromArray:score.multiDimensionReasons];
+    }
+    return [parts componentsJoinedByString:@"\n"];
+}
 
 @interface FLEXingSmartCenterController ()
 
@@ -32,7 +55,12 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 @property (nonatomic, strong) NSMutableSet<NSValue *> *expandedViews;
 /// 当前 bundle / 版本 / 目标视图命中的「已验证通过」历史案例，用于复用提示。
 @property (nonatomic, strong, nullable) FLEXingAdCase *reusableCase;
+@property (nonatomic, strong, nullable) FLEXingNavigationObservationSession *behaviorSession;
+@property (nonatomic, strong, nullable) UIBarButtonItem *behaviorScanItem;
+@property (nonatomic) BOOL pageDismissed;
+- (void)_startBehaviorObservation;
 - (void)_reloadReusableCase;
+- (void)_confirmFalsePositiveForNode:(FLEXingElementMapNode *)node;
 - (nullable FLEXingAdCase *)_recordCaseForRule:(FLEXingRule *)rule
                                           view:(UIView *)view
                                   verification:(FLEXingAdVerificationReport *)report;
@@ -58,6 +86,9 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     self.title = @"智能识别中心";
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 62.0;
+    self.behaviorScanItem = [[UIBarButtonItem alloc] initWithTitle:@"深度扫描"
+        style:UIBarButtonItemStylePlain target:self action:@selector(_startBehaviorObservation)];
+    self.navigationItem.rightBarButtonItem = self.behaviorScanItem;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(_rulesDidChange)
@@ -71,7 +102,52 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     [self _startBuild];
 }
 
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isMovingFromParentViewController || self.isBeingDismissed ||
+        self.navigationController.isBeingDismissed) {
+        self.pageDismissed = YES;
+        [self.behaviorSession stop];
+    }
+}
+
+- (void)_startBehaviorObservation {
+    if (self.behaviorSession.active) {
+        [self.behaviorSession stop];
+        self.behaviorScanItem.title = @"深度扫描";
+        return;
+    }
+    self.pageDismissed = NO;
+    FLEXingNavigationObservationSession *session =
+        [[FLEXingNavigationObservationSession alloc] initWithDuration:45.0];
+    self.behaviorSession = session;
+    self.behaviorScanItem.title = @"停止观察";
+    self.behaviorScanItem.enabled = NO;
+    __weak typeof(self) weakSelf = self;
+    [session startWithSampleInterval:0.5 tick:^(FLEXingNavigationObservationSession *running) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || self.pageDismissed) { [running stop]; return; }
+        self.behaviorScanItem.title = [NSString stringWithFormat:@"观察 %ld/90", (long)running.sampleCount];
+        if (running.sampleCount % 4 == 0) {
+            self.navigationItem.prompt = [NSString stringWithFormat:
+                @"行为观察：%ld 轮 · %ld 个宿主页面 · %ld 种视图指纹",
+                (long)running.sampleCount, (long)running.observedHostPageCount,
+                (long)running.observedFingerprintCount];
+        }
+    } completion:^(FLEXingNavigationObservationSession *finished) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        self.behaviorScanItem.title = @"深度扫描";
+        self.behaviorScanItem.enabled = YES;
+        self.navigationItem.prompt = [finished summaryText];
+        if (self.pageDismissed) return;
+        [self _startBuild];
+    }];
+    self.behaviorScanItem.enabled = YES;
+}
+
 - (void)dealloc {
+    [self.behaviorSession stop];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -88,7 +164,8 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         if (!strongSelf) return;
         FLEXingSmartReport *report =
             [FLEXingSmartReportBuilder buildReportForView:strongSelf.targetView
-                                                 bundleID:strongSelf.bundleID];
+                                                 bundleID:strongSelf.bundleID
+                                          behaviorSession:strongSelf.behaviorSession];
         strongSelf.report = report;
         strongSelf.loading = NO;
         [strongSelf _rebuildMapRows];
@@ -98,7 +175,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 }
 
 - (void)_rulesDidChange {
-    // 规则热重载后只刷新联动标识与 SDK pending，不重建整棵地图。
+    // 规则热重载后只刷新联动标识与 SDK 集成信息，不重建整棵地图。
     NSString *bundleID = self.bundleID;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -130,6 +207,12 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         if (!view) continue;
         NSString *key = [scorer deduplicationKeyForView:view bundleID:self.bundleID];
         FLEXingRule *rule = key.length > 0 ? rulesByKey[key] : nil;
+        if (rule && ![[FLEXingViewEngine sharedEngine] rule:rule matchesView:view]) rule = nil;
+        if (!rule) {
+            NSString *classKey = [NSString stringWithFormat:@"%@|L2:%@",
+                                  self.bundleID, NSStringFromClass(view.class) ?: @""];
+            rule = rulesByKey[classKey];
+        }
         if (!rule) {
             NSString *l3Key = [NSString stringWithFormat:@"%@|L3:%@",
                                self.bundleID, NSStringFromClass(view.class)];
@@ -514,6 +597,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     switch (section) {
         case FLEXingSmartCenterSectionOverview: return @"概览";
         case FLEXingSmartCenterSectionMap:      return @"元素地图（父链 → 当前 → 子树）";
+        case FLEXingSmartCenterSectionControlChain: return @"广告控制链（控件 → Target → Action）";
         case FLEXingSmartCenterSectionMethods:  return @"方法候选";
         case FLEXingSmartCenterSectionGlobalClasses: return @"全局类";
         case FLEXingSmartCenterSectionSDK:      return @"广告 SDK";
@@ -524,6 +608,9 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FLEXingSmartCenterSectionMap && self.report) {
         return @"点击行可为该元素添加规则；右侧 ⓘ 展开 / 折叠子节点。";
+    }
+    if (section == FLEXingSmartCenterSectionControlChain) {
+        return @"只读枚举 UIControl 的 target/action，不模拟点击、不执行方法。选择候选后可将控件交给规则编辑器进一步确认。";
     }
     if (section == FLEXingSmartCenterSectionMethods && self.report) {
         return [NSString stringWithFormat:
@@ -540,9 +627,11 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 
     switch (section) {
         case FLEXingSmartCenterSectionOverview:
-            return 5 + (self.reusableCase ? 1 : 0);
+            return 6 + (self.reusableCase ? 1 : 0);
         case FLEXingSmartCenterSectionMap:
             return self.mapRows.count > 0 ? (NSInteger)self.mapRows.count : 1;
+        case FLEXingSmartCenterSectionControlChain:
+            return (NSInteger)report.controlChainCandidates.count + 1;
         case FLEXingSmartCenterSectionMethods:
             return (NSInteger)MIN((NSUInteger)8, report.methodCandidates.count) + 1;
         case FLEXingSmartCenterSectionGlobalClasses:
@@ -567,7 +656,8 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                                    reuseIdentifier:nil];
     cell.textLabel.numberOfLines = 2;
-    cell.detailTextLabel.numberOfLines = 3;
+    cell.detailTextLabel.numberOfLines =
+        (indexPath.section == FLEXingSmartCenterSectionOverview && indexPath.row == 5) ? 0 : 3;
     cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.accessoryType = UITableViewCellAccessoryNone;
@@ -590,6 +680,9 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             break;
         case FLEXingSmartCenterSectionMap:
             [self _configureMapCell:cell row:indexPath.row];
+            break;
+        case FLEXingSmartCenterSectionControlChain:
+            [self _configureControlChainCell:cell row:indexPath.row];
             break;
         case FLEXingSmartCenterSectionMethods:
             [self _configureMethodCell:cell row:indexPath.row];
@@ -646,9 +739,21 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
             cell.textLabel.text = @"规则：尚未添加";
-            cell.detailTextLabel.text = @"可从下方地图 / 方法候选 / SDK 预设一键添加";
+            cell.detailTextLabel.text = @"可从下方元素地图或动态方法候选生成规则";
         }
-    } else if (row == 5 && self.reusableCase) {
+    } else if (row == 4) {
+        cell.textLabel.text = [NSString stringWithFormat:@"关键点：%lu 个",
+                               (unsigned long)[report keyPointCount]];
+        NSInteger integrated = (NSInteger)[self _integratedPresences].count;
+        cell.detailTextLabel.text = integrated > 0
+            ? [NSString stringWithFormat:@"检测到 %ld 个已集成广告 SDK；可查看运行时方法候选", (long)integrated]
+            : @"未检测到已知 SDK 类指纹；仍可通过运行时方法候选发现广告控件";
+    } else if (row == 5) {
+        cell.textLabel.text = @"14 维评分明细";
+        cell.detailTextLabel.text = FLEXingSmartCenterDimensionSummary(report.selfScore);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    } else if (row == 6 && self.reusableCase) {
         FLEXingAdCase *adCase = self.reusableCase;
         cell.textLabel.text = [NSString stringWithFormat:
             @"历史案例（已验证通过）：%@ %@",
@@ -662,26 +767,16 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             adCase.appVersion.length > 0 ? adCase.appVersion : @"未知"];
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else {
-        cell.textLabel.text = [NSString stringWithFormat:@"关键点：%lu 个",
-                               (unsigned long)[report keyPointCount]];
-        NSInteger integrated = (NSInteger)[self _integratedPresences].count;
-        cell.detailTextLabel.text = integrated > 0
-            ? [NSString stringWithFormat:@"检测到 %ld 个已集成广告 SDK，可在下方直接添加", (long)integrated]
-            : @"未检测到已集成广告 SDK；可在「查看全部预设」中确认";
     }
 }
 
 - (FLEXingRule *)_targetRule {
     UIView *view = self.report.targetView;
     if (!view) return nil;
-    NSString *key = [[FLEXingElementScorer sharedScorer] deduplicationKeyForView:view
-                                                                        bundleID:self.bundleID];
-    FLEXingRule *rule = key.length > 0 ? self.report.rulesByKey[key] : nil;
+    FLEXingRule *rule = [FLEXingRuleLookup ruleForView:view bundleID:self.bundleID];
     if (rule) return rule;
-
     NSString *l3Key = [NSString stringWithFormat:@"%@|L3:%@", self.bundleID,
-                       NSStringFromClass(view.class)];
+                       NSStringFromClass(view.class) ?: @""];
     return self.report.rulesByKey[l3Key];
 }
 
@@ -739,6 +834,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     if (node.roleText.length > 0) [parts addObject:node.roleText];
     if (node.recommendationText.length > 0) [parts addObject:node.recommendationText];
     if (node.sdkName.length > 0) [parts addObject:[NSString stringWithFormat:@"SDK:%@", node.sdkName]];
+    if (node.interactionSummary.length > 0) [parts addObject:node.interactionSummary];
     NSString *reason = node.reasons.firstObject;
     if (reason.length > 0) [parts addObject:reason];
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
@@ -746,6 +842,27 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     cell.accessoryType = node.children.count > 0
         ? UITableViewCellAccessoryDetailButton
         : UITableViewCellAccessoryDisclosureIndicator;
+}
+
+- (void)_configureControlChainCell:(UITableViewCell *)cell row:(NSInteger)row {
+    NSArray<FLEXingAdControlChainCandidate *> *items = self.report.controlChainCandidates ?: @[];
+    if (row == 0) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = [NSString stringWithFormat:@"发现 %lu 个广告相关控件候选", (unsigned long)items.count];
+        cell.detailTextLabel.text = items.count
+            ? @"优先展示跳过 / 关闭 / 广告跳转类控件。分数仅表示线索强度，不代表已验证。"
+            : @"当前目标子树未发现带明显广告语义的 UIControl target/action。可尝试选择更上层广告容器后重新分析。";
+        return;
+    }
+    NSUInteger index = (NSUInteger)(row - 1);
+    if (index >= items.count) return;
+    FLEXingAdControlChainCandidate *candidate = items[index];
+    cell.textLabel.text = [NSString stringWithFormat:@"%@ · %.0f分%@",
+        candidate.title, candidate.score, candidate.strongSignal ? @" · 强线索" : @""];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@\n%@",
+        candidate.chainSummary, candidate.reason, candidate.view ? @"点击后可将该控件送入规则编辑器" : @"控件已离开视图树"];
+    cell.accessoryType = candidate.view ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    cell.selectionStyle = candidate.view ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
 }
 
 - (void)_configureMethodCell:(UITableViewCell *)cell row:(NSInteger)row {
@@ -800,7 +917,7 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 
 - (void)_configureGlobalClassCell:(UITableViewCell *)cell {
     cell.textLabel.text = @"全局类深度扫描…";
-    cell.detailTextLabel.text = @"主程序 / 内嵌 Framework / 广告 SDK 分组，支持搜索与分批加载全部结果";
+    cell.detailTextLabel.text = @"主程序 / 内嵌 Framework / SDK 类指纹；不内置第三方 selector Hook 规则";
     cell.textLabel.textColor = UIColor.linkColor;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 }
@@ -809,11 +926,11 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     NSArray<FLEXingSDKPresence *> *presences = [self _integratedPresences];
 
     if (row >= (NSInteger)presences.count) {
-        cell.textLabel.text = @"查看全部预设…";
+        cell.textLabel.text = @"查看当前 App 的动态方法候选…";
         cell.detailTextLabel.text = presences.count == 0
-            ? @"当前 App 未检测到已集成的广告 SDK；可查看全部预设确认"
-            : @"包含未集成 / 已添加的预设，标注状态后仅供确认";
-        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+            ? @"未检测到已知 SDK 类指纹；仍可扫描当前 App 的方法与调用链"
+            : @"不内置第三方 SDK selector 规则；从当前 App 的运行时方法和签名动态分析";
+        cell.textLabel.textColor = UIColor.linkColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return;
     }
@@ -821,20 +938,11 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     FLEXingSDKPresence *presence = presences[(NSUInteger)row];
     NSString *title = [NSString stringWithFormat:@"%@（%@）",
                        presence.displayName, [presence confidenceText]];
-    NSString *state = [NSString stringWithFormat:@"已添加 %ld / 共 %lu 条",
-                       (long)presence.addedCount, (unsigned long)presence.presets.count];
-    if (presence.pendingPresets.count > 0) {
-        state = [state stringByAppendingFormat:@" · 可添加 %lu 条",
-                 (unsigned long)presence.pendingPresets.count];
-    } else if (presence.presets.count > 0) {
-        state = [state stringByAppendingString:@" · 已全部添加"];
-    } else {
-        state = @"检测到 SDK，但当前版本没有可安装的预设方法";
-    }
+    NSString *state = [NSString stringWithFormat:@"运行时命中 %ld 个类 · 不内置第三方 selector 规则 · 请查看方法候选",
+                       (long)presence.classCount];
     cell.textLabel.text = title;
     cell.detailTextLabel.text = state;
-    cell.textLabel.textColor = presence.pendingPresets.count > 0
-        ? UIColor.labelColor : UIColor.secondaryLabelColor;
+    cell.textLabel.textColor = UIColor.secondaryLabelColor;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 }
 
@@ -868,13 +976,16 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         case FLEXingSmartCenterSectionOverview: {
             if (indexPath.row == 3 && [self _targetRule]) {
                 if (self.onRequestRuleList) self.onRequestRuleList();
-            } else if (indexPath.row == 5 && self.reusableCase) {
+            } else if (indexPath.row == 6 && self.reusableCase) {
                 [self _presentReusableCase:self.reusableCase];
             }
             break;
         }
         case FLEXingSmartCenterSectionMap:
             [self _handleMapSelectionAtIndexPath:indexPath];
+            break;
+        case FLEXingSmartCenterSectionControlChain:
+            [self _handleControlChainSelectionAtIndexPath:indexPath];
             break;
         case FLEXingSmartCenterSectionMethods:
             [self _handleMethodSelectionAtIndexPath:indexPath];
@@ -888,6 +999,29 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         default:
             break;
     }
+}
+
+- (void)_handleControlChainSelectionAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.row <= 0) return;
+    NSUInteger index = (NSUInteger)(indexPath.row - 1);
+    if (index >= self.report.controlChainCandidates.count) return;
+    FLEXingAdControlChainCandidate *candidate = self.report.controlChainCandidates[index];
+    UIControl *view = candidate.view;
+    if (!view) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"控制链候选"
+        message:[NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n该控件的实际行为尚未验证。是否交给规则编辑器进一步配置？",
+            candidate.chainSummary, candidate.reason, candidate.title]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"打开规则编辑器" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || !self.onQuickAdd) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            self.onQuickAdd(view);
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)_handleMapSelectionAtIndexPath:(NSIndexPath *)indexPath {
@@ -943,6 +1077,12 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
             [strongSelf _revertRuleForNode:node view:view];
         }]];
     }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"明确标记为误判（仅记录反馈）…"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf _confirmFalsePositiveForNode:node];
+    }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
     if (sheet.popoverPresentationController) {
@@ -960,6 +1100,47 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
         if ([r.ruleUUID isEqualToString:uuid]) return r;
     }
     return nil;
+}
+
+- (void)_confirmFalsePositiveForNode:(FLEXingElementMapNode *)node {
+    FLEXingRule *rule = [self _ruleForUUID:node.ruleUUID];
+    NSString *key = rule.deduplicationKey;
+    UIView *view = node.view;
+    if (key.length == 0 && view) {
+        key = [[FLEXingElementScorer sharedScorer]
+            deduplicationKeyForView:view bundleID:self.bundleID ?: @""];
+    }
+    if (key.length == 0) return;
+    UIAlertController *confirm = [UIAlertController
+        alertControllerWithTitle:@"确认这是误判？"
+                         message:@"只有在你确认该元素不是广告、而是正常业务内容时才记录。此反馈会降低同一定位规则的历史采纳率；不会自动删除或停用规则。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:@"确认误判" style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [[FLEXingRuleStore sharedStore]
+            recordOutcomeForDeduplicationKey:key
+                                    bundleID:strongSelf.bundleID
+                                       event:FLEXingRuleOutcomeEventConfirmFalsePositive];
+        UIAlertController *done = [UIAlertController
+            alertControllerWithTitle:@"反馈已记录"
+                             message:@"历史评分将在达到至少 2 条反馈样本后参与计算。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (strongSelf.presentedViewController == nil) {
+                [strongSelf presentViewController:done animated:YES completion:nil];
+            }
+        });
+    }]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.presentedViewController == nil) [self presentViewController:confirm animated:YES completion:nil];
+    });
 }
 
 - (void)_verifyRuleForNode:(FLEXingElementMapNode *)node view:(UIView *)view {
@@ -1104,37 +1285,31 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 - (void)_handleSDKSelectionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingSDKPresence *> *presences = [self _integratedPresences];
     if (indexPath.row >= (NSInteger)presences.count) {
-        if (self.onPresentAllSDKPresets) self.onPresentAllSDKPresets();
+        if (self.onPresentAllMethodCandidates) self.onPresentAllMethodCandidates(self.report.methodCandidates ?: @[]);
         return;
     }
 
     FLEXingSDKPresence *presence = presences[(NSUInteger)indexPath.row];
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:presence.displayName
-                         message:[NSString stringWithFormat:@"%@ · 已添加 %ld / 共 %lu 条",
-                                  [presence confidenceText],
-                                  (long)presence.addedCount,
-                                  (unsigned long)presence.presets.count]
+                         message:[NSString stringWithFormat:@"%@ · 运行时命中 %ld 个类。插件只识别 SDK 集成，不内置该 SDK 的第三方 selector Hook 规则。",
+                                  [presence confidenceText], (long)presence.classCount]
                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     __weak typeof(self) weakSelf = self;
-    if (presence.pendingPresets.count > 0) {
-        [sheet addAction:[UIAlertAction
-            actionWithTitle:[NSString stringWithFormat:@"添加剩余 %lu 条预设",
-                             (unsigned long)presence.pendingPresets.count]
-                      style:UIAlertActionStyleDefault
-                    handler:^(UIAlertAction *action) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf.onCommitSDKPresets) {
-                strongSelf.onCommitSDKPresets(presence.pendingPresets);
-            }
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"查看全部预设…"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看动态方法候选…"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf.onPresentAllSDKPresets) strongSelf.onPresentAllSDKPresets();
+        if (strongSelf.onPresentAllMethodCandidates) {
+            strongSelf.onPresentAllMethodCandidates(strongSelf.report.methodCandidates ?: @[]);
+        }
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看类与 Framework 详情…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf.onPresentGlobalClasses) strongSelf.onPresentGlobalClasses();
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 

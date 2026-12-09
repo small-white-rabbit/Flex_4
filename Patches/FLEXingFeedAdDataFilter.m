@@ -111,7 +111,7 @@ static const char * const kFLEXingDFStrongHints[] = {
     "hcad", "gdt", "buad", "csj", "pangle", "noahad", "sigmob", "mintegral",
     "applovin", "unityads", "vungle", "ironsource", "baidumob", "inmobi",
     "mopub", "chartboost", "tapjoy", "adcolony", "fyber", "ksad", "kwaiads",
-    // 2026-12-09（外部插件规则 v2 回归）：Advert / Advertise / Advertisement
+    // 2026-12-09（通用广告语义补充）：Advert / Advertise / Advertisement
     // 无常用英文误伤词；补上后 827 个已验证广告类覆盖 453 → 616，740 个非广告类 0 误判。
     "advert",
     NULL
@@ -412,7 +412,7 @@ static void FLEXingDFRecordDrop(FLEXingDFHook *hook, NSString *className) {
 }
 
 /// 过滤数组里的广告条目。非数组、空数组、没有广告时原样返回（保持对象身份）。
-#pragma mark - 广告标记 getter（2026-12-09，外部插件规则 v2）
+#pragma mark - 广告标记 getter（通用广告标记 getter）
 
 // 信息流里相当一部分广告条目「类名不像广告」，只能靠字段区分：
 //   Instagram IGFeedItem.isSponsored / Twitter TFNTwitterStatus.isPromoted / IT之家 isAdvertise …

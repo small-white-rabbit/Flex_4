@@ -54,7 +54,7 @@ typedef NS_ENUM(NSInteger, FLEXingAdProtectionLevel) {
 // ─── 历史事件类型（D13） ────────────────────────────────────────────────────
 typedef NS_ENUM(NSInteger, FLEXingAdOutcomeEventType) {
     FLEXingAdOutcomeEventConfirmAd = 1,            // 用户确认是广告（清扫采纳）
-    FLEXingAdOutcomeEventConfirmFalsePositive = 2, // 用户确认误判（删除规则）
+    FLEXingAdOutcomeEventConfirmFalsePositive = 2, // 用户显式确认误判
 };
 
 #pragma mark - FLEXingAdClassFingerprints
@@ -159,8 +159,10 @@ typedef NS_OPTIONS(NSUInteger, FLEXingAdClassFingerprintSource) {
 /// 返回本轮扫描到的视图数（供页头展示）。
 - (NSInteger)observeWindows:(nullable NSArray<UIWindow *> *)windows maxViews:(NSInteger)maxViews;
 
-/// 该指纹出现过的不同宿主 VC 类数量（D9）。
+/// 该指纹出现过的不同宿主 VC 类数量（原始计数，诊断用）。
 - (NSInteger)hostPageCountForFingerprint:(nullable NSString *)fingerprint;
+/// 至少两个宿主 VC 类互不为继承关系时才返回 YES（D9 严格口径）。
+- (BOOL)hasIndependentHostPagesForFingerprint:(nullable NSString *)fingerprint;
 /// 该指纹的宿主 VC 类名集合（用于「类名不同且无继承关系」复核）。
 - (NSSet<NSString *> *)hostPageClassesForFingerprint:(nullable NSString *)fingerprint;
 /// 观察窗内出现过「消失后重新出现」的广告位重载模式（D7）。
@@ -192,7 +194,8 @@ NSString *FLEXingAdFingerprintForView(UIView *view, UIWindow *window);
 /// D6「页面内独一份」+ D9「跨页面复现」同时命中 → D9 组内权重上浮 10 个百分点。
 @property (nonatomic) BOOL soloSiblingAndCrossPage;
 /// D11 命中 SDK 方法级证据（强证据）时，D14 的业务正向钳制可豁免。
-@property (nonatomic) BOOL sdkMethodEvidence;
+/// D14 业务正向钳制豁免：只要当前类/祖先类命中 SDK 类指纹即可，不等同于方法已被调用。
+@property (nonatomic) BOOL sdkClassOrIntegrationEvidence;
 /// D14 硬闸门等级。
 @property (nonatomic) FLEXingAdProtectionLevel protectionLevel;
 

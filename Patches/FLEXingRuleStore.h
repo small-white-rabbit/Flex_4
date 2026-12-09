@@ -40,7 +40,7 @@ extern NSString * const FLEXingRuleStoreDidReloadNotification;
 
 typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
     FLEXingRuleOutcomeEventConfirmAd = 1,            // 用户确认是广告（清扫采纳）
-    FLEXingRuleOutcomeEventConfirmFalsePositive = 2, // 用户确认误判（删除规则）
+    FLEXingRuleOutcomeEventConfirmFalsePositive = 2, // 用户显式确认误判
 };
 
 @interface FLEXingRuleOutcomeSummary : NSObject

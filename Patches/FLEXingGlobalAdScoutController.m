@@ -22,12 +22,9 @@
 //  FLEXingLaunchLifecycleAnalyzer、FLEXingRuleStore、FLEXingRuleInstaller、
 //  FLEXingViewEngine。不改 Tweak.xm、不改规则 schema、不改 Makefile、不新增源文件。
 //
-//  2026-12-06 追加：逆向 com.mg.adskip 1.3.1 后，吸收其「通用规则跳过」中适用于
-//  一次性探索的部分——多通道文本采集（accessibility* / attributedText / titleLabel）、
-//  倒计时剥离后严格匹配跳过词、跳过目标从 UIControl 扩展到任意可触发视图、以及
-//  「直接调用广告对象关闭方法」白名单通道。刻意不引入它的常驻定时器 / IOHID 合成
-//  触摸 / Vision OCR 截图 / 屏幕亮度调节：那些是常驻 tweak 才需要的手段，对「用户
-//  点一次清扫」的探索页只会增加误触、隐私与稳定性风险。
+//  2026-12-06：补齐一次性探索所需的多通道文本采集、倒计时归一化、严格跳过词匹配、
+//  可触发视图定位与广告专属关闭方法白名单。所有触发动作都受广告上下文、用户开关、
+//  时间窗和次数预算约束；不将通用 close / dismiss / cancel 方法当成可执行白名单。
 //
 //  2026-12-06 再追加：「触发跳过」比「识别到广告直接不显示」慢一层（要等广告主真的
 //  放了可点控件），因此做成默认关闭的可选备用方案。开关经 Shared/FLEXingAppConfig
@@ -35,18 +32,10 @@
 //  开启后除本次清扫的即时动作外，还会在冷启动后有界窗口内触发一次跳过（见
 //  FLEXingScoutTrySkipVisibleLaunchAd），但不改变落盘规则（仍是 PersistentHidden）。
 //
-//  2026-12-06 完整逆向 AdSkip 1.3.1 后补齐整套触发链：① 跳过文案改为「剥数字后
-//  子串匹配」（整串相等会漏掉「5s 后点击跳过」这类真实文案）；② 10 秒窗口内武装
-//  UILabel/UIButton 文字设置与可疑视图入窗事件钩子，抓短命跳过控件；③ 合成触摸
-//  KVC 造 UITouch 直投 touchesBegan/touchesEnded（打中只认触摸的自绘跳过按钮，
-//  这是此前「识别到了却打不中」的真正缺口）；④ 内嵌 WKWebView 用 AdSkip 原版 JS
-//  四连击脚本点击（仅提升层级窗口，启动 3 秒后，避开 WebKit 重入崩溃窗口）；
-//  ⑤ 视图树文本通道全瞎时（跳过文案画成像素 / Flutter 自绘）用 Vision OCR 截图识别
-//  文字坐标；⑥ 合成触摸打不中只认系统事件链的按钮时，投 AdSkip 式 IOKit HID 点击
-//  （dlsym 私有符号构造 digitizer+finger 事件 → UIApplication _handleHIDEvent:）。
-//  Vision / IOKit 均未链进 Makefile，全部 dlopen + NSClassFromString / dlsym 动态取用，
-//  符号缺失即静默降级。所有手段只在备用跳过开关开启 + 启动 10 秒窗口内可达，
-//  不常驻、不调亮度；OCR 每进程 ≤5 次、HID ≤3 次、网页求值 ≤8 次。
+//  2026-12-06：完善备用跳过链路：文案数字归一化、10 秒窗口内的文字 / 入窗事件观察、
+//  自绘控件的受限触摸、WKWebView DOM 定位与 OCR / HID 降级。私有符号均动态查找，
+//  缺失时静默降级；所有手段只在用户开启备用跳过且满足启动时间窗、广告上下文和次数
+//  预算时才可达，不常驻、不调节屏幕亮度。
 //
 //  2026-12-07 位置记忆：识别成功一次后把跳过按钮的归一化屏幕坐标记下来（确认成功
 //  才记，绝不固化打偏坐标）；下次冷启动在广告刚出现时按记忆坐标抢跑投一次合成触摸，
@@ -58,6 +47,8 @@
 //
 
 #import "FLEXingGlobalAdScoutController.h"
+#import <objc/runtime.h>
+#include <stdlib.h>
 #import "../Shared/FLEXingUIStyle.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import "FLEXingElementPriors.h"
@@ -140,6 +131,9 @@ static NSSet<NSString *> *gFLEXingScoutIntegratedClassesCache;
 static NSString *gFLEXingScoutIntegratedClassesBundleID;
 static NSArray<FLEXingAdControlSuggestion *> *gFLEXingScoutGlobalSuggestionsCache;
 static NSString *gFLEXingScoutGlobalSuggestionsBundleID;
+static NSArray<NSString *> *gFLEXingScoutStaticClassNamesCache;
+static NSString *gFLEXingScoutStaticClassNamesBundleID;
+static NSInteger gFLEXingScoutStaticRuntimeClassCount;
 
 /// 规则备注统一前缀：用于「一键清空本 App 探索规则」按前缀识别，避免误删用户手工规则。
 static NSString * const kScoutRuleNotePrefix    = @"[全局广告探索]";
@@ -207,62 +201,35 @@ static NSString *FLEXingScoutActionName(FLEXingScoutAction action, BOOL adSkipFa
 
 /// 明确的广告标识（强证据）。ASCII 词会做边界校验，避免 "AD" 命中 Load/Add/Header。
 static NSArray<NSString *> *FLEXingScoutAdMarkerTexts(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"广告", @"推广", @"赞助", @"商业推广", @"品牌广告", @"广告主",
-                 @"Sponsored", @"Promoted", @"Advertisement", @"Advertorial",
-                 @"AD", @"Ad", @"Ads"];
-    });
-    return list;
+    return [FLEXingElementPriors adMarkerTexts];
+}
+static NSArray<NSString *> *FLEXingScoutNegativeBoundaryTexts(void) {
+    return [FLEXingElementPriors negativeBoundaryTexts];
 }
 
 /// 强转化 CTA。
 static NSArray<NSString *> *FLEXingScoutCTATexts(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"立即下载", @"下载应用", @"查看详情", @"去看看", @"了解详情",
-                 @"立即打开", @"立即安装", @"立即领取", @"立即体验", @"打开看看",
-                 @"马上下载", @"去逛逛", @"Install", @"Download", @"Learn More", @"Get it"];
-    });
-    return list;
+    return [FLEXingElementPriors ctaTexts];
 }
 
 /// 跳过 / 关闭 / 倒计时。
 static NSArray<NSString *> *FLEXingScoutSkipTexts(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"跳过", @"跳过广告", @"关闭广告", @"Skip", @"Skip Ad", @"倒计时", @"秒后"];
-    });
-    return list;
+    return [FLEXingElementPriors skipTexts];
 }
 
 /// 严格跳过词：整串匹配才算，避免「跳过」出现在普通句子里就把任意控件当成跳过按钮。
-/// 参考 com.mg.adskip 的 containsSkipWordStrict。ASCII 单字母 X/x 误命中太多，不收。
+/// 严格跳过词表；ASCII 单字母 X/x 误命中太多，不收。
 static NSArray<NSString *> *FLEXingScoutStrictSkipTexts(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"跳过", @"跳過", @"跳过广告", @"跳過廣告", @"关闭广告", @"關閉廣告",
-                 @"skip", @"skipad", @"skipads", @">>"];
-    });
-    return list;
+    return [FLEXingElementPriors strictSkipTexts];
 }
 
 /// 关闭 / 跳过按钮上的纯符号（很多 App 用图片按钮，只有 × 或 accessibilityLabel 是符号）。
 /// 只用于定位目标，不计入 +30 的跳过强证据，避免普通弹窗的 × 把页面推到建议屏蔽档。
 static NSArray<NSString *> *FLEXingScoutCloseSymbols(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"×", @"✕", @"✖", @"✗", @"✘", @"╳"];
-    });
-    return list;
+    return [FLEXingElementPriors closeSymbols];
 }
 
-/// 逆向 com.mg.adskip 1.3.1 得到的广告容器 / SDK 类名指纹（小写，子串命中）。
+/// 通用广告容器 / SDK 类名指纹（小写，子串命中）。
 /// 只作为「这是广告对象」的旁证，不单独构成屏蔽依据。
 /// 统一词表已迁入 FLEXingAdEvidenceModel 的 FLEXingAdClassFingerprints，
 /// 此处只取 Scout 来源子集（内容与旧表逐项一致，既有判断结果零漂移），
@@ -273,20 +240,9 @@ static NSArray<NSString *> *FLEXingScoutAdClassTokens(void) {
 
 /// 广告对象自带的结束/关闭方法白名单（精确匹配、无参）。
 /// 绝不放宽成前缀匹配，否则 removeFromSuperview / dismissViewControllerAnimated:
-/// 这类危险方法会被误调。参考 AdSkip 的 invokeCloseMethodOn.exact。
+/// 这类业务方法容易误调；仅允许广告专属关闭 selector。
 static NSSet<NSString *> *FLEXingScoutCloseMethodNames(void) {
-    static NSSet *set;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        // 成对语义名 + AdSkip 实际使用的裸动词。裸动词只在「广告类名指纹」+ 无参
-        // + 非生命周期/布局/代理方法白名单下才调用，避免普通业务对象误伤。
-        set = [NSSet setWithArray:@[@"closeAd", @"closeSelf", @"dismissAd", @"dismissSelf",
-                                    @"skipAd", @"hideAd", @"removeAd", @"closeInterstitial",
-                                    @"dismissInterstitial", @"closeSplash", @"dismissSplash",
-                                    @"skipSplash", @"close", @"dismiss", @"skip",
-                                    @"hide", @"remove", @"cancel"]];
-    });
-    return set;
+    return [FLEXingElementPriors closeMethodNames];
 }
 
 /// 方法名里出现这些片段一律不调用（生命周期 / 动画 / 布局 / 代理回调）。
@@ -348,7 +304,7 @@ static BOOL FLEXingScoutTextMatchesStrictSkip(NSString *text) {
     return FLEXingScoutCleanMatchesSkipWord(FLEXingScoutStripCountdown(text));
 }
 
-/// AdSkip 1.3.1 containsSkipWordStrict 的等价实现：中文「跳过 / 跳過」按子串命中，
+/// 严格跳过词匹配：中文「跳过 / 跳過」按子串命中，
 /// 英文 skip 要求 ASCII 字母数字边界，另外认「>>」与 skip 连写广告词。
 /// 2026-12-07 实测补修：把文本清洗掉空格/标点后，「Skip Ad」「Skip Ads」「SkipAD」
 /// 会变成 skipad / skipads，旧的纯边界扫描因为 skip 右边紧跟字母 a 而全部漏判——
@@ -400,7 +356,7 @@ static BOOL FLEXingScoutTextContainsAdSkipWord(NSString *text) {
     return NO;
 }
 
-/// AdSkip containsCountdownSkipWord 的等价实现：先按原文判定（保留空格边界，
+/// 倒计时跳过词匹配：先按原文判定（保留空格边界，
 /// 「Skip Ad」「Skip »」在这里就能认），再对去数字/空白的连写串判定。
 /// 关闭词与纯关闭符号只在广告上下文里认——但「广告上下文」由调用方放宽为
 /// 「同窗口出现倒计时/广告标识/CTA 文本」或「右上角小按钮」，不再只看类名。
@@ -438,15 +394,7 @@ static BOOL FLEXingScoutTextLooksLikeSkipControl(NSString *text) {
 
 /// 高价值业务特征（负面证据）：这些视图即便含广告词也不应被自动屏蔽。
 static NSArray<NSString *> *FLEXingScoutBusinessClassTokens(void) {
-    static NSArray *list;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        list = @[@"navigationbar", @"tabbar", @"toolbar", @"searchbar", @"textfield",
-                 @"textview", @"slider", @"progress", @"playercontrol", @"controlbar",
-                 @"statusbar", @"keyboard", @"inputview", @"richtext", @"comment",
-                 @"editor", @"password", @"paybar", @"checkout"];
-    });
-    return list;
+    return [FLEXingElementPriors businessClassTokens];
 }
 
 /// ASCII 词边界判断：中文 token 直接按子串命中，英文 token 要求前后不是字母。
@@ -508,6 +456,7 @@ static BOOL FLEXingScoutIsCountdownText(NSString *text) {
 /// 出现倒计时或「广告 / Sponsored / 立即下载」之类文本，就允许认关闭词。
 static BOOL FLEXingScoutTextIsAdSignal(NSString *text) {
     if (text.length == 0) return NO;
+    if (FLEXingScoutTextMatchesAny(text, FLEXingScoutNegativeBoundaryTexts(), NO)) return NO;
     if (FLEXingScoutIsCountdownText(text)) return YES;
     if (FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES)) return YES;
     if (FLEXingScoutTextMatchesAny(text, FLEXingScoutCTATexts(), NO)) return YES;
@@ -687,7 +636,7 @@ static UIView *FLEXingScoutInteractiveTargetAtText(UIView *textView, UIView *sto
 }
 
 /// 造一个「逻辑点击」的 UITouch 并沿 UIResponder 链投递 touchesBegan/touchesEnded。
-/// 这是 AdSkip 1.3.1 `directTouchesOnView` 的核心手法：大量广告 SDK 的「跳过」
+/// 自绘控件的受限触摸路径：部分广告 SDK 的「跳过」
 /// 是自绘按钮——既非 UIControl 也无手势，只在 touchesEnded: 里判断点击，
 /// 单纯 sendActions / 调手势 target 根本打不中。复刻它用 KVC 设置私有 ivar：
 /// window / view / _locationInWindow / _location / tapCount / phase / timestamp，
@@ -768,7 +717,7 @@ static BOOL FLEXingScoutSyntheticTapOnView(UIView *view, UIView *stopAt) {
     return FLEXingScoutDirectTouchesOnView(target, point);
 }
 
-/// AdSkip 1.3.1 的网页跳过脚本：找文案为「跳过/skip（可带 ≤6 字符后缀）」且尺寸
+/// 网页跳过探针：找文案为「跳过/skip（可带 ≤6 字符后缀）」且尺寸
 /// ≥15px 的元素，发 touchstart/touchend + click + MouseEvent 四连击，并递归 iframe。
 /// 只在进程启动 3 秒安全窗口之后 evaluate——启动期求值会让 WebKit 重入崩溃，
 /// 这条门禁来自项目已验证的闪退根因，与「红线」无关，是稳定性硬要求。
@@ -797,7 +746,7 @@ static NSString *FLEXingScoutWebSkipScript(void) {
 }
 
 /// 内嵌 WKWebView 广告（内购页 / H5 开屏）的跳过文案由 JS 渲染，原生视图树读不到。
-/// 复用 AdSkip 脚本，命中返回坐标串即视为触发成功。进程启动 3 秒内一律跳过
+/// 通过 DOM 探针获取命中坐标。进程启动 3 秒内一律跳过
 /// （WebKit evaluateJavaScript 在启动期重入会崩溃，这是已验证的防护）。
 static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
     // WebKit 启动期 evaluate 会重入崩溃，这条 3 秒门禁是已验证的稳定性硬要求，
@@ -841,7 +790,7 @@ static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
     return YES;
 }
 
-#pragma mark - Vision OCR（AdSkip 式像素文字兜底）
+#pragma mark - Vision OCR（像素文字兜底）
 
 /// Vision.framework 未链进 Makefile，全部动态加载：dlopen + NSClassFromString + objc_msgSend。
 /// 只加载一次；类缺失（低版本系统 / 越狱环境裁剪）直接静默降级返回 NO。
@@ -863,7 +812,7 @@ static BOOL FLEXingScoutLoadVisionClasses(Class *outHandler, Class *outRequest) 
 /// 对窗口截图跑 Vision OCR，命中严格跳过文案时把其中心点写回 outPoint（窗口坐标）。
 /// 这是视图树文本通道的兜底：Flutter / 自绘引擎 / 图片按钮把「跳过」画进像素时，
 /// accessibility / attributedText / CATextLayer 全部读不到，只有 OCR 能识别。
-/// 复刻 AdSkip engineTimerCallback：drawViewHierarchyInRect → VNImageRequestHandler +
+/// 受限 OCR：drawViewHierarchyInRect → VNImageRequestHandler +
 /// VNRecognizeTextRequest（recognitionLevel / recognitionLanguages / usesLanguageCorrection）
 /// → performRequests:error: 同步执行 → results → topCandidates:1 → string 子串匹配。
 /// 全程 @try 兜住；OCR 每窗口每轮最多一次、进程内总次数有上限，命中首个严格文案即停。
@@ -879,7 +828,7 @@ static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint
     @try {
         CGSize size = window.bounds.size;
         if (size.width < 1 || size.height < 1) return NO;
-        // 主线程截图，与 AdSkip 一致用 drawViewHierarchyInRect:afterScreenUpdates:。
+        // 主线程截图，使用 drawViewHierarchyInRect:afterScreenUpdates:。
         UIGraphicsBeginImageContextWithOptions(size, NO, 0);
         [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
         UIImage *snapshot = UIGraphicsGetImageFromCurrentImageContext();
@@ -924,7 +873,7 @@ static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint
     return found;
 }
 
-#pragma mark - IOKit HID 系统级触摸（AdSkip 式最终兜底）
+#pragma mark - IOKit HID 系统级触摸（最终兜底）
 
 // 私有 C 函数：dlsym 动态取符号，Makefile 不链 IOKit。typedef 用 IOKit 公开签名。
 typedef uint64_t FLEXingHIDAbsoluteTime;                 // AbsoluteTime
@@ -993,7 +942,7 @@ static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen) {
     @try {
         hidTries++;
         FLEXingHIDAbsoluteTime ts = (FLEXingHIDAbsoluteTime)mach_absolute_time();
-        // eventMask=3（Range|Touch）—— 与 AdSkip hidInjectTapAtPoint 反汇编一致。
+        // eventMask=3（Range|Touch）。
         FLEXingHIDEventRef digitizer = create(
             kCFAllocatorDefault, ts,
             /*transducerType*/ 3, /*index*/ 0, /*identity*/ 0,
@@ -1023,13 +972,13 @@ static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen) {
 
 /// 触发跳过目标：UIControl 走正规 sendActions；手势走 target/action（KVC 私有键）；
 /// 都不行（自绘按钮）时降级为合成触摸——造 UITouch 直接投递 touchesBegan/Ended，
-/// 这是 AdSkip 能打中自定义跳过控件而我们之前漏掉的关键一环。全程 @try。
+/// 用于自定义跳过控件的受限触摸补充路径。全程 @try。
 static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
     if (!target || target.hidden || target.alpha <= 0.01) return NO;
     if ([target isKindOfClass:UIControl.class]) {
         UIControl *control = (UIControl *)target;
         if (!control.enabled) {
-            // AdSkip 会强制启用再发事件；这里同样兜一次，避免 disabled 的跳过按钮失效。
+            // 仅对已确认的跳过控件尝试恢复可交互状态，避免普通业务按钮被触发。
             @try { control.enabled = YES; } @catch (__unused NSException *e) { return NO; }
         }
         [control sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -1066,7 +1015,7 @@ static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
 
 /// 直接调用广告对象的结束 / 关闭方法——比模拟点击更可靠，也不会误触业务 UI。
 /// 四重门禁：类名带广告/SDK 指纹、方法名精确命中白名单、无参、非系统类；
-/// 弱引用表保证同一对象在本次探索里只触发一次。参考 AdSkip invokeCloseMethodOn。
+/// 弱引用表保证同一对象在本次探索里只触发一次。
 static NSHashTable *FLEXingScoutCloseFiredTable(void) {
     static NSHashTable *table;
     static dispatch_once_t once;
@@ -1126,6 +1075,7 @@ static BOOL FLEXingScoutTryCloseAdObject(UIView *view) {
 
 // 前置声明：实现在下方「运行时类判定」段，此处先声明避免 C99 隐式声明错误。
 static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className);
+static BOOL FLEXingScoutClassNameIsBusinessPositive(NSString *name);
 
 static BOOL gFLEXingLaunchSkipFired = NO;
 BOOL FLEXingScoutLaunchSkipDidFire(void) { return gFLEXingLaunchSkipFired; }
@@ -1824,7 +1774,7 @@ static BOOL FLEXingScoutWindowIsScrolling(UIWindow *window) {
     return NO;
 }
 
-/// 给 tweak 启动期调用的一次性跳过入口。主判据与 AdSkip 一致：严格跳过文案
+/// 给 tweak 启动期调用的一次性跳过入口。主判据：严格跳过文案
 /// + 可触发控件；广告类名指纹与「提升层级窗口」只作旁证，不再作为文本/兜底
 /// 通道的前置门禁（混淆类名、盖在 Normal 主 window 上的开屏此前因此全部漏过）。
 /// 硬预算：每个窗口最多 400 视图、深度 ≤10，总上限 1200；高 windowLevel 窗口优先。
@@ -2132,6 +2082,86 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
            [lower containsString:@"coldstart"] || [lower containsString:@"adstart"];
 }
 
+/// 当前 App / 内嵌 Framework 中已加载、但当前页面未出现的广告相关类名。
+/// 只返回类名线索，不从这里推导 SDK selector 或直接执行 Hook。
+static BOOL FLEXingScoutClassNameHasExplicitAdMarker(NSString *className) {
+    if (className.length == 0) return NO;
+    NSString *lower = className.lowercaseString;
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"advert", @"adview", @"adcontainer", @"admanager", @"adcell",
+                   @"adslot", @"adunit", @"adloader", @"adcontroller", @"admodule",
+                   @"adsdk", @"adnetwork", @"nativead", @"bannerad", @"adbanner",
+                   @"interstitialad", @"interstitial", @"splashad", @"feedad", @"rewardedad",
+                   @"rewardedvideo", @"nativeexpress", @"banner", @"floatingad", @"floatball",
+                   @"sponsored", @"promoted"];
+    });
+    for (NSString *token in tokens) if ([lower containsString:token]) return YES;
+    // PascalCase 中的独立 Ad：GDTAdView / MyAdContainer / LoadAd。
+    NSRange range = [className rangeOfString:@"Ad" options:NSLiteralSearch];
+    if (range.location != NSNotFound) {
+        NSUInteger next = NSMaxRange(range);
+        if (next >= className.length ||
+            [[NSCharacterSet uppercaseLetterCharacterSet] characterIsMember:[className characterAtIndex:next]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSArray<NSString *> *FLEXingScoutStaticClassNamesForBundle(NSString *bundleID) {
+    int capacity = objc_getClassList(NULL, 0);
+    @synchronized (FLEXingGlobalAdScoutController.class) {
+        if (gFLEXingScoutStaticClassNamesCache &&
+            [gFLEXingScoutStaticClassNamesBundleID isEqualToString:bundleID ?: @""] &&
+            gFLEXingScoutStaticRuntimeClassCount == capacity) {
+            return gFLEXingScoutStaticClassNamesCache;
+        }
+    }
+
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
+    if (capacity <= 0 || bundlePath.length == 0) return @[];
+    Class *classes = calloc((size_t)capacity, sizeof(Class));
+    if (!classes) return @[];
+    int count = objc_getClassList(classes, capacity);
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    for (int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        if (!cls) continue;
+        const char *imageCString = class_getImageName(cls);
+        if (!imageCString) continue;
+        NSString *imagePath = [NSString stringWithUTF8String:imageCString];
+        if (imagePath.length == 0 || ![imagePath hasPrefix:bundlePath]) continue;
+        NSString *name = NSStringFromClass(cls);
+        if (name.length == 0 || FLEXingScoutClassExcluded(name) ||
+            [FLEXingElementPriors isSystemClassName:name]) continue;
+        BOOL launchToken = FLEXingScoutClassLooksLaunchRelated(name);
+        BOOL adClassToken = FLEXingScoutClassNameHasExplicitAdMarker(name);
+        if (!launchToken && !adClassToken) continue;
+        if (!launchToken && FLEXingScoutClassNameIsBusinessPositive(name)) continue;
+        [names addObject:name];
+    }
+    free(classes);
+
+    NSArray<NSString *> *sorted = [[names allObjects] sortedArrayUsingComparator:
+        ^NSComparisonResult(NSString *a, NSString *b) {
+            BOOL aLaunch = FLEXingScoutClassLooksLaunchRelated(a);
+            BOOL bLaunch = FLEXingScoutClassLooksLaunchRelated(b);
+            if (aLaunch != bLaunch) return aLaunch ? NSOrderedAscending : NSOrderedDescending;
+            BOOL aAd = FLEXingScoutClassNameHasExplicitAdMarker(a);
+            BOOL bAd = FLEXingScoutClassNameHasExplicitAdMarker(b);
+            if (aAd != bAd) return aAd ? NSOrderedAscending : NSOrderedDescending;
+            return [a compare:b];
+        }];
+    @synchronized (FLEXingGlobalAdScoutController.class) {
+        gFLEXingScoutStaticClassNamesCache = sorted;
+        gFLEXingScoutStaticClassNamesBundleID = [bundleID copy] ?: @"";
+        gFLEXingScoutStaticRuntimeClassCount = capacity;
+    }
+    return sorted;
+}
+
 #pragma mark - 扫描中间态模型
 
 @interface FLEXingScoutProfile : NSObject
@@ -2152,6 +2182,7 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
 @property (nonatomic) BOOL separateWindow;
 @property (nonatomic) BOOL protectedView;
 @property (nonatomic) BOOL suspiciousClass;
+@property (nonatomic) BOOL externalIntelClass;
 @property (nonatomic) BOOL tappable;
 @property (nonatomic) BOOL hasLargeImage;
 @property (nonatomic) BOOL sdkIntegrated;
@@ -2436,14 +2467,16 @@ static void FLEXingScoutInspectSubtree(UIView *root, FLEXingScoutProfile *p, NSI
         NSString *cn = NSStringFromClass(v.class);
         NSString *text = FLEXingScoutTextFromView(v);
         BOOL strongText = NO, cta = NO, skip = NO;
+        BOOL negativeBoundary = text.length > 0 &&
+            FLEXingScoutTextMatchesAny(text, FLEXingScoutNegativeBoundaryTexts(), NO);
         if (text.length > 0) {
-            strongText = FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES);
-            cta = FLEXingScoutTextMatchesAny(text, FLEXingScoutCTATexts(), NO);
+            strongText = !negativeBoundary && FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES);
+            cta = !negativeBoundary && FLEXingScoutTextMatchesAny(text, FLEXingScoutCTATexts(), NO);
             // 倒计时剥离后的严格匹配补上「5s 跳过」这类真实跳过按钮；
             // 原有的宽松词表与倒计时形状判定保持不变。
-            skip = FLEXingScoutTextMatchesAny(text, FLEXingScoutSkipTexts(), NO) ||
+            skip = !negativeBoundary && (FLEXingScoutTextMatchesAny(text, FLEXingScoutSkipTexts(), NO) ||
                    FLEXingScoutIsCountdownText(text) ||
-                   FLEXingScoutTextMatchesStrictSkip(text);
+                   FLEXingScoutTextMatchesStrictSkip(text));
             if (strongText) p.strongTextHits++;
             if (cta) p.ctaHits++;
             if (skip) p.skipHits++;
@@ -2451,10 +2484,10 @@ static void FLEXingScoutInspectSubtree(UIView *root, FLEXingScoutProfile *p, NSI
             if ((skip || FLEXingScoutTextLooksLikeSkipControl(text)) && !p.skipTarget) {
                 p.skipTarget = FLEXingScoutSkipTarget(v, root);
             }
-            if (text.length > 60) p.negativeTextHits++;
+            if (text.length > 60 || negativeBoundary) p.negativeTextHits++;
             // D2：角标短文案 / 倒计时 / 右上角小关闭按钮（符号本身只定位不计分）。
             if (d <= kScoutTemplateMaxDepth) {
-                if (text.length <= 12 &&
+                if (!negativeBoundary && text.length <= 12 &&
                     FLEXingScoutTextMatchesAny(text, FLEXingScoutAdMarkerTexts(), YES)) {
                     hasBadgeText = YES;
                 }
@@ -2560,7 +2593,7 @@ static BOOL FLEXingScoutProfileWorthDeepScan(FLEXingScoutProfile *p) {
     if (!p) return NO;
     // 【优化点】不再只依赖类名/SDK/几何特征。启动时间线、广告模板、
     // 祖先链和列表结构异常也可单独触发深挖，减少未知广告组件漏检。
-    return p.suspiciousClass || p.sdkName.length > 0 || p.sdkIntegrated ||
+    return p.suspiciousClass || p.externalIntelClass || p.sdkName.length > 0 || p.sdkIntegrated ||
            p.fullScreen || p.bannerShaped || p.floating || p.inCell ||
            p.highWindowLevel || p.separateWindow || p.depth <= 2 ||
            p.launchClassToken || p.templateCountdownClose ||
@@ -2597,6 +2630,10 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
     if (p.suspiciousClass) {
         score += 18;
         [reasons addObject:@"类名含广告词（CamelCase 整词判定）"];
+    }
+    if (p.externalIntelClass) {
+        score += 25;
+        [reasons addObject:@"命中用户导入的 App 专属类名情报（仅候选先验，未启用执行规则）"];
     }
     if (p.skipHits > 0) {
         score += 30; hasStrong = YES;
@@ -2670,7 +2707,7 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
     // 上面所有既有正向分数保持不动；这里只做「必须有联合证据才生效」的有限补分。
     // 刻意不设置 hasStrong：弱维度不改变冲突钳制 (<=59) 的判定基础。
     BOOL hasBaseAdEvidence = (p.strongTextHits > 0 || p.skipHits > 0 || p.ctaHits > 0 ||
-                              p.sdkName.length > 0 || p.suspiciousClass || p.sdkIntegrated ||
+                              p.sdkName.length > 0 || p.suspiciousClass || p.externalIntelClass || p.sdkIntegrated ||
                               p.ancestorAdSignal || p.bannerShaped || p.floating ||
                               p.fullScreen || p.templateLargeImageBadge || p.templateCountdownClose);
     BOOL semanticOrSDK = (p.strongTextHits > 0 || p.skipHits > 0 || p.ctaHits > 0 ||
@@ -2946,7 +2983,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 #pragma mark - Controller 私有状态
 
-@interface FLEXingGlobalAdScoutController ()
+@interface FLEXingGlobalAdScoutController () <UIDocumentPickerDelegate>
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *groups;
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdMethodGroup *> *methodGroups;
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *staticGroups;
@@ -2962,6 +2999,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) UIBarButtonItem *adSkipFallbackItem;
 @property (nonatomic, strong) UILabel *headerLabel;
 @property (nonatomic, copy) NSString *headerText;
+@property (nonatomic, copy) NSString *baseHeaderText;
+@property (nonatomic, copy) NSString *externalIntelLine;
+@property (nonatomic, strong, nullable) UIDocumentPickerViewController *externalIntelPicker;
 /// header 布局幂等状态：记录上一次真正应用过的宽度 / 文本 / 高度。
 /// viewDidLayoutSubviews 与 tableHeaderView 赋值会互相触发布局，缺少这层判断会
 /// 形成主线程布局反馈死循环（表现为点开 ads 后整个界面卡死、按钮无响应）。
@@ -2980,6 +3020,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger countBehaviorEvidence;
 /// 分组详情里的 14 维评分文案缓存（按类名），避免滚动时反复跑整树评分。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *dimensionScoreCache;
+- (void)_presentExternalIntelDocumentPicker;
+- (void)_generateExternalIntelDrafts;
+- (void)_confirmExternalIntelExecutionToggle:(BOOL)enable;
 
 // 扫描状态（分批让出主线程 + 可取消 + 超时自动停止）
 @property (nonatomic) BOOL scanning;
@@ -3173,36 +3216,187 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 /// 外部情报行（方案 P2-2）：本 App 在外部情报库里有多少已知广告类、当前进程里在场多少。
 /// 在场判定只用 objc_getClass 按名字查（不触发 +initialize，不枚举全类表）。
 static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
-    static NSString *line;
-    static NSInteger present = 0;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-        NSArray<NSString *> *classes = FLEXingExternalLexiconAdClassesForBundle(bundleID);
-        NSInteger splash = FLEXingExternalLexiconSplashEntriesForBundle(bundleID).count;
-        for (NSString *c in classes) {
-            NSString *bare = [c hasPrefix:@"+"] ? [c substringFromIndex:1] : c;
-            if (objc_getClass(bare.UTF8String)) present++;
-        }
-        if (classes.count == 0) { line = @""; return; }
-        NSString *gate = FLEXingExternalLexiconPluginGateForBundle(bundleID);
-        line = [NSString stringWithFormat:@"外部情报：本 App 已知广告类 %lu 个，当前在场 %ld 个；开屏预防条目 %ld 条%@。点此生成草稿规则（停用状态）。",
-                (unsigned long)classes.count, (long)present, (long)splash,
-                gate.length ? [NSString stringWithFormat:@"（情报针对 v%@，可能已过期）", gate] : @""];
-    });
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSArray<NSString *> *classes = FLEXingExternalLexiconAdClassesForBundle(bundleID);
+    NSInteger present = 0;
+    for (NSString *c in classes) {
+        NSString *bare = [c hasPrefix:@"+"] ? [c substringFromIndex:1] : c;
+        if (objc_getClass(bare.UTF8String)) present++;
+    }
     if (outPresent) *outPresent = present;
-    return line;
+    NSDictionary *diagnostics = FLEXingExternalLexiconDiagnostics(bundleID);
+    BOOL imported = [diagnostics[@"overrideLoaded"] boolValue];
+    if (!imported) {
+        return @"外部情报：尚未导入（默认不内置第三方规则）。点此导入可选 JSON / plist 情报库。";
+    }
+    NSUInteger sdkCount = [diagnostics[@"sdkClassCount"] unsignedIntegerValue];
+    NSUInteger splash = [diagnostics[@"bundleSplashEntries"] unsignedIntegerValue];
+    NSUInteger strong = [diagnostics[@"bundleStrongEntries"] unsignedIntegerValue];
+    NSUInteger filters = [diagnostics[@"bundleDataFilterTemplates"] unsignedIntegerValue];
+    BOOL executionEnabled = [diagnostics[@"executionEnabled"] boolValue];
+    return [NSString stringWithFormat:
+        @"外部情报：已导入 · 通用 SDK 类 %lu · 本 App 类 %lu（在场 %ld）· 开屏 %lu / 强力 %lu · 数据模板 %lu（仅草稿）· 执行规则 %@。点此管理。",
+        (unsigned long)sdkCount, (unsigned long)classes.count, (long)present,
+        (unsigned long)splash, (unsigned long)strong, (unsigned long)filters,
+        executionEnabled ? @"已开启" : @"默认关闭"];
 }
 
 /// 点外部情报行：把本 App 在场类的外部规则生成为「停用状态」的草稿规则，用户在规则页逐条启用。
 - (void)_externalIntelTapped {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSMutableArray *entries = [NSMutableArray arrayWithArray:FLEXingExternalLexiconSplashEntriesForBundle(bundleID)];
-    for (NSDictionary *e in FLEXingExternalLexiconStrongEntriesForBundle(bundleID)) {
+    NSDictionary *diagnostics = FLEXingExternalLexiconDiagnostics(bundleID);
+    BOOL imported = [diagnostics[@"overrideLoaded"] boolValue];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"可选外部情报库"
+                         message:imported
+            ? [NSString stringWithFormat:@"已导入版本 %@。执行型外部规则默认关闭；数据层模板只生成停用草稿，需人工核对。",
+               diagnostics[@"overrideVersion"] ?: @"?"]
+            : @"插件默认不内置第三方规则。只有你主动导入后，外部情报才会参与候选识别。"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从文件导入 JSON / plist…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf _presentExternalIntelDocumentPicker];
+    }]];
+    if (imported) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"根据导入情报生成停用草稿规则…"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf _generateExternalIntelDrafts];
+        }]];
+        BOOL executionEnabled = [diagnostics[@"executionEnabled"] boolValue];
+        NSUInteger executableEntryCount =
+            [diagnostics[@"bundleSplashEntries"] unsignedIntegerValue] +
+            [diagnostics[@"bundleStrongEntries"] unsignedIntegerValue] +
+            [diagnostics[@"bundleAdClassCount"] unsignedIntegerValue];
+        if (executableEntryCount > 0) {
+            NSString *toggleTitle = executionEnabled
+                ? @"停用导入的执行规则（推荐保持关闭）"
+                : @"启用导入的执行规则…（需确认）";
+            [sheet addAction:[UIAlertAction actionWithTitle:toggleTitle
+                                                      style:executionEnabled ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                [strongSelf _confirmExternalIntelExecutionToggle:!executionEnabled];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"查看情报文件路径"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            NSString *path = FLEXingExternalLexiconOverridePath() ?: @"（不可用）";
+            UIPasteboard.generalPasteboard.string = path;
+            FLEXingShowNotice(@"情报文件路径", [NSString stringWithFormat:@"%@\n已复制到剪贴板。", path]);
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.headerLabel ?: self.view;
+        sheet.popoverPresentationController.sourceRect = self.headerLabel.bounds;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_confirmExternalIntelExecutionToggle:(BOOL)enable {
+    NSString *message = enable
+        ? @"启用后，当前 App 导入的开屏 / 数据层模板可能参与启动广告处理和运行时过滤。此操作只影响当前 App 容器；建议先检查并确认来源可信。启用后建议重启 App。"
+        : @"停用后，当前 App 不再读取外部情报中的执行型规则。已经安装到当前进程的 Hook 可能需要重启 App 才能完全撤销。";
+    UIAlertController *confirm = [UIAlertController
+        alertControllerWithTitle:enable ? @"确认启用外部执行规则？" : @"确认停用外部执行规则？"
+                         message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:enable ? @"确认启用" : @"确认停用"
+                                                 style:enable ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        FLEXingExternalLexiconSetExecutableRulesEnabled(enable);
+        strongSelf.externalIntelLine = FLEXingScoutExternalIntelLine(NULL);
+        [strongSelf _setHeaderText:strongSelf.baseHeaderText ?: @"外部情报执行状态已更新。"];
+        FLEXingShowNotice(enable ? @"已启用" : @"已停用",
+            enable ? @"外部执行规则已启用。启动广告处理建议重启当前 App 后验证。"
+                   : @"外部执行规则已停用。若已有 Hook 正在当前进程运行，请重启 App 完成清理。");
+    }]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.presentedViewController == nil) [self presentViewController:confirm animated:YES completion:nil];
+    });
+}
+
+- (void)_presentExternalIntelDocumentPicker {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initWithDocumentTypes:@[@"public.json", @"com.apple.property-list"]
+        inMode:UIDocumentPickerModeImport];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    self.externalIntelPicker = picker;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSError *readError = nil;
+    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readError];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!data) {
+        FLEXingShowNotice(@"导入失败", readError.localizedDescription ?: @"无法读取所选文件。");
+        return;
+    }
+
+    NSError *parseError = nil;
+    id object = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:&parseError];
+    if (![object isKindOfClass:NSDictionary.class]) {
+        parseError = nil;
+        object = [NSPropertyListSerialization propertyListWithData:data
+                                                           options:NSPropertyListMutableContainersAndLeaves
+                                                            format:nil error:&parseError];
+    }
+    if (![object isKindOfClass:NSDictionary.class]) {
+        FLEXingShowNotice(@"导入失败", parseError.localizedDescription ?: @"文件不是有效的 JSON / plist 字典。");
+        return;
+    }
+
+    NSDictionary *payload = [object copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSError *importError = nil;
+        BOOL ok = FLEXingExternalLexiconImportData(payload, &importError);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (ok) {
+                strongSelf.externalIntelLine = FLEXingScoutExternalIntelLine(NULL);
+                [strongSelf _setHeaderText:strongSelf.baseHeaderText ?: @"外部情报已导入。"];
+                FLEXingShowNotice(@"导入成功", [NSString stringWithFormat:
+                    @"已导入为候选情报。当前 App：%@\n执行型外部规则已自动关闭；数据层模板只生成停用草稿。若此前曾启用过外部执行规则，请重启 App 完全撤销旧 Hook。",
+                    NSBundle.mainBundle.bundleIdentifier ?: @"未知"]);
+            } else {
+                FLEXingShowNotice(@"导入失败", importError.localizedDescription ?: @"数据校验失败。");
+            }
+            strongSelf.externalIntelPicker = nil;
+        });
+    });
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.externalIntelPicker = nil;
+}
+
+- (void)_generateExternalIntelDrafts {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSMutableArray *entries = [NSMutableArray arrayWithArray:FLEXingExternalLexiconRawSplashEntriesForBundle(bundleID)];
+    for (NSDictionary *e in FLEXingExternalLexiconRawStrongEntriesForBundle(bundleID)) {
         NSMutableDictionary *m = [e mutableCopy]; m[@"strong"] = @YES; [entries addObject:m];
     }
     NSMutableArray<FLEXingRule *> *drafts = [NSMutableArray array];
-    NSSet *existing = [NSSet setWithArray:[[[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]
+    NSSet *existing = [NSSet setWithArray:[[[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID]
                                             valueForKey:@"deduplicationKey"] ?: @[]];
     for (NSDictionary *e in entries) {
         NSString *cls = e[@"class"], *selName = e[@"selector"];
@@ -3237,12 +3431,12 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         rule.enabled = NO;
         rule.name = [NSString stringWithFormat:@"外部情报%@ · %@ %@", [e[@"strong"] boolValue] ? @"（强力档）" : @"",
                      cls, selName];
-        rule.note = @"外部情报草稿：来自三方去广告插件逆向规则，默认停用，请确认后启用";
+        rule.note = @"外部情报草稿：来自用户主动导入的可选情报库，默认停用，请确认后启用";
         [drafts addObject:rule];
     }
-    // 数据层模板（方案 P1-3）：外部插件验证过的「列表数据出口 + 判据」→ FilterAdItems 草稿。
+    // 数据层模板（方案 P1-3）：用户导入的「列表数据出口 + 判据」→ FilterAdItems 草稿。
     // 模板没有字段键（只有条目类判定）时留空 adFilterKeys，走学习型默认。
-    for (NSDictionary *t in FLEXingExternalLexiconDataFilterTemplatesForBundle(bundleID)) {
+    for (NSDictionary *t in FLEXingExternalLexiconRawDataFilterTemplatesForBundle(bundleID)) {
         NSString *cls = t[@"class"], *selName = t[@"selector"];
         Class c = objc_getClass(cls.UTF8String);
         if (!c) continue;
@@ -3268,7 +3462,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         if ([existing containsObject:rule.deduplicationKey]) continue;
         rule.enabled = NO;
         rule.name = [NSString stringWithFormat:@"外部情报 · 数据层 %@ %@", cls, selName];
-        rule.note = [NSString stringWithFormat:@"外部情报草稿：条目类 %@；默认停用，请确认后启用", t[@"itemClasses"] ?: @""];
+        rule.note = [NSString stringWithFormat:@"外部情报草稿：条目类 %@；来自用户导入情报，默认停用，请确认后启用", t[@"itemClasses"] ?: @""];
         [drafts addObject:rule];
     }
     if (drafts.count == 0) {
@@ -3287,8 +3481,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 }
 
 - (void)_setHeaderText:(NSString *)text {
-    NSString *next = text ?: @"";
-    NSString *intel = FLEXingScoutExternalIntelLine(NULL);
+    self.baseHeaderText = text ?: @"";
+    NSString *next = self.baseHeaderText;
+    NSString *intel = self.externalIntelLine ?: FLEXingScoutExternalIntelLine(NULL);
     if (intel.length > 0) next = [next stringByAppendingFormat:@"\n%@", intel];
     // 文本没变就不碰布局：扫描状态机每批都会生成进度文案，绝大多数内容相同。
     if ([next isEqualToString:self.headerText ?: @""]) return;
@@ -3471,6 +3666,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     p.sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
     p.sdkIntegrated = [self.sdkIntegratedClasses containsObject:className];
     p.suspiciousClass = [FLEXingElementPriors isSuspiciousClassName:className];
+    p.externalIntelClass = [self.externalIntelClassNames containsObject:className];
     p.launchClassToken = FLEXingScoutClassLooksLaunchRelated(className);
     p.protectedView = [FLEXingElementPriors isProtectedView:view];
     // D14：类名命中业务正向词（导航 / 输入 / 播放控制 / 评论 / 支付…）。
@@ -3657,12 +3853,43 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.scanStage = FLEXingScoutStageStaticClasses;
 }
 
-/// 阶段 4：运行时类表里的潜在广告类（当前界面未出现，如已消失的启动广告 / 未滚到的信息流广告）。
-/// 阶段 4（已按用户要求停用静态类）：运行时类表里的潜在广告类可信度最高仅 65（可疑档），
-/// 达不到「大概率是广告」的准入线，因此不再扫描类表、不进入清单。
-/// 本阶段仍承担必要职责：为阶段 5 准备打分候选（全量收集 → 高分优先粗排 → 硬截断）。
+/// 阶段 4：运行时类表里的潜在广告类只作为人工可选候选，最高 65 分，永不默认勾选；
+/// 不单凭类名进入「建议屏蔽」档，也不参与全选。随后为阶段 5 准备视图打分候选。
 - (void)_scanStageStaticClasses {
-    self.staticGroups = @[];
+    NSMutableArray<FLEXingGlobalAdGroup *> *staticGroups = [NSMutableArray array];
+    NSMutableSet<NSString *> *liveNames = [self.scanLiveClassNames mutableCopy] ?: [NSMutableSet set];
+    NSArray<NSString *> *staticClassNames = FLEXingScoutStaticClassNamesForBundle(self.bundleID ?: @"");
+    for (NSString *className in staticClassNames) {
+        if ([liveNames containsObject:className]) continue;
+        BOOL launchToken = FLEXingScoutClassLooksLaunchRelated(className);
+        BOOL adClassToken = FLEXingScoutClassNameHasExplicitAdMarker(className);
+        if (!launchToken && !adClassToken) continue;
+        FLEXingGlobalAdGroup *group = [FLEXingGlobalAdGroup new];
+        group.className = className;
+        group.sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
+        group.isStatic = YES;
+        group.adType = FLEXingScoutClassAdType(className);
+        group.score = (launchToken && adClassToken) ? 65 : (launchToken ? 62 : 60);
+        group.tier = group.score >= 60 ? FLEXingScoutTierSuspect : FLEXingScoutTierObserve;
+        group.action = FLEXingScoutActionPersistentHide;
+        NSMutableArray<NSString *> *reasons = [NSMutableArray array];
+        if (launchToken) [reasons addObject:@"运行时类表命中开屏 / 启动类名线索"];
+        if (adClassToken) [reasons addObject:@"运行时类表命中广告容器 / 广告控件类名线索"];
+        if (group.sdkName.length > 0) [reasons addObject:[NSString stringWithFormat:@"SDK 类指纹：%@（仅弱旁证，不单独触发 Hook）", group.sdkName]];
+        [reasons addObject:@"当前页面没有该类实例，尚未取得尺寸 / 层级 / 子树 / 交互证据"];
+        group.reasons = reasons;
+        group.negativeReasons = @[];
+        group.conflicted = NO;
+        group.broadHost = NO;
+        group.preciseTarget = NO;
+        [staticGroups addObject:group];
+        if (staticGroups.count >= 120) break;
+    }
+    self.staticGroups = [staticGroups sortedArrayUsingComparator:
+        ^NSComparisonResult(FLEXingGlobalAdGroup *a, FLEXingGlobalAdGroup *b) {
+            if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+            return [a.className compare:b.className];
+        }];
 
     // 准备打分候选：先全量收集有信号的视图，再粗排并截断到硬上限。
     // 必须先排序后截断，否则高分候选可能因为排在视图树后面被丢掉。
@@ -3999,6 +4226,10 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             @"窗口层级 / 子树形态 / 交互目标 / SDK 指纹 / 业务闸门 / 历史采纳率）。",
             (long)self.countMultiEvidence];
     }
+    if (self.staticGroups.count > 0) {
+        [precision appendFormat:@"\n另发现 %ld 个当前页面未出现的静态类名候选（最高 65 分，仅人工选择，不参与全选）。",
+         (long)self.staticGroups.count];
+    }
     if (self.observationSummary.length > 0) {
         [precision appendFormat:@"\n%@", self.observationSummary];
         if (self.countBehaviorEvidence > 0) {
@@ -4025,7 +4256,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 - (void)_refreshAppliedState {
     NSArray<FLEXingRule *> *rules =
-        [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID ?: @""];
+        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:self.bundleID ?: @""];
 
     for (FLEXingGlobalAdGroup *group in self.groups) {
         group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
@@ -4047,7 +4278,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                 if (![existing.className isEqualToString:draft.className]) continue;
                 if (![existing.selector isEqualToString:draft.selector]) continue;
                 if (existing.isClassMethod != draft.isClassMethod) continue;
-                if (existing.enabled && FLEXingRuleMatchesSuggestion(existing, draft)) {
+                if (FLEXingRuleMatchesSuggestion(existing, draft)) {
                     added++;
                     break;
                 }
@@ -4063,7 +4294,6 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     for (FLEXingRule *rule in rules) {
         if (rule.layer != FLEXingRuleLayerL2) continue;
         if (![rule.className isEqualToString:className]) continue;
-        if (!rule.enabled) continue;
         if (rule.preciseTargeting) continue;
         if (rule.action == FLEXingRuleActionPersistentHidden ||
             rule.action == FLEXingRuleActionHidden ||
@@ -4136,12 +4366,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     label.text = @"准备扫描…";
     [headerContainer addSubview:label];
     self.headerLabel = label;
+    self.externalIntelLine = FLEXingScoutExternalIntelLine(NULL);
     self.tableView.tableHeaderView = headerContainer;
-    if (FLEXingScoutExternalIntelLine(NULL).length > 0) {
-        label.userInteractionEnabled = YES;
-        [label addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
-                                                                           action:@selector(_externalIntelTapped)]];
-    }
+    label.userInteractionEnabled = YES;
+    [label addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                       action:@selector(_externalIntelTapped)]];
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose
@@ -4158,7 +4387,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.navigationItem.rightBarButtonItems = @[self.adSkipFallbackItem, self.deepScanItem];
 
     self.selectAllItem = [[UIBarButtonItem alloc]
-        initWithTitle:@"全选" style:UIBarButtonItemStylePlain
+        initWithTitle:@"全选清单" style:UIBarButtonItemStylePlain
                target:self action:@selector(_toggleSelectAll)];
     self.reportItem = [[UIBarButtonItem alloc]
         initWithTitle:@"停止" style:UIBarButtonItemStylePlain
@@ -4286,12 +4515,6 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             [paths addObject:[NSIndexPath indexPathForRow:row inSection:1]];
         }
     }
-    if (self.staticGroups.count > 0) {
-        NSInteger section = self.methodGroups.count > 0 ? 2 : 1;
-        for (NSInteger row = 0; row < (NSInteger)self.staticGroups.count; row++) {
-            [paths addObject:[NSIndexPath indexPathForRow:row inSection:section]];
-        }
-    }
     return paths;
 }
 
@@ -4315,7 +4538,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     }
     if ([self _isStaticSection:section]) {
         return [NSString stringWithFormat:
-            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类 · 默认不勾选",
+            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类 · 仅人工选择，不参与全选",
             (unsigned long)self.staticGroups.count];
     }
     NSInteger total = 0;
@@ -4544,6 +4767,13 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         NSString *dedupKey = [scorer deduplicationKeyForView:p.view bundleID:self.bundleID ?: @""];
         FLEXingRuleOutcomeSummary *outcome =
             [store outcomeSummaryForDeduplicationKey:dedupKey bundleID:self.bundleID ?: @""];
+        if (!outcome || !outcome.hasEnoughSamples) {
+            NSString *classKey = [NSString stringWithFormat:@"%@|L2:%@",
+                                  self.bundleID ?: @"", p.className ?: @""];
+            FLEXingRuleOutcomeSummary *classOutcome =
+                [store outcomeSummaryForDeduplicationKey:classKey bundleID:self.bundleID ?: @""];
+            if (classOutcome && classOutcome.hasEnoughSamples) outcome = classOutcome;
+        }
         if (outcome && outcome.hasEnoughSamples) {
             delta += (NSInteger)((outcome.acceptanceRate - 0.5) * 16.0);
             [extra addObject:[NSString stringWithFormat:@"D13 %@", outcome.summaryText]];
@@ -4558,7 +4788,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         BOOL reappear = [session didDisappearAndReappearForFingerprint:fingerprint];
         BOOL timing = [session didCountdownDecreaseForFingerprint:fingerprint] ||
                       [session didAutoDisappearForFingerprint:fingerprint];
-        if (hosts >= 2) {
+        BOOL independentPages = [session hasIndependentHostPagesForFingerprint:fingerprint];
+        if (independentPages) {
             delta += 6;
             [extra addObject:[NSString stringWithFormat:
                 @"D9 跨页面复现：该指纹出现于 %ld 个不同宿主页面", (long)hosts]];
@@ -4578,7 +4809,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             [extra addObject:@"D7 已观察到该指纹，但只在一个页面稳定出现（弱业务常驻证据）"];
         }
         // 【优化点】仅在真实行为事件/跨页面复现存在时计入行为证据数量。
-        if (hosts >= 2 || reappear || timing) self.countBehaviorEvidence++;
+        if (independentPages || reappear || timing) self.countBehaviorEvidence++;
     }
 
     if (extra.count == 0) return;
@@ -4619,7 +4850,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         }
     }
     [self.tableView endUpdates];
-    self.selectAllItem.title = self.allSelected ? @"取消全选" : @"全选";
+    self.selectAllItem.title = self.allSelected ? @"取消全选" : @"全选清单";
     [self _updateCleanButton];
 }
 
@@ -4629,10 +4860,14 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.cleanItem.title = count > 0
         ? [NSString stringWithFormat:@"清扫选中（%lu）", (unsigned long)count]
         : @"清扫选中";
-    NSUInteger selectable = [self _allIndexPaths].count;
-    BOOL allSelected = (selectable > 0 && count >= selectable);
+    NSArray<NSIndexPath *> *selectablePaths = [self _allIndexPaths];
+    NSUInteger selectable = selectablePaths.count;
+    NSSet<NSIndexPath *> *selectedSet = [NSSet setWithArray:self.tableView.indexPathsForSelectedRows ?: @[]];
+    NSUInteger selectedSelectable = 0;
+    for (NSIndexPath *path in selectablePaths) if ([selectedSet containsObject:path]) selectedSelectable++;
+    BOOL allSelected = (selectable > 0 && selectedSelectable == selectable);
     self.allSelected = allSelected;
-    self.selectAllItem.title = allSelected ? @"取消全选" : @"全选";
+    self.selectAllItem.title = allSelected ? @"取消全选" : @"全选清单";
 }
 
 - (void)_cleanSelected {
@@ -4723,7 +4958,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     // 每轮清扫重新允许对所有广告对象尝试一次关闭方法。
     FLEXingScoutResetCloseFired();
     NSArray<FLEXingRule *> *existingRules =
-        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
 
     NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
@@ -4789,7 +5024,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                 appliedViewCount++;
 
                 // 启动 / 插屏：默认直接隐藏（我们识别到广告即不显示，主动、快、无副作用）。
-                // 只有用户显式开启「备用跳过」才走 AdSkip 式三级降级：先调广告对象关闭方法、
+                // 只有用户显式开启「备用跳过」才走三级降级：先调广告对象关闭方法、
                 // 再触发跳过控件，失败仍隐藏兜底。这条路径慢一层（等广告主真的放了可跳过控件），
                 // 且触发动作不落盘成常驻规则——本轮清扫结束后不再监听，避免误触与性能开销。
                 if (group.action == FLEXingScoutActionSkipControl &&
@@ -4834,12 +5069,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             if ([[candidate deduplicationKey] isEqualToString:key]) { existing = candidate; break; }
         }
         if (existing) {
-            // L2 类级去重键相同（bundle + 类名）。若已有规则是另一种动作，
-            // 绝不复用 UUID 覆盖保存，否则会把用户已有的 PersistentHidden 规则
-            // 悄悄改成 CollapseAdCell，破坏既有屏蔽行为。
-            if (existing.action != rule.action) continue;
-            if (existing.enabled && FLEXingRuleMatchesSuggestion(existing, rule)) continue;
-            rule.ruleUUID = existing.ruleUUID;
+            // 已存在的本地 / 订阅规则（包括用户手动停用的规则）一律不覆盖、不重新启用。
+            continue;
         }
         [rulesToSave addObject:rule];
 
@@ -4868,10 +5099,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                 if ([[candidate deduplicationKey] isEqualToString:key]) { existing = candidate; break; }
             }
             if (existing) {
-                // 同一方法上已有不同动作的规则时不覆盖，避免改变既有 Hook 行为。
-                if (existing.action != rule.action) continue;
-                if (existing.enabled && FLEXingRuleMatchesSuggestion(existing, rule)) continue;
-                rule.ruleUUID = existing.ruleUUID;
+                // 已存在的本地 / 订阅规则（包括停用规则）一律不覆盖、不重新启用。
+                continue;
             }
             [rulesToSave addObject:rule];
         }

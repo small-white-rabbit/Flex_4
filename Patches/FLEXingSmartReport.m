@@ -15,6 +15,7 @@
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingAdControlChainAnalyzer.h"
 
 @implementation FLEXingSDKPresence
 
@@ -121,6 +122,12 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
 @implementation FLEXingSmartReportBuilder
 
 + (FLEXingSmartReport *)buildReportForView:(UIView *)view bundleID:(NSString *)bundleID {
+    return [self buildReportForView:view bundleID:bundleID behaviorSession:nil];
+}
+
++ (FLEXingSmartReport *)buildReportForView:(UIView *)view
+                                  bundleID:(NSString *)bundleID
+                           behaviorSession:(FLEXingNavigationObservationSession *)session {
     FLEXingSmartReport *report = [FLEXingSmartReport new];
     report.bundleID = bundleID ?: @"";
     report.targetView = view;
@@ -136,12 +143,13 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
     report.cellToModelLinkText = @"";
     report.launchControlObjectClassName = nil;
     report.launchFinishCandidates = @[];
+    report.controlChainCandidates = @[];
     if (!view) return report;
 
     FLEXingElementScorer *scorer = [FLEXingElementScorer sharedScorer];
     FLEXingOcclusionAnalyzer *occlusion = [FLEXingOcclusionAnalyzer sharedAnalyzer];
 
-    report.selfScore = [scorer scoreView:view];
+    report.selfScore = [scorer scoreView:view behaviorSession:session];
     report.siblingRelation = [occlusion analyzeSiblingsForView:view];
 
     // ── 父链：analyzeChain 返回 target → root，反转成 root → target ──────────
@@ -158,9 +166,13 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
             node.relation = FLEXingElementMapRelationSelf;
             node.score = report.selfScore.totalScore;
             node.dimensionScores = report.selfScore.dimensionScores;
+            node.multiDimensionScores = report.selfScore.multiDimensionScores;
+            node.multiDimensionReasons = report.selfScore.multiDimensionReasons;
+            node.interactionSummary = report.selfScore.interactionSummary;
             node.reasons = report.selfScore.reasons;
             node.protectedElement = report.selfScore.isProtected;
-            node.isKeyPoint = YES;
+            node.isKeyPoint = (node.score >= FLEXingAdScoreThresholdKeyPoint ||
+                               node.hasRule || node.sdkName.length > 0);
             report.targetNode = node;
         } else {
             node.relation = FLEXingElementMapRelationAncestor;
@@ -177,9 +189,14 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
         node.depth = 0;
         node.score = report.selfScore.totalScore;
         node.dimensionScores = report.selfScore.dimensionScores;
+        node.multiDimensionScores = report.selfScore.multiDimensionScores;
+        node.multiDimensionReasons = report.selfScore.multiDimensionReasons;
+        node.interactionSummary = report.selfScore.interactionSummary;
         node.reasons = report.selfScore.reasons;
         node.protectedElement = report.selfScore.isProtected;
-        node.isKeyPoint = YES;
+        node.sdkName = [FLEXingAdSDKPresets sdkNameForClassName:NSStringFromClass(view.class)];
+        node.isKeyPoint = (node.score >= FLEXingAdScoreThresholdKeyPoint ||
+                           node.hasRule || node.sdkName.length > 0);
         [ancestors addObject:node];
         report.targetNode = node;
     }
@@ -187,7 +204,7 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
 
     // ── 子树：按评分排序后重建父子关系，形成可折叠树 ────────────────────────
     NSArray<FLEXingElementScore *> *scores =
-        [scorer rankCandidatesUnderView:view maxDepth:8 maxCount:600];
+        [scorer rankCandidatesUnderView:view maxDepth:8 maxCount:600 behaviorSession:session];
     NSMutableDictionary<NSValue *, FLEXingElementMapNode *> *nodeByView = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSValue *, NSMutableArray<FLEXingElementMapNode *> *> *childrenByView =
         [NSMutableDictionary dictionary];
@@ -245,6 +262,9 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
     for (FLEXingElementMapNode *root in roots) {
         [self _assignDepth:1 toNode:root];
     }
+    report.controlChainCandidates = [FLEXingAdControlChainAnalyzer candidatesForView:view
+        maxDepth:8 maxCount:24];
+
     report.descendantRoots =
         [roots sortedArrayUsingComparator:^NSComparisonResult(FLEXingElementMapNode *a,
                                                               FLEXingElementMapNode *b) {
@@ -379,6 +399,9 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
     node.view = score.view;
     node.score = score.totalScore;
     node.dimensionScores = score.dimensionScores;
+    node.multiDimensionScores = score.multiDimensionScores;
+    node.multiDimensionReasons = score.multiDimensionReasons;
+    node.interactionSummary = score.interactionSummary;
     node.reasons = score.reasons;
     node.protectedElement = score.isProtected;
     node.roleText = score.isProtected ? @"系统保护" : @"子元素";

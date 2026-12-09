@@ -1,0 +1,119 @@
+//
+// FLEXingAdControlChainAnalyzer.m
+// Conservative, read-only analysis of UIControl target/action relationships.
+#import "FLEXingAdControlChainAnalyzer.h"
+#import <objc/runtime.h>
+
+@implementation FLEXingAdControlChainCandidate
+@end
+
+static NSString *FLEXingControlText(UIControl *control) {
+    @try {
+        if ([control isKindOfClass:UIButton.class]) {
+            UIButton *button = (UIButton *)control;
+            NSString *title = button.currentTitle ?: button.titleLabel.text;
+            if (title.length) return title;
+        }
+        if (control.accessibilityLabel.length) return control.accessibilityLabel;
+        if (control.accessibilityIdentifier.length) return control.accessibilityIdentifier;
+    } @catch (__unused NSException *exception) {}
+    return @"";
+}
+
+static BOOL FLEXingControlTokenMatch(NSString *value, NSArray<NSString *> *tokens) {
+    NSString *lower = (value ?: @"").lowercaseString;
+    for (NSString *token in tokens) if ([lower containsString:token]) return YES;
+    return NO;
+}
+
+@implementation FLEXingAdControlChainAnalyzer
+
++ (NSArray<FLEXingAdControlChainCandidate *> *)candidatesForView:(UIView *)root
+                                                        maxDepth:(NSInteger)maxDepth
+                                                        maxCount:(NSInteger)maxCount {
+    if (!root || maxCount <= 0) return @[];
+    NSInteger depthLimit = MAX(1, MIN(maxDepth, 10));
+    NSInteger resultLimit = MIN(maxCount, 40);
+    static NSArray<NSString *> *strongTokens;
+    static NSArray<NSString *> *mediumTokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        strongTokens = @[@"skipad", @"closead", @"dismissad", @"skip", @"close", @"dismiss",
+                         @"跳过", @"关闭", @"取消广告", @"广告关闭", @"adclose", @"splashfinish"];
+        mediumTokens = @[@"download", @"install", @"openurl", @"landing", @"adclick",
+                         @"detail", @"立即下载", @"查看详情", @"了解更多", @"去看看", @"广告"];
+    });
+
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+    NSMutableArray<FLEXingAdControlChainCandidate *> *result = [NSMutableArray array];
+    NSInteger visited = 0;
+    while (stack.count && visited < 600) {
+        UIView *view = stack.lastObject; [stack removeLastObject];
+        NSInteger depth = depths.lastObject.integerValue; [depths removeLastObject];
+        visited++;
+        NSString *className = NSStringFromClass(view.class) ?: @"";
+        if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FLEXing"] ||
+            [className hasPrefix:@"FlexPatch"]) continue;
+
+        if ([view isKindOfClass:UIControl.class]) {
+            UIControl *control = (UIControl *)view;
+            NSMutableOrderedSet<NSString *> *targets = [NSMutableOrderedSet orderedSet];
+            NSMutableOrderedSet<NSString *> *actions = [NSMutableOrderedSet orderedSet];
+            @try {
+                for (id target in control.allTargets) {
+                    if (!target) continue;
+                    NSString *targetClass = NSStringFromClass([target class]);
+                    if (targetClass.length) [targets addObject:targetClass];
+                    for (NSNumber *event in @[@(UIControlEventTouchUpInside), @(UIControlEventPrimaryActionTriggered),
+                                              @(UIControlEventTouchUpOutside), @(UIControlEventValueChanged), @(UIControlEventAllEvents)]) {
+                        for (NSString *action in [control actionsForTarget:target forControlEvent:event.unsignedIntegerValue] ?: @[]) {
+                            if (action.length) [actions addObject:action];
+                        }
+                    }
+                }
+            } @catch (__unused NSException *exception) {}
+
+            NSString *title = FLEXingControlText(control);
+            NSString *actionText = [[actions array] componentsJoinedByString:@" · "];
+            NSString *targetText = [[targets array] componentsJoinedByString:@" · "];
+            NSString *combined = [NSString stringWithFormat:@"%@ %@ %@", title, actionText, targetText];
+            BOOL strong = FLEXingControlTokenMatch(combined, strongTokens);
+            BOOL medium = FLEXingControlTokenMatch(combined, mediumTokens);
+            if (strong || medium) {
+                FLEXingAdControlChainCandidate *candidate = [FLEXingAdControlChainCandidate new];
+                candidate.view = control;
+                candidate.title = title.length ? title : @"（无可访问文本）";
+                candidate.controlClassName = className;
+                candidate.targetClassNames = targetText.length ? targetText : @"未读取到 target";
+                candidate.actionNames = actionText.length ? actionText : @"未读取到 action";
+                candidate.strongSignal = strong;
+                candidate.score = strong ? 88.0 : 66.0;
+                if (targets.count && actions.count) candidate.score += 6.0;
+                if (depth <= 3) candidate.score += 2.0;
+                candidate.score = MIN(98.0, candidate.score);
+                candidate.chainSummary = [NSString stringWithFormat:@"%@ → %@ → %@",
+                    className, candidate.targetClassNames, candidate.actionNames];
+                candidate.reason = strong
+                    ? @"控件文本或 action 命中跳过 / 关闭 / dismiss 特征；只读证据，尚未验证实际调用效果。"
+                    : @"控件文本或 action 命中广告跳转 / 转化特征；建议先核对调用链，不直接执行。";
+                [result addObject:candidate];
+            }
+        }
+
+        if (depth < depthLimit) {
+            NSArray<UIView *> *children = view.subviews;
+            for (NSInteger i = (NSInteger)children.count - 1; i >= 0; i--) {
+                [stack addObject:children[(NSUInteger)i]];
+                [depths addObject:@(depth + 1)];
+            }
+        }
+    }
+    [result sortUsingComparator:^NSComparisonResult(FLEXingAdControlChainCandidate *a, FLEXingAdControlChainCandidate *b) {
+        if (a.score == b.score) return [a.title compare:b.title];
+        return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    if (result.count > resultLimit) [result removeObjectsInRange:NSMakeRange(resultLimit, result.count - resultLimit)];
+    return result;
+}
+@end

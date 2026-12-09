@@ -2187,7 +2187,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     root[@"candidateSelectors"] = candidateSelectors;
     root[@"adCandidates"] = adCandidates;
     root[@"fullPageAdSlots"] = fullPageAdSlots;
-    // 2026-12-09 方案 P2-2：外部情报先验（三方去广告插件逆向规则，只读、精确类名）。
+    // 用户主动导入的可选外部情报先验（只读、精确类名）。
     {
         NSString *intelBundle = NSBundle.mainBundle.bundleIdentifier ?: @"";
         NSMutableArray *presentClasses = [NSMutableArray array];
@@ -2197,10 +2197,10 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         }
         NSMutableDictionary *intel = [FLEXingExternalLexiconDiagnostics(intelBundle) mutableCopy];
         intel[@"presentAdClasses"] = presentClasses;
-        intel[@"splashEntries"] = FLEXingExternalLexiconSplashEntriesForBundle(intelBundle);
-        intel[@"dataFilterTemplates"] = FLEXingExternalLexiconDataFilterTemplatesForBundle(intelBundle);
-        intel[@"adConfigKeys"] = FLEXingExternalLexiconAdConfigKeysForBundle(intelBundle);
-        intel[@"note"] = @"来自三方去广告插件逆向规则（已剔除会员/破解/越狱检测）；kind 1=返回NO 2=返回YES 3=拦截加载 4=拦截展示。仅作先验，按当前版本运行时重校验。";
+        intel[@"splashEntries"] = FLEXingExternalLexiconRawSplashEntriesForBundle(intelBundle);
+        intel[@"dataFilterTemplates"] = FLEXingExternalLexiconRawDataFilterTemplatesForBundle(intelBundle);
+        intel[@"adConfigKeys"] = FLEXingExternalLexiconRawAdConfigKeysForBundle(intelBundle);
+        intel[@"note"] = @"来自用户主动导入的可选外部情报库；kind 1=返回NO 2=返回YES 3=拦截加载 4=拦截展示。仅作先验，按当前版本运行时重校验。";
         root[@"externalIntel"] = intel;
     }
     root[@"webViews"] = webViews;

@@ -162,7 +162,7 @@ static BOOL FLEXingSelectorIsAdMarkerGetter(NSString *selector) {
     return [set containsObject:selector.lowercaseString];
 }
 
-/// 2026-12-09：广告「有效性 / 能否展示」判定 getter（外部插件规则 v2：isAdValid 单独被 hook 195 次）。
+/// 2026-12-09：广告「有效性 / 能否展示」判定 getter（通用语义启发式，不绑定具体 App）。
 /// 与 marker getter 都是「返回 NO」，但语义不同：这里是「这条广告不可展示」，
 /// SDK / 聚合层 / App 开屏流程拿到 NO 会直接走无广告分支（开屏不再等倒计时）。
 static BOOL FLEXingSelectorIsAdValidityGetter(NSString *selector) {
@@ -1130,7 +1130,7 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
         }
         if (adValidityGetter) {
             score += 16;
-            [dimensions addObject:@"广告有效性判定 getter（外部插件验证）+16"];
+            [dimensions addObject:@"广告有效性判定 getter +16"];
         }
         if (feedDataGetter) {
             score += 12;

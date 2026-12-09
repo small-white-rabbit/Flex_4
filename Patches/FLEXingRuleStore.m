@@ -1431,22 +1431,9 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
         self.historyIndexCache = nil;
         self.historyIndexMTime = nil;
 
-        // D13：用户主动删除一条规则 = 确认「这条判断是误判」。批量补写 outcome
-        // 事件（只写本进程容器），deleted 事件的格式与读取逻辑完全不变。
-        NSMutableArray<NSDictionary *> *outcomeRecords = [NSMutableArray array];
-        for (FLEXingRule *rule in rules) {
-            if (!rule) continue;
-            NSString *key = [rule deduplicationKey] ?: @"";
-            if (key.length == 0) continue;
-            [outcomeRecords addObject:@{
-                @"schemaVersion": @1,
-                @"bundleIdentifier": rule.bundleIdentifier ?: @"",
-                @"deduplicationKey": key,
-                @"eventType": @(FLEXingRuleOutcomeEventConfirmFalsePositive),
-                @"timestamp": @(now),
-            }];
-        }
-        [self _appendOutcomeRecords:outcomeRecords];
+        // 删除规则不等于确认误判：可能是规则过期、无效、重复或用户清理。
+        // D13 的误判样本只允许通过「明确标记误判」的独立交互写入。
+
     } @catch (NSException *exception) {
         NSLog(@"[FlexPatch] 写入删除留痕失败：%@", exception.reason ?: @"未知异常");
     }
@@ -1573,7 +1560,10 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
         NSInteger confirm = pair[0].integerValue;
         NSInteger reject = pair[1].integerValue;
         if (event.integerValue == FLEXingRuleOutcomeEventConfirmAd) confirm++;
-        else if (event.integerValue == FLEXingRuleOutcomeEventConfirmFalsePositive) reject++;
+        else if (event.integerValue == FLEXingRuleOutcomeEventConfirmFalsePositive &&
+                 [record[@"schemaVersion"] integerValue] >= 2) reject++;
+        // schemaVersion=1 的历史「误判」事件由旧版删除规则自动生成，
+        // 删除不代表用户确认误判，迁移时不再计入 D13 负样本。
         index[indexKey] = @[@(confirm), @(reject)];
     }
     self.outcomeIndexCache = index;
@@ -1630,7 +1620,7 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
     for (NSString *key in deduplicationKeys) {
         if (![key isKindOfClass:NSString.class] || key.length == 0) continue;
         [records addObject:@{
-            @"schemaVersion": @1,
+            @"schemaVersion": @2,
             @"bundleIdentifier": bundleID ?: @"",
             @"deduplicationKey": key,
             @"eventType": @(event),

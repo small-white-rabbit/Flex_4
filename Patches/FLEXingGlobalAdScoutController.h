@@ -14,7 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void);
 
 /// 启动期事件钩子：仅在备用跳过开关开启后的有界窗口内武装。
-/// 复刻 AdSkip 的「文字一设置 / 视图一入窗就拦截」链路，补上定时扫描
+/// 受限的「文字一设置 / 视图一入窗」事件观察链路，补上定时扫描
 /// 抓不到的短命跳过控件；10 秒窗口结束后自动解除，不做常驻 hook。
 void FLEXingScoutArmLaunchSkipHooks(void);
 void FLEXingScoutDisarmLaunchSkipHooks(void);

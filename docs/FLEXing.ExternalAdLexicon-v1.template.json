@@ -1,0 +1,44 @@
+{
+  "schema": "FLEXing.ExternalAdLexicon/v1",
+  "version": 1,
+  "sdkClasses": [],
+  "apps": {
+    "com.example.app": [
+      "ExampleAdContainerView",
+      "ExampleSplashAdView"
+    ]
+  },
+  "splash": [
+    {
+      "bundle": "com.example.app",
+      "class": "ExampleSplashAdManager",
+      "selector": "closeSplashAd",
+      "kind": 1
+    }
+  ],
+  "strong": [
+    {
+      "bundle": "com.example.app",
+      "class": "ExampleAdManager",
+      "selector": "isAdEnabled"
+    }
+  ],
+  "filters": [
+    {
+      "bundle": "com.example.app",
+      "class": "ExampleFeedModel",
+      "selector": "feedItems",
+      "keys": "isAd,isSponsored,adId",
+      "itemClasses": "ExampleAdItem"
+    }
+  ],
+  "adConfigKeys": [
+    {
+      "bundle": "com.example.app",
+      "key": "adConfig"
+    }
+  ],
+  "gates": {
+    "com.example.app": "1.0.0"
+  }
+}

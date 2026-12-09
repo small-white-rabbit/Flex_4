@@ -3,14 +3,30 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.46-green)](control)
+[![Version](https://img.shields.io/badge/version-1.8.0-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.39**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.8.0**（版本号以 [control](control) 为单一来源）。
+
+**1.8.0 智能识别控制链与行为观测整合**：① 新增 `FLEXingAdControlChainAnalyzer`，只读枚举 `UIControl` 的文本、Target 类与 Action selector，并在智能识别中心增加「广告控制链」列表；候选需用户二次确认后才进入规则编辑器，不调用 action、不模拟点击、不自动落规则。② 补齐 D9 严格跨页面判定：宿主 `UIViewController` 类必须互不构成继承关系，才计为跨页面复现。③ 智能识别中心新增 45 秒深度行为观察入口，结束后自动重建报告，让 D7/D8/D9 行为证据参与当前元素及子树评分，退出页面即停止采样。④ 全局广告探索继续强化开屏、整屏遮罩、跳过/倒计时、横幅、插屏、悬浮与信息流配方信号；仅凭静态类名的候选最高为人工复核档。⑤ 规则联动继续校验精准规则的真实祖先链 / 窗口 / 同类序号，混合内容宿主不生成整类规则。control / 两个 Info.plist / README 同步升版 1.8.0。
+
+**1.7.46 智能识别与全局广告探索整合修订**：① 智能识别中心把 D1–D13 计分维度与 D14 保护闸门真正展示出来，补齐评分明细、D12 只读 target/action 线索与元素地图摘要；当前目标不再无条件计入关键点。② 规则联动统一回退到类级 L2 索引，并校验精准规则的真实祖先链 / 窗口 / 同类序号，避免类级规则漏标或精准规则误挂。③ 删除规则不再自动记为「误判」；只有用户在智能识别中心明确确认后才写入 D13 负样本，避免把过期、重复、无效规则删除误当成误判。④ 外部情报库改为**默认空库**，清空编译期第三方 App 专属规则表和 per-SDK selector Hook 预设（SDK 类 / Framework 指纹仅用于识别，不执行动作）；全局广告探索页支持用户主动导入 JSON / plist（支持原始 `FLEXing.ExternalAdRules/v2` 提取格式），只提取广告类与数据层模板，不导入越狱检测、破解、会员开关或未经确认的可执行方法规则；由情报生成的规则仍默认停用。⑤ 外部情报索引读写加同步保护，扫描进度栏不再每批重复读取情报文件；取消 1.7.45 曾有的外部数据模板自动加入 UnitEngine 行为，数据模板只生成草稿 / AI 上下文。
+
+
+### 外部情报库：默认空库，用户主动导入
+
+插件源码默认不编译任何第三方 App 专属广告类、selector、开屏规则或数据层过滤规则。需要使用外部情报时，在目标 App 的「全局广告探索」页点击顶部的外部情报提示，选择「从文件导入 JSON / plist」。导入文件会复制到该 App 自己的 `Library/Preferences/flexing.externalrules.plist`，不会自动作用于其它 App。
+
+支持两种格式：
+- 原始提取格式：`FLEXing.ExternalAdRules/v2`。导入时只提取通用 SDK 类名、带「广告」标签且绑定 bundle 的类名、数据层过滤模板，以及红果专章中的广告类 / 广告配置键；不导入破解、会员、越狱检测和第三方插件开关，也不会把原始 selector 列表直接变成可执行规则。
+- 归一化格式：`FLEXing.ExternalAdLexicon/v1`，字段包括 `version`、`sdkClasses`、`apps`、`splash`、`strong`、`filters`、`adConfigKeys`、`gates`。模板见 [`docs/FLEXing.ExternalAdLexicon-v1.template.json`](docs/FLEXing.ExternalAdLexicon-v1.template.json)。
+
+外部情报只用于候选发现与草稿生成；由情报生成的规则始终以**停用状态**保存，需逐条人工核对。项目仍保留通用广告 SDK 识别预设（用于 SDK 指纹和方法签名校验），它们不是导入的 App 专属规则库。
+近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -85,7 +101,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
 
-  **1.7.45 外部情报接入红果专章 + 详细类广告种子通用化**：① 生成器改为读取 v2 顶层 App 专章（如 `hongguofn`），把人工复核过的 `adClasses`（红果 26 个，含 `SSBizAdConfigHelper`、`BDADStoryAdManager`、`SSShortVideoMUnionAdService` 等）并入 app 词库，把 `adConfigKeys`（76 个，如 `enableHomePageFeedAd`、`shortVideoAdEnable`、`is_global_ad_available`）并入数据层字段词库；不再因为标签写成「界面净化」而整段丢掉。② 新增 `FLEXingExternalLexiconAdConfigKeysForBundle`，词库诊断输出 `bundleAdConfigKeyCount`，容器热更新同样支持 `adConfigKeys`。③ 学习型判据自动把这些配置键加入候选池，由分离轮次决定是否真正进入过滤。④ `FLEXingAIContextBuilder` 的详细类种子新增「外部词库 App 广告类 + 已有规则里的广告类」，即使当前页面没引用也不会被 900 上限裁掉——红果这类数据层插入广告（`BDADShortVideoCommonAdManager` / `adItemGap` / `isAdShowing`）现在能进入智能识别与 AI 校验。control / 两个 Info.plist / README 同步升版 1.7.45。
+  **1.7.45 外部情报接入红果专章 + 详细类广告种子通用化**（其中「外部数据模板自动加入 UnitEngine」行为已在 1.7.46 取消，改为只生成草稿 / AI 上下文）：① 生成器改为读取 v2 顶层 App 专章（如 `hongguofn`），把人工复核过的 `adClasses`（红果 26 个，含 `SSBizAdConfigHelper`、`BDADStoryAdManager`、`SSShortVideoMUnionAdService` 等）并入 app 词库，把 `adConfigKeys`（76 个，如 `enableHomePageFeedAd`、`shortVideoAdEnable`、`is_global_ad_available`）并入数据层字段词库；不再因为标签写成「界面净化」而整段丢掉。② 新增 `FLEXingExternalLexiconAdConfigKeysForBundle`，词库诊断输出 `bundleAdConfigKeyCount`，容器热更新同样支持 `adConfigKeys`。③ 学习型判据自动把这些配置键加入候选池，由分离轮次决定是否真正进入过滤。④ `FLEXingAIContextBuilder` 的详细类种子新增「外部词库 App 广告类 + 已有规则里的广告类」，即使当前页面没引用也不会被 900 上限裁掉——红果这类数据层插入广告（`BDADShortVideoCommonAdManager` / `adItemGap` / `isAdShowing`）现在能进入智能识别与 AI 校验。control / 两个 Info.plist / README 同步升版 1.7.45。
 
   **1.7.43 审查闭环：钩子仲裁、跨启动降级与防误伤**：① 新增 `FLEXingHookRegistry` 全局钩子仲裁——以 `(class, selector, isClassMethod)` 为 key 记录 baseIMP 与 owner 栈，安装返回「安装前实现」保持链式调用，卸载只摘自己的 owner；不在链顶时先标记 revoked，绝不把别人的钩子覆盖成过期实现，诊断 `modules.hookRegistry.conflictCount` 可直接看到多模块踩同一 selector。开屏终结、整页广告位接管、数据层过滤三处已接入。② 整页广告位接管补跨启动降级：按「模块 + App + 版本」落盘 `disabledClasses` 与 pending/stable 状态，装钩后 8 秒内异常退出则下次冷启动停用该模块，版本升级后自动重试；主动 stop 不算崩溃。③ S2 定时器 fire 前校验 action 语义（`countdown/tick/remain/left/time/timer` 白名单），并在屏上能看到倒计时时要求数字真的变小才继续，避免把埋点 / 轮询 / 心跳的 1 秒重复定时器连着点 15 次。④ 外部情报库支持容器热更新：`Library/Preferences/flexing.externalrules.plist` 的 version 高于内嵌表且 sdkClasses 为非空数组才覆盖，否则继续用内嵌兜底，诊断输出 `overrideLoaded / overrideVersion`。⑤ 规则健康检查：按 App 版本累计无效次数（`badRuns`），连续 2 版无效或单版本无效占多数时标「待复查 / 建议停用」，规则检查列表支持左滑一键停用，诊断包新增 `retireCandidates`。⑥ 数据层判据加线上影子采样：新判据 YES、旧判据 NO 的类按类名去重计数，写入 `modules.feedAdDataFilter.shadowSamples`，用于判断新增判据在实际 App 里的覆盖是否值得维持。control / 两个 Info.plist / README 同步升版 1.7.43。
 
@@ -498,3 +514,17 @@ Flex_4/
 - [FLEXTool/FLEX](https://github.com/FLEXTool/FLEX) 与 [FLEXTool/Reflex](https://github.com/FLEXTool/Reflex)
 - [Theos](https://github.com/theos/theos) 与 [roothide/theos](https://github.com/roothide/theos)
 - [ellekit](https://github.com/evelyneee/ellekit) 及所有开源越狱社区贡献者
+
+## 2026-12-09 智能识别与广告控制链整合
+
+本版在既有 14 维证据模型、全局广告探索和元素地图基础上，完成以下整合：
+
+- 智能识别中心新增 45 秒深度行为观察入口，使用与全局广告探索相同的 `FLEXingNavigationObservationSession`；观察结束后自动重建报告，将 D7/D8/D9 行为证据纳入当前元素与子树评分。页面退出时立即停止观察。
+- 智能识别中心新增「广告控制链」分区，按只读方式枚举 `UIControl` 的 `target/action`，显示控件 → Target 类 → Action selector 关系。选择候选后必须再次确认，才进入原有规则编辑流程；不会模拟点击或自动创建规则。
+- D9 跨页面复现改为严格检查宿主 UIViewController 类之间是否互不构成继承关系，避免把父子页面类误算成跨页面复现。
+- `FLEXingExternalAdLexicon.inc` 保持空内嵌数据；外部情报仅在用户主动导入后可用，执行型规则仍需显式启用。运行时识别不依赖随插件分发的第三方 App 专属 selector / Hook 规则。
+
+### 安全边界
+
+控制链结果是定位线索，不等于已验证的广告行为。所有新候选只读采集，不执行 action、不触发私有方法、不自动写入规则。实际屏蔽仍由用户在规则编辑器中确认目标、范围和动作。
+

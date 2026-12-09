@@ -59,7 +59,7 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 
 // ─── 冷启动「备用跳过」有界观察器 ────────────────────────────────────────────
 // 用户显式开启 AdSkipFallbackEnabled 后才启动。只在进程启动后的 10 秒内每 0.3 秒
-// 做一次有界扫描，并按 AdSkip 1.3.1 的做法在 10 秒窗口内武装UILabel/UIButton/
+// 做一次有界扫描，并按受限事件观察方案在 10 秒窗口内武装UILabel/UIButton/
 // 可疑视图入窗事件钩子（窗口结束即解除），命中一次即永久停止；命中后由探索页
 // 触发链走合成触摸 / 关闭方法 / WKWebView JS / Vision OCR / IOKit HID 系统级点击。
 // 不做常驻轮询、不改视图层状态，误触与性能风险都锁在启动窗口里。
@@ -83,7 +83,7 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
         // 33 次 dispatch_after 从 watcher 启动时刻起排程 0.3~9.9 秒，这里再记一次
         // 单调时钟基准做兜底门禁：主线程卡顿导致任务延后时自动停，但不再依赖进程加载时机。
         gFLEXingLaunchSkipWatcherMark = FLEXingProcessElapsedSinceLaunch();
-        // 除定时扫描外，同时武装 AdSkip 式事件钩子：UILabel/UIButton 文字一设置、
+        // 除定时扫描外，同时武装 文字 / 入窗事件钩子：UILabel/UIButton 文字一设置、
         // 可疑视图一入窗就即时拦截，补上 0.3 秒扫描抓不到的短命跳过按钮。
         FLEXingScoutArmLaunchSkipHooks();
         FLEXingTraceLaunch(@"adskip.watcher.start",

@@ -5,7 +5,6 @@
 
 #import "FLEXingLaunchAdTerminator.h"
 #import "FLEXingHookRegistry.h"
-#import "FLEXingAdSDKPresets.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingExternalAdLexicon.h"
 #import <objc/runtime.h>
@@ -75,7 +74,7 @@ BOOL FLEXingLaunchAdTerminatorClassLooksLaunch(NSString *className) {
     });
     for (NSString *t in tokens) if ([lower containsString:t]) return YES;
     if (FLEXingLATHasAdWord(className.UTF8String)) return YES;
-    if ([FLEXingAdSDKPresets sdkNameForClassName:className].length > 0) return YES;
+    // SDK 类名只作为评分弱证据，不足以单独触发启动广告 Hook。
     return FLEXingExternalLexiconIsKnownAdClass(NSBundle.mainBundle.bundleIdentifier, className);
 }
 

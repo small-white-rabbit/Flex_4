@@ -2,7 +2,7 @@
 //  FLEXingSmartCenterController.h
 //  FlexPatch — 统一「智能识别中心」
 //
-//  一个入口汇总：概览 / 元素地图 / 方法候选 / 全局类 / SDK 预设。
+//  一个入口汇总：概览 / 元素地图 / 方法候选 / 全局类 / SDK 集成指纹。
 //  涉及 UIKit / 宿主 KVC 的报告构建在主线程完成，避免与宿主布局竞态。
 //
 
@@ -25,11 +25,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onPresentAllMethodCandidates)(NSArray<FLEXingMethodCandidate *> *candidates);
 /// 打开分组 / 搜索 / 分页的全局类选择器。
 @property (nonatomic, copy, nullable) void (^onPresentGlobalClasses)(void);
-/// 打开现有 SDK 预设页（查看全部预设）。
-@property (nonatomic, copy, nullable) void (^onPresentAllSDKPresets)(void);
-/// 提交方法候选 / SDK 预设。
+/// 提交经用户确认的方法候选。
 @property (nonatomic, copy, nullable) void (^onCommitMethodCandidates)(NSArray<FLEXingMethodCandidate *> *candidates);
-@property (nonatomic, copy, nullable) void (^onCommitSDKPresets)(NSArray<NSDictionary<NSString *, id> *> *presets);
 /// 查看此 Bundle 的已有规则列表。
 @property (nonatomic, copy, nullable) void (^onRequestRuleList)(void);
 

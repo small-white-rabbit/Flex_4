@@ -12,38 +12,192 @@ typedef struct { const char *bundle; const char *cls; const char *sel; const cha
 
 #include "FLEXingExternalAdLexicon.inc"
 
-/// 内嵌表版本：容器文件里的 version 必须严格大于它才会被采用。
-static const NSInteger kFLEXingExtEmbeddedVersion = 2;
+/// 默认不内嵌第三方情报；所有外部情报必须由用户显式导入。
+static const NSInteger kFLEXingExtEmbeddedVersion = 0;
 static NSDictionary *gExtOverride;
 static NSString *gExtOverridePath;
 static NSInteger gExtGeneration = 0;
 static dispatch_once_t gExtLoadOnce;
+static NSObject *FLEXingExtLockObject(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
 
-static NSString *FLEXingExtOverridePath(void) {
+NSString *FLEXingExternalLexiconOverridePath(void) {
     NSString *library = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
     if (library.length == 0) return nil;
     return [[library stringByAppendingPathComponent:@"Preferences"]
             stringByAppendingPathComponent:@"flexing.externalrules.plist"];
 }
 
+static NSString *FLEXingExtExecutionEnabledKey(void) {
+    return @"FLEXingExternalLexiconExecutableRulesEnabled";
+}
+
+BOOL FLEXingExternalLexiconExecutableRulesEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:FLEXingExtExecutionEnabledKey()];
+}
+
+void FLEXingExternalLexiconSetExecutableRulesEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:FLEXingExtExecutionEnabledKey()];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+static NSError *FLEXingExtImportError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"FLEXingExternalAdLexicon" code:code
+                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"外部情报导入失败"}];
+}
+
+static NSDictionary *FLEXingExtNormalizeImportedData(NSDictionary *source, NSError **error) {
+    if (![source isKindOfClass:NSDictionary.class]) {
+        if (error) *error = FLEXingExtImportError(1, @"文件根节点必须是字典对象。");
+        return nil;
+    }
+    NSString *schema = [source[@"schema"] isKindOfClass:NSString.class] ? source[@"schema"] : @"";
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if ([schema isEqualToString:@"FLEXing.ExternalAdRules/v2"]) {
+        // 原始提取 JSON 只导入广告类 / 数据层模板；不导入第三方插件开关、越狱检测、
+        // 破解与会员逻辑，也不把无法可靠判定的 selector 自动变成可执行规则。
+        NSMutableSet<NSString *> *sdkClasses = [NSMutableSet set];
+        NSDictionary *lexicon = [source[@"classLexicon"] isKindOfClass:NSDictionary.class]
+            ? source[@"classLexicon"] : @{};
+        for (NSString *group in lexicon) {
+            if ([group containsString:@"自研广告"] || ![lexicon[group] isKindOfClass:NSDictionary.class]) continue;
+            for (id className in [lexicon[group] allKeys]) {
+                if ([className isKindOfClass:NSString.class] && [className length] > 0) {
+                    [sdkClasses addObject:className];
+                }
+            }
+        }
+        NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *apps = [NSMutableDictionary dictionary];
+        for (NSDictionary *entry in ([source[@"rules"] isKindOfClass:NSArray.class] ? source[@"rules"] : @[])) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSArray *tags = [entry[@"tags"] isKindOfClass:NSArray.class] ? entry[@"tags"] : @[];
+            if (![tags containsObject:@"广告"]) continue;
+            NSString *cls = [entry[@"cls"] isKindOfClass:NSString.class] ? entry[@"cls"] : @"";
+            if (cls.length == 0) continue;
+            NSArray *bundles = [entry[@"bundles"] isKindOfClass:NSArray.class] ? entry[@"bundles"] : @[];
+            for (id bundle in bundles) {
+                if (![bundle isKindOfClass:NSString.class] || [bundle length] == 0) continue;
+                NSMutableSet *set = apps[bundle] ?: (apps[bundle] = [NSMutableSet set]);
+                [set addObject:cls];
+            }
+        }
+        NSDictionary *hongguo = [source[@"hongguofn"] isKindOfClass:NSDictionary.class]
+            ? source[@"hongguofn"] : @{};
+        NSString *hongguoBundle = [hongguo[@"bundle"] isKindOfClass:NSString.class]
+            ? hongguo[@"bundle"] : @"";
+        if (hongguoBundle.length > 0) {
+            NSMutableSet *set = apps[hongguoBundle] ?: (apps[hongguoBundle] = [NSMutableSet set]);
+            for (id cls in ([hongguo[@"adClasses"] isKindOfClass:NSArray.class] ? hongguo[@"adClasses"] : @[])) {
+                if ([cls isKindOfClass:NSString.class] && [cls length] > 0) [set addObject:cls];
+            }
+        }
+        NSMutableArray *filters = [NSMutableArray array];
+        for (NSDictionary *entry in ([source[@"dataFilters"] isKindOfClass:NSArray.class] ? source[@"dataFilters"] : @[])) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *cls = [entry[@"cls"] isKindOfClass:NSString.class] ? entry[@"cls"] : @"";
+            NSString *sel = [entry[@"sel"] isKindOfClass:NSString.class] ? entry[@"sel"] : @"";
+            NSDictionary *conds = [entry[@"conds"] isKindOfClass:NSDictionary.class] ? entry[@"conds"] : @{};
+            NSArray *bundles = [entry[@"bundles"] isKindOfClass:NSArray.class] ? entry[@"bundles"] : @[];
+            if (cls.length == 0 || sel.length == 0) continue;
+            NSArray *keyArray = [conds[@"keys"] isKindOfClass:NSArray.class] ? conds[@"keys"] : @[];
+            NSArray *itemClassArray = [conds[@"isKindOf"] isKindOfClass:NSArray.class] ? conds[@"isKindOf"] : @[];
+            NSString *keys = [keyArray componentsJoinedByString:@","];
+            NSString *itemClasses = [itemClassArray componentsJoinedByString:@","];
+            for (id bundle in bundles) {
+                if (![bundle isKindOfClass:NSString.class] || [bundle length] == 0) continue;
+                [filters addObject:@{@"bundle": bundle, @"class": cls, @"selector": sel,
+                                     @"keys": keys, @"itemClasses": itemClasses}];
+            }
+        }
+        NSMutableArray *adConfigKeys = [NSMutableArray array];
+        for (id key in ([hongguo[@"adConfigKeys"] isKindOfClass:NSArray.class] ? hongguo[@"adConfigKeys"] : @[])) {
+            if ([key isKindOfClass:NSString.class] && [key length] > 0 && hongguoBundle.length > 0) {
+                [adConfigKeys addObject:@{@"bundle": hongguoBundle, @"key": key}];
+            }
+        }
+        NSMutableDictionary *appStrings = [NSMutableDictionary dictionary];
+        for (NSString *bundle in apps) appStrings[bundle] = [[apps[bundle] allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        out[@"schema"] = @"FLEXing.ExternalAdLexicon/v1";
+        out[@"version"] = @1;
+        out[@"sdkClasses"] = [[sdkClasses allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        out[@"apps"] = appStrings;
+        out[@"filters"] = filters;
+        out[@"adConfigKeys"] = adConfigKeys;
+    } else {
+        out = [source mutableCopy];
+        if (![out[@"schema"] isKindOfClass:NSString.class]) out[@"schema"] = @"FLEXing.ExternalAdLexicon/v1";
+        if (![out[@"version"] isKindOfClass:NSNumber.class]) out[@"version"] = @1;
+    }
+
+    NSArray *sdk = [out[@"sdkClasses"] isKindOfClass:NSArray.class] ? out[@"sdkClasses"] : @[];
+    NSDictionary *apps = [out[@"apps"] isKindOfClass:NSDictionary.class] ? out[@"apps"] : @{};
+    NSArray *splash = [out[@"splash"] isKindOfClass:NSArray.class] ? out[@"splash"] : @[];
+    NSArray *strong = [out[@"strong"] isKindOfClass:NSArray.class] ? out[@"strong"] : @[];
+    NSArray *filters = [out[@"filters"] isKindOfClass:NSArray.class] ? out[@"filters"] : @[];
+    NSArray *keys = [out[@"adConfigKeys"] isKindOfClass:NSArray.class] ? out[@"adConfigKeys"] : @[];
+    BOOL hasApps = NO;
+    for (id value in apps.allValues) if ([value isKindOfClass:NSArray.class] && [value count] > 0) { hasApps = YES; break; }
+    if (sdk.count == 0 && !hasApps && splash.count == 0 && strong.count == 0 && filters.count == 0 && keys.count == 0) {
+        if (error) *error = FLEXingExtImportError(2, @"没有可用情报：至少需要 SDK 类、App 专属类、开屏方法、数据层模板或配置键之一。");
+        return nil;
+    }
+    NSInteger version = [out[@"version"] integerValue];
+    if (version <= kFLEXingExtEmbeddedVersion) out[@"version"] = @(kFLEXingExtEmbeddedVersion + 1);
+    return [out copy];
+}
+
+BOOL FLEXingExternalLexiconImportData(NSDictionary *data, NSError **error) {
+    NSError *validationError = nil;
+    NSDictionary *normalized = FLEXingExtNormalizeImportedData(data, &validationError);
+    if (!normalized) { if (error) *error = validationError; return NO; }
+    NSString *path = FLEXingExternalLexiconOverridePath();
+    if (path.length == 0) {
+        if (error) *error = FLEXingExtImportError(3, @"无法确定当前 App 容器路径。");
+        return NO;
+    }
+    NSString *directory = [path stringByDeletingLastPathComponent];
+    NSError *directoryError = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
+                                   withIntermediateDirectories:YES attributes:nil error:&directoryError]) {
+        if (error) *error = directoryError ?: FLEXingExtImportError(4, @"无法创建情报库目录。");
+        return NO;
+    }
+    if (![normalized writeToFile:path atomically:YES]) {
+        if (error) *error = FLEXingExtImportError(5, @"写入外部情报库失败。");
+        return NO;
+    }
+    if (!FLEXingExternalLexiconReloadOverride()) {
+        if (error) *error = FLEXingExtImportError(6, @"文件已写入，但重新加载失败；请检查数据格式。");
+        return NO;
+    }
+    FLEXingExternalLexiconSetExecutableRulesEnabled(NO);
+    return YES;
+}
+
 BOOL FLEXingExternalLexiconReloadOverride(void) {
-    NSString *path = FLEXingExtOverridePath();
+    NSString *path = FLEXingExternalLexiconOverridePath();
     if (path.length == 0) return NO;
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
     if (![d isKindOfClass:NSDictionary.class]) {
-        if (gExtOverride) { gExtOverride = nil; gExtOverridePath = nil; gExtGeneration++; }
+        @synchronized (FLEXingExtLockObject()) {
+            if (gExtOverride) { gExtOverride = nil; gExtOverridePath = nil; gExtGeneration++; }
+        }
         return NO;
     }
-    // 版本与完整性校验：宁可继续用内嵌表，也不让半截文件把词库清空。
-    NSInteger version = [d[@"version"] integerValue];
-    NSArray *sdk = d[@"sdkClasses"];
-    if (version <= kFLEXingExtEmbeddedVersion ||
-        ![sdk isKindOfClass:NSArray.class] || sdk.count == 0) {
-        return NO;
+    // 版本与完整性校验：默认无内嵌表；导入内容至少要有一个有效情报类别。
+    NSError *validationError = nil;
+    NSDictionary *validated = FLEXingExtNormalizeImportedData(d, &validationError);
+    if (!validated || [validated[@"version"] integerValue] <= kFLEXingExtEmbeddedVersion) return NO;
+    d = validated;
+    @synchronized (FLEXingExtLockObject()) {
+        gExtOverride = [d copy];
+        gExtOverridePath = path;
+        gExtGeneration++;
     }
-    gExtOverride = [d copy];
-    gExtOverridePath = path;
-    gExtGeneration++;
     return YES;
 }
 
@@ -82,8 +236,10 @@ static NSSet<NSString *> *FLEXingExtSDKSet(void) {
     FLEXingExtLoadOverrideOnce();
     if (set && builtGeneration == gExtGeneration) return set;
     NSMutableSet *s = [NSMutableSet set];
+    NSDictionary *override = nil;
+    @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
     for (int i = 0; kFLEXingExtSDKClasses[i] != NULL; i++) [s addObject:FLEXingExtStr(kFLEXingExtSDKClasses[i])];
-    for (id c in gExtOverride[@"sdkClasses"]) {
+    for (id c in override[@"sdkClasses"]) {
         if ([c isKindOfClass:NSString.class] && [c length] > 0) [s addObject:c];
     }
     set = [s copy];
@@ -97,12 +253,14 @@ static NSDictionary<NSString *, NSSet<NSString *> *> *FLEXingExtAppMap(void) {
     FLEXingExtLoadOverrideOnce();
     if (map && builtGeneration == gExtGeneration) return map;
     NSMutableDictionary<NSString *, NSMutableSet *> *m = [NSMutableDictionary dictionary];
+    NSDictionary *override = nil;
+    @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
     for (int i = 0; kFLEXingExtAppClasses[i].a != NULL; i++) {
         NSString *b = FLEXingExtStr(kFLEXingExtAppClasses[i].a);
         NSMutableSet *set = m[b] ?: (m[b] = [NSMutableSet set]);
         [set addObject:FLEXingExtStr(kFLEXingExtAppClasses[i].b)];
     }
-    NSDictionary *apps = gExtOverride[@"apps"];
+    NSDictionary *apps = override[@"apps"];
     if ([apps isKindOfClass:NSDictionary.class]) {
         for (NSString *bundle in apps) {
             NSArray *classes = apps[bundle];
@@ -122,9 +280,12 @@ BOOL FLEXingExternalLexiconIsKnownSDKClass(NSString *className) {
     return [FLEXingExtSDKSet() containsObject:bare];
 }
 
+NSArray<NSString *> *FLEXingExternalLexiconSDKClassNames(void) {
+    return [[FLEXingExtSDKSet() allObjects] sortedArrayUsingSelector:@selector(compare:)];
+}
+
 BOOL FLEXingExternalLexiconIsKnownAdClass(NSString *bundleID, NSString *className) {
-    if (className.length == 0) return NO;
-    if (FLEXingExternalLexiconIsKnownSDKClass(className)) return YES;
+    if (className.length == 0 || !FLEXingExternalLexiconExecutableRulesEnabled()) return NO;
     NSString *bare = [className hasPrefix:@"+"] ? [className substringFromIndex:1] : className;
     for (NSString *key in FLEXingExtKeysForBundle(bundleID)) {
         if ([FLEXingExtAppMap()[key] containsObject:bare]) return YES;
@@ -147,7 +308,9 @@ static NSArray<NSDictionary *> *FLEXingExtEntries(const FLEXingExtSplashEntry *t
     FLEXingExtLoadOverrideOnce();
     NSMutableArray *out = [NSMutableArray array];
     NSString *arrayKey = (table == kFLEXingExtSplash) ? @"splash" : @"strong";
-    NSArray *overrideArr = gExtOverride[arrayKey];
+    NSDictionary *override = nil;
+    @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
+    NSArray *overrideArr = override[arrayKey];
     if ([overrideArr isKindOfClass:NSArray.class]) {
         for (NSDictionary *e in overrideArr) {
             if (![e isKindOfClass:NSDictionary.class]) continue;
@@ -172,19 +335,31 @@ BOOL FLEXingExternalLexiconHasSplashRulesForBundle(NSString *bundleID) {
     return FLEXingExternalLexiconSplashEntriesForBundle(bundleID).count > 0;
 }
 
-NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconSplashEntriesForBundle(NSString *bundleID) {
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawSplashEntriesForBundle(NSString *bundleID) {
     return FLEXingExtEntries(kFLEXingExtSplash, bundleID);
 }
 
-NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconStrongEntriesForBundle(NSString *bundleID) {
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconSplashEntriesForBundle(NSString *bundleID) {
+    return FLEXingExternalLexiconExecutableRulesEnabled()
+        ? FLEXingExternalLexiconRawSplashEntriesForBundle(bundleID) : @[];
+}
+
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawStrongEntriesForBundle(NSString *bundleID) {
     return FLEXingExtEntries(kFLEXingExtStrong, bundleID);
 }
 
-NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconDataFilterTemplatesForBundle(NSString *bundleID) {
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconStrongEntriesForBundle(NSString *bundleID) {
+    return FLEXingExternalLexiconExecutableRulesEnabled()
+        ? FLEXingExternalLexiconRawStrongEntriesForBundle(bundleID) : @[];
+}
+
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawDataFilterTemplatesForBundle(NSString *bundleID) {
     NSArray<NSString *> *keys = FLEXingExtKeysForBundle(bundleID);
     NSMutableArray *out = [NSMutableArray array];
     FLEXingExtLoadOverrideOnce();
-    NSArray *overrideArr = gExtOverride[@"filters"];
+    NSDictionary *override = nil;
+    @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
+    NSArray *overrideArr = override[@"filters"];
     if ([overrideArr isKindOfClass:NSArray.class]) {
         for (NSDictionary *e in overrideArr) {
             if (![e isKindOfClass:NSDictionary.class]) continue;
@@ -206,20 +381,20 @@ NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconDataFilterTemplat
     return out;
 }
 
-NSArray<NSString *> *FLEXingExternalLexiconAdConfigKeysForBundle(NSString *bundleID) {
+NSArray<NSString *> *FLEXingExternalLexiconRawAdConfigKeysForBundle(NSString *bundleID) {
     NSArray<NSString *> *bundleKeys = FLEXingExtKeysForBundle(bundleID);
     if (bundleKeys.count == 0) return @[];
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     FLEXingExtLoadOverrideOnce();
-    NSArray *overrideArr = gExtOverride[@"adConfigKeys"];
+    NSDictionary *override = nil;
+    @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
+    NSArray *overrideArr = override[@"adConfigKeys"];
     if ([overrideArr isKindOfClass:NSArray.class]) {
         for (NSDictionary *e in overrideArr) {
             if (![e isKindOfClass:NSDictionary.class]) continue;
             NSString *b = e[@"bundle"], *k = e[@"key"];
             if ([b isKindOfClass:NSString.class] && [bundleKeys containsObject:b] &&
-                [k isKindOfClass:NSString.class] && k.length > 0) {
-                [out addObject:k];
-            }
+                [k isKindOfClass:NSString.class] && k.length > 0) [out addObject:k];
         }
     }
     for (int i = 0; kFLEXingExtAdConfigKeys[i].a != NULL; i++) {
@@ -230,14 +405,16 @@ NSArray<NSString *> *FLEXingExternalLexiconAdConfigKeysForBundle(NSString *bundl
     return [out copy];
 }
 
-NSString *FLEXingExternalLexiconPluginGateForBundle(NSString *bundleID) {
+NSString *FLEXingExternalLexiconRawPluginGateForBundle(NSString *bundleID) {
     NSArray<NSString *> *keys = FLEXingExtKeysForBundle(bundleID);
     FLEXingExtLoadOverrideOnce();
-    NSDictionary *gates = gExtOverride[@"gates"];
+    NSDictionary *override = nil;
+    @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
+    NSDictionary *gates = override[@"gates"];
     if ([gates isKindOfClass:NSDictionary.class]) {
         for (NSString *key in keys) {
-            id v = gates[key];
-            if ([v isKindOfClass:NSString.class] && [v length] > 0) return v;
+            id value = gates[key];
+            if ([value isKindOfClass:NSString.class] && [value length] > 0) return value;
         }
     }
     for (int i = 0; kFLEXingExtGates[i].a != NULL; i++) {
@@ -248,23 +425,27 @@ NSString *FLEXingExternalLexiconPluginGateForBundle(NSString *bundleID) {
 
 NSDictionary<NSString *, id> *FLEXingExternalLexiconDiagnostics(NSString *bundleID) {
     FLEXingExtLoadOverrideOnce();
-    // 打开诊断时再读一次容器文件：用户/工具替换词库后不必重装 tweak。
-    FLEXingExternalLexiconReloadOverride();
     NSArray *classes = FLEXingExternalLexiconAdClassesForBundle(bundleID);
+    NSDictionary *override = nil;
+    NSString *overridePath = nil;
+    @synchronized (FLEXingExtLockObject()) {
+        override = [gExtOverride copy];
+        overridePath = [gExtOverridePath copy];
+    }
     return @{
         @"sdkClassCount": @(FLEXingExtSDKSet().count),
         @"appCount": @(FLEXingExtAppMap().count),
         @"bundleAdClassCount": @(classes.count),
-        @"bundleSplashEntries": @(FLEXingExternalLexiconSplashEntriesForBundle(bundleID).count),
-        @"bundleStrongEntries": @(FLEXingExternalLexiconStrongEntriesForBundle(bundleID).count),
-        @"bundleDataFilterTemplates": @(FLEXingExternalLexiconDataFilterTemplatesForBundle(bundleID).count),
-        @"bundleAdConfigKeyCount": @(FLEXingExternalLexiconAdConfigKeysForBundle(bundleID).count),
-        @"pluginGateVersion": FLEXingExternalLexiconPluginGateForBundle(bundleID) ?: @"",
-        @"overrideLoaded": @(gExtOverride != nil),
-        @"overrideVersion": gExtOverride[@"version"] ?: @0,
-        @"overridePath": gExtOverridePath ?: @"",
+        @"bundleSplashEntries": @(FLEXingExternalLexiconRawSplashEntriesForBundle(bundleID).count),
+        @"bundleStrongEntries": @(FLEXingExternalLexiconRawStrongEntriesForBundle(bundleID).count),
+        @"bundleDataFilterTemplates": @(FLEXingExternalLexiconRawDataFilterTemplatesForBundle(bundleID).count),
+        @"bundleAdConfigKeyCount": @(FLEXingExternalLexiconRawAdConfigKeysForBundle(bundleID).count),
+        @"pluginGateVersion": FLEXingExternalLexiconRawPluginGateForBundle(bundleID) ?: @"",
+        @"overrideLoaded": @(override != nil),
+        @"executionEnabled": @(FLEXingExternalLexiconExecutableRulesEnabled()),
+        @"overrideVersion": override[@"version"] ?: @0,
+        @"overridePath": overridePath ?: @"",
         @"embeddedVersion": @(kFLEXingExtEmbeddedVersion),
-        @"overrideReading": @"容器 Preferences/flexing.externalrules.plist 的 version 必须大于 embeddedVersion，"
-                            @"且 sdkClasses 为非空数组才会被采用；否则继续用内嵌兜底。",
+        @"overrideReading": @"默认不内嵌第三方规则；用户导入的情报保存在当前 App 容器 Preferences/flexing.externalrules.plist。执行型开屏 / App 类规则默认关闭；数据层模板只供草稿和 AI 上下文，不自动注入 UnitEngine。",
     };
 }

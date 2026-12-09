@@ -10,7 +10,6 @@
 #import "FLEXingTypeEncoding.h"
 #import "FLEXingElementPriors.h"
 #import "FLEXingViewEngine.h"
-#import "Shared/FLEXingExternalAdLexicon.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -1074,41 +1073,6 @@ static NSArray<FLEXingLearnSpec *> *FLEXingLearnCandidatePool(void) {
     return pool;
 }
 
-/// 外部情报模板（本 App）：key / key=value → 可信键，直接转正。
-static NSArray<FLEXingLearnSpec *> *FLEXingLearnTrustedSpecs(void) {
-    static NSArray *specs;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSMutableArray *a = [NSMutableArray array];
-        NSMutableSet *seen = [NSMutableSet set];
-        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-        for (NSDictionary *t in FLEXingExternalLexiconDataFilterTemplatesForBundle(bundleID)) {
-            for (NSString *part in [t[@"keys"] componentsSeparatedByString:@","]) {
-                NSString *raw = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-                if (raw.length == 0 || [seen containsObject:raw]) continue;
-                [seen addObject:raw];
-                FLEXingLearnSpec *s = [FLEXingLearnSpec new];
-                NSRange eq = [raw rangeOfString:@"="];
-                s.key = eq.location == NSNotFound ? raw : [raw substringToIndex:eq.location];
-                if (eq.location != NSNotFound) s.values = [NSSet setWithObject:[raw substringFromIndex:eq.location + 1].lowercaseString];
-                s.name = raw; s.trusted = YES;
-                [a addObject:s];
-            }
-        }
-        // App 专章的服务端广告配置键（如红果的 76 个 adConfigKeys）：
-        // 直接进入学习型判据候选池，由分离轮次决定是否真的能区分广告条目。
-        for (NSString *raw in FLEXingExternalLexiconAdConfigKeysForBundle(bundleID)) {
-            if (raw.length == 0 || [seen containsObject:raw]) continue;
-            [seen addObject:raw];
-            FLEXingLearnSpec *s = [FLEXingLearnSpec new];
-            s.key = raw; s.name = raw; s.trusted = YES;
-            [a addObject:s];
-        }
-        specs = [a copy];
-    });
-    return specs;
-}
-
 static NSLock *FLEXingLearnLock(void) {
     static NSLock *l; static dispatch_once_t o; dispatch_once(&o, ^{ l = [NSLock new]; }); return l;
 }
@@ -1214,7 +1178,7 @@ static id FLEXingFilterAdItemsLearning(NSArray *items, NSArray<FLEXingAdFilterKe
         NSMutableArray *g = groups[cn] ?: (groups[cn] = [NSMutableArray array]);
         if (g.count < 200) [g addObject:item];
     }
-    NSArray<FLEXingLearnSpec *> *pool = [FLEXingLearnCandidatePool() arrayByAddingObjectsFromArray:FLEXingLearnTrustedSpecs()];
+    NSArray<FLEXingLearnSpec *> *pool = FLEXingLearnCandidatePool();
     NSHashTable *drop = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
 
     [groups enumerateKeysAndObjectsUsingBlock:^(NSString *cn, NSMutableArray *group, BOOL *stop) {

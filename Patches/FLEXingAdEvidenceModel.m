@@ -85,16 +85,8 @@ static const NSTimeInterval kFLEXingObservationMinInterval = 0.25;
     if (source & FLEXingAdClassFingerprintSourcePriors) [tokens addObjectsFromArray:[self _priorsTokens]];
     if (source & FLEXingAdClassFingerprintSourceScout)  [tokens addObjectsFromArray:[self _scoutTokens]];
     if (source & FLEXingAdClassFingerprintSourceSDK) {
-        // SDK 预设不是可变词表，从 allPresets 的 className / sdkKey 现场汇总，
-        // 不复制 17 组名单，避免再次出现「两份 SDK 真源」。
-        for (NSDictionary *preset in [FLEXingAdSDKPresets allPresets]) {
-            for (NSString *field in @[@"className", @"sdkKey"]) {
-                id value = preset[field];
-                if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) {
-                    [tokens addObject:[(NSString *)value lowercaseString]];
-                }
-            }
-        }
+        // SDK 前缀只由 FLEXingAdSDKPresets 的运行时分组识别；不从第三方 selector
+        // 规则反向生成类名词表，避免把可执行规则和识别指纹混为一谈。
     }
     NSArray<NSString *> *result = [tokens copy];
     @synchronized (cache) { cache[cacheKey] = result; }
@@ -256,12 +248,14 @@ static const NSTimeInterval kFLEXingObservationMinInterval = 0.25;
     if (record.deduplicationKey.length == 0) return nil;
     if (record.eventType != FLEXingAdOutcomeEventConfirmAd &&
         record.eventType != FLEXingAdOutcomeEventConfirmFalsePositive) return nil;
+    if (record.eventType == FLEXingAdOutcomeEventConfirmFalsePositive &&
+        [dictionary[@"schemaVersion"] integerValue] < 2) return nil;
     return record;
 }
 
 - (NSDictionary *)dictionaryValue {
     return @{
-        @"schemaVersion": @1,
+        @"schemaVersion": @2,
         @"deduplicationKey": self.deduplicationKey ?: @"",
         @"bundleIdentifier": self.bundleIdentifier ?: @"",
         @"eventType": @(self.eventType),
@@ -554,6 +548,25 @@ static NSString *FLEXingAdVisibleTextOfView(UIView *view) {
     return (NSInteger)self.hostPagesByFingerprint[fingerprint].count;
 }
 
+- (BOOL)hasIndependentHostPagesForFingerprint:(NSString *)fingerprint {
+    NSSet<NSString *> *names = [self hostPageClassesForFingerprint:fingerprint];
+    if (names.count < 2) return NO;
+    NSArray<NSString *> *classes = names.allObjects;
+    for (NSUInteger i = 0; i < classes.count; i++) {
+        Class a = NSClassFromString(classes[i]);
+        if (!a) continue;
+        for (NSUInteger j = i + 1; j < classes.count; j++) {
+            Class b = NSClassFromString(classes[j]);
+            if (!b) continue;
+            BOOL aIsB = NO, bIsA = NO;
+            for (Class cursor = a; cursor; cursor = class_getSuperclass(cursor)) { if (cursor == b) { aIsB = YES; break; } }
+            for (Class cursor = b; cursor; cursor = class_getSuperclass(cursor)) { if (cursor == a) { bIsA = YES; break; } }
+            if (!aIsB && !bIsA) return YES;
+        }
+    }
+    return NO;
+}
+
 - (NSSet<NSString *> *)hostPageClassesForFingerprint:(NSString *)fingerprint {
     if (fingerprint.length == 0) return [NSSet set];
     return [self.hostPagesByFingerprint[fingerprint] copy] ?: [NSSet set];
@@ -590,7 +603,7 @@ static NSString *FLEXingAdVisibleTextOfView(UIView *view) {
 - (NSString *)summaryText {
     NSInteger multiPage = 0, timing = 0, navigation = 0;
     for (NSString *fp in self.hostPagesByFingerprint.allKeys) {
-        if ([self hostPageCountForFingerprint:fp] >= 2) multiPage++;
+        if ([self hasIndependentHostPagesForFingerprint:fp]) multiPage++;
         if ([self didCountdownDecreaseForFingerprint:fp] ||
             [self didAutoDisappearForFingerprint:fp]) timing++;
         if ([self didDisappearAndReappearForFingerprint:fp]) navigation++;
@@ -774,7 +787,7 @@ static CGFloat FLEXingAdGroupScore(NSDictionary<NSString *, NSNumber *> *values,
     if (self.protectionLevel == FLEXingAdProtectionLevelProtected) {
         total = MIN(total, 15.0);
     } else if (self.protectionLevel == FLEXingAdProtectionLevelBusinessPositive &&
-               !self.sdkMethodEvidence) {
+               !self.sdkClassOrIntegrationEvidence) {
         total = MIN(total, 40.0);
     }
     return total;
@@ -802,8 +815,8 @@ static CGFloat FLEXingAdGroupScore(NSDictionary<NSString *, NSNumber *> *values,
     if (self.protectionLevel == FLEXingAdProtectionLevelProtected) {
         [reasons addObject:@"D14 保护名单硬闸门：总分钳制 ≤15"];
     } else if (self.protectionLevel == FLEXingAdProtectionLevelBusinessPositive) {
-        [reasons addObject:self.sdkMethodEvidence
-            ? @"D14 业务正向词命中，但 SDK 方法级强证据命中 → 按 §4.4 豁免钳制"
+        [reasons addObject:self.sdkClassOrIntegrationEvidence
+            ? @"D14 业务正向词命中，但当前类 / 祖先链存在 SDK 类指纹 → 豁免业务正向钳制"
             : @"D14 业务正向词硬闸门：总分钳制 ≤40"];
     }
     return reasons;

@@ -275,7 +275,7 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
         @"fetchad", @"initad", @"setupad", @"preparead", @"startrequest",
         @"preloadlaunchad", @"requeststartad", @"canlaunchad", @"shouldlaunchad",
         @"show", @"dismiss",
-        // 2026-12-09 外部插件规则 v2：判定 / 计时 / 结束 / 写入类（按出现次数 764 → 1064 / 1803）
+        // 通用广告判定 / 计时 / 结束 / 写入类语义
         @"isadvalid", @"advalid", @"adtimeout", @"loadtimeout", @"refreshtimer",
         @"ontimer", @"skipad", @"closead", @"skipaction", @"setadmodel",
         @"setadmanager", @"setadinfo", @"setsplash", @"canshowad", @"needshowad",

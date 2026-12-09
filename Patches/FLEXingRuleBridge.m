@@ -14,7 +14,6 @@
 #import "FLEXingElementScorer.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingMethodAnalyzer.h"
-#import "FLEXingAdSDKPresets.h"
 #import "FLEXingNetworkAdBlocker.h"
 #import "FLEXingSmartReport.h"
 #import "FLEXingSmartCenterController.h"
@@ -74,9 +73,6 @@ static void FLEXingApplyUniformAppearanceToPresented(UIViewController *vc) {
                              bundleID:(NSString *)bundleID;
 - (NSString *)_positionDescriptionForView:(UIView *)view;
 - (NSString *)_autoCleanSelectorForView:(UIView *)view;
-- (void)_presentAdSDKPresetsWithHost:(UIViewController *)host;
-- (void)_commitAdSDKPresets:(NSArray<NSDictionary<NSString *, id> *> *)presets
-                       host:(UIViewController *)host;
 - (void)_saveWebAdRuleWithSelector:(NSString *)selector host:(UIViewController *)host;
 - (void)_clearWebAdRulesWithHost:(UIViewController *)host;
 @end
@@ -1085,23 +1081,11 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             [strongCenter presentViewController:nav animated:YES completion:nil];
         }
     };
-    center.onPresentAllSDKPresets = ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        __strong typeof(weakCenter) strongCenter = weakCenter;
-        if (!strongSelf || !strongCenter) return;
-        [strongSelf _presentAdSDKPresetsWithHost:strongCenter];
-    };
     center.onCommitMethodCandidates = ^(NSArray<FLEXingMethodCandidate *> *candidates) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         __strong typeof(weakCenter) strongCenter = weakCenter;
         if (!strongSelf || !strongCenter || candidates.count == 0) return;
         [strongSelf _commitMethodCandidates:candidates host:strongCenter];
-    };
-    center.onCommitSDKPresets = ^(NSArray<NSDictionary<NSString *, id> *> *presets) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        __strong typeof(weakCenter) strongCenter = weakCenter;
-        if (!strongSelf || !strongCenter || presets.count == 0) return;
-        [strongSelf _commitAdSDKPresets:presets host:strongCenter];
     };
     center.onRequestRuleList = ^{
         __strong typeof(weakCenter) strongCenter = weakCenter;
@@ -1983,229 +1967,6 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         if (found) return NSStringFromSelector(sel);
     }
     return nil;
-}
-
-- (void)_presentAdSDKPresetsWithHost:(UIViewController *)host {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSArray<FLEXingSDKPresence *> *presences = [FLEXingAdSDKPresets detectPresencesForBundle:bundleID];
-
-    // 默认只显示「真实集成且尚未添加」的 SDK。
-    NSMutableArray<FLEXingSDKPresence *> *integrated = [NSMutableArray array];
-    for (FLEXingSDKPresence *presence in presences) {
-        if (presence.isIntegrated) [integrated addObject:presence];
-    }
-
-    BOOL hasAnyPreset = NO;
-    for (FLEXingSDKPresence *presence in presences) {
-        if (presence.presets.count > 0) { hasAnyPreset = YES; break; }
-    }
-    if (!hasAnyPreset) {
-        [self _showAlert:@"当前 App 未检测到可拦截的广告 SDK 方法（或签名暂不支持）。" host:host];
-        return;
-    }
-
-    NSMutableString *message = [NSMutableString string];
-    if (integrated.count == 0) {
-        [message appendString:@"未检测到已集成的广告 SDK。\n可在「查看全部预设」里按 SDK 确认检测情况。"];
-    } else {
-        [message appendString:@"检测到以下 SDK（只显示尚未添加的预设）：\n"];
-        for (FLEXingSDKPresence *presence in integrated) {
-            [message appendFormat:@"• %@（%@）· 可添加 %lu 条 · 已添加 %ld 条\n",
-                presence.displayName, [presence confidenceText],
-                (unsigned long)presence.pendingPresets.count, (long)presence.addedCount];
-        }
-        [message appendString:@"\n将统一生成「跳过方法」规则，可在规则列表里逐条启停。"];
-    }
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"广告 SDK 一键拦截"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    __weak typeof(host) weakHost = host;
-    BOOL hasPending = NO;
-    for (FLEXingSDKPresence *presence in integrated) {
-        if (presence.pendingPresets.count > 0) { hasPending = YES; break; }
-    }
-    if (hasPending) {
-        NSMutableArray<NSDictionary<NSString *, id> *> *allPending = [NSMutableArray array];
-        for (FLEXingSDKPresence *presence in integrated) {
-            [allPending addObjectsFromArray:presence.pendingPresets];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:@"添加全部未添加项"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            __strong typeof(weakHost) strongHost = weakHost;
-            if (!strongSelf || !strongHost) return;
-            [strongSelf _commitAdSDKPresets:allPending host:strongHost];
-        }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"查看全部预设…"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        __strong typeof(weakHost) strongHost = weakHost;
-        if (!strongSelf || !strongHost) return;
-        [strongSelf _presentAllSDKPresetsDetailWithPresences:presences host:strongHost];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self _presentSafely:alert onHost:host];
-}
-
-// 「查看全部预设」：每个 SDK 单独列出全部预设，已添加的标状态；点 SDK 可重新启用停用项。
-- (void)_presentAllSDKPresetsDetailWithPresences:(NSArray<FLEXingSDKPresence *> *)presences
-                                            host:(UIViewController *)host {
-    NSMutableString *message = [NSMutableString stringWithString:@"全部 SDK 检测结果：\n"];
-    for (FLEXingSDKPresence *presence in presences) {
-        [message appendFormat:@"\n【%@】%@ · 类命中 %ld 个\n",
-            presence.displayName, [presence confidenceText], (long)presence.classCount];
-        if (presence.presets.count == 0) {
-            [message appendString:@"  （无可安装预设）\n"];
-            continue;
-        }
-        for (NSDictionary<NSString *, id> *preset in presence.presets) {
-            NSString *state = [self _presetRuleState:preset bundleID:NSBundle.mainBundle.bundleIdentifier ?: @""];
-            [message appendFormat:@"  · %@ %@ [%@]\n",
-                [preset[@"isClassMethod"] boolValue] ? @"+" : @"-",
-                preset[@"selector"], state];
-        }
-    }
-    [message appendString:@"\n提示：已停用的规则可通过「添加全部未添加项」重新启用。"];
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"全部广告 SDK 预设"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"重新启用已停用规则"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf _reactivateDisabledSDKRulesWithPresences:presences host:host];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
-    [self _presentSafely:alert onHost:host];
-}
-
-- (NSString *)_presetRuleState:(NSDictionary<NSString *, id> *)preset bundleID:(NSString *)bundleID {
-    FLEXingRule *probe = [FLEXingRule newLocalRuleForBundle:bundleID];
-    probe.layer = FLEXingRuleLayerL1;
-    probe.className = preset[@"className"];
-    probe.selector = preset[@"selector"];
-    probe.isClassMethod = [preset[@"isClassMethod"] boolValue];
-    NSString *key = [probe deduplicationKey];
-    if (key.length == 0) return @"无效";
-
-    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
-        if ([[rule deduplicationKey] isEqualToString:key]) {
-            return rule.enabled ? @"已添加·启用中" : @"已添加·已停用";
-        }
-    }
-    return @"未添加";
-}
-
-- (void)_reactivateDisabledSDKRulesWithPresences:(NSArray<FLEXingSDKPresence *> *)presences
-                                            host:(UIViewController *)host {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
-    for (FLEXingSDKPresence *presence in presences) {
-        for (NSDictionary<NSString *, id> *preset in presence.presets) {
-            FLEXingRule *probe = [FLEXingRule newLocalRuleForBundle:bundleID];
-            probe.layer = FLEXingRuleLayerL1;
-            probe.className = preset[@"className"];
-            probe.selector = preset[@"selector"];
-            probe.isClassMethod = [preset[@"isClassMethod"] boolValue];
-            NSString *key = [probe deduplicationKey];
-            if (key.length == 0) continue;
-            for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
-                if ([[rule deduplicationKey] isEqualToString:key] && !rule.enabled) {
-                    rule.enabled = YES;
-                    [rulesToSave addObject:rule];
-                    break;
-                }
-            }
-        }
-    }
-    NSUInteger reactivated = 0;
-    if (rulesToSave.count > 0 &&
-        [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:nil]) {
-        reactivated = rulesToSave.count;
-    }
-    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-    [self _showAlert:reactivated > 0
-        ? [NSString stringWithFormat:@"已重新启用 %lu 条广告 SDK 规则。", (unsigned long)reactivated]
-        : @"没有已停用的广告 SDK 规则。"
-                  host:host];
-}
-
-- (void)_commitAdSDKPresets:(NSArray<NSDictionary<NSString *, id> *> *)presets
-                       host:(UIViewController *)host {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSArray<FLEXingRule *> *existingRules =
-        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
-
-    NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
-    NSUInteger savedCount = 0;
-    NSUInteger reactivatedCount = 0;
-    NSUInteger skippedCount = 0;
-    for (NSDictionary *preset in presets) {
-        NSString *className = preset[@"className"];
-        NSString *selector = preset[@"selector"];
-        if (className.length == 0 || selector.length == 0) continue;
-
-        FLEXingRule *rule = [self draftL1RuleFromClass:className
-                                              selector:selector
-                                         isClassMethod:[preset[@"isClassMethod"] boolValue]
-                                          typeEncoding:preset[@"typeEncoding"] ?: @""
-                                              bundleID:bundleID];
-        if (!rule) continue;
-        rule.action = FLEXingRuleActionSkip;
-        rule.valueType = FLEXingRuleValueTypeVoid;
-        rule.value = nil;
-        // 2026-12-09：预设可声明「返回 YES」（如 disableLaunchingAD: / isNeedSkipStartAd），
-        // 其余保持 Skip（BOOL 方法 Skip = 返回 NO，对象方法 = nil，void = 不执行）。
-        if ([preset[@"returnBool"] isKindOfClass:NSNumber.class]) {
-            rule.action = FLEXingRuleActionReturnValue;
-            rule.valueType = FLEXingRuleValueTypeBoolean;
-            rule.value = [preset[@"returnBool"] boolValue] ? @"1" : @"0";
-        }
-        rule.name = [NSString stringWithFormat:@"拦截 %@ %@", preset[@"sdk"], selector];
-
-        FLEXingRule *existingRule = nil;
-        for (FLEXingRule *existing in existingRules) {
-            if ([[existing deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
-                existingRule = existing;
-                break;
-            }
-        }
-        if (existingRule) {
-            if (existingRule.enabled) { skippedCount++; continue; }
-            rule.ruleUUID = existingRule.ruleUUID;
-            rule.enabled = YES;
-            reactivatedCount++;
-        }
-        [rulesToSave addObject:rule];
-    }
-
-    if (rulesToSave.count > 0) {
-        if ([[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:nil]) {
-            savedCount = rulesToSave.count;
-        } else {
-            skippedCount += rulesToSave.count;
-            reactivatedCount = 0;
-        }
-    }
-
-    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-    NSMutableString *message = [NSMutableString stringWithFormat:
-        @"已添加 %lu 条广告 SDK 拦截规则。", (unsigned long)savedCount];
-    if (reactivatedCount > 0) {
-        [message appendFormat:@"\n重新启用 %lu 条已停用规则。", (unsigned long)reactivatedCount];
-    }
-    if (skippedCount > 0) {
-        [message appendFormat:@"\n跳过 %lu 条已存在的规则。", (unsigned long)skippedCount];
-    }
-    [self _showAlert:message host:host];
 }
 
 /// WKWebView 内 DOM 广告定位：FLEX 选不到 WKCompositingView 以下，

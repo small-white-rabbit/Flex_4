@@ -77,6 +77,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingOcclusionAnalyzer.m \
 	Patches/FLEXingElementScorer.m \
 	Patches/FLEXingAdEvidenceModel.m \
+	Patches/FLEXingAdControlChainAnalyzer.m \
 	Patches/FLEXingMethodAnalyzer.m \
 	Patches/FLEXingAdSDKPresets.m \
 	Patches/FLEXingSmartReport.m \

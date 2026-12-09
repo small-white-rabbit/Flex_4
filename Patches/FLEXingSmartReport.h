@@ -20,6 +20,8 @@
 @class FLEXingSiblingRelation;
 @class FLEXingMethodCandidate;
 @class FLEXingAdControlSuggestion;
+@class FLEXingAdControlChainCandidate;
+@class FLEXingNavigationObservationSession;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -43,11 +45,6 @@ typedef NS_ENUM(NSInteger, FLEXingSDKConfidence) {
 @property (nonatomic) NSInteger classCount;
 /// 命中的镜像路径（内嵌 Framework / 主程序）。
 @property (nonatomic, copy) NSArray<NSString *> *frameworkPaths;
-/// 该类 + 方法 + 签名均可用、可安装的全部预设。
-@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *presets;
-/// 上述预设中尚未添加为规则的项。
-@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *pendingPresets;
-@property (nonatomic) NSInteger addedCount;
 @property (nonatomic) BOOL isIntegrated;
 
 - (NSString *)confidenceText;
@@ -70,6 +67,10 @@ typedef NS_ENUM(NSInteger, FLEXingElementMapRelation) {
 @property (nonatomic) NSInteger depth;
 @property (nonatomic) CGFloat score;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *dimensionScores;
+/// 新 13 维评分明细（0~1）；与旧五维兼容字段分开保存。
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *multiDimensionScores;
+@property (nonatomic, copy) NSArray<NSString *> *multiDimensionReasons;
+@property (nonatomic, copy) NSString *interactionSummary;
 @property (nonatomic, copy) NSString *roleText;
 @property (nonatomic, copy) NSString *recommendationText;
 @property (nonatomic, copy) NSArray<NSString *> *reasons;
@@ -119,16 +120,21 @@ typedef NS_ENUM(NSInteger, FLEXingElementMapRelation) {
 // 同样纯展示字段，不参与持久化，不触发任何规则生成。
 @property (nonatomic, copy, nullable) NSString *launchControlObjectClassName;
 @property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *launchFinishCandidates;
+/// UIControl → target → action 的只读控制链候选；只用于定位，不执行 action。
+@property (nonatomic, copy) NSArray<FLEXingAdControlChainCandidate *> *controlChainCandidates;
 
 /// 关键点数量（父链 + 当前 + 子树中 isKeyPoint 的节点）。
 - (NSUInteger)keyPointCount;
 
 @end
 
-/// 报告构建器：只在后台线程调用，内部不做 UI。
+/// 报告构建器：必须在主线程调用（内部读取 UIKit 视图树与宿主对象），不做 UI 展示。
 @interface FLEXingSmartReportBuilder : NSObject
 
 + (FLEXingSmartReport *)buildReportForView:(UIView *)view bundleID:(NSString *)bundleID;
++ (FLEXingSmartReport *)buildReportForView:(UIView *)view
+                                  bundleID:(NSString *)bundleID
+                           behaviorSession:(nullable FLEXingNavigationObservationSession *)session;
 
 @end
 

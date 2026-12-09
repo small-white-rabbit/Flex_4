@@ -148,14 +148,66 @@ static NSArray<NSString *> *FLEXingClassTokens(NSString *className) {
 // ─── 分级关键词 ──────────────────────────────────────────────────────────────
 // 强：几乎只出现在广告/拦截场景；中：会员/签到类营销；弱：正常 UI 也大量出现。
 
+static NSArray<NSString *> *FLEXingAdMarkerTexts(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"广告", @"推广", @"赞助", @"商业推广", @"品牌广告", @"广告主",
+        @"Sponsored", @"Promoted", @"Advertisement", @"Advertorial"]; });
+    return list;
+}
+static NSArray<NSString *> *FLEXingNegativeBoundaryTexts(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"非广告", @"不是广告", @"无广告", @"不含广告", @"不展示广告",
+        @"广告设置", @"广告管理", @"广告偏好", @"广告政策", @"广告说明", @"广告服务条款",
+        @"广告隐私", @"广告追踪设置", @"广告标识符", @"关闭广告个性化"]; });
+    return list;
+}
+static NSArray<NSString *> *FLEXingCTATexts(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"立即下载", @"下载应用", @"查看详情", @"去看看", @"了解详情",
+        @"立即打开", @"立即安装", @"立即领取", @"立即体验", @"打开看看", @"马上下载", @"去逛逛",
+        @"Install", @"Download", @"Learn More", @"Get it"]; });
+    return list;
+}
+static NSArray<NSString *> *FLEXingSkipTexts(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"跳过", @"跳过广告", @"关闭广告", @"Skip", @"Skip Ad", @"倒计时", @"秒后"]; });
+    return list;
+}
+static NSArray<NSString *> *FLEXingStrictSkipTexts(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"跳过", @"跳過", @"跳过广告", @"跳過廣告", @"关闭广告", @"關閉廣告",
+        @"skip", @"skipad", @"skipads", @">>"]; });
+    return list;
+}
+static NSArray<NSString *> *FLEXingCloseSymbols(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"×", @"✕", @"✖", @"✗", @"✘", @"╳"]; });
+    return list;
+}
+static NSArray<NSString *> *FLEXingBusinessClassTokens(void) {
+    static NSArray *list; static dispatch_once_t once;
+    dispatch_once(&once, ^{ list = @[@"navigationbar", @"tabbar", @"toolbar", @"statusbar", @"searchbar",
+        @"textfield", @"textview", @"collectionviewcell", @"tableviewcell", @"contentview", @"scrollview",
+        @"webview", @"player", @"login", @"checkout", @"cart", @"payment", @"profile", @"settings"]; });
+    return list;
+}
+static NSSet<NSString *> *FLEXingCloseMethodNames(void) {
+    static NSSet *set; static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSSet setWithArray:@[@"closeAd", @"closeSelf", @"dismissAd", @"dismissSelf",
+        @"skipAd", @"hideAd", @"removeAd", @"closeInterstitial", @"dismissInterstitial", @"closeSplash",
+        @"dismissSplash", @"skipSplash"]]; });
+    return set;
+}
 static NSArray<NSString *> *FLEXingStrongKeywords(void) {
-    return @[@"跳过广告", @"关闭广告", @"跳过", @"广告"];
+    NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSetWithArray:FLEXingAdMarkerTexts()];
+    for (NSString *word in @[@"跳过广告", @"关闭广告", @"跳过", @"Skip", @"Skip Ad"]) [set addObject:word];
+    return set.array;
 }
-
 static NSArray<NSString *> *FLEXingMediumKeywords(void) {
-    return @[@"会员", @"VIP", @"签到", @"弹窗", @"开通", @"限时", @"福利"];
+    NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSetWithArray:FLEXingCTATexts()];
+    for (NSString *word in @[@"会员", @"VIP", @"签到", @"弹窗", @"开通", @"限时", @"福利", @"倒计时", @"秒后"]) [set addObject:word];
+    return set.array;
 }
-
 static NSArray<NSString *> *FLEXingWeakKeywords(void) {
     return @[@"关闭", @"活动", @"优惠", @"立即", @"马上"];
 }
@@ -168,6 +220,12 @@ static BOOL FLEXingStringContains(NSString *haystack, NSString *needle) {
 /// 返回命中的第一个关键词；level 输出 3=强 / 2=中 / 1=弱。
 static NSString * _Nullable FLEXingFirstMatchedKeyword(NSString *text, NSInteger *level) {
     if (text.length == 0) return nil;
+    for (NSString *keyword in FLEXingNegativeBoundaryTexts()) {
+        if (FLEXingStringContains(text, keyword)) {
+            if (level) *level = 0;
+            return keyword;
+        }
+    }
 
     for (NSString *keyword in FLEXingStrongKeywords()) {
         if (FLEXingStringContains(text, keyword)) {
@@ -200,6 +258,15 @@ static NSString *FLEXingLevelName(NSInteger level) {
 }
 
 @implementation FLEXingElementPriors
+
++ (NSArray<NSString *> *)adMarkerTexts { return FLEXingAdMarkerTexts(); }
++ (NSArray<NSString *> *)negativeBoundaryTexts { return FLEXingNegativeBoundaryTexts(); }
++ (NSArray<NSString *> *)ctaTexts { return FLEXingCTATexts(); }
++ (NSArray<NSString *> *)skipTexts { return FLEXingSkipTexts(); }
++ (NSArray<NSString *> *)strictSkipTexts { return FLEXingStrictSkipTexts(); }
++ (NSArray<NSString *> *)closeSymbols { return FLEXingCloseSymbols(); }
++ (NSArray<NSString *> *)businessClassTokens { return FLEXingBusinessClassTokens(); }
++ (NSSet<NSString *> *)closeMethodNames { return FLEXingCloseMethodNames(); }
 
 + (BOOL)isSystemClassName:(NSString *)className {
     if (className.length == 0) return NO;
@@ -303,9 +370,12 @@ static NSString *FLEXingLevelName(NSInteger level) {
     }
 
     if (hitReason) {
-        *hitReason = [NSString stringWithFormat:@"命中%@关键词「%@」", FLEXingLevelName(level), keyword];
+        *hitReason = level == 0
+            ? [NSString stringWithFormat:@"命中非广告语义边界「%@」", keyword]
+            : [NSString stringWithFormat:@"命中%@关键词「%@」", FLEXingLevelName(level), keyword];
     }
     switch (level) {
+        case 0: return 0.0;
         case 3: return 1.0;
         case 2: return 0.7;
         default: return 0.4;
@@ -338,9 +408,15 @@ static NSString *FLEXingLevelName(NSInteger level) {
         } else if ([current isKindOfClass:UIButton.class]) {
             UIButton *button = (UIButton *)current;
             if (button.currentTitle.length > 0) [texts addObject:button.currentTitle];
+            NSString *attributedTitle = [button attributedTitleForState:button.state].string;
+            if (attributedTitle.length > 0) [texts addObject:attributedTitle];
         } else if ([current isKindOfClass:UITextField.class]) {
             UITextField *field = (UITextField *)current;
             if (field.text.length > 0) [texts addObject:field.text];
+        } else if ([current isKindOfClass:UITextView.class]) {
+            UITextView *textView = (UITextView *)current;
+            if (textView.text.length > 0) [texts addObject:textView.text];
+            if (textView.attributedText.string.length > 0) [texts addObject:textView.attributedText.string];
         }
         if (current.accessibilityLabel.length > 0) [texts addObject:current.accessibilityLabel];
 

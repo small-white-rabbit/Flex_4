@@ -5,7 +5,6 @@
 
 #import "FLEXingPageAdSlotTakeover.h"
 #import "FLEXingHookRegistry.h"
-#import "FLEXingAdSDKPresets.h"
 #import "Shared/FLEXingAdMemory.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingExternalAdLexicon.h"
@@ -145,7 +144,6 @@ static BOOL FLEXingPSClassIsAd(Class cls) {
             NSString *lower = n.lowercaseString;
             if ([lower hasPrefix:@"flex"]) break;
             verdict = FLEXingPSHasAdWord(cn) || [lower containsString:@"advert"] ||
-                      [FLEXingAdSDKPresets sdkNameForClassName:n].length > 0 ||
                       FLEXingExternalLexiconIsKnownAdClass(gPSBundleID, n) ||
                       (gPSBundleID.length > 0 && FLEXingAdMemoryIsKnownAdClass(gPSBundleID, n));
             cursor = class_getSuperclass(cursor);

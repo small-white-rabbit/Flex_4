@@ -27,6 +27,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// 供其他启发式模块复用，保证广告命名判定口径一致。
 + (NSArray<NSString *> *)classTokensForName:(NSString *)className;
 
+/// 全局探索与智能识别共用的广告语义词表，避免两套评分使用不同词库。
++ (NSArray<NSString *> *)adMarkerTexts;
++ (NSArray<NSString *> *)negativeBoundaryTexts;
++ (NSArray<NSString *> *)ctaTexts;
++ (NSArray<NSString *> *)skipTexts;
++ (NSArray<NSString *> *)strictSkipTexts;
++ (NSArray<NSString *> *)closeSymbols;
++ (NSArray<NSString *> *)businessClassTokens;
++ (NSSet<NSString *> *)closeMethodNames;
+
 /// 系统类判定：类名以 UI / _UI 开头。用于"自定义类 + 单子视图"的保守判定。
 + (BOOL)isSystemClassName:(NSString *)className;
 
