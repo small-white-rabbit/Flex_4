@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.44-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.45-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.45 外部情报接入红果专章 + 详细类广告种子通用化**：① 生成器改为读取 v2 顶层 App 专章（如 `hongguofn`），把人工复核过的 `adClasses`（红果 26 个，含 `SSBizAdConfigHelper`、`BDADStoryAdManager`、`SSShortVideoMUnionAdService` 等）并入 app 词库，把 `adConfigKeys`（76 个，如 `enableHomePageFeedAd`、`shortVideoAdEnable`、`is_global_ad_available`）并入数据层字段词库；不再因为标签写成「界面净化」而整段丢掉。② 新增 `FLEXingExternalLexiconAdConfigKeysForBundle`，词库诊断输出 `bundleAdConfigKeyCount`，容器热更新同样支持 `adConfigKeys`。③ 学习型判据自动把这些配置键加入候选池，由分离轮次决定是否真正进入过滤。④ `FLEXingAIContextBuilder` 的详细类种子新增「外部词库 App 广告类 + 已有规则里的广告类」，即使当前页面没引用也不会被 900 上限裁掉——红果这类数据层插入广告（`BDADShortVideoCommonAdManager` / `adItemGap` / `isAdShowing`）现在能进入智能识别与 AI 校验。control / 两个 Info.plist / README 同步升版 1.7.45。
 
   **1.7.43 审查闭环：钩子仲裁、跨启动降级与防误伤**：① 新增 `FLEXingHookRegistry` 全局钩子仲裁——以 `(class, selector, isClassMethod)` 为 key 记录 baseIMP 与 owner 栈，安装返回「安装前实现」保持链式调用，卸载只摘自己的 owner；不在链顶时先标记 revoked，绝不把别人的钩子覆盖成过期实现，诊断 `modules.hookRegistry.conflictCount` 可直接看到多模块踩同一 selector。开屏终结、整页广告位接管、数据层过滤三处已接入。② 整页广告位接管补跨启动降级：按「模块 + App + 版本」落盘 `disabledClasses` 与 pending/stable 状态，装钩后 8 秒内异常退出则下次冷启动停用该模块，版本升级后自动重试；主动 stop 不算崩溃。③ S2 定时器 fire 前校验 action 语义（`countdown/tick/remain/left/time/timer` 白名单），并在屏上能看到倒计时时要求数字真的变小才继续，避免把埋点 / 轮询 / 心跳的 1 秒重复定时器连着点 15 次。④ 外部情报库支持容器热更新：`Library/Preferences/flexing.externalrules.plist` 的 version 高于内嵌表且 sdkClasses 为非空数组才覆盖，否则继续用内嵌兜底，诊断输出 `overrideLoaded / overrideVersion`。⑤ 规则健康检查：按 App 版本累计无效次数（`badRuns`），连续 2 版无效或单版本无效占多数时标「待复查 / 建议停用」，规则检查列表支持左滑一键停用，诊断包新增 `retireCandidates`。⑥ 数据层判据加线上影子采样：新判据 YES、旧判据 NO 的类按类名去重计数，写入 `modules.feedAdDataFilter.shadowSamples`，用于判断新增判据在实际 App 里的覆盖是否值得维持。control / 两个 Info.plist / README 同步升版 1.7.43。
 

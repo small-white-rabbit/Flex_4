@@ -1095,6 +1095,15 @@ static NSArray<FLEXingLearnSpec *> *FLEXingLearnTrustedSpecs(void) {
                 [a addObject:s];
             }
         }
+        // App 专章的服务端广告配置键（如红果的 76 个 adConfigKeys）：
+        // 直接进入学习型判据候选池，由分离轮次决定是否真的能区分广告条目。
+        for (NSString *raw in FLEXingExternalLexiconAdConfigKeysForBundle(bundleID)) {
+            if (raw.length == 0 || [seen containsObject:raw]) continue;
+            [seen addObject:raw];
+            FLEXingLearnSpec *s = [FLEXingLearnSpec new];
+            s.key = raw; s.name = raw; s.trusted = YES;
+            [a addObject:s];
+        }
         specs = [a copy];
     });
     return specs;

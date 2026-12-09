@@ -48,6 +48,10 @@ NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconStrongEntriesForB
 /// 数据层模板：@{ @"class", @"selector", @"keys"(逗号分隔 key / key=value), @"itemClasses" }。
 NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconDataFilterTemplatesForBundle(NSString * _Nullable bundleID);
 
+/// App 专章里的服务端广告配置键（KVC / JSON 字段名），用于学习型数据层判据。
+/// 这些键不依赖 tags，只要出现在 App 专章里就直接并入；无记录返回空数组。
+NSArray<NSString *> *FLEXingExternalLexiconAdConfigKeysForBundle(NSString * _Nullable bundleID);
+
 /// 外部插件当时针对的 App 版本（可能已过期），无记录返回 nil。
 NSString * _Nullable FLEXingExternalLexiconPluginGateForBundle(NSString * _Nullable bundleID);
 

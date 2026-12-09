@@ -1070,6 +1070,28 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
         if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
         [adSeeds addObject:name];
     }
+    // 外部情报词库里的 App 广告类：即使当前页面没引用，也作为种子。
+    // 红果这类 App 的插入广告在数据层（BDAD / SS*Ad*），视图树里看不到；
+    // 不把它们拉进 detailedClasses，智能识别和规则校验就永远找不到关键点。
+    NSString *intelBundle = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    for (NSString *name in FLEXingExternalLexiconAdClassesForBundle(intelBundle)) {
+        if (adSeeds.count >= 240) break;
+        if (name.length == 0 || [adSeeds containsObject:name]) continue;
+        Class cls = NSClassFromString(name);
+        if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
+        [adSeeds addObject:name];
+    }
+    // 已有规则引用过的广告类：历史探索/用户已经证明它们在场，
+    // 哪怕当前页面没出现，也要保留在详细类里，避免 900 上限把它们裁掉。
+    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:intelBundle]) {
+        if (adSeeds.count >= 300) break;
+        NSString *name = rule.className;
+        if (name.length == 0 || [adSeeds containsObject:name]) continue;
+        if (!FLEXingAILooksLikeAdClass(name)) continue;
+        Class cls = NSClassFromString(name);
+        if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
+        [adSeeds addObject:name];
+    }
     NSArray<NSString *> *adChain =
         FLEXingAIAdChainClassNames(self.loadedClassIndex,
                                    adSeeds,
@@ -2177,6 +2199,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         intel[@"presentAdClasses"] = presentClasses;
         intel[@"splashEntries"] = FLEXingExternalLexiconSplashEntriesForBundle(intelBundle);
         intel[@"dataFilterTemplates"] = FLEXingExternalLexiconDataFilterTemplatesForBundle(intelBundle);
+        intel[@"adConfigKeys"] = FLEXingExternalLexiconAdConfigKeysForBundle(intelBundle);
         intel[@"note"] = @"来自三方去广告插件逆向规则（已剔除会员/破解/越狱检测）；kind 1=返回NO 2=返回YES 3=拦截加载 4=拦截展示。仅作先验，按当前版本运行时重校验。";
         root[@"externalIntel"] = intel;
     }

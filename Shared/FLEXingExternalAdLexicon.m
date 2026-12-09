@@ -206,6 +206,30 @@ NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconDataFilterTemplat
     return out;
 }
 
+NSArray<NSString *> *FLEXingExternalLexiconAdConfigKeysForBundle(NSString *bundleID) {
+    NSArray<NSString *> *bundleKeys = FLEXingExtKeysForBundle(bundleID);
+    if (bundleKeys.count == 0) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    FLEXingExtLoadOverrideOnce();
+    NSArray *overrideArr = gExtOverride[@"adConfigKeys"];
+    if ([overrideArr isKindOfClass:NSArray.class]) {
+        for (NSDictionary *e in overrideArr) {
+            if (![e isKindOfClass:NSDictionary.class]) continue;
+            NSString *b = e[@"bundle"], *k = e[@"key"];
+            if ([b isKindOfClass:NSString.class] && [bundleKeys containsObject:b] &&
+                [k isKindOfClass:NSString.class] && k.length > 0) {
+                [out addObject:k];
+            }
+        }
+    }
+    for (int i = 0; kFLEXingExtAdConfigKeys[i].a != NULL; i++) {
+        if ([bundleKeys containsObject:FLEXingExtStr(kFLEXingExtAdConfigKeys[i].a)]) {
+            [out addObject:FLEXingExtStr(kFLEXingExtAdConfigKeys[i].b)];
+        }
+    }
+    return [out copy];
+}
+
 NSString *FLEXingExternalLexiconPluginGateForBundle(NSString *bundleID) {
     NSArray<NSString *> *keys = FLEXingExtKeysForBundle(bundleID);
     FLEXingExtLoadOverrideOnce();
@@ -234,6 +258,7 @@ NSDictionary<NSString *, id> *FLEXingExternalLexiconDiagnostics(NSString *bundle
         @"bundleSplashEntries": @(FLEXingExternalLexiconSplashEntriesForBundle(bundleID).count),
         @"bundleStrongEntries": @(FLEXingExternalLexiconStrongEntriesForBundle(bundleID).count),
         @"bundleDataFilterTemplates": @(FLEXingExternalLexiconDataFilterTemplatesForBundle(bundleID).count),
+        @"bundleAdConfigKeyCount": @(FLEXingExternalLexiconAdConfigKeysForBundle(bundleID).count),
         @"pluginGateVersion": FLEXingExternalLexiconPluginGateForBundle(bundleID) ?: @"",
         @"overrideLoaded": @(gExtOverride != nil),
         @"overrideVersion": gExtOverride[@"version"] ?: @0,
