@@ -14,6 +14,7 @@
 #import "FLEXingAdSDKPresets.h"
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingRuleStore.h"
+#import "FLEXingViewEngine.h"
 
 @implementation FLEXingSDKPresence
 
@@ -402,7 +403,8 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
 
     // 总分改用 14 维组权重后，关键点门槛由旧的 60 对齐到 §4.2
     // 「60~79 较高概率」起点（数值不变，语义改为显式分档常量）。
-    node.isKeyPoint = (score.totalScore >= FLEXingAdScoreThresholdKeyPoint || score.isProtected ||
+    // 【优化点】保护对象不等于广告关键点；保留“已有规则/SDK/高分候选”分类。
+    node.isKeyPoint = (score.totalScore >= FLEXingAdScoreThresholdKeyPoint ||
                        node.hasRule || node.sdkName.length > 0);
     return node;
 }
@@ -415,6 +417,11 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
 
     NSString *key = [[FLEXingElementScorer sharedScorer] deduplicationKeyForView:view bundleID:bundleID];
     FLEXingRule *rule = key.length > 0 ? rulesByKey[key] : nil;
+    if (rule && ![[FLEXingViewEngine sharedEngine] rule:rule matchesView:view]) rule = nil;
+    if (!rule) {
+        NSString *classKey = [NSString stringWithFormat:@"%@|L2:%@", bundleID ?: @"", NSStringFromClass(view.class) ?: @""];
+        rule = rulesByKey[classKey];
+    }
     if (!rule) {
         // 父链节点可能已有 L3 回收规则（只按类名去重）。
         NSString *className = NSStringFromClass(view.class);
@@ -698,16 +705,18 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
 @implementation FLEXingRuleLookup
 
 + (NSDictionary<NSString *, FLEXingRule *> *)rulesByDeduplicationKeyForBundle:(NSString *)bundleID {
+    // 【优化点】与安装器/评分器统一使用本地+订阅的已启用快照。
     NSArray<FLEXingRule *> *rules =
-        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID ?: @""];
+        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID ?: @""].rules;
     NSMutableDictionary<NSString *, FLEXingRule *> *map = [NSMutableDictionary dictionary];
     for (FLEXingRule *rule in rules) {
         NSString *key = [rule deduplicationKey];
         if (key.length == 0) continue;
-        FLEXingRule *existing = map[key];
-        // 同一键有多条时优先展示启用中的那条。
-        if (!existing || (!existing.enabled && rule.enabled)) {
-            map[key] = rule;
+        map[key] = rule;
+        // 【优化点】类级 L2 规则增加类名索引，解决 scorer 生成精准 key 后漏关联类级规则。
+        if (rule.layer == FLEXingRuleLayerL2 && !rule.preciseTargeting && rule.className.length > 0) {
+            NSString *classKey = [NSString stringWithFormat:@"%@|L2:%@", bundleID ?: @"", rule.className];
+            if (!map[classKey]) map[classKey] = rule;
         }
     }
     return map;
@@ -734,8 +743,12 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
     if (!view) return nil;
     NSString *key = [[FLEXingElementScorer sharedScorer] deduplicationKeyForView:view
                                                                         bundleID:bundleID ?: @""];
-    if (key.length == 0) return nil;
-    return [self rulesByDeduplicationKeyForBundle:bundleID][key];
+    NSDictionary<NSString *, FLEXingRule *> *map = [self rulesByDeduplicationKeyForBundle:bundleID];
+    FLEXingRule *exact = key.length > 0 ? map[key] : nil;
+    if (exact && [[FLEXingViewEngine sharedEngine] rule:exact matchesView:view]) return exact;
+    // 【优化点】当前 View 生成的是精准 key，类级 L2 规则必须通过 class key 回退关联。
+    NSString *classKey = [NSString stringWithFormat:@"%@|L2:%@", bundleID ?: @"", NSStringFromClass(view.class) ?: @""];
+    return map[classKey];
 }
 
 + (NSArray<FLEXingRule *> *)rulesMatchingView:(UIView *)view bundleID:(NSString *)bundleID {

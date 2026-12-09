@@ -24,6 +24,9 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 对指定视图应用 L2/L3 规则中的动作
 - (FLEXingViewApplyResult)applyRule:(FLEXingRule *)rule toView:(UIView *)view;
 
+/// 【优化点】公开与执行路径一致的定位判断，供智能识别中心关联精准规则。
+- (BOOL)rule:(FLEXingRule *)rule matchesView:(UIView *)view;
+
 /// 恢复已应用的可恢复动作（逆序）
 - (BOOL)revertRule:(FLEXingRule *)rule forView:(UIView *)view needsReboot:(BOOL *)needsReboot;
 

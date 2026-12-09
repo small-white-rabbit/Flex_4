@@ -1418,7 +1418,9 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     if (rule.windowClass.length > 0) {
         UIWindow *window = view.window;
         NSString *windowClass = window ? NSStringFromClass(window.class) : nil;
-        if (windowClass.length > 0 && ![rule.windowClass isEqualToString:windowClass]) {
+        // 【优化点】规则要求特定 Window 时，view 尚未挂载到 Window 也必须拒绝匹配；
+        // 原逻辑在 windowClass=nil 时放行，可能在延迟挂载/复用期间误命中。
+        if (windowClass.length == 0 || ![rule.windowClass isEqualToString:windowClass]) {
             return NO;
         }
     }

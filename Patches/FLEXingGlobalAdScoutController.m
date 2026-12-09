@@ -2557,9 +2557,17 @@ static void FLEXingScoutInspectSubtree(UIView *root, FLEXingScoutProfile *p, NSI
 
 /// 是否值得做深挖（文本子树采集）。只挑有信号或处于关键层级的视图，控制成本。
 static BOOL FLEXingScoutProfileWorthDeepScan(FLEXingScoutProfile *p) {
+    if (!p) return NO;
+    // 【优化点】不再只依赖类名/SDK/几何特征。启动时间线、广告模板、
+    // 祖先链和列表结构异常也可单独触发深挖，减少未知广告组件漏检。
     return p.suspiciousClass || p.sdkName.length > 0 || p.sdkIntegrated ||
            p.fullScreen || p.bannerShaped || p.floating || p.inCell ||
-           p.highWindowLevel || p.separateWindow || p.depth <= 2;
+           p.highWindowLevel || p.separateWindow || p.depth <= 2 ||
+           p.launchClassToken || p.templateCountdownClose ||
+           p.templateLargeImageBadge || p.templateSingleWebView ||
+           p.templateBareImageSlot || p.standardAdSlot ||
+           p.independentWindowEvidence || p.ancestorAdSignal ||
+           p.shallowWideSubtree || p.crossHostRecurrence;
 }
 
 /// 多维打分 + 类型分类 + 分档 + 动作决策。
@@ -4563,12 +4571,14 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             delta += 4;
             [extra addObject:@"D8 倒计时递减 / 短时自动消失"];
         }
-        // 只在单页面稳定出现且已覆盖多个页面 → 更像业务常驻 UI，弱降权。
-        if (hosts <= 1 && [session observedHostPageCount] >= 3) {
+        // 【优化点】hosts==0 是“没有观察到该指纹”，不是“只在一个页面出现”。
+        // 只有实际观察到且仅出现在一个宿主页面，才允许作为弱负面证据。
+        if (hosts == 1 && [session observedHostPageCount] >= 3) {
             delta -= 6;
-            [extra addObject:@"D7 多页面观察中仅在同一页面稳定出现（更像常驻业务 UI）"];
+            [extra addObject:@"D7 已观察到该指纹，但只在一个页面稳定出现（弱业务常驻证据）"];
         }
-        self.countBehaviorEvidence++;
+        // 【优化点】仅在真实行为事件/跨页面复现存在时计入行为证据数量。
+        if (hosts >= 2 || reappear || timing) self.countBehaviorEvidence++;
     }
 
     if (extra.count == 0) return;
@@ -4917,13 +4927,12 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 /// 按分档动作构造一条 L2 规则，并写入特征指纹（版本 / 置信度 / 命中理由 / 广告类型）。
 - (FLEXingRule *)_draftRuleForGroup:(FLEXingGlobalAdGroup *)group bundleID:(NSString *)bundleID {
-    // 精准度双保险：混合内容宿主绝不生成整类隐藏规则。
+    // 混合内容宿主不得生成整类规则；只有确实定位到单一结构锚点才允许精准规则。
     if (group.broadHost && !group.preciseTarget) return nil;
     FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID];
     rule.layer = FLEXingRuleLayerL2;
     rule.className = group.className;
-    rule.selector = @"layoutSubviews";
-    rule.preciseTargeting = NO;
+    rule.selector = nil;
     rule.enabled = YES;
     rule.recoverable = YES;
     rule.adType = group.adType;
@@ -4934,11 +4943,75 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     rule.name = [NSString stringWithFormat:@"全局广告清扫 · %@ · %@",
                  FLEXingScoutTypeName(group.adType), group.className];
 
+    // 【优化点】preciseTarget 不能再被写成类级规则。
+    // 只有组内视图的 window/祖先链/同类序号一致时才落盘精准规则；
+    // 同类但结构不一致时拒绝生成，避免一个规则误伤其它页面/其它位置。
+    if (group.preciseTarget) {
+        UIView *anchor = group.views.firstObject;
+        if (!anchor || group.views.count == 0) return nil;
+        NSMutableArray<NSString *> *ancestorNames = [NSMutableArray array];
+        UIView *ancestor = anchor.superview;
+        NSInteger depth = 0;
+        while (ancestor && depth++ < 4) {
+            [ancestorNames addObject:NSStringFromClass(ancestor.class) ?: @""];
+            ancestor = ancestor.superview;
+        }
+        NSString *ancestorSignature = [ancestorNames componentsJoinedByString:@">"];
+        UIWindow *window = anchor.window;
+        NSString *windowClass = window ? NSStringFromClass(window.class) : nil;
+        NSInteger sameClassIndex = 0;
+        NSInteger sameClassCount = 0;
+        if (anchor.superview) {
+            for (UIView *sibling in anchor.superview.subviews) {
+                if (![NSStringFromClass(sibling.class) isEqualToString:group.className]) continue;
+                if (sibling == anchor) sameClassIndex = sameClassCount;
+                sameClassCount++;
+            }
+        }
+        // 同一聚合组内所有实例必须具有相同定位签名，否则不创建一个会扩大命中面的规则。
+        for (UIView *candidate in group.views) {
+            // 不同父容器中的同类 View 即使祖先类名相同、同类序号相同，也可能是不同广告位。
+            // 只有同一个实际父容器内的候选才允许合并为一条精准规则。
+            if (!candidate || candidate.superview != anchor.superview ||
+                ![NSStringFromClass(candidate.class) isEqualToString:group.className]) return nil;
+            NSMutableArray<NSString *> *candidateAncestors = [NSMutableArray array];
+            UIView *cursor = candidate.superview;
+            NSInteger candidateDepth = 0;
+            while (cursor && candidateDepth++ < 4) {
+                [candidateAncestors addObject:NSStringFromClass(cursor.class) ?: @""];
+                cursor = cursor.superview;
+            }
+            NSString *candidateSignature = [candidateAncestors componentsJoinedByString:@">"];
+            UIWindow *candidateWindow = candidate.window;
+            NSString *candidateWindowClass = candidateWindow ? NSStringFromClass(candidateWindow.class) : nil;
+            NSInteger candidateIndex = 0;
+            if (candidate.superview) {
+                for (UIView *sibling in candidate.superview.subviews) {
+                    if (![NSStringFromClass(sibling.class) isEqualToString:group.className]) continue;
+                    if (sibling == candidate) break;
+                    candidateIndex++;
+                }
+            }
+            BOOL sameWindowClass = (candidateWindowClass.length == 0 && windowClass.length == 0) ||
+                                  [candidateWindowClass isEqualToString:windowClass];
+            if (![candidateSignature isEqualToString:ancestorSignature] ||
+                !sameWindowClass || candidateIndex != sameClassIndex) return nil;
+        }
+        rule.ancestorSignature = ancestorSignature;
+        rule.windowClass = windowClass;
+        rule.sameClassIndex = sameClassIndex;
+        rule.siblingIndexTargeting = (sameClassCount > 1);
+        rule.preciseTargeting = YES;
+    } else {
+        rule.preciseTargeting = NO;
+    }
+
     NSMutableString *note = [NSMutableString stringWithString:kScoutRuleNotePrefix];
-    [note appendFormat:@" 类型=%@；置信度=%ld；动作=%@；命中特征=%@",
+    [note appendFormat:@" 类型=%@；置信度=%ld；动作=%@；命中特征=%@；定位=%@",
            FLEXingScoutTypeName(group.adType), (long)group.score,
            FLEXingScoutActionName(group.action, [self _adSkipFallbackEnabled]),
-           [group.reasons componentsJoinedByString:@"、"] ?: @"类名特征"];
+           [group.reasons componentsJoinedByString:@"、"] ?: @"类名特征",
+           rule.preciseTargeting ? @"精准结构定位" : @"类级定位"];
     if (group.negativeReasons.count > 0) {
         [note appendFormat:@"；负面证据=%@", [group.negativeReasons componentsJoinedByString:@"、"]];
     }
@@ -4951,7 +5024,6 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             break;
         case FLEXingScoutActionCollapseCell:
             rule.action = FLEXingRuleActionCollapseAdCell;
-            // F5 准入硬门禁：置信度 >= 80 且可恢复（FLEXingRuleModel.validationError 会复核）。
             rule.detectionConfidence = MAX(80, group.score);
             rule.strategyRank = FLEXingAdStrategyRankF5;
             break;

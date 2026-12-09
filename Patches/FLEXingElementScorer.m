@@ -9,55 +9,14 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingAdEvidenceModel.h"
 #import "FLEXingAdSDKPresets.h"
-#import "Shared/FLEXingExternalAdLexicon.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 
-#pragma mark - 外部插件已验证的广告方法（2026-12-09，规则 v2 · P1-4）
+#pragma mark - 评分器
 
-/// 类（含 ≤2 层父类）是否实现了三方插件实际 hook 过的广告控制方法。
-/// 只对「活视图的具体类」调用（已初始化），主线程、class_copyMethodList、按类名缓存，
-/// 不走 class_getInstanceMethod（MEMORY §8）。
-static BOOL FLEXingScorerClassHasVerifiedAdMethod(Class cls) {
-    if (!cls) return NO;
-    static NSCache<NSString *, NSNumber *> *cache;
-    static NSSet<NSString *> *verified;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cache = [NSCache new];
-        cache.countLimit = 2048;
-        verified = [NSSet setWithArray:@[
-            @"isAdValid", @"adValid", @"setAdModel:", @"setAdSlot:", @"setAdslot:",
-            @"setAdType:", @"setAdManager:", @"setNativeAd:", @"loadAdData", @"loadAd",
-            @"loadAd:", @"showAd:", @"showAd", @"skipAd", @"closeAd", @"setSplashView:",
-            @"setAdInfo:", @"setSplashAd:", @"setAdView:", @"setAdItem:", @"showSplashAd",
-            @"refreshAd", @"setAdConfig:", @"setAdvert:", @"setAds:",
-        ]];
-    });
-    NSString *name = NSStringFromClass(cls);
-    if (name.length == 0) return NO;
-    NSNumber *cached = [cache objectForKey:name];
-    if (cached) return cached.boolValue;
-    BOOL hit = NO;
-    Class cursor = cls;
-    NSInteger guard = 0;
-    while (cursor && guard++ < 3 && !hit) {
-        const char *cn = class_getName(cursor);
-        if (cn && (strncmp(cn, "UI", 2) == 0 || strncmp(cn, "_UI", 3) == 0 ||
-                   strncmp(cn, "NS", 2) == 0)) break;
-        unsigned int count = 0;
-        Method *methods = class_copyMethodList(cursor, &count);
-        for (unsigned int i = 0; i < count; i++) {
-            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
-            if (sel && [verified containsObject:sel]) { hit = YES; break; }
-        }
-        free(methods);
-        cursor = class_getSuperclass(cursor);
-    }
-    [cache setObject:@(hit) forKey:name];
-    return hit;
-}
+// 【优化点】评分器不再内置第三方插件的 selector 清单，也不再读取第三方 App 类名词典。
+// 广告判断改由当前运行时的 UI 结构、语义、几何、行为和用户本地经验共同决定。
 
 NSString * const FLEXingElementScoreDimensionText        = @"text";
 NSString * const FLEXingElementScoreDimensionClass       = @"class";
@@ -118,9 +77,12 @@ static CGFloat FLEXingScorerCompositionScore(UIView *view,
     if (strongComposition) *strongComposition = NO;
 
     NSArray<UIView *> *children = view.subviews ?: @[];
-    if (children.count == 0) return 0.5;
 
-    BOOL hasLargeImage = NO, hasBadgeText = NO, hasCountdown = NO;
+    // 【优化点】纯图片广告可能自身就是 UIImageView，不存在子视图。
+    // 原先 children.count==0 提前返回，导致后面的纯图片配方永远不可达。
+    BOOL selfIsLargeImage = [view isKindOfClass:UIImageView.class] &&
+        CGRectGetWidth(view.bounds) >= 120.0 && CGRectGetHeight(view.bounds) >= 40.0;
+    BOOL hasLargeImage = selfIsLargeImage, hasBadgeText = NO, hasCountdown = NO;
     BOOL hasTopRightClose = NO, hasWebView = NO, hasControl = NO;
     NSInteger visited = 0;
     CGFloat parentWidth = MAX(1.0, CGRectGetWidth(view.bounds));
@@ -174,8 +136,8 @@ static CGFloat FLEXingScorerCompositionScore(UIView *view,
     }
     // 配方 3：单 WebView 占满容器（中证据，§4.4 在无语义旁证时降权 50%）。
     if (singleWebView) return 0.7;
-    // 配方 4：纯图片标准广告位（无子视图的大图 + 标准尺寸）。
-    if (children.count == 0 && hasLargeImage) return 0.65;
+    // 配方 4：纯图片标准广告位（自身 UIImageView 或子树中的大图）。
+    if (children.count == 0 && selfIsLargeImage) return 0.65;
     if (hasLargeImage && hasControl) return 0.6;
     return 0.5;
 }
@@ -203,8 +165,22 @@ static CGFloat FLEXingScorerSubtreeShapeScore(UIView *view) {
             [depths addObject:@(d + 1)];
         }
     }
+    // 【优化点】候选子树可能很小，但它的祖先位于列表/滚动容器中。
+    // 只看子树会把列表内的普通内容误判为独立浅宽广告组件。
+    UIView *ancestor = view.superview;
+    NSInteger ancestorDepth = 0;
+    while (ancestor && ancestorDepth++ < 8) {
+        NSString *ancestorClass = NSStringFromClass(ancestor.class) ?: @"";
+        if ([ancestor isKindOfClass:UIScrollView.class] ||
+            [ancestorClass containsString:@"TableView"] ||
+            [ancestorClass containsString:@"CollectionView"]) {
+            inProtectedScroll = YES;
+            break;
+        }
+        ancestor = ancestor.superview;
+    }
     if (!inProtectedScroll && maxDepth <= 3 && nodes <= 12) return 0.8;
-    if (maxDepth > 3 || (nodes >= 30 && textNodes >= 3)) return 0.3;
+    if (inProtectedScroll || maxDepth > 3 || (nodes >= 30 && textNodes >= 3)) return 0.3;
     return 0.5;
 }
 
@@ -326,8 +302,9 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
     if ([[FLEXingRuleStore sharedStore] wasEverDeletedForDeduplicationKey:dedupKey bundleID:bundleID]) {
         historyScore = -0.6;
         [reasons addObject:@"曾被删除过同类规则"];
-    } else if ([keys containsObject:dedupKey]) {
-        [reasons addObject:@"已有同类规则"];
+    } else if ([keys containsObject:dedupKey] ||
+               [keys containsObject:[NSString stringWithFormat:@"%@|L2:%@", bundleID, className ?: @""]]) {
+        [reasons addObject:@"已有同类规则（含类级/精准规则索引）"];
     }
 
     score.isProtected = isProtected;
@@ -358,24 +335,8 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
     }
     BOOL sdkHit = sdkName.length > 0;
     CGFloat sdkScore = sdkHit ? 0.9 : 0.5;
-    // P1-4：实现了外部插件验证过的广告方法 → SDK 命中时加强为方法级证据；
-    // 只有方法、没有 SDK 前缀时给 D1/D11 中等加分，不豁免 D14 钳制。
-    BOOL verifiedAdMethod = FLEXingScorerClassHasVerifiedAdMethod(view.class);
-    if (verifiedAdMethod) {
-        if (sdkHit) {
-            sdkScore = 1.0;
-        } else {
-            sdkScore = MAX(sdkScore, 0.72);
-            if (classScore >= 0.0) classScore = MAX(classScore, 0.65);   // 负向/保护类不抬分
-        }
-        [reasons addObject:@"实现了外部插件验证过的广告方法（isAdValid / setAdModel: / loadAdData …）"];
-    }
-    // P2：外部情报库（三方插件实际 hook 过的精确类名）。只作评分证据，不写记忆。
-    if (FLEXingExternalLexiconIsKnownAdClass(bundleID, className)) {
-        sdkScore = MAX(sdkScore, sdkHit ? 1.0 : 0.85);
-        if (classScore >= 0.0) classScore = MAX(classScore, 0.8);
-        [reasons addObject:@"外部情报库：三方去广告插件处理过的广告类"];
-    }
+    // 【优化点】不把第三方规则命中当成广告事实或评分加分项。
+    // SDK 证据仅来自当前插件自己的通用 SDK 识别与运行时观察，不依赖外部 App 规则表。
     BOOL classSDKOverlap = sdkHit && classScore >= 0.8;
 
     // D4 必须联合 D1/D2/D10/D11 任一命中才给出高分（§8 风险边界）。
@@ -393,6 +354,13 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
     CGFloat multiHistory = MAX(0.0, MIN(1.0, historyScore));
     FLEXingRuleOutcomeSummary *outcome = [[FLEXingRuleStore sharedStore]
         outcomeSummaryForDeduplicationKey:dedupKey bundleID:bundleID];
+    // 【优化点】类级 L2 规则的历史事件以类级 key 落盘，精准 View key 查不到时回退。
+    if (!outcome || !outcome.hasEnoughSamples) {
+        NSString *classLevelKey = [NSString stringWithFormat:@"%@|L2:%@", bundleID, className ?: @""];
+        FLEXingRuleOutcomeSummary *classOutcome = [[FLEXingRuleStore sharedStore]
+            outcomeSummaryForDeduplicationKey:classLevelKey bundleID:bundleID];
+        if (classOutcome && classOutcome.hasEnoughSamples) outcome = classOutcome;
+    }
     if (outcome && outcome.hasEnoughSamples) {
         multiHistory = outcome.acceptanceRate;
         [reasons addObject:outcome.summaryText];
@@ -421,15 +389,20 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
         BOOL reappear = [session didDisappearAndReappearForFingerprint:fingerprint];
         BOOL timing = [session didCountdownDecreaseForFingerprint:fingerprint] ||
                       [session didAutoDisappearForFingerprint:fingerprint];
-        multi[FLEXingElementScoreDimensionNavigationPersistence] =
-            @(reappear ? 0.9 : (crossPage ? 0.7 : 0.35));
-        multi[FLEXingElementScoreDimensionLifecycleTiming] = @(timing ? 0.9 : 0.4);
-        multi[FLEXingElementScoreDimensionCrossPageRecurrence] = @(crossPage ? 0.9 : 0.35);
-        behaviorCollected = YES;
-        [reasons addObject:[NSString stringWithFormat:
-            @"深度扫描：该指纹出现于 %ld 个宿主页面%@%@", (long)hostCount,
-            reappear ? @"，页面切换后重新加载" : @"",
-            timing ? @"，倒计时递减/自动消失" : @""]];
+        // 【优化点】hostCount==0 表示观察窗未捕获该指纹，不是负面证据。
+        if (hostCount > 0) {
+            multi[FLEXingElementScoreDimensionNavigationPersistence] =
+                @(reappear ? 0.9 : (crossPage ? 0.7 : 0.5));
+            multi[FLEXingElementScoreDimensionLifecycleTiming] = @(timing ? 0.9 : 0.5);
+            multi[FLEXingElementScoreDimensionCrossPageRecurrence] = @(crossPage ? 0.9 : 0.5);
+            behaviorCollected = YES;
+            [reasons addObject:[NSString stringWithFormat:
+                @"深度扫描：该指纹实际出现于 %ld 个宿主页面%@%@", (long)hostCount,
+                reappear ? @"，页面切换后重新加载" : @"",
+                timing ? @"，倒计时递减/自动消失" : @""]];
+        } else {
+            [reasons addObject:@"深度扫描：观察窗未捕获当前元素指纹，行为证据未采集"];
+        }
     }
 
     FLEXingAdDimensionEvidence *evidence = [FLEXingAdDimensionEvidence new];
@@ -551,10 +524,16 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
 
 - (NSSet<NSString *> *)_activeRuleKeysForBundle:(NSString *)bundleID {
     NSMutableSet<NSString *> *keys = [NSMutableSet set];
-    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
-        if (!rule.enabled) continue;
+    // 【优化点】评分器必须读取与安装器一致的本地+订阅生效快照。
+    FLEXingRuleSnapshot *snapshot = [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
+    for (FLEXingRule *rule in snapshot.rules) {
         NSString *key = [rule deduplicationKey];
         if (key.length > 0) [keys addObject:key];
+        // 类级 L2 规则的 key 与当前 View 生成的精准 key 不同，增加 class alias
+        // 供候选评分关联使用；精准规则仍只按自身结构 key 命中。
+        if (rule.layer == FLEXingRuleLayerL2 && !rule.preciseTargeting && rule.className.length > 0) {
+            [keys addObject:[NSString stringWithFormat:@"%@|L2:%@", bundleID ?: @"", rule.className]];
+        }
     }
     return keys;
 }
