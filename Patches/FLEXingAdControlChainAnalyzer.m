@@ -26,6 +26,17 @@ static BOOL FLEXingControlTokenMatch(NSString *value, NSArray<NSString *> *token
     return NO;
 }
 
+/// 只查方法实现，不向类对象发消息 / 不触发 +initialize。
+static BOOL FLEXingChainClassImplements(Class cls, SEL selector) {
+    Class cursor = cls;
+    NSInteger depth = 0;
+    while (cursor && depth++ < 6) {
+        if (class_getInstanceMethod(cursor, selector)) return YES;
+        cursor = class_getSuperclass(cursor);
+    }
+    return NO;
+}
+
 @implementation FLEXingAdControlChainAnalyzer
 
 + (NSArray<FLEXingAdControlChainCandidate *> *)candidatesForView:(UIView *)root
@@ -48,6 +59,7 @@ static BOOL FLEXingControlTokenMatch(NSString *value, NSArray<NSString *> *token
     NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
     NSMutableArray<FLEXingAdControlChainCandidate *> *result = [NSMutableArray array];
     NSInteger visited = 0;
+    NSInteger listLinkCount = 0;
     while (stack.count && visited < 600) {
         UIView *view = stack.lastObject; [stack removeLastObject];
         NSInteger depth = depths.lastObject.integerValue; [depths removeLastObject];
@@ -98,6 +110,65 @@ static BOOL FLEXingControlTokenMatch(NSString *value, NSArray<NSString *> *token
                     ? @"控件文本或 action 命中跳过 / 关闭 / dismiss 特征；只读证据，尚未验证实际调用效果。"
                     : @"控件文本或 action 命中广告跳转 / 转化特征；建议先核对调用链，不直接执行。";
                 [result addObject:candidate];
+            }
+        }
+
+        // 列表 delegate 点击链：插入式广告 / 直播间 / 商品卡的点击和取值通常由
+        // cellForItem / didSelectItem 处理，不在 UIControl 的 target/action 上。
+        // 这里补只读证据，避免控制链列表对这类广告永远为空。
+        if (listLinkCount < 4 &&
+            ([view isKindOfClass:UICollectionView.class] || [view isKindOfClass:UITableView.class])) {
+            id listDelegate = nil;
+            id listDataSource = nil;
+            NSMutableArray<NSDictionary<NSString *, NSString *> *> *links = [NSMutableArray array];
+            if ([view isKindOfClass:UICollectionView.class]) {
+                listDelegate = ((UICollectionView *)view).delegate;
+                listDataSource = ((UICollectionView *)view).dataSource;
+                if (FLEXingChainClassImplements([listDelegate class],
+                                                @selector(collectionView:didSelectItemAtIndexPath:))) {
+                    [links addObject:@{@"target": NSStringFromClass([listDelegate class]) ?: @"",
+                                       @"selector": @"collectionView:didSelectItemAtIndexPath:",
+                                       @"kind": @"点击"}];
+                }
+                if (FLEXingChainClassImplements([listDataSource class],
+                                                @selector(collectionView:cellForItemAtIndexPath:))) {
+                    [links addObject:@{@"target": NSStringFromClass([listDataSource class]) ?: @"",
+                                       @"selector": @"collectionView:cellForItemAtIndexPath:",
+                                       @"kind": @"取值"}];
+                }
+            } else {
+                listDelegate = ((UITableView *)view).delegate;
+                listDataSource = ((UITableView *)view).dataSource;
+                if (FLEXingChainClassImplements([listDelegate class],
+                                                @selector(tableView:didSelectRowAtIndexPath:))) {
+                    [links addObject:@{@"target": NSStringFromClass([listDelegate class]) ?: @"",
+                                       @"selector": @"tableView:didSelectRowAtIndexPath:",
+                                       @"kind": @"点击"}];
+                }
+                if (FLEXingChainClassImplements([listDataSource class],
+                                                @selector(tableView:cellForRowAtIndexPath:))) {
+                    [links addObject:@{@"target": NSStringFromClass([listDataSource class]) ?: @"",
+                                       @"selector": @"tableView:cellForRowAtIndexPath:",
+                                       @"kind": @"取值"}];
+                }
+            }
+            for (NSDictionary<NSString *, NSString *> *link in links) {
+                if (listLinkCount >= 4) break;
+                FLEXingAdControlChainCandidate *candidate = [FLEXingAdControlChainCandidate new];
+                candidate.view = view;
+                candidate.readOnlyEvidence = YES;
+                candidate.title = [NSString stringWithFormat:@"列表%@链（只读）", link[@"kind"]];
+                candidate.controlClassName = className;
+                candidate.targetClassNames = link[@"target"];
+                candidate.actionNames = link[@"selector"];
+                candidate.strongSignal = NO;
+                candidate.score = [link[@"kind"] isEqualToString:@"点击"] ? 64.0 : 56.0;
+                candidate.chainSummary = [NSString stringWithFormat:@"%@ → %@ → %@",
+                    className, link[@"target"], link[@"selector"]];
+                candidate.reason = @"插入式广告 / 直播间 / 商品卡片的点击与取值通常走列表 delegate，"
+                                   @"不在 UIControl 的 target/action 上；这是只读定位证据，不会执行任何调用。";
+                [result addObject:candidate];
+                listLinkCount++;
             }
         }
 

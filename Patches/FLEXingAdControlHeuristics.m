@@ -556,9 +556,12 @@ static BOOL FLEXingSelectorLooksLikeDataArrayGetter(NSString *selector) {
 
     NSArray<NSString *> *hints = @[
         @"array", @"list", @"items", @"datas", @"models", @"feeddata",
-        @"feedlist", @"feeditems", @"listdata", @"dataarray", @"datalist",
-        @"adlist", @"aditems", @"nativeads", @"feedads", @"sponsored",
-        @"promoted", @"recommendlist"
+        @"feedlist", @"feeditems", @"feedmodels", @"listdata", @"dataarray",
+        @"datalist", @"adlist", @"aditems", @"nativeads", @"feedads", @"sponsored",
+        @"promoted", @"recommendlist",
+        // 短剧 / 阅读流（红果一类）：剧集、章节、系列的数据出口常叫
+        // episodeList / chapterList / seriesItems / dramaModels。
+        @"episodes", @"chapters", @"series", @"dramas", @"storylist", @"videolist",
     ];
     for (NSString *hint in hints) {
         if ([lower containsString:hint]) return YES;
@@ -814,8 +817,21 @@ static BOOL FLEXingInsertionSelectorIsSystemStructural(NSString *selector) {
                 role != FLEXingAdControlRoleAdContainer) {
                 continue;
             }
-            NSArray<FLEXingAdControlSuggestion *> *items =
-                [self suggestionsForClass:cls maxCount:3];
+            NSMutableArray<FLEXingAdControlSuggestion *> *items =
+                [NSMutableArray arrayWithArray:[self suggestionsForClass:cls maxCount:3]];
+            // 插入式广告（剧集中间插广告 / 直播间 / 商品卡）的关键控制点通常是
+            // 广告管理器 / 插入器的方法，而不是展示方法。全局扫描原来只看展示类
+            // 模板，导致这类类名命中却找不到 insert/ad 方法；这里补一次插入点扫描。
+            NSMutableSet<NSString *> *seenSelectors = [NSMutableSet set];
+            for (FLEXingAdControlSuggestion *existing in items) {
+                [seenSelectors addObject:existing.selector ?: @""];
+            }
+            for (FLEXingAdControlSuggestion *insertion in
+                 [self insertionSuggestionsForClass:cls maxCount:2]) {
+                if ([seenSelectors containsObject:insertion.selector ?: @""]) continue;
+                [seenSelectors addObject:insertion.selector ?: @""];
+                [items addObject:insertion];
+            }
             if (items.count > 0) {
                 [all addObjectsFromArray:items];
             }

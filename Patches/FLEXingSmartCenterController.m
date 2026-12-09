@@ -859,8 +859,11 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
     FLEXingAdControlChainCandidate *candidate = items[index];
     cell.textLabel.text = [NSString stringWithFormat:@"%@ · %.0f分%@",
         candidate.title, candidate.score, candidate.strongSignal ? @" · 强线索" : @""];
+    NSString *hint = candidate.readOnlyEvidence
+        ? @"只读证据，仅用于定位点击 / 取值入口，不送入规则编辑器"
+        : (candidate.view ? @"点击后可将该控件送入规则编辑器" : @"控件已离开视图树");
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@\n%@",
-        candidate.chainSummary, candidate.reason, candidate.view ? @"点击后可将该控件送入规则编辑器" : @"控件已离开视图树"];
+        candidate.chainSummary, candidate.reason, hint];
     cell.accessoryType = candidate.view ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     cell.selectionStyle = candidate.view ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
 }
@@ -1006,8 +1009,16 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
     NSUInteger index = (NSUInteger)(indexPath.row - 1);
     if (index >= self.report.controlChainCandidates.count) return;
     FLEXingAdControlChainCandidate *candidate = self.report.controlChainCandidates[index];
-    UIControl *view = candidate.view;
+    UIView *view = candidate.view;
     if (!view) return;
+    if (candidate.readOnlyEvidence) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"列表点击链（只读）"
+            message:[NSString stringWithFormat:@"%@\n\n%@", candidate.chainSummary, candidate.reason]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"控制链候选"
         message:[NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n该控件的实际行为尚未验证。是否交给规则编辑器进一步配置？",
             candidate.chainSummary, candidate.reason, candidate.title]

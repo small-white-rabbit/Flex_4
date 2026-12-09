@@ -50,6 +50,29 @@ static NSError *FLEXingExtImportError(NSInteger code, NSString *message) {
                             userInfo:@{NSLocalizedDescriptionKey: message ?: @"外部情报导入失败"}];
 }
 
+/// v2 规则是否与广告识别相关。插件常把广告管理器 / 插入器 / 配置类标成
+/// 「界面净化」或「其他」，只认「广告」tag 会把红果这类关键类全部丢掉；
+/// 这里放宽到类名 / selector 命中广告语义词。注意：放宽只影响「类名先验」，
+/// 这些类仍然只作为候选展示，不会自动变成可执行规则。
+static BOOL FLEXingExtRuleLooksAdRelated(NSDictionary *entry) {
+    NSArray *tags = [entry[@"tags"] isKindOfClass:NSArray.class] ? entry[@"tags"] : @[];
+    if ([tags containsObject:@"广告"]) return YES;
+    NSString *cls = [entry[@"cls"] isKindOfClass:NSString.class] ? entry[@"cls"] : @"";
+    NSString *sel = [entry[@"sel"] isKindOfClass:NSString.class] ? entry[@"sel"] : @"";
+    NSString *lower = [[NSString stringWithFormat:@"%@ %@", cls, sel] lowercaseString];
+    if (lower.length == 0) return NO;
+    NSArray<NSString *> *tokens = @[
+        @"advert", @"admanager", @"adconfig", @"adinsert", @"adloader", @"adrequest",
+        @"adservice", @"adplayer", @"adview", @"adbanner", @"adsdk", @"adunit",
+        @"adslot", @"adinspire", @"adimpression", @"storyad", @"readingad",
+        @"nativead", @"feedad", @"splashad",
+    ];
+    for (NSString *token in tokens) {
+        if ([lower containsString:token]) return YES;
+    }
+    return NO;
+}
+
 static NSDictionary *FLEXingExtNormalizeImportedData(NSDictionary *source, NSError **error) {
     if (![source isKindOfClass:NSDictionary.class]) {
         if (error) *error = FLEXingExtImportError(1, @"文件根节点必须是字典对象。");
@@ -75,7 +98,7 @@ static NSDictionary *FLEXingExtNormalizeImportedData(NSDictionary *source, NSErr
         for (NSDictionary *entry in ([source[@"rules"] isKindOfClass:NSArray.class] ? source[@"rules"] : @[])) {
             if (![entry isKindOfClass:NSDictionary.class]) continue;
             NSArray *tags = [entry[@"tags"] isKindOfClass:NSArray.class] ? entry[@"tags"] : @[];
-            if (![tags containsObject:@"广告"]) continue;
+            if (![tags containsObject:@"广告"] && !FLEXingExtRuleLooksAdRelated(entry)) continue;
             NSString *cls = [entry[@"cls"] isKindOfClass:NSString.class] ? entry[@"cls"] : @"";
             if (cls.length == 0) continue;
             NSArray *bundles = [entry[@"bundles"] isKindOfClass:NSArray.class] ? entry[@"bundles"] : @[];
@@ -114,10 +137,29 @@ static NSDictionary *FLEXingExtNormalizeImportedData(NSDictionary *source, NSErr
             }
         }
         NSMutableArray *adConfigKeys = [NSMutableArray array];
-        for (id key in ([hongguo[@"adConfigKeys"] isKindOfClass:NSArray.class] ? hongguo[@"adConfigKeys"] : @[])) {
-            if ([key isKindOfClass:NSString.class] && [key length] > 0 && hongguoBundle.length > 0) {
-                [adConfigKeys addObject:@{@"bundle": hongguoBundle, @"key": key}];
+        for (id keyEntry in ([hongguo[@"adConfigKeys"] isKindOfClass:NSArray.class] ? hongguo[@"adConfigKeys"] : @[])) {
+            if (hongguoBundle.length == 0) break;
+            if ([keyEntry isKindOfClass:NSString.class] && [keyEntry length] > 0) {
+                [adConfigKeys addObject:@{@"bundle": hongguoBundle, @"key": keyEntry}];
+                continue;
             }
+            if (![keyEntry isKindOfClass:NSDictionary.class]) continue;
+            NSString *key = [keyEntry[@"key"] isKindOfClass:NSString.class] ? keyEntry[@"key"] : @"";
+            NSString *path = [keyEntry[@"path"] isKindOfClass:NSString.class] ? keyEntry[@"path"] : @"";
+            if (key.length == 0 && path.length == 0) continue;
+            NSMutableDictionary *item = [NSMutableDictionary dictionary];
+            item[@"bundle"] = hongguoBundle;
+            if (key.length > 0) item[@"key"] = key;
+            if (path.length > 0) item[@"path"] = path;
+            NSString *expectedType = keyEntry[@"expectedType"];
+            if ([expectedType isKindOfClass:NSString.class] && expectedType.length > 0) {
+                item[@"expectedType"] = expectedType;
+            }
+            id replacement = keyEntry[@"replacement"];
+            if (replacement && ![replacement isKindOfClass:NSNull.class]) {
+                item[@"replacement"] = replacement;
+            }
+            [adConfigKeys addObject:item];
         }
         NSMutableDictionary *appStrings = [NSMutableDictionary dictionary];
         for (NSString *bundle in apps) appStrings[bundle] = [[apps[bundle] allObjects] sortedArrayUsingSelector:@selector(compare:)];
@@ -381,28 +423,70 @@ NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawDataFilterTemp
     return out;
 }
 
-NSArray<NSString *> *FLEXingExternalLexiconRawAdConfigKeysForBundle(NSString *bundleID) {
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawAdConfigKeyEntriesForBundle(NSString *bundleID) {
     NSArray<NSString *> *bundleKeys = FLEXingExtKeysForBundle(bundleID);
     if (bundleKeys.count == 0) return @[];
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
+
+    NSMutableOrderedSet<NSString *> *seen = [NSMutableOrderedSet orderedSet];
+    NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray array];
+
+    void (^append)(NSDictionary *) = ^(NSDictionary *entry) {
+        if (![entry isKindOfClass:NSDictionary.class]) return;
+        NSString *key = [entry[@"key"] isKindOfClass:NSString.class] ? entry[@"key"] : @"";
+        NSString *path = [entry[@"path"] isKindOfClass:NSString.class] ? entry[@"path"] : @"";
+        if (key.length == 0 && path.length == 0) return;
+        NSString *identity = path.length > 0 ? path : key;
+        if ([seen containsObject:identity]) return;
+        [seen addObject:identity];
+        NSMutableDictionary *copy = [NSMutableDictionary dictionary];
+        if (key.length > 0) copy[@"key"] = key;
+        if (path.length > 0) copy[@"path"] = path;
+        if ([entry[@"expectedType"] isKindOfClass:NSString.class]) {
+            copy[@"expectedType"] = entry[@"expectedType"];
+        }
+        if (entry[@"replacement"] &&
+            ![entry[@"replacement"] isKindOfClass:NSNull.class]) {
+            copy[@"replacement"] = entry[@"replacement"];
+        }
+        [out addObject:copy];
+    };
+
     FLEXingExtLoadOverrideOnce();
     NSDictionary *override = nil;
     @synchronized (FLEXingExtLockObject()) { override = [gExtOverride copy]; }
     NSArray *overrideArr = override[@"adConfigKeys"];
     if ([overrideArr isKindOfClass:NSArray.class]) {
-        for (NSDictionary *e in overrideArr) {
+        for (id e in overrideArr) {
             if (![e isKindOfClass:NSDictionary.class]) continue;
-            NSString *b = e[@"bundle"], *k = e[@"key"];
-            if ([b isKindOfClass:NSString.class] && [bundleKeys containsObject:b] &&
-                [k isKindOfClass:NSString.class] && k.length > 0) [out addObject:k];
+            NSString *b = e[@"bundle"];
+            if (![b isKindOfClass:NSString.class] || ![bundleKeys containsObject:b]) continue;
+            append(e);
         }
     }
     for (int i = 0; kFLEXingExtAdConfigKeys[i].a != NULL; i++) {
         if ([bundleKeys containsObject:FLEXingExtStr(kFLEXingExtAdConfigKeys[i].a)]) {
-            [out addObject:FLEXingExtStr(kFLEXingExtAdConfigKeys[i].b)];
+            append(@{ @"key": FLEXingExtStr(kFLEXingExtAdConfigKeys[i].b) });
         }
     }
     return [out copy];
+}
+
+NSArray<NSString *> *FLEXingExternalLexiconRawAdConfigKeysForBundle(NSString *bundleID) {
+    NSArray<NSDictionary<NSString *, id> *> *entries =
+        FLEXingExternalLexiconRawAdConfigKeyEntriesForBundle(bundleID);
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:entries.count];
+    for (NSDictionary<NSString *, id> *entry in entries) {
+        NSString *key = entry[@"key"];
+        if (![key isKindOfClass:NSString.class] || key.length == 0) {
+            // 只有 path 的条目：用路径末段作为展示 / 计数用的字段名。
+            NSString *path = entry[@"path"];
+            if ([path isKindOfClass:NSString.class] && path.length > 0) {
+                key = [path componentsSeparatedByString:@"."].lastObject;
+            }
+        }
+        if ([key isKindOfClass:NSString.class] && key.length > 0) [out addObject:key];
+    }
+    return out;
 }
 
 NSString *FLEXingExternalLexiconRawPluginGateForBundle(NSString *bundleID) {

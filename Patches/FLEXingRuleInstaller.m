@@ -19,6 +19,7 @@
 #import "FLEXingGlobalAdScoutController.h"
 #import "FLEXingLaunchAdTerminator.h"
 #import "FLEXingPageAdSlotTakeover.h"
+#import "FLEXingAdConfigRewriter.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
 #import <mach-o/dyld.h>
@@ -258,6 +259,11 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 之后、安全模式判定之后的第一站：授权进程在 App 创建任何 WKWebView 之前把它们装好，
     // 零规则进程也不会漏（运行中新增网页规则时旧 WebView 靠它接管）。内部幂等、再判一次准入。
     [FLEXingNetworkAdBlocker armHooksIfAllowed];
+
+    // 服务端广告配置键改写：红果这类「剧集中间插入广告 / 直播间 / 商品卡」由服务端
+    // 配置开关控制，视图和数据条目上都没有广告标记。只改写用户导入情报里的已知
+    // 广告配置键（置 0），不删除结构、不拦域名；无配置键的 App 自动跳过。
+    FLEXingAdConfigRewriterStart();
 
     // 2026-12-09（方案 §3 S0 + §6 强力档）：开屏「让它结束」的预防层。跟随「开屏处理」
     // 开关（= AdSkipFallbackEnabled，外部情报库有记录的 App 默认开），只在准入 + 非安全模式
@@ -583,6 +589,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [[FLEXingPlaceholderHealer sharedHealer] stop];
         [[FLEXingFeedAdHider sharedHider] stop];
     }
+    // 运行中才授权的进程也要补装配置改写钩子（冷启动未准入时不会走到安装点）。
+    FLEXingAdConfigRewriterStart();
     [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
     [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
     [[FLEXingPageAdSlotTakeover sharedTakeover] startForBundle:bundleID];

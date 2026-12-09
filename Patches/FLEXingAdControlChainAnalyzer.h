@@ -5,9 +5,11 @@
 #import <UIKit/UIKit.h>
 NS_ASSUME_NONNULL_BEGIN
 @interface FLEXingAdControlChainCandidate : NSObject
-@property (nonatomic, weak, nullable) UIControl *view;
+@property (nonatomic, weak, nullable) UIView *view;
 @property (nonatomic) CGFloat score;
 @property (nonatomic) BOOL strongSignal;
+/// 只读证据：例如列表 delegate 的点击入口。只展示，不送入规则编辑器。
+@property (nonatomic) BOOL readOnlyEvidence;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *controlClassName;
 @property (nonatomic, copy) NSString *targetClassNames;

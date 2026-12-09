@@ -984,7 +984,7 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
             }
             NSString *current = _rule.adFilterKeys.length > 0 ? _rule.adFilterKeys : placeholder;
             if (_rule.action == FLEXingRuleActionFilterAdItems) {
-                title = @"广告字段（KVC，逗号分隔；留空 = 学习型默认）";
+                title = @"广告字段（KVC，逗号分隔；留空 = 学习型默认；组合条件写 ALL:字段=值,字段）";
                 if (_rule.adFilterKeys.length == 0) {
                     // 留空的规则在目标 App 里自动学习；已转正的键预填进来，保存即固化为「明确」。
                     NSArray<NSString *> *learned = FLEXingEditorLearnedFilterKeys(_rule.bundleIdentifier);

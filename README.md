@@ -3,14 +3,22 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.8.2-green)](control)
+[![Version](https://img.shields.io/badge/version-1.8.6-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.8.2**（版本号以 [control](control) 为单一来源）。
+当前版本 **1.8.6**（版本号以 [control](control) 为单一来源）。
+
+**1.8.6 配置改写条件化与数据出口观察**：广告配置键支持结构化条目（JSON 路径 + 预期类型 + 替换值），扁平键只改布尔/数字/开关字符串，避免同名字段误伤；`adFilterKeys` 新增 `ALL:` 组合条件语法（全部字段命中才判广告）；新增只读 `FLEXingDataFlowAnalyzer`，记录列表数据出口 selector → 条目类 → 反射字段名，ads 页外部情报菜单可查看，用于定位广告数据从哪个方法、哪个模型进入页面。
+
+**1.8.5 插入式广告识别与配置层拦截**：新增 `FLEXingAdConfigRewriter`，对导入过外部情报配置键的 App（如红果短剧）把服务端广告开关置 0，覆盖剧集自然插入广告 / 直播间 / 商品卡；外部情报导入放宽到广告语义类名（原来只认「广告」tag，红果 136 条规则只剩 1 条）；全局方法扫描补充广告管理器插入点、数据数组 getter 增加短剧/章节/系列词；数据层过滤器支持动态注册情报 selector；控制链分析器补充列表 delegate 只读点击链（插入式广告不产生 UIControl 链）。配置改写开关在 ads 页「外部情报」菜单内，可随时关闭。
+
+**1.8.4 广告探索规则状态同步**：全局广告探索页监听规则热重载通知，规则页 / 方法选择器 / 独立管理 App 增删启停规则后立即刷新「已添加」标记、已添加方法数与 14 维评分缓存，并保留用户当前勾选；页面重新出现时再兜底同步一次。清扫生成的精准结构规则现在标记为「已添加（仅此位置）」，不再误显示未添加，同时不影响默认勾选判断。
+
+**1.8.3 全局广告探索批量选择手势**：全局广告探索清单新增两指拖动批量选择，与 FLEX 方法选择器一致——起始行的反向状态决定整段「选中 / 取消选中」，快速划动按行区间补齐不漏选；单指滚动与单点勾选保持不变，拖选期间抑制逐行按钮刷新、结束后统一刷新「清扫选中」计数。
 
 **1.8.2 编译修复**：修复 `FLEXingGlobalAdScoutController` 的 ARC 指针转换错误（`calloc` 结果显式转为 `__unsafe_unretained Class *`），并补齐缺失的 `externalIntelClassNames` 属性，扫描时按 App 载入外部情报类名用于候选先验加分。
 

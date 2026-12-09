@@ -22,6 +22,10 @@
 
 + (instancetype)sharedFilter;
 
+/// 注册额外的数据出口 selector（来自用户导入的外部情报模板）。
+/// 只接管「返回数组、参数全是对象」的方法，其它签名会自动跳过。
+void FLEXingFeedAdDataFilterRegisterExtraSelectors(NSArray<NSString *> * _Nullable selectors);
+
 /// 幂等。内部自带开关判断，重复调用无副作用。
 - (void)startForBundle:(NSString *)bundleIdentifier;
 

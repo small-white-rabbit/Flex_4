@@ -52,6 +52,12 @@ NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawDataFilterTemp
 /// 这些键不依赖 tags，只要出现在 App 专章里就直接并入；无记录返回空数组。
 NSArray<NSString *> *FLEXingExternalLexiconRawAdConfigKeysForBundle(NSString * _Nullable bundleID);
 
+/// 结构化配置键条目：@{ @"key": 字段名, @"path": 可选 JSON 路径,
+///                       @"expectedType": 可选 boolean/number/string,
+///                       @"replacement": 可选替换值 }。
+/// 有 path 的条目只改该路径上的字段，避免全局同名 key 误伤正常业务开关。
+NSArray<NSDictionary<NSString *, id> *> *FLEXingExternalLexiconRawAdConfigKeyEntriesForBundle(NSString * _Nullable bundleID);
+
 /// 用户导入情报记录的 App 版本（可能已过期），无记录返回 nil。
 NSString * _Nullable FLEXingExternalLexiconRawPluginGateForBundle(NSString * _Nullable bundleID);
 

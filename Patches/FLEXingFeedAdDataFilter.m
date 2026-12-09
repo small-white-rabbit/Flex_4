@@ -4,6 +4,8 @@
 //
 
 #import "FLEXingFeedAdDataFilter.h"
+#import "FLEXingDataFlowAnalyzer.h"
+#import "Shared/FLEXingExternalAdLexicon.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
@@ -485,6 +487,12 @@ static id FLEXingDFFilterItems(id items, FLEXingDFHook *hook) {
     NSArray *array = (NSArray *)items;
     if (array.count == 0) return items;
 
+    // 数据出口观察（只读）：记录 selector → 条目类 → 反射字段名，
+    // 用于定位「广告数据从哪里进入页面」，不参与任何过滤决策。
+    if (hook.selector.length > 0) {
+        FLEXingDataFlowObserveOutlet(hook.selector, array);
+    }
+
     NSMutableArray *kept = [NSMutableArray arrayWithCapacity:array.count];
     NSMutableArray *markerCandidates = [NSMutableArray array];
     NSMutableArray *afterName = [NSMutableArray arrayWithCapacity:array.count];
@@ -520,6 +528,25 @@ static id FLEXingDFFilterItems(id items, FLEXingDFHook *hook) {
 
 #pragma mark - 需要接管的方法
 
+static NSMutableSet<NSString *> *gDFExtraSelectors;
+static NSLock *gDFExtraSelectorLock;
+
+void FLEXingFeedAdDataFilterRegisterExtraSelectors(NSArray<NSString *> *selectors) {
+    if (selectors.count == 0) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gDFExtraSelectors = [NSMutableSet set];
+        gDFExtraSelectorLock = [NSLock new];
+    });
+    [gDFExtraSelectorLock lock];
+    for (id selector in selectors) {
+        if ([selector isKindOfClass:NSString.class] && [selector length] > 0) {
+            [gDFExtraSelectors addObject:selector];
+        }
+    }
+    [gDFExtraSelectorLock unlock];
+}
+
 /// 数据层「喂列表的数组」出入口。逐个精确列出，避免前缀匹配误伤
 /// （例如 -viewModels 这类 getter 不能动：IGListKit 内部 diff 与它同源，
 ///  单方面过滤会让 section 内部计数与 diff 结果不一致而触发断言）。
@@ -546,7 +573,14 @@ static BOOL FLEXingDFSelectorWanted(NSString *selector) {
             @"generateBaseFeedListViewData:viewModel:",
         ]];
     });
-    return [exact containsObject:selector];
+    if ([exact containsObject:selector]) return YES;
+    if (gDFExtraSelectors) {
+        [gDFExtraSelectorLock lock];
+        BOOL wanted = [gDFExtraSelectors containsObject:selector];
+        [gDFExtraSelectorLock unlock];
+        return wanted;
+    }
+    return NO;
 }
 
 /// 方法签名是否「返回数组、参数全是对象」。不满足就跳过，绝不硬改。
@@ -730,6 +764,20 @@ static void FLEXingDFScheduleScans(void) {
                                          DISPATCH_QUEUE_SERIAL);
     });
     gDFEnabled = YES;
+    // 每次启动 / 热重载同步一次外部情报的数据出口 selector：导入情报后无需重启，
+    // 下一次扫描会把新增方法一并接管（签名不满足的会自动跳过）。
+    NSArray<NSDictionary<NSString *, id> *> *extTemplates =
+        FLEXingExternalLexiconRawDataFilterTemplatesForBundle(bundleIdentifier);
+    if (extTemplates.count > 0) {
+        NSMutableArray<NSString *> *extSelectors = [NSMutableArray array];
+        for (NSDictionary<NSString *, id> *template in extTemplates) {
+            NSString *selector = template[@"selector"];
+            if ([selector isKindOfClass:NSString.class] && selector.length > 0) {
+                [extSelectors addObject:selector];
+            }
+        }
+        FLEXingFeedAdDataFilterRegisterExtraSelectors(extSelectors);
+    }
     @synchronized (self) {
         if (gDFInstalled) {
             // 已经装过（运行中重新打开开关）：补一次扫描即可。

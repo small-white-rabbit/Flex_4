@@ -157,10 +157,12 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 @property (nonatomic, strong) NSLock *lock;
 @end
 
-// 广告标记字段描述：adFilterKeys 支持 "key=value" 精确匹配语法。
+// 广告标记字段描述：adFilterKeys 支持 "key=value" 精确匹配语法；
+// 以 "ALL:" 开头时改为组合条件（全部成立才判定广告），默认仍是任一命中。
 @interface FLEXingAdFilterKeySpec : NSObject
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic, copy, nullable) NSString *requiredValue;
+@property (nonatomic) BOOL requiresAll;
 @end
 @implementation FLEXingAdFilterKeySpec
 @end
@@ -904,13 +906,25 @@ static __thread BOOL gFLEXingAutoCleanSweeping = NO;
 // isAd / adType 区分。这里在"取数据数组"的 getter 上逐条过滤，行数随之减少，
 // 不会出现空行；也不需要给每个 App 写 if 判断。
 
+static BOOL FLEXingAdFilterRuleRequiresAll(FLEXingRule *rule) {
+    NSString *raw = [rule.adFilterKeys stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    return [raw isEqualToString:@"all"] || [raw hasPrefix:@"all:"];
+}
+
 static NSArray<NSString *> *FLEXingAdFilterKeysForRule(FLEXingRule *rule) {
     NSString *raw = rule.adFilterKeys;
     if (raw.length == 0) {
         raw = @"isAd,isAdvertisement,isAdv,isAdvertising,adType,adFlag,adInfo";
     }
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (FLEXingAdFilterRuleRequiresAll(rule)) {
+        NSString *lower = trimmed.lowercaseString;
+        trimmed = [lower isEqualToString:@"all"] ? @"" : [trimmed substringFromIndex:4];
+    }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
-    for (NSString *part in [raw componentsSeparatedByString:@","]) {
+    for (NSString *part in [trimmed componentsSeparatedByString:@","]) {
         NSString *key = [part stringByTrimmingCharactersInSet:
                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (key.length > 0) [keys addObject:key];
@@ -935,6 +949,9 @@ static NSArray<FLEXingAdFilterKeySpec *> *FLEXingAdFilterKeySpecsForRule(FLEXing
             spec.requiredValue = nil;
         }
         if (spec.key.length > 0) [specs addObject:spec];
+    }
+    if (specs.count > 0) {
+        specs.firstObject.requiresAll = FLEXingAdFilterRuleRequiresAll(rule);
     }
     return specs;
 }
@@ -968,7 +985,10 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
     }
 
     NSInteger failedKeys = 0;
+    NSInteger matchedKeys = 0;
+    BOOL matchAll = specs.firstObject.requiresAll;
     for (FLEXingAdFilterKeySpec *spec in specs) {
+        BOOL hit = NO;
         @try {
             id value = [item valueForKeyPath:spec.key];
             if (!value || [value isKindOfClass:[NSNull class]]) continue;
@@ -976,28 +996,25 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
             if (spec.requiredValue.length > 0) {
                 // 显式要求精确匹配某个值：避免枚举字段"非零即判广告"的误杀。
                 NSString *actual = [value isKindOfClass:[NSString class]] ? value : [value description];
-                if ([actual caseInsensitiveCompare:spec.requiredValue] == NSOrderedSame) return YES;
-                continue;
-            }
-
-            if ([value isKindOfClass:[NSNumber class]]) {
-                if ([value boolValue]) return YES;
-                continue;
-            }
-            if ([value isKindOfClass:[NSString class]]) {
+                hit = [actual caseInsensitiveCompare:spec.requiredValue] == NSOrderedSame;
+            } else if ([value isKindOfClass:[NSNumber class]]) {
+                hit = [value boolValue];
+            } else if ([value isKindOfClass:[NSString class]]) {
                 NSString *lower = [(NSString *)value lowercaseString];
-                if (lower.length > 0 && ![lower isEqualToString:@"0"] &&
-                    ![lower isEqualToString:@"false"] && ![lower isEqualToString:@"no"]) {
-                    return YES;
-                }
-                continue;
+                hit = lower.length > 0 && ![lower isEqualToString:@"0"] &&
+                      ![lower isEqualToString:@"false"] && ![lower isEqualToString:@"no"];
+            } else {
+                // 非空对象（例如 adInfo / adConfig）按广告条目处理。
+                hit = YES;
             }
-            // 非空对象（例如 adInfo / adConfig）按广告条目处理。
-            return YES;
         } @catch (NSException *exception) {
             // 该键不存在，或 Swift 模型不支持 KVC，继续尝试下一个键。
             failedKeys++;
+            continue;
         }
+        if (!hit) continue;
+        if (!matchAll) return YES;
+        matchedKeys++;
     }
 
     // 全部字段 KVC 均失败：很可能是 Swift 模型不支持 KVC。按类名限流打印一次
@@ -1019,6 +1036,10 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
         // 且只认整词/连写广告特征：Header / Upload / Address / Adapter 这类普通
         // 业务词不会命中，系统类与 FLEX 自身类也已在判定里排除。
         if (FLEXingClassNameLooksLikeAd(className, @[])) return YES;
+    }
+    if (matchAll) {
+        // 组合条件：所有字段必须同时命中才判定为广告。
+        return specs.count > 0 && matchedKeys == (NSInteger)specs.count;
     }
     return NO;
 }

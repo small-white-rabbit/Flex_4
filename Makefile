@@ -91,6 +91,8 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingAdVerification.m \
 	Patches/FLEXingAdCaseStore.m \
 	Patches/FLEXingNetworkAdBlocker.m \
+	Patches/FLEXingAdConfigRewriter.m \
+	Patches/FLEXingDataFlowAnalyzer.m \
 	Patches/FLEXingHitStats.m \
 	Patches/FLEXingHitReporter.m \
 	Patches/FLEXingAICaptureIntent.m \

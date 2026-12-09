@@ -56,6 +56,8 @@
 #import "FLEXingAdEvidenceModel.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import "FLEXingAdSDKPresets.h"
+#import "FLEXingAdConfigRewriter.h"
+#import "FLEXingDataFlowAnalyzer.h"
 #import "FLEXingSmartReport.h"
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingFeedStructureAnalyzer.h"
@@ -2930,6 +2932,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) NSMutableArray<UIView *> *views;
 /// 是否已经存在同类生效规则（规则页联动标识）。
 @property (nonatomic) BOOL hasExistingRule;
+/// 是否已有覆盖本组结构签名的精准规则（只标记本位置，不等于整类已处理）。
+@property (nonatomic) BOOL hasPreciseRule;
 /// 当前界面未出现的静态类（从运行时类表推断），没有可即时操作的视图。
 @property (nonatomic) BOOL isStatic;
 // ── 新增：打分 / 分类 / 分档 / 动作 ──
@@ -2983,7 +2987,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 #pragma mark - Controller 私有状态
 
-@interface FLEXingGlobalAdScoutController () <UIDocumentPickerDelegate>
+@interface FLEXingGlobalAdScoutController () <UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *groups;
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdMethodGroup *> *methodGroups;
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *staticGroups;
@@ -2993,6 +2997,13 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger scannedClassCount;
 @property (nonatomic) BOOL allSelected;
 @property (nonatomic) BOOL didShowEmptyAlert;
+/// 两指拖动批量选择：与 MethodPicker 一致，两指边拖边按行区间补齐，
+/// 单指滚动 / 单点勾选不受影响，解决长清单逐行勾选效率过低的问题。
+@property (nonatomic, strong) UIPanGestureRecognizer *selectionPanRecognizer;
+@property (nonatomic, strong, nullable) NSIndexPath *lastDragIndexPath;
+@property (nonatomic) BOOL dragSelectState;
+/// 拖选期间逐行 select/deselect 会触发代理回调，这里抑制逐行刷新按钮，结束后统一刷新一次。
+@property (nonatomic) BOOL suppressSelectionUpdate;
 @property (nonatomic, strong) UIBarButtonItem *cleanItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *reportItem;
@@ -3083,6 +3094,14 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (BOOL)_adSkipFallbackEnabled;
 - (BOOL)_hasExistingViewRuleForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
 - (BOOL)_isStaticSection:(NSInteger)section;
+- (void)_handleSelectionPan:(UIPanGestureRecognizer *)gesture;
+- (void)_applySelectionState:(BOOL)selected
+               fromIndexPath:(NSIndexPath *)fromIndexPath
+                 toIndexPath:(NSIndexPath *)toIndexPath;
+- (void)_rulesDidChange;
+- (void)_applyRulesSnapshot:(NSArray<FLEXingRule *> *)rules;
+- (BOOL)_hasExistingPreciseRuleForGroup:(FLEXingGlobalAdGroup *)group
+                                  rules:(NSArray<FLEXingRule *> *)rules;
 - (void)_addListHostClass:(id)object to:(NSMutableOrderedSet<NSString *> *)set;
 @end
 
@@ -3276,6 +3295,57 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                                                 handler:^(UIAlertAction *action) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             [strongSelf _generateExternalIntelDrafts];
+        }]];
+        NSUInteger configKeyCount = FLEXingAdConfigRewriteKeysForBundle(bundleID).count;
+        BOOL rewriteEnabled = FLEXingAdConfigRewriteEnabledForBundle(bundleID);
+        NSString *rewriteTitle = configKeyCount > 0
+            ? [NSString stringWithFormat:@"广告配置改写：%@（%lu 个已知配置键）",
+               rewriteEnabled ? @"开" : @"关", (unsigned long)configKeyCount]
+            : @"广告配置改写：当前情报没有配置键";
+        [sheet addAction:[UIAlertAction actionWithTitle:rewriteTitle
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (configKeyCount == 0) {
+                FLEXingShowNotice(@"广告配置改写",
+                    @"当前 App 的外部情报里没有 adConfigKeys。请导入包含服务端广告配置键的情报后再试。");
+                return;
+            }
+            BOOL next = !rewriteEnabled;
+            FLEXingAdConfigRewriteSetEnabledForBundle(bundleID, next);
+            FLEXingShowNotice(next ? @"已开启广告配置改写" : @"已关闭广告配置改写",
+                next ? @"下一次 JSON 解析即生效（已缓存的配置需等 App 重新拉取或重启）。只把已知广告开关置 0，不拦截网络。"
+                     : @"已关闭；已解析过的数据不会回滚，重启 App 后完全恢复。");
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"查看数据出口观察…"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSDictionary *diagnostics = FLEXingDataFlowDiagnosticsForBundle(strongSelf.bundleID);
+            NSArray<NSDictionary *> *outlets = diagnostics[@"outlets"];
+            if (outlets.count == 0) {
+                FLEXingShowNotice(@"数据出口观察",
+                    @"还没有记录。先让 App 刷新一次列表，再回来查看。");
+                return;
+            }
+            NSMutableArray<NSString *> *lines = [NSMutableArray array];
+            for (NSDictionary *outlet in outlets) {
+                if (lines.count >= 8) break;
+                [lines addObject:outlet[@"selector"] ?: @"(未知出口)"];
+                NSInteger shown = 0;
+                for (NSDictionary *item in outlet[@"items"]) {
+                    if (shown++ >= 3) break;
+                    NSArray<NSString *> *fields = item[@"fields"];
+                    NSArray *picked = fields.count > 6
+                        ? [fields subarrayWithRange:NSMakeRange(0, 6)] : fields;
+                    [lines addObject:[NSString stringWithFormat:@"  %@ ×%@  [%@]",
+                        item[@"class"], item[@"seen"],
+                        [picked componentsJoinedByString:@","] ?: @""]];
+                }
+            }
+            FLEXingShowNotice(@"数据出口观察（只读）", [lines componentsJoinedByString:@"\n"]);
         }]];
         BOOL executionEnabled = [diagnostics[@"executionEnabled"] boolValue];
         NSUInteger executableEntryCount =
@@ -4267,13 +4337,47 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 - (void)_refreshAppliedState {
     NSArray<FLEXingRule *> *rules =
         [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:self.bundleID ?: @""];
+    [self _applyRulesSnapshot:rules];
+}
 
+/// 规则变更通知：规则页 / 方法选择器 / 独立管理 App 的增删启停都会走到这里。
+/// 只刷新联动标识与已添加数，不重建扫描结果、不重置用户勾选。
+- (void)_rulesDidChange {
+    __weak typeof(self) weakSelf = self;
+    void (^apply)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.pageDismissed || strongSelf.scanning) return;
+
+        // 保留当前勾选：reloadData 后显式恢复，避免规则变化把用户挑好的清单清空。
+        NSArray<NSIndexPath *> *selected = [strongSelf.tableView indexPathsForSelectedRows];
+        // 14 维评分含 D13 历史采纳率，规则变了缓存必须失效。
+        [strongSelf.dimensionScoreCache removeAllObjects];
+        [strongSelf _refreshAppliedState];
+        [strongSelf.tableView reloadData];
+        for (NSIndexPath *path in selected) {
+            NSInteger sections = [strongSelf.tableView numberOfSections];
+            if (path.section < 0 || path.section >= sections) continue;
+            if (path.row < 0 ||
+                path.row >= [strongSelf.tableView numberOfRowsInSection:path.section]) continue;
+            [strongSelf.tableView selectRowAtIndexPath:path
+                                              animated:NO
+                                        scrollPosition:UITableViewScrollPositionNone];
+        }
+        [strongSelf _updateCleanButton];
+    };
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
+- (void)_applyRulesSnapshot:(NSArray<FLEXingRule *> *)rules {
     for (FLEXingGlobalAdGroup *group in self.groups) {
         group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
+        group.hasPreciseRule = [self _hasExistingPreciseRuleForGroup:group rules:rules];
         group.versionReview = [self _needsVersionReviewForClass:group.className rules:rules];
     }
     for (FLEXingGlobalAdGroup *group in self.staticGroups) {
         group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
+        group.hasPreciseRule = [self _hasExistingPreciseRuleForGroup:group rules:rules];
         group.versionReview = [self _needsVersionReviewForClass:group.className rules:rules];
     }
 
@@ -4305,6 +4409,56 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         if (rule.layer != FLEXingRuleLayerL2) continue;
         if (![rule.className isEqualToString:className]) continue;
         if (rule.preciseTargeting) continue;
+        if (rule.action == FLEXingRuleActionPersistentHidden ||
+            rule.action == FLEXingRuleActionHidden ||
+            rule.action == FLEXingRuleActionCollapseAdCell) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// 精准规则只覆盖某一处结构，不代表整类已处理；这里单独标记用于展示「已添加（仅此位置）」，
+/// 不参与默认勾选判断，避免一条精准规则挡住其它同类广告位的清扫。
+- (BOOL)_hasExistingPreciseRuleForGroup:(FLEXingGlobalAdGroup *)group
+                                  rules:(NSArray<FLEXingRule *> *)rules {
+    if (group.className.length == 0) return NO;
+    UIView *anchor = group.views.firstObject;
+    // 静态候选没有当前实例，无法比对结构签名：同类精准规则存在即视为已覆盖（仅展示用途）。
+    if (!anchor) {
+        for (FLEXingRule *rule in rules) {
+            if (rule.layer != FLEXingRuleLayerL2 || !rule.preciseTargeting) continue;
+            if ([rule.className isEqualToString:group.className]) return YES;
+        }
+        return NO;
+    }
+
+    NSMutableArray<NSString *> *ancestorNames = [NSMutableArray array];
+    UIView *ancestor = anchor.superview;
+    NSInteger depth = 0;
+    while (ancestor && depth++ < 4) {
+        [ancestorNames addObject:NSStringFromClass(ancestor.class) ?: @""];
+        ancestor = ancestor.superview;
+    }
+    NSString *signature = [ancestorNames componentsJoinedByString:@">"];
+    NSString *windowClass = anchor.window ? NSStringFromClass(anchor.window.class) : nil;
+    NSInteger sameClassIndex = 0;
+    if (anchor.superview) {
+        for (UIView *sibling in anchor.superview.subviews) {
+            if (sibling == anchor) break;
+            if ([NSStringFromClass(sibling.class) isEqualToString:group.className]) sameClassIndex++;
+        }
+    }
+
+    for (FLEXingRule *rule in rules) {
+        if (rule.layer != FLEXingRuleLayerL2 || !rule.preciseTargeting) continue;
+        if (![rule.className isEqualToString:group.className]) continue;
+        if (rule.ancestorSignature.length > 0 &&
+            ![rule.ancestorSignature isEqualToString:signature]) continue;
+        BOOL sameWindow = (rule.windowClass.length == 0 && windowClass.length == 0) ||
+                          [rule.windowClass isEqualToString:windowClass];
+        if (!sameWindow) continue;
+        if (rule.sameClassIndex != sameClassIndex) continue;
         if (rule.action == FLEXingRuleActionPersistentHidden ||
             rule.action == FLEXingRuleActionHidden ||
             rule.action == FLEXingRuleActionCollapseAdCell) {
@@ -4358,6 +4512,10 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 #pragma mark - 生命周期
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"全局广告探索";
@@ -4365,6 +4523,23 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.tableView.estimatedRowHeight = 88;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:NO];
+
+    // 两指拖动批量选择：系统多选只支持逐行点击，长清单勾选效率太低。
+    // 两指手势与单指滚动、单点勾选互不冲突；快速拖动时按行区间补齐不漏选。
+    self.selectionPanRecognizer = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_handleSelectionPan:)];
+    self.selectionPanRecognizer.minimumNumberOfTouches = 2;
+    self.selectionPanRecognizer.maximumNumberOfTouches = 2;
+    self.selectionPanRecognizer.cancelsTouchesInView = NO;
+    self.selectionPanRecognizer.delegate = self;
+    [self.tableView addGestureRecognizer:self.selectionPanRecognizer];
+
+    // 规则页 / 方法选择器 / 独立管理 App 添加、删除、启停规则后都会触发规则热重载。
+    // 本页缓存了「已添加」标记与已添加方法数，必须跟随热重载同步刷新。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_rulesDidChange)
+                                                 name:FLEXingRuleStoreDidReloadNotification
+                                               object:nil];
 
     UIView *headerContainer = [[UIView alloc] initWithFrame:
         CGRectMake(0, 0, CGRectGetWidth(self.tableView.bounds), 88)];
@@ -4433,6 +4608,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
+    self.selectionPanRecognizer.enabled = NO;
+    self.lastDragIndexPath = nil;
+    self.suppressSelectionUpdate = NO;
     // 手势下滑关闭 formSheet 时不经过 _closeTapped，这里同样要掐掉排队中的扫描，
     // 否则状态机会在页面已经不可见后继续跑满超时。
     if (self.isBeingDismissed || self.navigationController.isBeingDismissed) {
@@ -4448,6 +4626,12 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     [super viewWillAppear:animated];
     [self.navigationController setToolbarHidden:NO animated:animated];
     [self _refreshAdSkipFallbackItem];
+    // 页面重新出现时恢复拖选手势（离开页面时在 viewDidDisappear 关闭）。
+    self.selectionPanRecognizer.enabled = YES;
+    // 从规则编辑器 / 独立管理 App 返回时兜底同步一次，避免通知因页面重建或跨进程丢失。
+    if (self.groups.count > 0 || self.methodGroups.count > 0 || self.staticGroups.count > 0) {
+        [self _rulesDidChange];
+    }
     FLEXingApplyUniformAppearance(self);
 }
 
@@ -4621,13 +4805,15 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
     cell.textLabel.text = [NSString stringWithFormat:@"%@ · %@",
                            FLEXingScoutTypeName(group.adType), group.className];
-    cell.textLabel.textColor = group.hasExistingRule
+    BOOL applied = group.hasExistingRule || group.hasPreciseRule;
+    cell.textLabel.textColor = applied
         ? [UIColor secondaryLabelColor] : [UIColor labelColor];
-    cell.accessoryType = group.hasExistingRule
+    cell.accessoryType = applied
         ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    NSString *added = group.hasExistingRule ? @"已添加 · " : @"";
+    NSString *added = group.hasExistingRule ? @"已添加 · "
+        : (group.hasPreciseRule ? @"已添加（仅此位置）· " : @"");
     [lines addObject:[NSString stringWithFormat:@"%@%@ · %ld 分 · %@ · %lu 个视图",
                       added, FLEXingScoutTierName(group.tier), (long)group.score,
                       FLEXingScoutActionName(group.action, [self _adSkipFallbackEnabled]),
@@ -4693,11 +4879,96 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     return cell;
 }
 
+#pragma mark - 两指拖动批量选择
+
+/// 两指拖动：起点行的反向状态决定整段「选中」还是「取消选中」，
+/// 快速划动时按行区间补齐，保证经过的行都被处理，避免漏选。
+- (void)_handleSelectionPan:(UIPanGestureRecognizer *)gesture {
+    // 扫描中清单会整体重建并重置勾选，此时拖选没有意义。
+    if (self.scanning) return;
+
+    UIGestureRecognizerState state = gesture.state;
+    if (state == UIGestureRecognizerStateEnded ||
+        state == UIGestureRecognizerStateCancelled ||
+        state == UIGestureRecognizerStateFailed) {
+        self.lastDragIndexPath = nil;
+        if (self.suppressSelectionUpdate) {
+            self.suppressSelectionUpdate = NO;
+            [self _updateCleanButton];
+        }
+        return;
+    }
+
+    CGPoint point = [gesture locationInView:self.tableView];
+    NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:point];
+    // 落在表头 / 空白带：保留上一次锚点，滑回列表后继续补齐区间。
+    if (!indexPath) return;
+
+    if (state == UIGestureRecognizerStateBegan || !self.lastDragIndexPath) {
+        NSSet<NSIndexPath *> *selected = [NSSet setWithArray:
+            self.tableView.indexPathsForSelectedRows ?: @[]];
+        self.dragSelectState = ![selected containsObject:indexPath];
+        self.suppressSelectionUpdate = YES;
+        self.lastDragIndexPath = indexPath;
+        [self _applySelectionState:self.dragSelectState
+                     fromIndexPath:indexPath
+                       toIndexPath:indexPath];
+    } else if (state == UIGestureRecognizerStateChanged) {
+        [self _applySelectionState:self.dragSelectState
+                     fromIndexPath:self.lastDragIndexPath
+                       toIndexPath:indexPath];
+        self.lastDragIndexPath = indexPath;
+    }
+    [self _updateCleanButton];
+}
+
+/// 按 section / row 顺序把 start→end 之间（含两端）的行统一设为选中或取消选中。
+/// section 顺序即列表展示顺序，跨 section 拖动时同样连续成立。
+- (void)_applySelectionState:(BOOL)selected
+               fromIndexPath:(NSIndexPath *)fromIndexPath
+                 toIndexPath:(NSIndexPath *)toIndexPath {
+    if (!fromIndexPath || !toIndexPath) return;
+    NSIndexPath *start = fromIndexPath;
+    NSIndexPath *end = toIndexPath;
+    if (start.section > end.section ||
+        (start.section == end.section && start.row > end.row)) {
+        start = toIndexPath;
+        end = fromIndexPath;
+    }
+    for (NSInteger section = start.section; section <= end.section; section++) {
+        NSInteger rows = [self.tableView numberOfRowsInSection:section];
+        if (rows <= 0) continue;
+        NSInteger firstRow = (section == start.section) ? start.row : 0;
+        NSInteger lastRow  = (section == end.section) ? end.row : rows - 1;
+        firstRow = MAX(0, MIN(firstRow, rows - 1));
+        lastRow  = MAX(0, MIN(lastRow, rows - 1));
+        for (NSInteger row = firstRow; row <= lastRow; row++) {
+            NSIndexPath *path = [NSIndexPath indexPathForRow:row inSection:section];
+            if (selected) {
+                [self.tableView selectRowAtIndexPath:path
+                                            animated:NO
+                                      scrollPosition:UITableViewScrollPositionNone];
+            } else {
+                [self.tableView deselectRowAtIndexPath:path animated:NO];
+            }
+        }
+    }
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // 只放开拖选手势与列表滚动 / 单元格点击的共存，其它手势保持系统默认仲裁。
+    return gestureRecognizer == self.selectionPanRecognizer ||
+           otherGestureRecognizer == self.selectionPanRecognizer;
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.suppressSelectionUpdate) return;
     [self _updateCleanButton];
 }
 
 - (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.suppressSelectionUpdate) return;
     [self _updateCleanButton];
 }
 
