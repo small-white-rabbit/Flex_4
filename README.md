@@ -3,14 +3,16 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.8.0-green)](control)
+[![Version](https://img.shields.io/badge/version-1.8.1-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.8.0**（版本号以 [control](control) 为单一来源）。
+当前版本 **1.8.1**（版本号以 [control](control) 为单一来源）。
+
+**1.8.1 编译修复**：修正 `FLEXingElementScorer` 中系统 UI 高度判定误把 `CGSize` 传给 `CGRectGetHeight` 的编译错误，改为直接读取 `size.height`。
 
 **1.8.0 智能识别控制链与行为观测整合**：① 新增 `FLEXingAdControlChainAnalyzer`，只读枚举 `UIControl` 的文本、Target 类与 Action selector，并在智能识别中心增加「广告控制链」列表；候选需用户二次确认后才进入规则编辑器，不调用 action、不模拟点击、不自动落规则。② 补齐 D9 严格跨页面判定：宿主 `UIViewController` 类必须互不构成继承关系，才计为跨页面复现。③ 智能识别中心新增 45 秒深度行为观察入口，结束后自动重建报告，让 D7/D8/D9 行为证据参与当前元素及子树评分，退出页面即停止采样。④ 全局广告探索继续强化开屏、整屏遮罩、跳过/倒计时、横幅、插屏、悬浮与信息流配方信号；仅凭静态类名的候选最高为人工复核档。⑤ 规则联动继续校验精准规则的真实祖先链 / 窗口 / 同类序号，混合内容宿主不生成整类规则。control / 两个 Info.plist / README 同步升版 1.8.0。
 

@@ -405,7 +405,7 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
         CGSize size = view.bounds.size;
         standardAdSize = [FLEXingAdStandardSizeTable isStandardAdSlotForSize:size
             tolerance:4.0 screenSize:UIScreen.mainScreen.bounds.size];
-        systemUIHeight = [FLEXingAdStandardSizeTable isSystemUIHeight:CGRectGetHeight(size)];
+        systemUIHeight = [FLEXingAdStandardSizeTable isSystemUIHeight:size.height];
         if (standardAdSize) {
             areaScore = MAX(areaScore, 0.82);
             [reasons addObject:@"D3：尺寸命中标准广告位（320×50 / 300×250 / 全屏或半屏等）"];
