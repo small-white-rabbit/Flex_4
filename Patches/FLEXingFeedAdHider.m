@@ -12,6 +12,7 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingAdMemory.h"
 #import "FLEXingAdDiagnostics.h"
+#import "FLEXingViewEngine.h"
 
 /// 最多接管多少个类：广告视图体系通常只有几十个类，上限只防极端 App。
 static const NSInteger kFeedAdMaxClasses = 96;
@@ -151,6 +152,7 @@ static void FLEXingFeedAdDidMoveToSuperview(id self, SEL _cmd) {
     if (view.hidden || view.alpha <= 0.01) return;
     if (!FLEXingFeedAdViewSitsInCell(view)) return;
 
+    [FLEXingViewEngine markHiddenByRule:view];
     view.hidden = YES;
     [FLEXingAdDiagnostics noteClassOnce:FLEXingAdDiagnosticsKindViewHidden
                               className:NSStringFromClass([self class])
@@ -189,6 +191,7 @@ static void FLEXingFeedAdSweepExistingView(UIView *view, NSInteger depth, NSInte
         if (coarse && FLEXingFeedAdClassLooksLikeAd([view class]) &&
             !FLEXingFeedAdClassIsCellLike([view class]) &&
             FLEXingFeedAdViewSitsInCell(view)) {
+            [FLEXingViewEngine markHiddenByRule:view];
             view.hidden = YES;
             [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
             [gFeedAdLock lock];

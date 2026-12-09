@@ -65,7 +65,10 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 static NSTimeInterval gFLEXingLaunchSkipWatcherMark = 0;
 static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
     if (bundleID.length == 0) return;
-    BOOL enabled = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
+    // 备用跳过也是「规则」的一种：首页总开关写下的 PatchesEnabled=NO 必须同时
+    // 停掉它，否则只开了备用跳过的 App 在关闭开关后仍会扫描 / 合成点击。
+    BOOL enabled = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)
+        && FLEXingIsPatchesEnabled(bundleID);
     // 无论是否启动都落一条 trace：过去无从区分「开关没读到」与「扫描没跑」，
     // 现在诊断页能直接看到这两个 App 有没有被判定为开启。
     FLEXingTraceLaunch(enabled ? @"adskip.config.enabled" : @"adskip.config.disabled",
@@ -667,6 +670,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 卸载后必须把 UIView 热路径的规则匹配关掉，否则已注册规则的视图还会继续
     // 被 deferred engine 处理（规则已 unregister，但每帧仍要白跑一次匹配）。
     if (FLEXingSetPatchRulesActive) FLEXingSetPatchRulesActive(NO);
+    // 最后一步还原视图外观：只清规则表 / 还原 IMP 不会撤销已经写在视图实例上的
+    // hidden / alpha / 占位坍陷。不还原的话，关闭开关后当前屏幕上的广告仍然不可见，
+    // 而新创建的视图正常 —— 表现为「有的 App 关了生效、有的不生效」。
+    [FLEXingViewEngine restoreAllAppliedRuleEffects];
 }
 
 - (void)uninstallAll {

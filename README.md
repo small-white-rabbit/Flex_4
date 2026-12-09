@@ -3,14 +3,14 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.37-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.38-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.7.37**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
+当前版本 **1.7.38**（版本号以 [control](control) 为单一来源）。近期重心是**全局广告探索**、**列表占位自愈**、**AI 分析包导出与回导**、**启动广告备用跳过 + 位置记忆抢跑**，以及**注入诊断与稳定性**：全局广告探索已升级到 14 维组权重评分（分档 30 / 60 / 80）、45 秒深度扫描观察窗与混合容器防误杀；广告被隐藏后残留的空白行由「列表占位自愈」（F6）在尺寸层收掉；网页广告改为纯 CSS 选择器隐藏，域名拦截入口已下线。
 
 > **免责声明**：本项目仅用于调试自己开发或拥有授权的 App。项目不提供、也不支持会员 / VIP / 付费权益解锁等绕过付费的功能。请勿将本工具用于侵犯他人权益或违反当地法律法规的场景。
 
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.38 关闭开关立即还原规则效果**：修复「首页关掉开关后规则看起来仍在生效，且不同 App 表现不一致」。根因是撤销授权只卸载规则表与还原方法 IMP，没有撤销**已经写在视图实例上**的 `hidden` / `alpha` / 交互状态与占位坍陷：仍留在屏幕上的旧视图继续保持被规则改过的样子（看起来没关），而重新创建的视图正常（看起来关了）。现在规则隐藏前记录原值，兜底隐藏模块同样登记，卸载全部规则的最后一步遍历窗口树按原值还原外观并撤销占位回收；备用跳过也纳入 `PatchesEnabled` 闸门，总开关关闭后不再扫描或合成点击。control / 两个 Info.plist / README 同步升版 1.7.38。
 
   **1.7.37 首页总开关与单 App 网络遗留状态修复**：① 首页 App 开关改为真正的总开关：同时写入 `Enabled`（FLEX UI）与 `PatchesEnabled`（规则），只有两者都开启才显示“已启用”；关闭后 FLEX 和规则都会停止准入，有规则的 App 仍保留在首页便于重新开启。② 修复个别 App 持续无网络：旧版自动开启通过 FLEX setter 将 `com.flex.FLEXNetworkObserver.enableOnLaunch=YES` 写入宿主自己的 `NSUserDefaults`，所以即使删除 FlexPatch 自动调用，FLEX `+load` 仍会读取该遗留值并安装网络钩子。升级后在首次 `dlopen(libFLEX)` 前一次性清为 NO，并用独立标记保证只清理一次；不删除 FLEX 网络功能，之后手动开关不受影响。control / 两个 Info.plist / README 同步升版 1.7.37。
 

@@ -46,8 +46,57 @@ static const void *kFLEXingOriginalPriorityKey = &kFLEXingOriginalPriorityKey;
 /// 纯 frame 布局被压扁前的原始 frame。
 static const void *kFLEXingOriginalFrameKey = &kFLEXingOriginalFrameKey;
 
+// 规则改动视图外观前记录的原始值。关闭规则开关时必须按这些值还原：
+// 只清规则表 / 还原 IMP 不会撤销「已经写在视图实例上」的 hidden / alpha /
+// 交互状态，屏幕上的旧视图会一直保持被规则改过的样子，看起来就是「关了开关
+// 规则还在生效」，而重新创建的视图正常，于是不同 App 表现不一致。
+static const void *kFLEXingRuleOriginalHiddenKey = &kFLEXingRuleOriginalHiddenKey;
+static const void *kFLEXingRuleOriginalAlphaKey = &kFLEXingRuleOriginalAlphaKey;
+static const void *kFLEXingRuleOriginalInteractionKey = &kFLEXingRuleOriginalInteractionKey;
+
 static void FLEXingCollapseSpaceForViewDepth(UIView *view, NSInteger depth);
 static void FLEXingRestoreCollapsedSpace(UIView *view);
+
+/// 隐藏前只在第一次记录原始状态，重复隐藏（持久隐藏钩子每帧调用）不会覆盖。
+static void FLEXingApplyRuleHidden(UIView *view) {
+    if (!view) return;
+    if (!objc_getAssociatedObject(view, kFLEXingRuleOriginalHiddenKey)) {
+        objc_setAssociatedObject(view, kFLEXingRuleOriginalHiddenKey, @(view.hidden),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    view.hidden = YES;
+}
+
+/// 递归还原一个视图子树里所有被规则改过的外观与占位。
+static void FLEXingRestoreRuleEffectsForView(UIView *view) {
+    if (!view) return;
+
+    id originalHidden = objc_getAssociatedObject(view, kFLEXingRuleOriginalHiddenKey);
+    if (originalHidden) {
+        view.hidden = [originalHidden boolValue];
+        objc_setAssociatedObject(view, kFLEXingRuleOriginalHiddenKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    id originalAlpha = objc_getAssociatedObject(view, kFLEXingRuleOriginalAlphaKey);
+    if (originalAlpha) {
+        view.alpha = [originalAlpha doubleValue];
+        objc_setAssociatedObject(view, kFLEXingRuleOriginalAlphaKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    id originalInteraction = objc_getAssociatedObject(view, kFLEXingRuleOriginalInteractionKey);
+    if (originalInteraction) {
+        view.userInteractionEnabled = [originalInteraction boolValue];
+        objc_setAssociatedObject(view, kFLEXingRuleOriginalInteractionKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (FLEXingCollapsedContainerBox(view)) {
+        FLEXingRestoreCollapsedSpace(view);
+    }
+
+    for (UIView *subview in view.subviews) {
+        FLEXingRestoreRuleEffectsForView(subview);
+    }
+}
 
 // ─── 持久隐藏（抗复用）────────────────────────────────────────────────────────
 // 普通 Hidden 规则只在视图首次出现时设置一次；cell 复用或 App 重新赋值 hidden
@@ -296,7 +345,7 @@ static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
     if (!matched) return;
     if ([self isKindOfClass:[UIView class]]) {
         UIView *view = (UIView *)self;
-        if (!view.hidden) view.hidden = YES;
+        if (!view.hidden) FLEXingApplyRuleHidden(view);
         // 约束变更不放在 layoutSubviews 内部做，避免触发二次布局；下一轮主循环回收占位。
         // 合并同一实例在 block 执行前的所有重复排队：判定语义完全不变（每次布局后
         // 仍会执行一次占位回收），只是不再让主队列堆满内容相同的 block。
@@ -621,6 +670,22 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     }
 }
 
++ (void)markHiddenByRule:(UIView *)view {
+    if (!view) return;
+    FLEXingApplyRuleHidden(view);
+}
+
++ (void)restoreAllAppliedRuleEffects {
+    // 还原会改视图状态，必须在主线程；调用方（卸载规则）已在主线程，这里兜底。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self restoreAllAppliedRuleEffects]; });
+        return;
+    }
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        FLEXingRestoreRuleEffectsForView(window);
+    }
+}
+
 - (instancetype)initPrivate {
     self = [super init];
     _archivedTargets = [NSMutableDictionary dictionary];
@@ -694,7 +759,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionHidden: {
             dispatch_async(dispatch_get_main_queue(), ^{
-                view.hidden = YES;
+                FLEXingApplyRuleHidden(view);
                 // 只隐藏会让 Auto Layout 继续预留这块空间（用户看到的"广告没了、空白还在"）。
                 // 隐藏后立即回收占位；需要保留占位的场景请改用「设为透明」。
                 FLEXingCollapseSpaceForViewDepth(view, 0);
@@ -729,6 +794,15 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionAlphaZero: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!objc_getAssociatedObject(view, kFLEXingRuleOriginalAlphaKey)) {
+                    objc_setAssociatedObject(view, kFLEXingRuleOriginalAlphaKey, @(view.alpha),
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                if (!objc_getAssociatedObject(view, kFLEXingRuleOriginalInteractionKey)) {
+                    objc_setAssociatedObject(view, kFLEXingRuleOriginalInteractionKey,
+                                             @(view.userInteractionEnabled),
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
                 view.alpha = 0.0;
                 view.userInteractionEnabled = NO;
             });
@@ -738,6 +812,11 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionDisableInteraction: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!objc_getAssociatedObject(view, kFLEXingRuleOriginalInteractionKey)) {
+                    objc_setAssociatedObject(view, kFLEXingRuleOriginalInteractionKey,
+                                             @(view.userInteractionEnabled),
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
                 view.userInteractionEnabled = NO;
             });
             rule.installStatus = @"installed";

@@ -57,6 +57,13 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 同一视图实例只执行一次，避免 layoutSubviews 反复调用造成布局死循环。
 + (void)collapseSpaceForView:(UIView *)view;
 
+/// 遵守规则隐藏视图前调用：记录原始 hidden，关闭开关时可原样还原。
++ (void)markHiddenByRule:(UIView *)view;
+
+/// 还原所有被规则改过的视图外观（hidden / alpha / 交互）与被回收的占位。
+/// 关闭规则开关或卸载全部规则后调用，否则已在屏幕上的视图会继续保持旧状态。
++ (void)restoreAllAppliedRuleEffects;
+
 @end
 
 NS_ASSUME_NONNULL_END
