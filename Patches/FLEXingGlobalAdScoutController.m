@@ -2122,7 +2122,7 @@ static NSArray<NSString *> *FLEXingScoutStaticClassNamesForBundle(NSString *bund
 
     NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
     if (capacity <= 0 || bundlePath.length == 0) return @[];
-    Class *classes = calloc((size_t)capacity, sizeof(Class));
+    Class *classes = (__unsafe_unretained Class *)calloc((size_t)capacity, sizeof(Class));
     if (!classes) return @[];
     int count = objc_getClassList(classes, capacity);
     NSMutableSet<NSString *> *names = [NSMutableSet set];
@@ -3055,6 +3055,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger scanPreciseCount;
 @property (nonatomic, copy) NSArray<NSString *> *staleHostRuleNames;
 @property (nonatomic, strong) NSSet<NSString *> *sdkIntegratedClasses;
+/// 用户导入的外部情报里，本 App 相关的广告类名（已去掉方法前缀 '+'）。
+@property (nonatomic, strong) NSSet<NSString *> *externalIntelClassNames;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *cellSignatureCounts;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *cellClassSignatures;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FLEXingGlobalAdGroup *> *scanGroupsByClass;
@@ -3186,6 +3188,14 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
         }
     }
     self.sdkIntegratedClasses = integrated;
+
+    NSMutableSet<NSString *> *intelClasses = [NSMutableSet set];
+    for (NSString *name in FLEXingExternalLexiconAdClassesForBundle(cacheBundleID)) {
+        // 情报库允许以 '+' 前缀标注方法，这里只按裸类名匹配。
+        NSString *bare = [name hasPrefix:@"+"] ? [name substringFromIndex:1] : name;
+        if (bare.length > 0) [intelClasses addObject:bare];
+    }
+    self.externalIntelClassNames = [intelClasses copy];
 
     for (UIWindow *window in UIApplication.sharedApplication.windows) {
         if ([NSStringFromClass(window.class) hasPrefix:@"FLEX"]) continue;
