@@ -166,6 +166,16 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 @implementation FLEXingAdFilterKeySpec
 @end
 
+@interface FLEXingLearnSpec : NSObject
+@property (nonatomic, copy) NSString *key;        // KVC keyPath
+@property (nonatomic, copy, nullable) NSSet<NSString *> *values;  // 文案/枚举精确值（小写）；nil = 布尔/存在
+@property (nonatomic, copy) NSString *name;       // 学习表里的键名（key 或 key=v1|v2）
+@property (nonatomic) BOOL legacy;                // 原 7 个默认键
+@property (nonatomic) BOOL trusted;               // 外部情报模板键
+@end
+@implementation FLEXingLearnSpec
+@end
+
 @implementation FLEXingUnitEngine
 
 + (instancetype)sharedEngine {
@@ -1031,16 +1041,6 @@ typedef NS_ENUM(NSInteger, FLEXingLearnKeyState) {
     FLEXingLearnKeyStateActive = 1,
     FLEXingLearnKeyStatePoisoned = 2,
 };
-
-@interface FLEXingLearnSpec : NSObject
-@property (nonatomic, copy) NSString *key;        // KVC keyPath
-@property (nonatomic, copy, nullable) NSSet<NSString *> *values;  // 文案/枚举精确值（小写）；nil = 布尔/存在
-@property (nonatomic, copy) NSString *name;       // 学习表里的键名（key 或 key=v1|v2）
-@property (nonatomic) BOOL legacy;                // 原 7 个默认键
-@property (nonatomic) BOOL trusted;               // 外部情报模板键
-@end
-@implementation FLEXingLearnSpec
-@end
 
 static NSArray<FLEXingLearnSpec *> *FLEXingLearnCandidatePool(void) {
     static NSArray *pool;
