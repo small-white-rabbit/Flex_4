@@ -892,6 +892,35 @@ static BOOL FLEXingHealerCellHasHiddenAdSignal(id cell) {
     return FLEXingHealerContentHasHiddenAdSignal(contentView, 0, &visited);
 }
 
+/// contentView 子树里是否存在「当前可见的、类名像广告」的子视图。
+/// 宿主 / 广告 SDK 会把被规则藏掉的广告重新显示出来（视频素材刷新、cell 复用后
+/// 重新绑定），这一刻 `CellContentInvisible` 会变成 NO。若据此撤销行记录，
+/// 刚收掉的行立刻还原成空白，下一轮扫描再收一次 —— 用户看到的就是
+/// 「空白收回后又出现」。这类「内容」是广告，不是真实内容，记录必须保留；
+/// 只有非广告内容出现才算内容回来了，才该还原。
+static BOOL FLEXingHealerContentHasVisibleAdSignal(UIView *view, NSInteger depth,
+                                                   NSInteger *visited) {
+    if (!view) return NO;
+    if (depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
+    (*visited)++;
+    for (UIView *subview in view.subviews) {
+        BOOL visible = !subview.hidden && subview.alpha > 0.01;
+        if (visible && FLEXingHealerViewClassLooksLikeAd(subview.class)) return YES;
+        if (FLEXingHealerContentHasVisibleAdSignal(subview, depth + 1, visited)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingHealerCellHasVisibleAdSignal(id cell) {
+    if (![cell isKindOfClass:[UIView class]]) return NO;
+    UIView *view = (UIView *)cell;
+    if (![view respondsToSelector:@selector(contentView)]) return NO;
+    UIView *contentView = [(id)view contentView];
+    if (!contentView) return NO;
+    NSInteger visited = 0;
+    return FLEXingHealerContentHasVisibleAdSignal(contentView, 0, &visited);
+}
+
 /// 钩子期判据：实例必须「已被扫描确认」且「当前内容仍不可见」。
 /// 未经确认的实例只在「这个类已被接管」且内容整块不可见时才生效 ——
 /// App 若用独立 sizing cell（复用池外的临时实例）量高，那些实例永远拿不到扫描标记，
@@ -1080,6 +1109,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (BOOL)_heightSourceCoversTableView:(UITableView *)tableView;
 - (void)_prepareContainerSnapshot:(UIScrollView *)collectionView;
 - (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UIScrollView *)collectionView;
+- (BOOL)_touchConfirmedRowForKey:(NSNumber *)key inContainer:(UIScrollView *)container;
 - (void)_requestInvalidate:(UIScrollView *)collectionView minInterval:(NSTimeInterval)interval;
 - (NSArray<UIScrollView *> *)_liveCachedContainers;
 - (void)_revertAllHooks;
@@ -1353,58 +1383,63 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
             if (!known || hasRows) {
                 NSInteger sections = [collectionView numberOfSections];
                 if (sections < 0) sections = 0;
-                NSMutableArray<NSNumber *> *counts =
-                    [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
-                for (NSInteger section = 0; section < sections; section++) {
-                    [counts addObject:@([collectionView numberOfItemsInSection:section])];
-                }
-
-                NSUInteger dropped = 0;
-                [gStateLock lock];
-                state = [gContainerStates objectForKey:collectionView];
-                if (!state) {
-                    state = [FLEXingHealerContainerState new];
-                    state.sections = sections;
-                    state.itemCounts = counts;
-                    state.lastValidated = CFAbsoluteTimeGetCurrent();
-                    [gContainerStates setObject:state forKey:collectionView];
-                } else if (state.rows.count > 0) {
-                    // 逐条按「它所在分区还是不是同一批条目」校验：
-                    //   * 分区没了 / 条目下标越界 / 该分区条目变少 → 这条记录不可信，删；
-                    //   * 该分区条目变多（分页追加）→ 保留下标不变的那些，避免每次翻页
-                    //     都把已收掉的行还原一次（那会是一条肉眼可见的跳动）。
-                    NSMutableArray<NSNumber *> *deadKeys = [NSMutableArray array];
-                    for (NSNumber *key in state.rows) {
-                        NSUInteger raw = key.unsignedIntegerValue;
-                        NSInteger section = (NSInteger)(raw >> 20);
-                        NSInteger item = (NSInteger)(raw & 0xFFFFF);
-                        if (section < 0 || section >= sections ||
-                            section >= (NSInteger)state.itemCounts.count) {
-                            [deadKeys addObject:key];
-                            continue;
-                        }
-                        NSInteger oldCount = state.itemCounts[(NSUInteger)section].integerValue;
-                        NSInteger newCount = counts[(NSUInteger)section].integerValue;
-                        if (item < 0 || item >= newCount || newCount < oldCount) {
-                            [deadKeys addObject:key];
-                        }
+                // 瞬时空快照（reloadData / 数据源重建 / 切频道中间态）不代表这些行没了。
+                // 照旧校验会把已收掉的行整批还原，数据回来后又要重新收 ——
+                // 肉眼就是「空白收回后又出现」。这一轮保留记录，等非空快照再校验。
+                if (!(sections == 0 && hasRows)) {
+                    NSMutableArray<NSNumber *> *counts =
+                        [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
+                    for (NSInteger section = 0; section < sections; section++) {
+                        [counts addObject:@([collectionView numberOfItemsInSection:section])];
                     }
-                    dropped = deadKeys.count;
-                    [state.rows removeObjectsForKeys:deadKeys];
-                    state.sections = sections;
-                    state.itemCounts = counts;
-                    state.lastValidated = CFAbsoluteTimeGetCurrent();
-                } else {
-                    state.sections = sections;
-                    state.itemCounts = counts;
-                    state.lastValidated = CFAbsoluteTimeGetCurrent();
-                }
-                [gStateLock unlock];
 
-                if (dropped > 0) {
-                    [self _requestInvalidate:collectionView minInterval:0.35];
-                    NSLog(@"[FlexPatch] 占位自愈：%@ 数据快照变化，清掉 %lu 条不可信的行记录",
-                          NSStringFromClass([collectionView class]), (unsigned long)dropped);
+                    NSUInteger dropped = 0;
+                    [gStateLock lock];
+                    state = [gContainerStates objectForKey:collectionView];
+                    if (!state) {
+                        state = [FLEXingHealerContainerState new];
+                        state.sections = sections;
+                        state.itemCounts = counts;
+                        state.lastValidated = CFAbsoluteTimeGetCurrent();
+                        [gContainerStates setObject:state forKey:collectionView];
+                    } else if (state.rows.count > 0) {
+                        // 逐条按「它所在分区还是不是同一批条目」校验：
+                        //   * 分区没了 / 条目下标越界 → 这条记录不可信，删；
+                        //   * 条目数变化（分页追加 / 裁掉屏幕外旧行）→ 保留下标仍在
+                        //     范围内的那些，避免每次翻页或数据窗口收缩都把已收掉的
+                        //     行整批还原（那就是肉眼可见的「空白又出现了」）。
+                        NSMutableArray<NSNumber *> *deadKeys = [NSMutableArray array];
+                        for (NSNumber *key in state.rows) {
+                            NSUInteger raw = key.unsignedIntegerValue;
+                            NSInteger section = (NSInteger)(raw >> 20);
+                            NSInteger item = (NSInteger)(raw & 0xFFFFF);
+                            if (section < 0 || section >= sections ||
+                                section >= (NSInteger)state.itemCounts.count) {
+                                [deadKeys addObject:key];
+                                continue;
+                            }
+                            NSInteger newCount = counts[(NSUInteger)section].integerValue;
+                            if (item < 0 || item >= newCount) {
+                                [deadKeys addObject:key];
+                            }
+                        }
+                        dropped = deadKeys.count;
+                        [state.rows removeObjectsForKeys:deadKeys];
+                        state.sections = sections;
+                        state.itemCounts = counts;
+                        state.lastValidated = CFAbsoluteTimeGetCurrent();
+                    } else {
+                        state.sections = sections;
+                        state.itemCounts = counts;
+                        state.lastValidated = CFAbsoluteTimeGetCurrent();
+                    }
+                    [gStateLock unlock];
+
+                    if (dropped > 0) {
+                        [self _requestInvalidate:collectionView minInterval:0.35];
+                        NSLog(@"[FlexPatch] 占位自愈：%@ 数据快照变化，清掉 %lu 条不可信的行记录",
+                              NSStringFromClass([collectionView class]), (unsigned long)dropped);
+                    }
                 }
             }
         }
@@ -1630,6 +1665,13 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 内容看得见：这已经不是空白行，撤销记录（包括我们自己收成 0.01 的行）。
     // 先看一眼这个列表有没有记录，绝大多数正常行连锁都不用进。
     if (!contentInvisible) {
+        // 例外：看得见的只有广告本身（规则藏掉的广告被宿主重新显示 / 换素材）。
+        // 此时撤销记录 = 刚收掉的空白立刻回来，下一轮再收，肉眼就是反复闪。
+        // 已确认的行继续坍陷（广告本就不该显示），只刷新存活时间。
+        if (FLEXingHealerCellHasVisibleAdSignal(cell) &&
+            [self _touchConfirmedRowForKey:key inContainer:collectionView]) {
+            return;
+        }
         [gStateLock lock];
         FLEXingHealerContainerState *existing = [gContainerStates objectForKey:collectionView];
         BOOL hasRows = (existing.rows.count > 0);
@@ -1766,6 +1808,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
     NSInteger sections = (NSInteger)[tableView numberOfSections];
     if (sections < 0) sections = 0;
+    // 瞬时空快照（reloadData / 数据源重建 / 切页中间态）不代表「这些行没了」。
+    // 此时清空记录会把所有已收掉的行一次性还原，数据回来后又要重新收 ——
+    // 表现就是「空白收回后又出现」。跳过这一轮，等非空快照再校验。
+    if (sections == 0 && hasRows) return;
     NSMutableArray<NSNumber *> *counts =
         [NSMutableArray arrayWithCapacity:(NSUInteger)sections];
     for (NSInteger section = 0; section < sections; section++) {
@@ -1792,9 +1838,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
                 [deadKeys addObject:key];
                 continue;
             }
-            NSInteger oldCount = state.itemCounts[(NSUInteger)section].integerValue;
             NSInteger newCount = counts[(NSUInteger)section].integerValue;
-            if (row < 0 || row >= newCount || newCount < oldCount) [deadKeys addObject:key];
+            // 只删「新下标已经越界」的记录。条目变少（列表裁掉屏幕外的旧行 /
+            // 分页窗口收缩）时，仍在范围内的下标对应的还是同一批行；
+            // 之前一看到 newCount < oldCount 就整批删，等于每次裁剪都把
+            // 已收掉的空白行全部还原 —— 用户看到的就是「收回后又出现」。
+            if (row < 0 || row >= newCount) [deadKeys addObject:key];
         }
         dropped = deadKeys.count;
         [state.rows removeObjectsForKeys:deadKeys];
@@ -1887,6 +1936,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
     BOOL contentInvisible = FLEXingHealerCellContentInvisible(cell);
     if (!contentInvisible) {
+        // 与 collection 侧对称：只有广告重新可见不算「内容回来了」，
+        // 已确认的坍陷保留，避免「收回 → 再出现」反复闪。
+        if (FLEXingHealerCellHasVisibleAdSignal(cell) &&
+            [self _touchConfirmedRowForKey:key inContainer:tableView]) {
+            return;
+        }
         [self _dropRowForKey:key inCollectionView:tableView];
         return;
     }
@@ -1979,6 +2034,21 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
     }
     if (needsInvalidate) [self _requestInvalidate:tableView minInterval:0.35];
+}
+
+/// 刷新一条「已确认空白」记录的存活时间，返回它是否已确认。
+/// 用于「内容只是广告回闪 / 广告重新可见」这类**不该撤销**的情形：既不删记录，
+/// 也不让它在 45s 后因为没被扫描到而过期弹回。
+- (BOOL)_touchConfirmedRowForKey:(NSNumber *)key inContainer:(UIScrollView *)container {
+    if (!key || !container) return NO;
+    BOOL confirmed = NO;
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
+    FLEXingHealerBlankRow *row = state.rows[key];
+    confirmed = (row != nil && row.confirms >= kHealerConfirmTicks);
+    if (confirmed) row.lastSeen = CFAbsoluteTimeGetCurrent();
+    [gStateLock unlock];
+    return confirmed;
 }
 
 - (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UIScrollView *)collectionView {
