@@ -17,6 +17,8 @@
 #import "FLEXingNetworkAdBlocker.h"
 #import "FLEXingHitReporter.h"
 #import "FLEXingGlobalAdScoutController.h"
+#import "FLEXingLaunchAdTerminator.h"
+#import "FLEXingPageAdSlotTakeover.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
 #import <mach-o/dyld.h>
@@ -246,6 +248,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [[FLEXingFeedAdDataFilter sharedFilter] stop];
         [[FLEXingPullPosterGuard sharedGuard] stop];
         [FLEXingHitReporter stop];
+        FLEXingLaunchAdTerminatorTeardown();
+        [[FLEXingPageAdSlotTakeover sharedTakeover] stop];
         [self _registerDarwinListener];   // 用户退出安全模式后仍能热重载
         return;
     }
@@ -255,11 +259,20 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 零规则进程也不会漏（运行中新增网页规则时旧 WebView 靠它接管）。内部幂等、再判一次准入。
     [FLEXingNetworkAdBlocker armHooksIfAllowed];
 
+    // 2026-12-09（方案 §3 S0 + §6 强力档）：开屏「让它结束」的预防层。跟随「开屏处理」
+    // 开关（= AdSkipFallbackEnabled，外部情报库有记录的 App 默认开），只在准入 + 非安全模式
+    // 之后装；按名字精确探测在场的开屏类，类型编码校验后装钩，崩溃自动降档。
+    if (FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)) {
+        FLEXingLaunchAdTerminatorInstallForBundle(bundleID);
+    }
+
     // 数据层过滤：直接把「列表数据出口」返回数组里的广告条目剔掉，列表根本不会
     // 为它建行 —— 不给 F6 留收行高的活，也不会有隐藏后又复用的时序问题。
     // 与视图层互补：视图层管不带广告语义、或数据层没覆盖到的样式。
     // 它「整条不建行」，不需要任何人回收高度，所以可以与规则解耦、先启动。
     [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
+    // 整页广告位接管（方案 §4）：与数据层同口径，只接管已检测到且能证明身份的翻页器。
+    [[FLEXingPageAdSlotTakeover sharedTakeover] startForBundle:bundleID];
 
     // 下拉海报广告拦截：虎扑推荐页下拉越过阈值会弹全屏海报广告（HCPullPosterADV2ViewController），
     // 广告自带「摇一摇」跳转，摇一下就跳去别的 App。刷新本身要保留，广告要拦掉。
@@ -572,6 +585,12 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
     [[FLEXingPullPosterGuard sharedGuard] startForBundle:bundleID];
     [[FLEXingFeedAdDataFilter sharedFilter] startForBundle:bundleID];
+    [[FLEXingPageAdSlotTakeover sharedTakeover] startForBundle:bundleID];
+    if (FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)) {
+        FLEXingLaunchAdTerminatorInstallForBundle(bundleID);
+    } else {
+        FLEXingLaunchAdTerminatorTeardown();
+    }
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
     [self _applyNetworkAdBlockRules:adHostRules];
     [FLEXingHitReporter startForBundle:bundleID];
@@ -668,6 +687,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingFeedAdDataFilter sharedFilter] stop];
     [[FLEXingPullPosterGuard sharedGuard] stop];
     [FLEXingHitReporter stop];
+    FLEXingLaunchAdTerminatorTeardown();
+    [[FLEXingPageAdSlotTakeover sharedTakeover] stop];
     // 排队的 onViewAppear 规则也不能在后续窗口出现时被补装。
     @synchronized (self) {
         [self.onViewAppearQueue removeAllObjects];

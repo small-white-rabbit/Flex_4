@@ -70,4 +70,9 @@ typedef NS_ENUM(NSInteger, FLEXingUnitInstallResult) {
 
 @end
 
+/// 2026-12-09（方案 §5）FilterAdItems 学习型默认键：学习表文件名（本进程容器 Library/Preferences）。
+extern NSString * const FLEXingAdFilterKeyLearningFileName;
+/// 学习表快照：{ 条目类: { active: [...], poisoned: [...], shadow: [...] } }（诊断页用）。
+NSDictionary<NSString *, id> *FLEXingAdFilterKeyLearningSnapshot(void);
+
 NS_ASSUME_NONNULL_END

@@ -101,6 +101,23 @@ BOOL FLEXingRuleAuditEntryHasProblem(NSDictionary *entry) {
     return [entry[@"blank"] integerValue] > 0 || [entry[@"ineffective"] integerValue] > 0;
 }
 
+BOOL FLEXingRuleAuditEntryShouldRetire(NSDictionary *entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return NO;
+    // 连续 2 个 App 版本都有无效样本，直接建议停用。
+    if ([entry[@"badRuns"] integerValue] >= 2) return YES;
+    // 单版本内样本足够、且无效次数压过有效次数，也建议复查。
+    NSInteger samples = [entry[@"samples"] integerValue];
+    NSInteger ineffective = [entry[@"ineffective"] integerValue];
+    NSInteger effective = [entry[@"effective"] integerValue];
+    return samples >= 5 && ineffective >= 3 && ineffective > effective;
+}
+
+/// 当前 App 版本：用于把「持续无效」按版本计数，避免同一次运行里重复累加。
+static NSString *FLEXingAuditAppVersion(void) {
+    NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    return v.length > 0 ? v : @"0";
+}
+
 /// 类名里是否带广告语义。只用于页面上的「这条藏的可能是正文」提示，
 /// 所以宁可漏报也不误报：不用 FLEXingAdControlHeuristics 的完整词表
 /// （它含 recommend 一类弱词），只认 SDK 前缀 + AD 整词 + 类族记忆。
@@ -555,6 +572,18 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
         entry[@"lastAt"] = @([NSDate date].timeIntervalSince1970);
         entry[@"lastRowHeight"] = @(rowFound ? rowHeight : 0);
         entry[@"lastFrame"] = NSStringFromCGRect(frame);
+        // 按 App 版本累计「无效」：同一版本只记一次，换版本仍在无效才继续累加；
+        // 出现有效样本立即清零（说明规则在当前版本已经修好了）。
+        if (verdict == FLEXingRuleAuditVerdictIneffective) {
+            NSString *ver = FLEXingAuditAppVersion();
+            if (![entry[@"badVersion"] isEqual:ver]) {
+                entry[@"badRuns"] = @([entry[@"badRuns"] integerValue] + 1);
+                entry[@"badVersion"] = ver;
+            }
+        } else if (verdict == FLEXingRuleAuditVerdictEffective) {
+            entry[@"badRuns"] = @0;
+            entry[@"badVersion"] = @"";
+        }
         if (!gAuditFlushScheduled) {
             gAuditFlushScheduled = YES;
             needFlush = YES;
@@ -760,6 +789,8 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
                 @"lastVerdict": entry[@"lastVerdict"] ?: @"",
                 @"lastRowHeight": entry[@"lastRowHeight"] ?: @0,
                 @"lastFrame": entry[@"lastFrame"] ?: @"",
+                @"badRuns": entry[@"badRuns"] ?: @0,
+                @"shouldRetire": @(FLEXingRuleAuditEntryShouldRetire(entry)),
             }];
         }
     }
@@ -770,6 +801,11 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         @"blank": @(blank),
         @"ineffective": @(ineffective),
         @"problems": problems,
+        @"retireCandidates": @([[problems filteredArrayUsingPredicate:
+            [NSPredicate predicateWithBlock:^BOOL(id evaluatedObject, NSDictionary *bindings) {
+                (void)bindings;
+                return [evaluatedObject[@"shouldRetire"] boolValue];
+            }]] count]),
         @"supersededActionCount": @(superseded.count),
         @"supersededActions": [superseded copy],
         @"reading": @"blank = 视图藏住了但行还占高（交给 F6 占位自愈或数据层）；整页广告位（翻页器独占一页）同样记 blank，但属结构性留白、F6 不处理，需数据层剔除该页或跳过空白页；ineffective = 命中后仍看得见；"
@@ -1196,6 +1232,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         [detail appendString:@" · 类名不含广告语义"];
     }
     if (FLEXingRuleActionIsSuperseded(rule.action)) [detail appendString:@" · ⚠ 旧动作"];
+    if (FLEXingRuleAuditEntryShouldRetire(entry)) [detail appendString:@" · 建议停用"];
     cell.detailTextLabel.text = detail;
     [self decorateBadge:cell entry:entry];
     return cell;
@@ -1206,7 +1243,10 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     NSString *text = FLEXingRuleAuditVerdictDisplayName(verdict);
     UIColor *color = FLEXingUISecondaryTextColor();
 
-    if (FLEXingRuleAuditEntryHasProblem(entry)) {
+    if (FLEXingRuleAuditEntryShouldRetire(entry)) {
+        text = @"待复查";
+        color = FLEXingUIDestructiveColor();
+    } else if (FLEXingRuleAuditEntryHasProblem(entry)) {
         if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {
             text = [entry[FLEXingRuleAuditVerdictKeyBlank] integerValue] > 0 ? @"无效/空白" : @"无效";
             color = FLEXingUIDestructiveColor();
@@ -1254,6 +1294,32 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     [overview appendString:supersededNote];
     [overview appendString:@"点一行看这条规则具体做了什么。"];
     return overview;
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 只在本 App 的规则列表里提供「一键停用」；全部 App 汇总视图不直接改别人的规则。
+    if (self.showingAllApps || indexPath.section != 1) return nil;
+    if (indexPath.row >= (NSInteger)self.sortedRules.count) return nil;
+    FLEXingRule *rule = self.sortedRules[indexPath.row];
+    if (!rule || !rule.enabled) return nil;
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *disable = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+                                                                          title:@"停用"
+                                                                        handler:^(UIContextualAction *action,
+                                                                                  UIView *sourceView,
+                                                                                  void (^completion)(BOOL)) {
+        rule.enabled = NO;
+        NSError *error = nil;
+        BOOL ok = [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
+        if (ok) {
+            [[FLEXingRuleStore sharedStore] reloadFromDisk];
+            [weakSelf reloadAll];
+        }
+        completion(ok);
+    }];
+    disable.backgroundColor = [UIColor systemOrangeColor];
+    return [UISwipeActionsConfiguration configurationWithActions:@[disable]];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

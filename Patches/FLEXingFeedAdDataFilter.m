@@ -5,10 +5,12 @@
 
 #import "FLEXingFeedAdDataFilter.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <UIKit/UIKit.h>
 #import <stdint.h>
 #import <string.h>
 #import "FLEXingAdMemory.h"
+#import "FLEXingHookRegistry.h"
 
 /// 一条被接管的方法记录。class_addMethod 装上去的 IMP 无法撤除，所以 stop 时
 /// 只把「原本就存在」的方法实现换回去；记录表保留，钩子函数仍能找回原实现。
@@ -109,11 +111,17 @@ static const char * const kFLEXingDFStrongHints[] = {
     "hcad", "gdt", "buad", "csj", "pangle", "noahad", "sigmob", "mintegral",
     "applovin", "unityads", "vungle", "ironsource", "baidumob", "inmobi",
     "mopub", "chartboost", "tapjoy", "adcolony", "fyber", "ksad", "kwaiads",
+    // 2026-12-09（外部插件规则 v2 回归）：Advert / Advertise / Advertisement
+    // 无常用英文误伤词；补上后 827 个已验证广告类覆盖 453 → 616，740 个非广告类 0 误判。
+    "advert",
     NULL
 };
 
 /// 类名里是否有「AD」这个整词（驼峰边界上的 AD / Ad）。
 /// 判定边界而不是裸子串：Adapter / Address / Load 这类词不能命中。
+/// 2026-12-09：前一个字符是大写、且本词写作「Ad」（d 小写）时也是新词起点
+/// （TTAdManager / BBAdCardModel / CLLAdSdkBase）；旧版要求前字符小写导致整族漏判。
+/// 另认复数整词「Ads」（IGStoryAdsManager / XYFeedAdsCellViewModel）。
 static BOOL FLEXingDFHasAdWord(const char *name) {
     if (!name) return NO;
     size_t n = strlen(name);
@@ -122,10 +130,21 @@ static BOOL FLEXingDFHasAdWord(const char *name) {
         char prev = i > 0 ? name[i - 1] : '\0';
         char next = (i + 2 < n) ? name[i + 2] : '\0';
         BOOL beforeOK = (prev == '\0' || prev == '.' || prev == '_' ||
-                         (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9'));
+                         (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') ||
+                         ((prev >= 'A' && prev <= 'Z') && name[i + 1] == 'd'));
         BOOL afterOK = (next == '\0' || next == '.' || next == '_' ||
                         (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9'));
         if (beforeOK && afterOK) return YES;
+        // 复数整词 Ads：后面必须是边界 / 大写 / 数字（Adsorb 之类小写续写不算）。
+        if (name[i + 1] == 'd' && next == 's') {
+            char after = (i + 3 < n) ? name[i + 3] : '\0';
+            BOOL pluralBefore = (prev == '\0' || prev == '.' || prev == '_' ||
+                                 (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                                 (prev >= '0' && prev <= '9'));
+            BOOL pluralAfter = (after == '\0' || after == '.' || after == '_' ||
+                                (after >= 'A' && after <= 'Z') || (after >= '0' && after <= '9'));
+            if (pluralBefore && pluralAfter) return YES;
+        }
     }
     return NO;
 }
@@ -147,7 +166,66 @@ static BOOL FLEXingDFHasSDKHint(const char *name) {
     return NO;
 }
 
+/// 旧版「AD 整词」判据（影子采样对照用）：只认前一个小写/数字/边界，不认大写+Ad，
+/// 也不认复数 Ads。只用于统计「新判据 YES、旧判据 NO」的实际在场类，不参与放行。
+static BOOL FLEXingDFHasAdWordLegacy(const char *name) {
+    if (!name) return NO;
+    size_t n = strlen(name);
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (name[i] != 'A' || name[i + 1] != 'D') continue;
+        char prev = i > 0 ? name[i - 1] : '\0';
+        char next = (i + 2 < n) ? name[i + 2] : '\0';
+        BOOL beforeOK = (prev == '\0' || prev == '.' || prev == '_' ||
+                         (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9'));
+        BOOL afterOK = (next == '\0' || next == '.' || next == '_' ||
+                        (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9'));
+        if (beforeOK && afterOK) return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingDFHasSDKHintLegacy(const char *name) {
+    if (!name) return NO;
+    char lower[256];
+    size_t n = strlen(name);
+    if (n >= sizeof(lower)) n = sizeof(lower) - 1;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    lower[n] = '\0';
+    for (int i = 0; kFLEXingDFStrongHints[i] != NULL; i++) {
+        if (strcmp(kFLEXingDFStrongHints[i], "advert") == 0) continue;   // 旧表没有 advert
+        if (strstr(lower, kFLEXingDFStrongHints[i]) != NULL) return YES;
+    }
+    return NO;
+}
+
+// 影子采样：新判据 YES、旧判据 NO 的类名计数（按类名去重，上限 64）。只写诊断，不改行为。
+static volatile int32_t gDFShadowNewOnly = 0;
+static NSMutableDictionary<NSString *, NSNumber *> *gDFShadowClasses;
+static NSLock *gDFShadowLock;
+static void FLEXingDFRecordShadowSampleIfNewOnly(NSString *name) {
+    if (name.length == 0) return;
+    const char *raw = name.UTF8String;
+    BOOL legacy = FLEXingDFHasAdWordLegacy(raw) || FLEXingDFHasSDKHintLegacy(raw);
+    if (legacy) return;   // 旧判据也 YES：不算新增判据样本
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gDFShadowClasses = [NSMutableDictionary dictionary];
+        gDFShadowLock = [NSLock new];
+    });
+    [gDFShadowLock lock];
+    NSNumber *old = gDFShadowClasses[name];
+    if (old || gDFShadowClasses.count < 64) {
+        gDFShadowClasses[name] = @(old.integerValue + 1);
+        __sync_fetch_and_add(&gDFShadowNewOnly, 1);
+    }
+    [gDFShadowLock unlock];
+}
+
 static BOOL FLEXingDFClassNameLooksLikeAd(NSString *name);
+static NSDictionary<NSString *, id> *FLEXingDFShadowSamplesDiagnostics(void);
 
 /// 广告「类族根」：沿父类链向上找到最高的「仍带广告语义」的类。
 /// 只记叶子没用——同一广告位的样式子类（大图 / 竖图 / 视频）是兄弟关系，
@@ -174,7 +252,9 @@ static BOOL FLEXingDFClassNameLooksLikeAd(NSString *name) {
         return NO;
     }
     const char *raw = name.UTF8String;
-    return FLEXingDFHasAdWord(raw) || FLEXingDFHasSDKHint(raw);
+    BOOL verdict = FLEXingDFHasAdWord(raw) || FLEXingDFHasSDKHint(raw);
+    if (verdict) FLEXingDFRecordShadowSampleIfNewOnly(name);
+    return verdict;
 }
 
 /// 第 1 层答案：**纯类名硬证据**，输入只有「类名 + 父类链」。词表是编译期
@@ -332,20 +412,107 @@ static void FLEXingDFRecordDrop(FLEXingDFHook *hook, NSString *className) {
 }
 
 /// 过滤数组里的广告条目。非数组、空数组、没有广告时原样返回（保持对象身份）。
+#pragma mark - 广告标记 getter（2026-12-09，外部插件规则 v2）
+
+// 信息流里相当一部分广告条目「类名不像广告」，只能靠字段区分：
+//   Instagram IGFeedItem.isSponsored / Twitter TFNTwitterStatus.isPromoted / IT之家 isAdvertise …
+// 这一步只在「类名硬证据 + 记忆」都判 NO 之后才跑，命中**绝不写记忆**
+// （IGFeedItem 是通用条目类，写进记忆等于以后整列表都删）。
+static const char * const kFLEXingDFMarkerSelectors[] = {
+    "isSponsored", "isPromoted", "isAd", "isAdvertisement", "isAdvertise",
+    "isAdvert", "isAdv", "isAdvertising", NULL
+};
+static volatile int32_t gDFMarkerDrops = 0;
+static volatile int32_t gDFMarkerPoisonSkips = 0;
+
+/// 条目「具体类」上找 0 参、返回 BOOL/char 的广告标记方法，按类名缓存（@"" = 没有）。
+/// 只在拿到活实例时调用（类已初始化），只用 class_copyMethodList，不走消息转发。
+static NSCache<NSString *, NSString *> *FLEXingDFMarkerCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = kDFAnswerTableLimit; });
+    return cache;
+}
+
+static SEL FLEXingDFMarkerSelectorForClass(Class cls, NSString *className) {
+    if (!cls || className.length == 0) return NULL;
+    NSString *cached = [FLEXingDFMarkerCache() objectForKey:className];
+    if (cached) return cached.length > 0 ? NSSelectorFromString(cached) : NULL;
+    NSString *found = @"";
+    Class cursor = cls;
+    NSInteger guard = 0;
+    while (cursor && cursor != [NSObject class] && guard++ < 4 && found.length == 0) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cursor, &count);
+        for (unsigned int i = 0; i < count && found.length == 0; i++) {
+            const char *name = sel_getName(method_getName(methods[i]));
+            if (!name) continue;
+            for (int k = 0; kFLEXingDFMarkerSelectors[k] != NULL; k++) {
+                if (strcmp(name, kFLEXingDFMarkerSelectors[k]) != 0) continue;
+                if (method_getNumberOfArguments(methods[i]) != 2) break;
+                char rt[8] = {0};
+                method_getReturnType(methods[i], rt, sizeof(rt));
+                if (rt[0] == 'B' || rt[0] == 'c') found = [NSString stringWithUTF8String:name];
+                break;
+            }
+        }
+        free(methods);
+        cursor = class_getSuperclass(cursor);
+    }
+    [FLEXingDFMarkerCache() setObject:found forKey:className];
+    return found.length > 0 ? NSSelectorFromString(found) : NULL;
+}
+
+static BOOL FLEXingDFItemHasAdMarker(id item) {
+    if (!item || item == [NSNull null]) return NO;
+    if ([item isKindOfClass:[NSString class]] || [item isKindOfClass:[NSNumber class]] ||
+        [item isKindOfClass:[NSArray class]] || [item isKindOfClass:[NSDictionary class]] ||
+        [item isKindOfClass:[NSSet class]] || [item isKindOfClass:[NSData class]]) return NO;
+    @try {
+        Class cls = object_getClass(item);
+        NSString *className = NSStringFromClass(cls);
+        if (gDFBundleID.length > 0 && FLEXingAdMemoryIsRejectedClass(gDFBundleID, className)) return NO;
+        SEL sel = FLEXingDFMarkerSelectorForClass(cls, className);
+        if (!sel) return NO;
+        return ((BOOL (*)(id, SEL))objc_msgSend)(item, sel);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
 static id FLEXingDFFilterItems(id items, FLEXingDFHook *hook) {
     if (![items isKindOfClass:[NSArray class]]) return items;
     NSArray *array = (NSArray *)items;
     if (array.count == 0) return items;
 
     NSMutableArray *kept = [NSMutableArray arrayWithCapacity:array.count];
+    NSMutableArray *markerCandidates = [NSMutableArray array];
+    NSMutableArray *afterName = [NSMutableArray arrayWithCapacity:array.count];
     BOOL dropped = NO;
     for (id item in array) {
         if (!FLEXingDFItemLooksLikeAd(item)) {
-            [kept addObject:item];
+            [afterName addObject:item];
             continue;
         }
         dropped = YES;
         FLEXingDFRecordDrop(hook, NSStringFromClass([item class]));
+    }
+    // 第 3 步：广告标记 getter。毒化保护：一次 ≥3 条的数组里全部命中 = 字段语义不对
+    // （例如 isAd 被 App 用作别的意思），本轮不按标记剔除，避免整屏删空。
+    NSUInteger markerHits = 0;
+    for (id item in afterName) {
+        if (FLEXingDFItemHasAdMarker(item)) { markerHits++; [markerCandidates addObject:item]; }
+    }
+    BOOL markerPoisoned = markerHits > 0 && afterName.count >= 3 && markerHits == afterName.count;
+    if (markerPoisoned) __sync_fetch_and_add(&gDFMarkerPoisonSkips, 1);
+    for (id item in afterName) {
+        if (markerHits > 0 && !markerPoisoned && [markerCandidates indexOfObjectIdenticalTo:item] != NSNotFound) {
+            dropped = YES;
+            __sync_fetch_and_add(&gDFMarkerDrops, 1);
+            FLEXingDFRecordDrop(hook, [NSString stringWithFormat:@"%@(marker)", NSStringFromClass([item class])]);
+            continue;
+        }
+        [kept addObject:item];
     }
     // 没有广告时返回原数组，保持对象身份，避免影响依赖指针比较的逻辑。
     return dropped ? kept : items;
@@ -497,7 +664,9 @@ static NSUInteger FLEXingDFInstallHooksForClass(Class cls) {
 
         IMP newIMP = FLEXingDFMakeIMP(hook, argc);
         if (!newIMP) continue;
-        method_setImplementation(method, newIMP);
+        IMP prev = FLEXingHookRegistryInstall(method, cls, method_getName(method), NO, key, newIMP);
+        if (!prev) continue;
+        hook.originalIMP = prev;
 
         [FLEXingDFLock() lock];
         [FLEXingDFHookKeys() addObject:key];
@@ -599,8 +768,9 @@ static void FLEXingDFScheduleScans(void) {
         snapshot = [FLEXingDFHooks() copy];
     }
     for (FLEXingDFHook *hook in snapshot) {
-        if (hook.addedMethod || !hook.method || !hook.originalIMP) continue;
-        method_setImplementation(hook.method, hook.originalIMP);
+        if (hook.addedMethod || !hook.cls || hook.selector.length == 0) continue;
+        NSString *key = [NSString stringWithFormat:@"%s.%@", class_getName(hook.cls), hook.selector];
+        FLEXingHookRegistryRestore(hook.cls, NSSelectorFromString(hook.selector), NO, key);
     }
     NSLog(@"[FlexPatch] 信息流广告数据层过滤：已停止（恢复 %lu 个方法）",
           (unsigned long)snapshot.count);
@@ -642,7 +812,34 @@ static void FLEXingDFScheduleScans(void) {
             @"nameAnswerMisses": @(nameMisses),
             @"nameAnswerHitRatePercent": @(nameRate),
         },
+        @"markerDrops": @(__sync_fetch_and_add(&gDFMarkerDrops, 0)),
+        @"markerPoisonSkips": @(__sync_fetch_and_add(&gDFMarkerPoisonSkips, 0)),
+        @"shadowSamples": FLEXingDFShadowSamplesDiagnostics(),
     };
 }
 
 @end
+
+/// 影子采样诊断：新判据 YES、旧判据 NO 的类（按命中次数降序，最多 40 个）。
+static NSDictionary<NSString *, id> *FLEXingDFShadowSamplesDiagnostics(void) {
+    NSMutableArray *rows = [NSMutableArray array];
+    if (gDFShadowClasses && gDFShadowLock) {
+        [gDFShadowLock lock];
+        NSArray<NSString *> *keys = [gDFShadowClasses.allKeys sortedArrayUsingComparator:
+            ^NSComparisonResult(NSString *a, NSString *b) {
+                return [gDFShadowClasses[b] compare:gDFShadowClasses[a]];
+            }];
+        for (NSString *k in keys) {
+            if (rows.count >= 40) break;
+            [rows addObject:@{ @"class": k, @"count": gDFShadowClasses[k] }];
+        }
+        [gDFShadowLock unlock];
+    }
+    return @{
+        @"newOnlyTotal": @(__sync_fetch_and_add(&gDFShadowNewOnly, 0)),
+        @"distinctClasses": @(rows.count),
+        @"classes": rows,
+        @"reading": @"newOnly = 新判据判 YES、旧判据判 NO 的类。它只说明这些类在真实 App 里出现并被新判据捞到；"
+                    "若某类长期只出现在这里、却从未带来有效剔除，说明新判据权重可能偏高。",
+    };
+}

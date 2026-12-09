@@ -9,8 +9,55 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingAdEvidenceModel.h"
 #import "FLEXingAdSDKPresets.h"
+#import "Shared/FLEXingExternalAdLexicon.h"
 #import "FLEXingOcclusionAnalyzer.h"
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
+
+#pragma mark - 外部插件已验证的广告方法（2026-12-09，规则 v2 · P1-4）
+
+/// 类（含 ≤2 层父类）是否实现了三方插件实际 hook 过的广告控制方法。
+/// 只对「活视图的具体类」调用（已初始化），主线程、class_copyMethodList、按类名缓存，
+/// 不走 class_getInstanceMethod（MEMORY §8）。
+static BOOL FLEXingScorerClassHasVerifiedAdMethod(Class cls) {
+    if (!cls) return NO;
+    static NSCache<NSString *, NSNumber *> *cache;
+    static NSSet<NSString *> *verified;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 2048;
+        verified = [NSSet setWithArray:@[
+            @"isAdValid", @"adValid", @"setAdModel:", @"setAdSlot:", @"setAdslot:",
+            @"setAdType:", @"setAdManager:", @"setNativeAd:", @"loadAdData", @"loadAd",
+            @"loadAd:", @"showAd:", @"showAd", @"skipAd", @"closeAd", @"setSplashView:",
+            @"setAdInfo:", @"setSplashAd:", @"setAdView:", @"setAdItem:", @"showSplashAd",
+            @"refreshAd", @"setAdConfig:", @"setAdvert:", @"setAds:",
+        ]];
+    });
+    NSString *name = NSStringFromClass(cls);
+    if (name.length == 0) return NO;
+    NSNumber *cached = [cache objectForKey:name];
+    if (cached) return cached.boolValue;
+    BOOL hit = NO;
+    Class cursor = cls;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 3 && !hit) {
+        const char *cn = class_getName(cursor);
+        if (cn && (strncmp(cn, "UI", 2) == 0 || strncmp(cn, "_UI", 3) == 0 ||
+                   strncmp(cn, "NS", 2) == 0)) break;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cursor, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
+            if (sel && [verified containsObject:sel]) { hit = YES; break; }
+        }
+        free(methods);
+        cursor = class_getSuperclass(cursor);
+    }
+    [cache setObject:@(hit) forKey:name];
+    return hit;
+}
 
 NSString * const FLEXingElementScoreDimensionText        = @"text";
 NSString * const FLEXingElementScoreDimensionClass       = @"class";
@@ -311,6 +358,24 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
     }
     BOOL sdkHit = sdkName.length > 0;
     CGFloat sdkScore = sdkHit ? 0.9 : 0.5;
+    // P1-4：实现了外部插件验证过的广告方法 → SDK 命中时加强为方法级证据；
+    // 只有方法、没有 SDK 前缀时给 D1/D11 中等加分，不豁免 D14 钳制。
+    BOOL verifiedAdMethod = FLEXingScorerClassHasVerifiedAdMethod(view.class);
+    if (verifiedAdMethod) {
+        if (sdkHit) {
+            sdkScore = 1.0;
+        } else {
+            sdkScore = MAX(sdkScore, 0.72);
+            if (classScore >= 0.0) classScore = MAX(classScore, 0.65);   // 负向/保护类不抬分
+        }
+        [reasons addObject:@"实现了外部插件验证过的广告方法（isAdValid / setAdModel: / loadAdData …）"];
+    }
+    // P2：外部情报库（三方插件实际 hook 过的精确类名）。只作评分证据，不写记忆。
+    if (FLEXingExternalLexiconIsKnownAdClass(bundleID, className)) {
+        sdkScore = MAX(sdkScore, sdkHit ? 1.0 : 0.85);
+        if (classScore >= 0.0) classScore = MAX(classScore, 0.8);
+        [reasons addObject:@"外部情报库：三方去广告插件处理过的广告类"];
+    }
     BOOL classSDKOverlap = sdkHit && classScore >= 0.8;
 
     // D4 必须联合 D1/D2/D10/D11 任一命中才给出高分（§8 风险边界）。

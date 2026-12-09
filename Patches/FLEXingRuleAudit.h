@@ -48,6 +48,10 @@ NSString *FLEXingRuleAuditVerdictDisplayName(NSString * _Nullable verdictKey);
 /// 本轮规则是否值得用户在意的（有问题）。
 BOOL FLEXingRuleAuditEntryHasProblem(NSDictionary * _Nullable entry);
 
+/// 是否建议「待复查 / 停用」：跨 App 版本持续无效，或样本足够但无效占多数。
+/// 只做建议，不会自动修改规则；页面提供一键停用入口。
+BOOL FLEXingRuleAuditEntryShouldRetire(NSDictionary * _Nullable entry);
+
 @interface FLEXingRuleAudit : NSObject
 
 + (instancetype)sharedAudit;

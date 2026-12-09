@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.42-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.43-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -84,6 +84,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.43 审查闭环：钩子仲裁、跨启动降级与防误伤**：① 新增 `FLEXingHookRegistry` 全局钩子仲裁——以 `(class, selector, isClassMethod)` 为 key 记录 baseIMP 与 owner 栈，安装返回「安装前实现」保持链式调用，卸载只摘自己的 owner；不在链顶时先标记 revoked，绝不把别人的钩子覆盖成过期实现，诊断 `modules.hookRegistry.conflictCount` 可直接看到多模块踩同一 selector。开屏终结、整页广告位接管、数据层过滤三处已接入。② 整页广告位接管补跨启动降级：按「模块 + App + 版本」落盘 `disabledClasses` 与 pending/stable 状态，装钩后 8 秒内异常退出则下次冷启动停用该模块，版本升级后自动重试；主动 stop 不算崩溃。③ S2 定时器 fire 前校验 action 语义（`countdown/tick/remain/left/time/timer` 白名单），并在屏上能看到倒计时时要求数字真的变小才继续，避免把埋点 / 轮询 / 心跳的 1 秒重复定时器连着点 15 次。④ 外部情报库支持容器热更新：`Library/Preferences/flexing.externalrules.plist` 的 version 高于内嵌表且 sdkClasses 为非空数组才覆盖，否则继续用内嵌兜底，诊断输出 `overrideLoaded / overrideVersion`。⑤ 规则健康检查：按 App 版本累计无效次数（`badRuns`），连续 2 版无效或单版本无效占多数时标「待复查 / 建议停用」，规则检查列表支持左滑一键停用，诊断包新增 `retireCandidates`。⑥ 数据层判据加线上影子采样：新判据 YES、旧判据 NO 的类按类名去重计数，写入 `modules.feedAdDataFilter.shadowSamples`，用于判断新增判据在实际 App 里的覆盖是否值得维持。control / 两个 Info.plist / README 同步升版 1.7.43。
 
   **1.7.42 启动广告从「盖住画面」升级为「时间失效 / 不启动」**：① 新增时间层控制点——`countdown / remainingTime / adTime / skipSeco / tick / timerFire` 等选择器进入方法控制点识别；setter 支持浮点参数置 0，getter 返回 0，`void` 的 tick / countDown 计时驱动**不生成建议**（跳过会把倒计时冻住、开屏永不结束），但 `skipCountdown / endCountdown` 这类「立刻结束」动作保留；对象型返回也不自动生成。② 根除层补充 `requestLaunch / loadLaunch / launchAdRequest / fetchAd / startRequest / shouldLaunchAd` 等请求/预加载命名。③ 开屏类方法控制点统一抬权到 92+ 并排在最前（全局扫描有 120 条上限，旧逻辑会把开屏建议排在几十条信息流数据层建议之后直接截掉）；开屏类每个类多留 3 条建议，避免「倒计时」被 maxCount=3 截断。④ 清扫时若存在真正的开屏根除点（倒计时归零 / 拦截请求 / 结束动作），**启动广告不再写类级隐藏规则**，改为自动并入这些方法级 L1 规则并落盘——只拦埋点、纯统计的 helper 不计入，仍保留隐藏兜底。⑤ `FLEXingLaunchLifecycleAnalyzer` 增加 `timeUp / countdownEnd / countdownFinish / skipAd / closeAd` 等「倒计时走完即结束」落点。control / 两个 Info.plist / README 同步升版 1.7.42。
 

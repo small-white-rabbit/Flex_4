@@ -8,6 +8,7 @@
 
 #import "FLEXingAppConfig.h"
 #import "FLEXingConfig.h"
+#import "FLEXingExternalAdLexicon.h"
 
 // plist key 常量（新增字段）
 static NSString * const kPatchesEnabled        = @"PatchesEnabled";
@@ -240,7 +241,10 @@ NSNumber *FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier) {
 BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
     NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleIdentifier);
     if (override) return override.boolValue;
-    return FLEXingGetAdSkipFallbackEnabled();
+    if (FLEXingGetAdSkipFallbackEnabled()) return YES;
+    // 2026-12-09（方案 §3「开关口径」）：外部情报库里有本 App 开屏预防条目的，
+    // 「开屏处理」默认开；用户在单 App 设置里显式关闭（override=NO）仍然优先。
+    return FLEXingExternalLexiconHasSplashRulesForBundle(bundleIdentifier);
 }
 
 // ─── 启动广告跳过位置记忆 ──────────────────────────────────────────────────────

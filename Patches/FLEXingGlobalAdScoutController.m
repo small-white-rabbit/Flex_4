@@ -72,7 +72,10 @@
 #import "FLEXingRuleModel.h"
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
+#import "FLEXingRuleBridge.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingLaunchAdTerminator.h"
+#import "Shared/FLEXingExternalAdLexicon.h"
 #import "FLEXingAppConfig.h"
 #import "Shared/FLEXingConfig.h"
 #import <objc/runtime.h>
@@ -1154,6 +1157,12 @@ static const NSInteger kFLEXingMaxLearnedTapTries = 2;
 // 用「触发前 YES → 验证时 NO」补一条广告确实消失的判据，且打偏时广告仍在，不会误固化。
 static BOOL gFLEXingPendingHadAdContext = NO;
 static BOOL gFLEXingLearnedPointSaved = NO;
+// 2026-12-09（方案 §3 S3）：「看上去消失」必须稳定 ≥0.5 秒、且开屏不再活跃才算成功；
+// 窗口末端 flush 时跳过稳定等待（否则最后一次触发永远等不到确认）。
+static NSTimeInterval gFLEXingPendingGoneSince = 0;
+static BOOL gFLEXingPendingFlushing = NO;
+static NSInteger gFLEXingTerminatorAttempts = 0;
+static const NSInteger kFLEXingMaxTerminatorAttempts = 4;
 
 // 钩子武装状态与武装时刻（单调时钟，窗口从「武装」而非「dylib 加载」算起）。
 // 位置记忆抢跑段也要读，故提到 hook 段之前统一定义，避免隐式声明。
@@ -1188,6 +1197,11 @@ static void FLEXingScoutCapturePendingPoint(UIView *anchor) {
 static void FLEXingScoutPersistLearnedPoint(NSString *channel) {
     // 幂等：watcher 退出点会再 flush 一次，避免重复累加 hits / 重复写盘。
     if (gFLEXingLearnedPointSaved) return;
+    // 只靠 S1 / S2（结束信号 / 定时器）成功时没有点击坐标，不能落盘成「跳过按钮位置」。
+    if ([channel hasPrefix:@"term."] && ![channel containsString:@"+"]) {
+        FLEXingTraceLaunch(@"adskip.learned.save", @"NO：本次由结束信号层完成，无点击坐标");
+        return;
+    }
     if (!gFLEXingPendingPointValid) {
         // 不留无声失败：anchor 在登记时还没入窗（拿不到 window 换屏幕坐标）时，
         // 诊断页要能直接看到原因，而不是只显示「未学习」。
@@ -1258,6 +1272,79 @@ static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
     }
 }
 
+/// 窗口类名是否属于系统输入 / 提示窗口（键盘、文本特效、状态栏等），这类提升层级窗口不算开屏。
+static BOOL FLEXingScoutIsSystemOverlayWindow(UIWindow *w) {
+    NSString *cls = NSStringFromClass(w.class) ?: @"";
+    return [cls hasPrefix:@"FLEX"] || [cls containsString:@"Keyboard"] ||
+           [cls containsString:@"TextEffects"] || [cls containsString:@"RemoteKeyboard"] ||
+           [cls containsString:@"StatusBar"] || [cls containsString:@"Shim"];
+}
+
+static UIViewController *FLEXingScoutTopViewController(UIViewController *root) {
+    UIViewController *vc = root;
+    NSInteger guard = 0;
+    while (vc && guard++ < 12) {
+        if (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+            vc = vc.presentedViewController;
+        } else if ([vc isKindOfClass:UINavigationController.class] &&
+                   ((UINavigationController *)vc).topViewController) {
+            vc = ((UINavigationController *)vc).topViewController;
+        } else if ([vc isKindOfClass:UITabBarController.class] &&
+                   ((UITabBarController *)vc).selectedViewController) {
+            vc = ((UITabBarController *)vc).selectedViewController;
+        } else break;
+    }
+    return vc;
+}
+
+/// 开屏是否仍「活着」：提升层级的开屏窗口仍可见 / 顶层 VC 仍是开屏类 / 屏上仍有递减中的倒计时。
+/// S3 用它区分「广告真结束了」和「只是被藏起来、App 还在等」。
+static BOOL FLEXingScoutSplashStillActive(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) return NO;
+    for (UIWindow *w in app.windows) {
+        if (w.hidden || w.alpha <= 0.01 || FLEXingScoutIsSystemOverlayWindow(w)) continue;
+        NSString *wcls = NSStringFromClass(w.class) ?: @"";
+        UIViewController *top = FLEXingScoutTopViewController(w.rootViewController);
+        NSString *topCls = top ? NSStringFromClass(top.class) : @"";
+        BOOL elevated = w.windowLevel > UIWindowLevelNormal + 0.5;
+        if (FLEXingLaunchAdTerminatorClassLooksLaunch(topCls) &&
+            !FLEXingLaunchAdTerminatorViewHiddenByRule(top.viewIfLoaded)) return YES;
+        if (elevated && FLEXingLaunchAdTerminatorClassLooksLaunch(wcls)) return YES;
+        // 屏上倒计时 + 跳过 / 广告文案同窗出现：开屏仍在计时。
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithArray:w.subviews];
+        NSInteger visited = 0;
+        BOOL countdown = NO, adWord = NO;
+        while (stack.count > 0 && visited < 120) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            visited++;
+            if (v.hidden || v.alpha <= 0.01) continue;
+            NSString *t = FLEXingScoutTextFromView(v);
+            if (t.length > 0) {
+                if (FLEXingScoutIsCountdownText(t)) countdown = YES;
+                if (FLEXingScoutTextIsAdSignal(t) || FLEXingScoutTextContainsAdSkipWord(t)) adWord = YES;
+                if (countdown && adWord) return YES;
+            }
+            if (v.subviews.count > 0) [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    return NO;
+}
+
+/// 没有 pending 锚点时给 S1 找一个开屏视图做拥有者链起点：顶层开屏 VC 的 view / 开屏窗口。
+static UIView *FLEXingScoutSplashAnchorView(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || FLEXingScoutIsSystemOverlayWindow(w)) continue;
+        UIViewController *top = FLEXingScoutTopViewController(w.rootViewController);
+        if (top && FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(top.class)) && top.viewIfLoaded)
+            return top.viewIfLoaded;
+        if (w.windowLevel > UIWindowLevelNormal + 0.5 &&
+            FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(w.class))) return w;
+    }
+    return nil;
+}
+
 /// 每轮扫描开头调用：复核上一次触发是否真的让广告容器消失。
 /// 返回 YES 表示可以收尾（已确认成功，或已达尝试上限放弃）。
 static BOOL FLEXingScoutValidatePendingSkip(void) {
@@ -1281,7 +1368,33 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
         // 说明广告走了。打偏时广告仍在，这个条件不会成立，不会固化错误坐标。
         if (!gone && gFLEXingPendingHadAdContext && NSThread.isMainThread &&
             !FLEXingScoutHasLaunchAdContext()) gone = YES;
+        // ads 自己的隐藏类规则把容器藏了 ≠ 广告结束（App 仍在等倒计时）。
+        if (gone && anchor.window && FLEXingLaunchAdTerminatorViewHiddenByRule(anchor)) {
+            FLEXingTraceLaunch(@"adskip.validate.hiddenByRule", NSStringFromClass(anchor.class) ?: @"?");
+            gone = NO;
+        }
     }
+    // S3：视觉上消失还不够，开屏窗口 / 开屏 VC / 倒计时仍在 → 继续走结束信号层。
+    if (gone && NSThread.isMainThread && FLEXingScoutSplashStillActive()) {
+        FLEXingTraceLaunch(@"adskip.validate.stillActive",
+            [NSString stringWithFormat:@"channel=%@", gFLEXingPendingChannel]);
+        if (gFLEXingTerminatorAttempts < kFLEXingMaxTerminatorAttempts) {
+            gFLEXingTerminatorAttempts++;
+            NSString *layer = nil;
+            if (FLEXingLaunchAdTerminatorFinishSplash(anchor ?: FLEXingScoutSplashAnchorView(), &layer)) {
+                gFLEXingPendingChannel = [gFLEXingPendingChannel stringByAppendingFormat:@"+term.%@", layer ?: @"?"];
+                FLEXingTraceLaunch(@"adskip.layer", layer ?: @"?");
+            }
+        }
+        gFLEXingPendingGoneSince = 0;
+        return NO;
+    }
+    if (gone && !gFLEXingPendingFlushing) {
+        NSTimeInterval now = FLEXingProcessElapsedSinceLaunch();
+        if (gFLEXingPendingGoneSince <= 0) { gFLEXingPendingGoneSince = now; return NO; }
+        if (now - gFLEXingPendingGoneSince < 0.5) return NO;
+    }
+    if (!gone) gFLEXingPendingGoneSince = 0;
     if (gone) {
         FLEXingTraceLaunch(@"adskip.confirmed",
             [NSString stringWithFormat:@"channel=%@ tries=%ld",
@@ -1302,7 +1415,9 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
 /// 坐标也就永远不落盘 —— 这是「看着跳过了，独立 App 却显示未学习」的成因之一。
 void FLEXingScoutFlushLaunchSkipPending(void) {
     if (gFLEXingPendingChannel.length == 0) return;
+    gFLEXingPendingFlushing = YES;
     FLEXingScoutValidatePendingSkip();
+    gFLEXingPendingFlushing = NO;
 }
 
 #pragma mark - 位置记忆抢跑（识别前的第一击）
@@ -1652,6 +1767,8 @@ static void FLEXingScoutInstallLaunchSkipHooks(void) {
 
 void FLEXingScoutArmLaunchSkipHooks(void) {
     FLEXingScoutInstallLaunchSkipHooks();
+    // S2：同一窗口内记录开屏相关的重复定时器（窗口结束随 Disarm 还原）。
+    FLEXingLaunchAdTerminatorArmTimerCapture();
     gFLEXingLaunchSkipArmedAt = FLEXingProcessElapsedSinceLaunch();
     gFLEXingLaunchSkipArmed = YES;
     FLEXingTraceLaunch(@"adskip.hooks.armed",
@@ -1680,6 +1797,7 @@ void FLEXingScoutDisarmLaunchSkipHooks(void) {
     FLEXING_RESTORE(UIView.class, @selector(didMoveToWindow),
                     FLEXingScoutHookedDidMoveToWindow, gOrigDidMoveToWindow);
 #undef FLEXING_RESTORE
+    FLEXingLaunchAdTerminatorDisarmTimerCapture();
     FLEXingTraceLaunch(@"adskip.hooks.disarmed", @"restored=YES");
 }
 
@@ -1836,7 +1954,30 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         // 阶段 2：上下文已完整。广告上下文 = 窗口文本信号 || 提升层级 || 广告类名窗口。
         // 严格跳过词优先；右上角小按钮放宽到关闭词 / 关闭符号 / 无文字纯图片按钮。
         BOOL adContext = windowAdSignal || elevatedWindow || adClassWindow || hasFullScreenAdOverlay;
-        for (UIView *view in candidates) {
+
+        // 2026-12-09（方案 §3）：识别到开屏后先「让它结束」—— S2 连续 fire 开屏定时器（App 自己
+        // 的倒计时走完、自己收尾），S1 沿拥有者链调结束回调 / 进主页方法。点击链降为兜底。
+        // 同样只在可注入（开屏自己的窗口 / 铺满整屏的开屏容器）且有广告上下文时做。
+        if (!triggered && mayInject && adContext &&
+            gFLEXingTerminatorAttempts < kFLEXingMaxTerminatorAttempts) {
+            UIView *anchorView = nil;
+            for (UIView *c in candidates) {
+                if (FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(c.class))) { anchorView = c; break; }
+            }
+            if (!anchorView) anchorView = candidates.firstObject ?: FLEXingScoutSplashAnchorView();
+            if (!anchorView && window.subviews.count > 0) anchorView = window.subviews.lastObject;
+            NSString *layer = nil;
+            if (anchorView) {
+                gFLEXingTerminatorAttempts++;
+                if (FLEXingLaunchAdTerminatorFinishSplash(anchorView, &layer)) {
+                    FLEXingTraceLaunch(@"adskip.layer", layer ?: @"?");
+                    FLEXingScoutRegisterPendingSkip(anchorView, [@"term." stringByAppendingString:layer ?: @"?"]);
+                    triggered = YES;
+                }
+            }
+        }
+        // 结束信号层本轮已发起 → 不再叠加点击，交给下一轮 validate 复核。
+        for (UIView *view in (triggered ? @[] : candidates)) {
             NSString *text = FLEXingScoutTextFromView(view);
             NSString *className = NSStringFromClass(view.class) ?: @"";
             BOOL skipWord = FLEXingScoutTextMatchesAdSkip(text, NO);
@@ -3021,8 +3162,126 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 /// present 会二次改宽度），用 sizeToFit 的旧宽度算高度会导致刚载入时文字错位。
 /// 这里缓存文本，先定宽度再 sizeThatFits 算高度，并在 viewDidLayoutSubviews 里按真实
 /// 宽度重排，彻底解决初次载入错位。
+/// 外部情报行（方案 P2-2）：本 App 在外部情报库里有多少已知广告类、当前进程里在场多少。
+/// 在场判定只用 objc_getClass 按名字查（不触发 +initialize，不枚举全类表）。
+static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
+    static NSString *line;
+    static NSInteger present = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        NSArray<NSString *> *classes = FLEXingExternalLexiconAdClassesForBundle(bundleID);
+        NSInteger splash = FLEXingExternalLexiconSplashEntriesForBundle(bundleID).count;
+        for (NSString *c in classes) {
+            NSString *bare = [c hasPrefix:@"+"] ? [c substringFromIndex:1] : c;
+            if (objc_getClass(bare.UTF8String)) present++;
+        }
+        if (classes.count == 0) { line = @""; return; }
+        NSString *gate = FLEXingExternalLexiconPluginGateForBundle(bundleID);
+        line = [NSString stringWithFormat:@"外部情报：本 App 已知广告类 %lu 个，当前在场 %ld 个；开屏预防条目 %ld 条%@。点此生成草稿规则（停用状态）。",
+                (unsigned long)classes.count, (long)present, (long)splash,
+                gate.length ? [NSString stringWithFormat:@"（情报针对 v%@，可能已过期）", gate] : @""];
+    });
+    if (outPresent) *outPresent = present;
+    return line;
+}
+
+/// 点外部情报行：把本 App 在场类的外部规则生成为「停用状态」的草稿规则，用户在规则页逐条启用。
+- (void)_externalIntelTapped {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSMutableArray *entries = [NSMutableArray arrayWithArray:FLEXingExternalLexiconSplashEntriesForBundle(bundleID)];
+    for (NSDictionary *e in FLEXingExternalLexiconStrongEntriesForBundle(bundleID)) {
+        NSMutableDictionary *m = [e mutableCopy]; m[@"strong"] = @YES; [entries addObject:m];
+    }
+    NSMutableArray<FLEXingRule *> *drafts = [NSMutableArray array];
+    NSSet *existing = [NSSet setWithArray:[[[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]
+                                            valueForKey:@"deduplicationKey"] ?: @[]];
+    for (NSDictionary *e in entries) {
+        NSString *cls = e[@"class"], *selName = e[@"selector"];
+        BOOL meta = [cls hasPrefix:@"+"];
+        NSString *bare = meta ? [cls substringFromIndex:1] : cls;
+        Class c = objc_getClass(bare.UTF8String);
+        if (!c) continue;
+        if (meta) c = object_getClass(c);
+        // 具体类、主线程、只用 class_copyMethodList 找方法与类型编码。
+        NSString *encoding = nil;
+        Class cursor = c; NSInteger guard = 0;
+        SEL sel = NSSelectorFromString(selName);
+        while (cursor && guard++ < 6 && !encoding) {
+            unsigned int n = 0; Method *ms = class_copyMethodList(cursor, &n);
+            for (unsigned int i = 0; i < n; i++) if (method_getName(ms[i]) == sel) {
+                const char *te = method_getTypeEncoding(ms[i]); if (te) encoding = @(te); break;
+            }
+            free(ms); cursor = class_getSuperclass(cursor);
+        }
+        if (!encoding) continue;
+        FLEXingRule *rule = [[FLEXingRuleBridge sharedBridge] draftL1RuleFromClass:bare selector:selName
+                                                                     isClassMethod:meta typeEncoding:encoding bundleID:bundleID];
+        if (!rule || [existing containsObject:rule.deduplicationKey]) continue;
+        NSInteger kind = [e[@"kind"] integerValue];
+        char rt = encoding.length > 0 ? [encoding characterAtIndex:0] : 'v';
+        if ((kind == 1 || kind == 2) && rt != '@' && rt != 'v') {
+            rule.action = FLEXingRuleActionReturnValue;
+            rule.value = kind == 2 ? @"1" : @"0";
+        } else {
+            rule.action = FLEXingRuleActionSkip;
+        }
+        rule.enabled = NO;
+        rule.name = [NSString stringWithFormat:@"外部情报%@ · %@ %@", [e[@"strong"] boolValue] ? @"（强力档）" : @"",
+                     cls, selName];
+        rule.note = @"外部情报草稿：来自三方去广告插件逆向规则，默认停用，请确认后启用";
+        [drafts addObject:rule];
+    }
+    // 数据层模板（方案 P1-3）：外部插件验证过的「列表数据出口 + 判据」→ FilterAdItems 草稿。
+    // 模板没有字段键（只有条目类判定）时留空 adFilterKeys，走学习型默认。
+    for (NSDictionary *t in FLEXingExternalLexiconDataFilterTemplatesForBundle(bundleID)) {
+        NSString *cls = t[@"class"], *selName = t[@"selector"];
+        Class c = objc_getClass(cls.UTF8String);
+        if (!c) continue;
+        SEL sel = NSSelectorFromString(selName);
+        NSString *encoding = nil;
+        Class cursor = c; NSInteger guard = 0;
+        while (cursor && guard++ < 6 && !encoding) {
+            unsigned int n = 0; Method *ms = class_copyMethodList(cursor, &n);
+            for (unsigned int i = 0; i < n; i++) if (method_getName(ms[i]) == sel) {
+                const char *te = method_getTypeEncoding(ms[i]); if (te) encoding = @(te); break;
+            }
+            free(ms); cursor = class_getSuperclass(cursor);
+        }
+        if (!encoding || ![encoding hasPrefix:@"@"]) continue;
+        FLEXingRule *rule = [[FLEXingRuleBridge sharedBridge] draftL1RuleFromClass:cls selector:selName
+                                                                     isClassMethod:NO typeEncoding:encoding bundleID:bundleID];
+        if (!rule) continue;
+        rule.action = FLEXingRuleActionFilterAdItems;
+        rule.valueType = FLEXingRuleValueTypeVoid;
+        rule.value = nil;
+        NSString *keys = t[@"keys"];
+        rule.adFilterKeys = keys.length > 0 ? keys : nil;
+        if ([existing containsObject:rule.deduplicationKey]) continue;
+        rule.enabled = NO;
+        rule.name = [NSString stringWithFormat:@"外部情报 · 数据层 %@ %@", cls, selName];
+        rule.note = [NSString stringWithFormat:@"外部情报草稿：条目类 %@；默认停用，请确认后启用", t[@"itemClasses"] ?: @""];
+        [drafts addObject:rule];
+    }
+    if (drafts.count == 0) {
+        FLEXingShowNotice(@"外部情报", @"本 App 在场的外部情报条目都已有规则，或当前版本里这些类已不存在。");
+        return;
+    }
+    FLEXingShowConfirm(@"生成外部情报草稿规则",
+        [NSString stringWithFormat:@"将新增 %lu 条停用状态的草稿规则（含开屏预防 / 强力档），可在规则页逐条启用。", (unsigned long)drafts.count],
+        @"生成", @"取消", NO, ^{
+        NSError *error = nil;
+        BOOL ok = [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:drafts error:&error];
+        FLEXingShowNotice(ok ? @"已生成" : @"生成失败",
+            ok ? [NSString stringWithFormat:@"已新增 %lu 条停用状态的草稿规则。", (unsigned long)drafts.count]
+               : (error.localizedDescription ?: @"写入失败"));
+    });
+}
+
 - (void)_setHeaderText:(NSString *)text {
     NSString *next = text ?: @"";
+    NSString *intel = FLEXingScoutExternalIntelLine(NULL);
+    if (intel.length > 0) next = [next stringByAppendingFormat:@"\n%@", intel];
     // 文本没变就不碰布局：扫描状态机每批都会生成进度文案，绝大多数内容相同。
     if ([next isEqualToString:self.headerText ?: @""]) return;
     self.headerText = next;
@@ -3870,6 +4129,11 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     [headerContainer addSubview:label];
     self.headerLabel = label;
     self.tableView.tableHeaderView = headerContainer;
+    if (FLEXingScoutExternalIntelLine(NULL).length > 0) {
+        label.userInteractionEnabled = YES;
+        [label addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                           action:@selector(_externalIntelTapped)]];
+    }
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose

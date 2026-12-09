@@ -18,6 +18,7 @@
 #import "FLEXingAIContextBuilder.h"
 #import "FLEXingAIRuleSpec.h"
 #import "FLEXingRuleStore.h"
+#import "Shared/FLEXingExternalAdLexicon.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <math.h>
@@ -2164,6 +2165,21 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     root[@"candidateSelectors"] = candidateSelectors;
     root[@"adCandidates"] = adCandidates;
     root[@"fullPageAdSlots"] = fullPageAdSlots;
+    // 2026-12-09 方案 P2-2：外部情报先验（三方去广告插件逆向规则，只读、精确类名）。
+    {
+        NSString *intelBundle = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        NSMutableArray *presentClasses = [NSMutableArray array];
+        for (NSString *c in FLEXingExternalLexiconAdClassesForBundle(intelBundle)) {
+            NSString *bare = [c hasPrefix:@"+"] ? [c substringFromIndex:1] : c;
+            if (objc_getClass(bare.UTF8String) && presentClasses.count < 200) [presentClasses addObject:c];
+        }
+        NSMutableDictionary *intel = [FLEXingExternalLexiconDiagnostics(intelBundle) mutableCopy];
+        intel[@"presentAdClasses"] = presentClasses;
+        intel[@"splashEntries"] = FLEXingExternalLexiconSplashEntriesForBundle(intelBundle);
+        intel[@"dataFilterTemplates"] = FLEXingExternalLexiconDataFilterTemplatesForBundle(intelBundle);
+        intel[@"note"] = @"来自三方去广告插件逆向规则（已剔除会员/破解/越狱检测）；kind 1=返回NO 2=返回YES 3=拦截加载 4=拦截展示。仅作先验，按当前版本运行时重校验。";
+        root[@"externalIntel"] = intel;
+    }
     root[@"webViews"] = webViews;
     root[@"ruleGuide"] = ruleGuide;
     if (self.intent.screenshot && !self.bundle.cancelled) {

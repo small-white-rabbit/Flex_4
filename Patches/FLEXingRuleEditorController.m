@@ -74,6 +74,35 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
 @property (nonatomic, strong) FLEXingSubscriptionListViewController *subListVC;
 @end
 
+
+// 2026-12-09（方案 §5）：读取目标 App 容器里 FilterAdItems 学习表已「转正」的键。
+// 文件名与 FLEXingUnitEngine 的 FLEXingAdFilterKeyLearningFileName 一致（管理 App 不编译引擎，故直写）。
+static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
+    if (bundleID.length == 0) return @[];
+    NSMutableOrderedSet *keys = [NSMutableOrderedSet orderedSet];
+    NSSet *legacy = [NSSet setWithArray:@[@"isAd", @"isAdvertisement", @"isAdv", @"isAdvertising",
+                                          @"adType", @"adFlag", @"adInfo"]];
+    for (NSString *path in FLEXingAppContainerPreferencePaths(@"com.github.devnoname120.flexing.adfilterkeys.plist")) {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![d isKindOfClass:NSDictionary.class] || ![d[@"bundle"] isEqual:bundleID]) continue;
+        NSDictionary *classes = d[@"classes"];
+        if (![classes isKindOfClass:NSDictionary.class]) continue;
+        for (NSDictionary *perClass in classes.allValues) {
+            if (![perClass isKindOfClass:NSDictionary.class]) continue;
+            [perClass enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSDictionary *rec, BOOL *stop) {
+                if (![rec isKindOfClass:NSDictionary.class] || [rec[@"s"] integerValue] != 1) return;
+                if ([legacy containsObject:k]) return;
+                // 学习表里的文案键形如 _label=广告|推广，规则语法只认单值：取第一个值。
+                NSString *spec = k;
+                NSRange bar = [k rangeOfString:@"|"];
+                if (bar.location != NSNotFound) spec = [k substringToIndex:bar.location];
+                [keys addObject:spec];
+            }];
+        }
+    }
+    return keys.array;
+}
+
 @implementation FLEXingRuleEditorController
 
 - (instancetype)initForCurrentBundle {
@@ -954,6 +983,18 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                 placeholder = @"#bottom-ad, div.ad-float:nth-of-type(2)";
             }
             NSString *current = _rule.adFilterKeys.length > 0 ? _rule.adFilterKeys : placeholder;
+            if (_rule.action == FLEXingRuleActionFilterAdItems) {
+                title = @"广告字段（KVC，逗号分隔；留空 = 学习型默认）";
+                if (_rule.adFilterKeys.length == 0) {
+                    // 留空的规则在目标 App 里自动学习；已转正的键预填进来，保存即固化为「明确」。
+                    NSArray<NSString *> *learned = FLEXingEditorLearnedFilterKeys(_rule.bundleIdentifier);
+                    if (learned.count > 0) {
+                        current = [placeholder stringByAppendingFormat:@",%@", [learned componentsJoinedByString:@","]];
+                        title = [NSString stringWithFormat:@"广告字段（已学到 %lu 个：%@）",
+                                 (unsigned long)learned.count, [learned componentsJoinedByString:@","]];
+                    }
+                }
+            }
             [self _promptEditText:title current:current handler:^(NSString *text) {
                 self->_rule.adFilterKeys = (text.length > 0 &&
                     ![text isEqualToString:placeholder]) ? text : nil;

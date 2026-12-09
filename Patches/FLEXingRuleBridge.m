@@ -2162,6 +2162,13 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         rule.action = FLEXingRuleActionSkip;
         rule.valueType = FLEXingRuleValueTypeVoid;
         rule.value = nil;
+        // 2026-12-09：预设可声明「返回 YES」（如 disableLaunchingAD: / isNeedSkipStartAd），
+        // 其余保持 Skip（BOOL 方法 Skip = 返回 NO，对象方法 = nil，void = 不执行）。
+        if ([preset[@"returnBool"] isKindOfClass:NSNumber.class]) {
+            rule.action = FLEXingRuleActionReturnValue;
+            rule.valueType = FLEXingRuleValueTypeBoolean;
+            rule.value = [preset[@"returnBool"] boolValue] ? @"1" : @"0";
+        }
         rule.name = [NSString stringWithFormat:@"拦截 %@ %@", preset[@"sdk"], selector];
 
         FLEXingRule *existingRule = nil;

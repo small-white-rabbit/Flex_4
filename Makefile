@@ -51,6 +51,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
 	Shared/FLEXingAdMemory.m \
+	Shared/FLEXingExternalAdLexicon.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
@@ -59,6 +60,9 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingPlaceholderHealer.m \
 	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingFeedAdDataFilter.m \
+	Patches/FLEXingHookRegistry.m \
+	Patches/FLEXingLaunchAdTerminator.m \
+	Patches/FLEXingPageAdSlotTakeover.m \
 	Patches/FLEXingAdDiagnostics.m \
 	Patches/FLEXingRuleAudit.m \
 	Patches/FLEXingPullPosterGuard.m \
@@ -128,6 +132,7 @@ FLEXingManager_FILES = \
 	Shared/FLEXingShareCenter.m \
 	Shared/FLEXingShareInbox.m \
 	Shared/FLEXingAdMemory.m \
+	Shared/FLEXingExternalAdLexicon.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \

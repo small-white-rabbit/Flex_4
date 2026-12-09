@@ -162,6 +162,28 @@ static BOOL FLEXingSelectorIsAdMarkerGetter(NSString *selector) {
     return [set containsObject:selector.lowercaseString];
 }
 
+/// 2026-12-09：广告「有效性 / 能否展示」判定 getter（外部插件规则 v2：isAdValid 单独被 hook 195 次）。
+/// 与 marker getter 都是「返回 NO」，但语义不同：这里是「这条广告不可展示」，
+/// SDK / 聚合层 / App 开屏流程拿到 NO 会直接走无广告分支（开屏不再等倒计时）。
+static BOOL FLEXingSelectorIsAdValidityGetter(NSString *selector) {
+    if (selector.length == 0) return NO;
+    static NSSet<NSString *> *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+            @"isadvalid", @"advalid", @"isvalidad", @"isadready", @"adready",
+            @"isadshowing", @"isadviewdidcallshow", @"canshowad", @"canshowads",
+            @"needshowad", @"needshowads", @"shouldshowad", @"shouldshowads",
+            @"isshowad", @"isshowads", @"isshowsplash", @"canshowsplash",
+            @"isshowinscreen", @"isshowingadstartview", @"islaunchwithad",
+            @"islaunchadshow", @"canshowcoldsplash", @"shouldshowbannerad",
+            @"canshowplayerad", @"shouldreqlivead", @"istodayadvalid",
+            @"isqadsplashenabled", @"isadsenabled", @"isadenabled",
+        ]];
+    });
+    return [set containsObject:selector.lowercaseString];
+}
+
 /// 与去广告无关、且 Hook 后极易破坏系统的选择器（小写精确匹配）。
 static NSSet<NSString *> *FLEXingDangerSelectors(void) {
     static NSSet *set;
@@ -1007,7 +1029,8 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
                 break;
             }
         }
-        if (!removeKeyword && !spaceKeyword && !classStrong && !classWeak) continue;
+        if (!removeKeyword && !spaceKeyword && !classStrong && !classWeak &&
+            !FLEXingSelectorIsAdValidityGetter(selector)) continue;
 
         const char *encoding = method_getTypeEncoding(method);
         if (!encoding) continue;
@@ -1040,7 +1063,8 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
             }
         }
 
-        if (!removeKeyword && !spaceKeyword) continue;
+        BOOL adValidityGetter = parameterCount == 0 && FLEXingSelectorIsAdValidityGetter(selector);
+        if (!removeKeyword && !spaceKeyword && !adValidityGetter) continue;
         if (FLEXingSelectorIsSetter(selector, parameterCount) && !removeKeyword) continue;
 
         BOOL weakRemove = removeKeyword != nil &&
@@ -1104,11 +1128,15 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
             score += 12;
             [dimensions addObject:@"广告标记 getter +12"];
         }
+        if (adValidityGetter) {
+            score += 16;
+            [dimensions addObject:@"广告有效性判定 getter（外部插件验证）+16"];
+        }
         if (feedDataGetter) {
             score += 12;
             [dimensions addObject:@"信息流数据 getter +12"];
         }
-        if (returnsNumber && (removeKeyword || adMarkerGetter)) {
+        if (returnsNumber && (removeKeyword || adMarkerGetter || adValidityGetter)) {
             score += 6;
             [dimensions addObject:@"数值返回 +6"];
         }
@@ -1124,7 +1152,7 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
             score = MIN(score, 35);
             [dimensions addObject:@"仅弱移除词，上限 35"];
         }
-        if (!removeKeyword && !spaceKeyword) score = MIN(score, 30);
+        if (!removeKeyword && !spaceKeyword && !adValidityGetter) score = MIN(score, 30);
 
         if ([selector hasPrefix:@"_"]) {
             score -= 6;
@@ -1187,6 +1215,9 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
                                                         adMarkerGetter, feedDataGetter,
                                                         spaceKeyword != nil, removeKeyword != nil,
                                                         sdkName);
+        if (!historyPurpose && adValidityGetter) {
+            purpose = @"广告有效性判定；返回 NO 后 SDK / App 走无广告分支（开屏不再等倒计时）";
+        }
         candidate.score = MAX(0, MIN(100, score));
         candidate.reasonText = reason;
         candidate.returnTypeName = FLEXingReturnKindName(returnKind);

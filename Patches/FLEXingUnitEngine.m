@@ -10,6 +10,7 @@
 #import "FLEXingTypeEncoding.h"
 #import "FLEXingElementPriors.h"
 #import "FLEXingViewEngine.h"
+#import "Shared/FLEXingExternalAdLexicon.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -1013,6 +1014,301 @@ static BOOL FLEXingItemLooksLikeAd(id item, NSArray<FLEXingAdFilterKeySpec *> *s
     return NO;
 }
 
+// ─── 2026-12-09（方案 §5）FilterAdItems 学习型默认键 ─────────────────────────
+// 口径：规则明确写了 adFilterKeys → 完全不动（不进本段）。留空的旧规则 / 新规则：
+//   · 原 7 个默认键首次就参与剔除（保持旧行为），只受「毒化」约束；
+//   · 扩展候选键（isSponsored / promoted_id / _label=广告 …）先影子期只统计，同一条目类
+//     连续 3 次都能把数组分开（有命中也有未命中、命中比例 ≤50%）才转正参与剔除；
+//   · 毒化：任何键在一次 ≥3 条的数组里命中 100%，或累计 ≥10 个样本命中比例 >80%，
+//     对该条目类停用 —— 修掉旧版可能把整个列表删空的问题；
+//   · 外部情报库里本 App 已验证的数据层模板键直接转正（仍受毒化约束）。
+// 学习表写本进程容器 Library/Preferences/…adfilterkeys.plist，不写 FLEXingAdMemory。
+
+NSString * const FLEXingAdFilterKeyLearningFileName = @"com.github.devnoname120.flexing.adfilterkeys.plist";
+
+typedef NS_ENUM(NSInteger, FLEXingLearnKeyState) {
+    FLEXingLearnKeyStateShadow = 0,
+    FLEXingLearnKeyStateActive = 1,
+    FLEXingLearnKeyStatePoisoned = 2,
+};
+
+@interface FLEXingLearnSpec : NSObject
+@property (nonatomic, copy) NSString *key;        // KVC keyPath
+@property (nonatomic, copy, nullable) NSSet<NSString *> *values;  // 文案/枚举精确值（小写）；nil = 布尔/存在
+@property (nonatomic, copy) NSString *name;       // 学习表里的键名（key 或 key=v1|v2）
+@property (nonatomic) BOOL legacy;                // 原 7 个默认键
+@property (nonatomic) BOOL trusted;               // 外部情报模板键
+@end
+@implementation FLEXingLearnSpec
+@end
+
+static NSArray<FLEXingLearnSpec *> *FLEXingLearnCandidatePool(void) {
+    static NSArray *pool;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *a = [NSMutableArray array];
+        void (^add)(NSString *, NSArray *, BOOL) = ^(NSString *k, NSArray *vals, BOOL legacy) {
+            FLEXingLearnSpec *s = [FLEXingLearnSpec new];
+            s.key = k; s.legacy = legacy;
+            if (vals) {
+                NSMutableSet *set = [NSMutableSet set];
+                for (NSString *v in vals) [set addObject:v.lowercaseString];
+                s.values = set;
+                s.name = [NSString stringWithFormat:@"%@=%@", k, [vals componentsJoinedByString:@"|"]];
+            } else {
+                s.name = k;
+            }
+            [a addObject:s];
+        };
+        for (NSString *k in @[@"isAd", @"isAdvertisement", @"isAdv", @"isAdvertising", @"adType", @"adFlag", @"adInfo"])
+            add(k, nil, YES);
+        for (NSString *k in @[@"isAdvertise", @"isAdvert", @"is_ad", @"isAD", @"isSponsored", @"isPromoted", @"hasAd",
+                              @"adModel", @"adData", @"ad_info", @"adInfoModel", @"promoted_id", @"promotedContent",
+                              @"sponsorInfo"])
+            add(k, nil, NO);
+        NSArray *adWords = @[@"广告", @"推广", @"赞助", @"Sponsored", @"Promoted", @"Ad", @"AD"];
+        for (NSString *k in @[@"label", @"_label", @"tag", @"tagName", @"typeName", @"badge"]) add(k, adWords, NO);
+        for (NSString *k in @[@"cardType", @"showType", @"itemType"]) add(k, @[@"ad", @"advert"], NO);
+        pool = [a copy];
+    });
+    return pool;
+}
+
+/// 外部情报模板（本 App）：key / key=value → 可信键，直接转正。
+static NSArray<FLEXingLearnSpec *> *FLEXingLearnTrustedSpecs(void) {
+    static NSArray *specs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *a = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        for (NSDictionary *t in FLEXingExternalLexiconDataFilterTemplatesForBundle(bundleID)) {
+            for (NSString *part in [t[@"keys"] componentsSeparatedByString:@","]) {
+                NSString *raw = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                if (raw.length == 0 || [seen containsObject:raw]) continue;
+                [seen addObject:raw];
+                FLEXingLearnSpec *s = [FLEXingLearnSpec new];
+                NSRange eq = [raw rangeOfString:@"="];
+                s.key = eq.location == NSNotFound ? raw : [raw substringToIndex:eq.location];
+                if (eq.location != NSNotFound) s.values = [NSSet setWithObject:[raw substringFromIndex:eq.location + 1].lowercaseString];
+                s.name = raw; s.trusted = YES;
+                [a addObject:s];
+            }
+        }
+        specs = [a copy];
+    });
+    return specs;
+}
+
+static NSLock *FLEXingLearnLock(void) {
+    static NSLock *l; static dispatch_once_t o; dispatch_once(&o, ^{ l = [NSLock new]; }); return l;
+}
+static NSString *FLEXingLearnStorePath(void) {
+    NSString *library = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    return library.length ? [[library stringByAppendingPathComponent:@"Preferences"]
+                             stringByAppendingPathComponent:FLEXingAdFilterKeyLearningFileName] : nil;
+}
+/// 结构：{ 条目类: { 键名: { s: 状态, h: 命中, n: 样本, r: 分离轮数 } } }（只存本 App）
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *FLEXingLearnTable(void) {
+    static NSMutableDictionary *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSMutableDictionary dictionary];
+        NSString *path = FLEXingLearnStorePath();
+        NSDictionary *disk = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+        NSDictionary *mine = [disk[@"classes"] isKindOfClass:NSDictionary.class] ? disk[@"classes"] : nil;
+        [mine enumerateKeysAndObjectsUsingBlock:^(NSString *cls, NSDictionary *keys, BOOL *stop) {
+            if (![keys isKindOfClass:NSDictionary.class]) return;
+            NSMutableDictionary *m = [NSMutableDictionary dictionary];
+            [keys enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSDictionary *v, BOOL *s2) {
+                if ([v isKindOfClass:NSDictionary.class]) m[k] = [v mutableCopy];
+            }];
+            table[cls] = m;
+        }];
+    });
+    return table;
+}
+static BOOL gFLEXingLearnDirty = NO;
+static BOOL gFLEXingLearnSaveScheduled = NO;
+static void FLEXingLearnScheduleSave(void) {
+    if (gFLEXingLearnSaveScheduled) return;
+    gFLEXingLearnSaveScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [FLEXingLearnLock() lock];
+        gFLEXingLearnSaveScheduled = NO;
+        NSDictionary *snapshot = nil;
+        if (gFLEXingLearnDirty) {
+            gFLEXingLearnDirty = NO;
+            NSMutableDictionary *copy = [NSMutableDictionary dictionary];
+            [FLEXingLearnTable() enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSMutableDictionary *v, BOOL *stop) {
+                NSMutableDictionary *inner = [NSMutableDictionary dictionary];
+                [v enumerateKeysAndObjectsUsingBlock:^(id kk, id vv, BOOL *s2) { inner[kk] = [vv copy]; }];
+                copy[k] = inner;
+            }];
+            snapshot = @{ @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
+                          @"updated": @([NSDate date].timeIntervalSince1970), @"classes": copy };
+        }
+        [FLEXingLearnLock() unlock];
+        NSString *path = FLEXingLearnStorePath();
+        if (snapshot && path) [snapshot writeToFile:path atomically:YES];
+    });
+}
+
+/// (类, 键) KVC 失败缓存：同类同键失败一次后不再试（Swift 模型每次抛异常是热路径开销）。
+static NSMutableSet<NSString *> *FLEXingLearnKVCFailures(void) {
+    static NSMutableSet *s; static dispatch_once_t o; dispatch_once(&o, ^{ s = [NSMutableSet set]; }); return s;
+}
+
+/// 1 = 命中，0 = 未命中，-1 = 键不可用。
+static NSInteger FLEXingLearnEvaluate(id item, NSString *className, FLEXingLearnSpec *spec) {
+    NSString *failKey = [NSString stringWithFormat:@"%@|%@", className, spec.key];
+    [FLEXingLearnLock() lock];
+    BOOL failed = [FLEXingLearnKVCFailures() containsObject:failKey];
+    [FLEXingLearnLock() unlock];
+    if (failed) return -1;
+    id value = nil;
+    @try {
+        value = [item valueForKeyPath:spec.key];
+    } @catch (__unused NSException *e) {
+        [FLEXingLearnLock() lock];
+        if (FLEXingLearnKVCFailures().count < 4096) [FLEXingLearnKVCFailures() addObject:failKey];
+        [FLEXingLearnLock() unlock];
+        return -1;
+    }
+    if (!value || [value isKindOfClass:NSNull.class]) return 0;
+    if (spec.values) {
+        NSString *actual = [value isKindOfClass:NSString.class] ? value : [value description];
+        return [spec.values containsObject:actual.lowercaseString] ? 1 : 0;
+    }
+    if ([value isKindOfClass:NSNumber.class]) return [value boolValue] ? 1 : 0;
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *lower = [(NSString *)value lowercaseString];
+        return (lower.length > 0 && ![lower isEqualToString:@"0"] && ![lower isEqualToString:@"false"] &&
+                ![lower isEqualToString:@"no"]) ? 1 : 0;
+    }
+    if ([value isKindOfClass:NSArray.class] || [value isKindOfClass:NSDictionary.class]) {
+        return [(id)value count] > 0 ? 1 : 0;
+    }
+    return 1;
+}
+
+static id FLEXingFilterAdItemsLearning(NSArray *items, NSArray<FLEXingAdFilterKeySpec *> *legacySpecs) {
+    if (![items isKindOfClass:[NSArray class]] || items.count == 0) return items;
+    // 按条目类分组：学习与毒化都以「条目类」为单位。
+    NSMutableDictionary<NSString *, NSMutableArray *> *groups = [NSMutableDictionary dictionary];
+    for (id item in items) {
+        if (!item || [item isKindOfClass:NSNull.class] || [item isKindOfClass:NSString.class] ||
+            [item isKindOfClass:NSNumber.class] || [item isKindOfClass:NSArray.class] ||
+            [item isKindOfClass:NSDictionary.class]) continue;
+        NSString *cn = NSStringFromClass([item class]) ?: @"?";
+        NSMutableArray *g = groups[cn] ?: (groups[cn] = [NSMutableArray array]);
+        if (g.count < 200) [g addObject:item];
+    }
+    NSArray<FLEXingLearnSpec *> *pool = [FLEXingLearnCandidatePool() arrayByAddingObjectsFromArray:FLEXingLearnTrustedSpecs()];
+    NSHashTable *drop = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+
+    [groups enumerateKeysAndObjectsUsingBlock:^(NSString *cn, NSMutableArray *group, BOOL *stop) {
+        __block NSUInteger n = group.count;
+        for (FLEXingLearnSpec *spec in pool) {
+            // 热路径预算：影子期 / 已毒化的键只抽样前 40 条统计，转正的键才逐条判定。
+            [FLEXingLearnLock() lock];
+            NSDictionary *prior = FLEXingLearnTable()[cn][spec.name];
+            [FLEXingLearnLock() unlock];
+            NSInteger priorState = prior ? [prior[@"s"] integerValue]
+                                         : ((spec.legacy || spec.trusted) ? FLEXingLearnKeyStateActive : FLEXingLearnKeyStateShadow);
+            if (priorState == FLEXingLearnKeyStatePoisoned) continue;
+            NSArray *sample = (priorState == FLEXingLearnKeyStateActive || group.count <= 40)
+                ? group : [group subarrayWithRange:NSMakeRange(0, 40)];
+            n = sample.count;
+            NSMutableArray *hitItems = [NSMutableArray array];
+            BOOL usable = NO;
+            for (id item in sample) {
+                NSInteger r = FLEXingLearnEvaluate(item, cn, spec);
+                if (r < 0) { usable = NO; break; }
+                usable = YES;
+                if (r == 1) [hitItems addObject:item];
+            }
+            if (!usable) continue;
+            NSUInteger h = hitItems.count;
+            [FLEXingLearnLock() lock];
+            NSMutableDictionary *keys = FLEXingLearnTable()[cn] ?: (FLEXingLearnTable()[cn] = [NSMutableDictionary dictionary]);
+            NSMutableDictionary *rec = keys[spec.name];
+            if (!rec) {
+                rec = [@{ @"s": @((spec.legacy || spec.trusted) ? FLEXingLearnKeyStateActive : FLEXingLearnKeyStateShadow),
+                          @"h": @0, @"n": @0, @"r": @0 } mutableCopy];
+                if (h > 0 || spec.legacy || spec.trusted) { keys[spec.name] = rec; gFLEXingLearnDirty = YES; }
+            }
+            NSInteger state = [rec[@"s"] integerValue];
+            NSInteger totalH = [rec[@"h"] integerValue] + h, totalN = [rec[@"n"] integerValue] + n;
+            rec[@"h"] = @(totalH); rec[@"n"] = @(totalN);
+            if (state != FLEXingLearnKeyStatePoisoned) {
+                BOOL poisonNow = (n >= 3 && h == n) || (totalN >= 10 && (double)totalH / totalN > 0.8);
+                if (poisonNow) {
+                    state = FLEXingLearnKeyStatePoisoned;
+                    NSLog(@"[FlexPatch] FilterAdItems 学习：键 %@ 在 %@ 上命中过宽（%lu/%lu），已停用",
+                          spec.name, cn, (unsigned long)h, (unsigned long)n);
+                } else if (h > 0 && h < n && (double)h / n <= 0.5) {
+                    NSInteger rounds = [rec[@"r"] integerValue] + 1;
+                    rec[@"r"] = @(rounds);
+                    if (state == FLEXingLearnKeyStateShadow && rounds >= 3) state = FLEXingLearnKeyStateActive;
+                }
+                rec[@"s"] = @(state);
+                gFLEXingLearnDirty = YES;
+            }
+            [FLEXingLearnLock() unlock];
+            if (state == FLEXingLearnKeyStateActive && h > 0) {
+                for (id it in hitItems) [drop addObject:it];
+            }
+        }
+    }];
+    FLEXingLearnScheduleSave();
+
+    // 旧行为保底：原默认键全部 KVC 失败时的「类名兜底」仍然生效（毒化只作用于字段）。
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:items.count];
+    for (id item in items) {
+        if ([drop containsObject:item]) continue;
+        BOOL classFallback = NO;
+        NSString *cn = NSStringFromClass([item class]);
+        [FLEXingKVCFailureLogLock() lock];
+        BOOL knownFallback = cn.length > 0 && [FLEXingKVCFailureLoggedClasses() containsObject:cn];
+        [FLEXingKVCFailureLogLock() unlock];
+        if (knownFallback) classFallback = FLEXingClassNameLooksLikeAd(cn, @[]);
+        if (!knownFallback && legacySpecs.count > 0) {
+            // 首次见到的类：走一次旧判定以登记 KVC 失败类，但只采纳「类名兜底」部分。
+            NSInteger failedKeys = 0;
+            for (FLEXingAdFilterKeySpec *spec in legacySpecs) {
+                @try { (void)[item valueForKeyPath:spec.key]; } @catch (__unused NSException *e) { failedKeys++; }
+            }
+            if (failedKeys == (NSInteger)legacySpecs.count && cn.length > 0) {
+                [FLEXingKVCFailureLogLock() lock];
+                [FLEXingKVCFailureLoggedClasses() addObject:cn];
+                [FLEXingKVCFailureLogLock() unlock];
+                classFallback = FLEXingClassNameLooksLikeAd(cn, @[]);
+            }
+        }
+        if (classFallback) continue;
+        [kept addObject:item];
+    }
+    return kept.count == items.count ? items : kept;
+}
+
+NSDictionary<NSString *, id> *FLEXingAdFilterKeyLearningSnapshot(void) {
+    [FLEXingLearnLock() lock];
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    [FLEXingLearnTable() enumerateKeysAndObjectsUsingBlock:^(NSString *cls, NSMutableDictionary *keys, BOOL *stop) {
+        NSMutableArray *active = [NSMutableArray array], *poisoned = [NSMutableArray array], *shadow = [NSMutableArray array];
+        [keys enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSDictionary *rec, BOOL *s2) {
+            NSInteger st = [rec[@"s"] integerValue];
+            NSString *row = [NSString stringWithFormat:@"%@ (%@/%@)", k, rec[@"h"], rec[@"n"]];
+            [(st == FLEXingLearnKeyStateActive ? active : st == FLEXingLearnKeyStatePoisoned ? poisoned : shadow) addObject:row];
+        }];
+        out[cls] = @{ @"active": active, @"poisoned": poisoned, @"shadow": shadow };
+    }];
+    [FLEXingLearnLock() unlock];
+    return out;
+}
+
 static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *> *specs) {
     if (![items isKindOfClass:[NSArray class]] || items.count == 0) return items;
 
@@ -1037,13 +1333,18 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 
     NSArray<FLEXingAdFilterKeySpec *> *specs = FLEXingAdFilterKeySpecsForRule(rule);
     SEL sel = NSSelectorFromString(rule.selector);
+    // 方案 §5：只有「留空」的规则进入学习型默认；明确写了键的规则行为完全不变。
+    BOOL learning = rule.adFilterKeys.length == 0;
+    id (^filter)(id) = ^id(id result) {
+        return learning ? FLEXingFilterAdItemsLearning(result, specs) : FLEXingFilterAdItems(result, specs);
+    };
 
     if (userArgCount == 0) {
         return imp_implementationWithBlock(^id(__unsafe_unretained id self) {
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
             if (!orig) return nil;
-            return FLEXingFilterAdItems(((id (*)(id, SEL))orig)(self, sel), specs);
+            return filter(((id (*)(id, SEL))orig)(self, sel));
         });
     }
 
@@ -1056,7 +1357,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
             if (!orig) return nil;
-            return FLEXingFilterAdItems(((id (*)(id, SEL, id))orig)(self, sel, p1), specs);
+            return filter(((id (*)(id, SEL, id))orig)(self, sel, p1));
         });
     }
     if (at == 'B' || at == 'c' || at == 'i' || at == 'l' || at == 'q' ||
@@ -1065,7 +1366,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
             if (!orig) return nil;
-            return FLEXingFilterAdItems(((id (*)(id, SEL, NSInteger))orig)(self, sel, p1), specs);
+            return filter(((id (*)(id, SEL, NSInteger))orig)(self, sel, p1));
         });
     }
     return nil;

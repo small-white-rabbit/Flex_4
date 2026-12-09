@@ -9,6 +9,8 @@
 #import "FLEXingAdDiagnostics.h"
 #import "FLEXingPlaceholderHealer.h"
 #import "FLEXingRuleAudit.h"
+#import "FLEXingLaunchAdTerminator.h"
+#import "Shared/FLEXingConfig.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -760,6 +762,8 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         case FLEXingRuleActionHidden: {
             dispatch_async(dispatch_get_main_queue(), ^{
                 FLEXingApplyRuleHidden(view);
+                // 开屏复核用：被规则藏掉 ≠ 广告结束（App 可能仍在等倒计时）。
+                FLEXingLaunchAdTerminatorMarkViewHiddenByRule(view);
                 // 只隐藏会让 Auto Layout 继续预留这块空间（用户看到的"广告没了、空白还在"）。
                 // 隐藏后立即回收占位；需要保留占位的场景请改用「设为透明」。
                 FLEXingCollapseSpaceForViewDepth(view, 0);
@@ -805,6 +809,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                 }
                 view.alpha = 0.0;
                 view.userInteractionEnabled = NO;
+                FLEXingLaunchAdTerminatorMarkViewHiddenByRule(view);
             });
             rule.installStatus = @"installed";
             return FLEXingViewApplyResultSuccess;
@@ -825,6 +830,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionRemoveFromSuperview: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                FLEXingLaunchAdTerminatorMarkViewHiddenByRule(view);
                 [view removeFromSuperview];
             });
             rule.recoverable = NO;
@@ -833,8 +839,14 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         }
 
         case FLEXingRuleActionFinishCountdown: {
-            // 尝试调用常见的倒计时结束 selector
+            // 2026-12-09（方案 §3 S2→S1）：先让 App 自己的开屏定时器走完 / 调结束回调，
+            // 让 App 原生地收尾进首页；都没命中才回退到旧的 4 个 selector 猜测。
             dispatch_async(dispatch_get_main_queue(), ^{
+                NSString *layer = nil;
+                if (FLEXingLaunchAdTerminatorFinishSplash(view, &layer)) {
+                    FLEXingTraceLaunch(@"rule.finishcountdown.layer", layer ?: @"?");
+                    return;
+                }
                 SEL selectors[] = {
                     NSSelectorFromString(@"finishCountdown"),
                     NSSelectorFromString(@"skipCountdown"),

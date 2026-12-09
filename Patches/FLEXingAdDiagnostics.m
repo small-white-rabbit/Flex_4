@@ -9,6 +9,11 @@
 #import "FLEXingPlaceholderHealer.h"
 #import "FLEXingAdMemory.h"
 #import "FLEXingRuleAudit.h"
+#import "FLEXingLaunchAdTerminator.h"
+#import "FLEXingPageAdSlotTakeover.h"
+#import "FLEXingHookRegistry.h"
+#import "FLEXingUnitEngine.h"
+#import "FLEXingExternalAdLexicon.h"
 #import "FLEXingUIStyle.h"
 #import "FLEXingShareCenter.h"
 #import <objc/runtime.h>
@@ -178,6 +183,13 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         @"placeholderHealer": healer,
         @"ruleAudit": FLEXingAdDiagnosticsJSONSafeDict(
             [FLEXingRuleAudit diagnosticsForBundle:bundleID]),
+        // 2026-12-09 方案 §3~§5 / P2
+        @"launchTerminator": FLEXingAdDiagnosticsJSONSafeDict(FLEXingLaunchAdTerminatorDiagnostics()),
+        @"pageAdSlot": FLEXingAdDiagnosticsJSONSafeDict([[FLEXingPageAdSlotTakeover sharedTakeover] diagnostics]),
+        @"filterKeyLearning": FLEXingAdDiagnosticsJSONSafeDict(FLEXingAdFilterKeyLearningSnapshot()),
+        @"externalLexicon": FLEXingAdDiagnosticsJSONSafeDict(FLEXingExternalLexiconDiagnostics(bundleID)),
+        // 审查建议 1：多模块 hook 仲裁链。conflictCount > 0 说明有两个模块踩了同一个 selector。
+        @"hookRegistry": FLEXingAdDiagnosticsJSONSafeDict(FLEXingHookRegistryDiagnostics()),
     };
     report[@"symptoms"] = symptoms;
     report[@"reading"] = @[
@@ -185,7 +197,9 @@ static NSArray<NSString *> *FLEXingAdDiagnosticsClassChain(Class cls, NSInteger 
         @"看漏没漏：modules.feedAdDataFilter.droppedTotal 为 0 而 hookCount > 0，说明出口接管了但一条没剔，广告可能走别的出口。",
         @"看空白：modules.placeholderHealer 里 lockedCellClasses 越多，说明这个 App 越依赖尺寸层坍陷。",
         @"看规则有效性：modules.ruleAudit.blank > 0 说明有规则只藏了视图、行还占高；ineffective > 0 说明命中后仍看得见。",
-        @"整页广告位（广告独占翻页器一页，如 UC 小说插页）也会记 blank：页槽位由 pageDataSource 决定、F6 只收 cell 行高，隐藏或把广告归零后必然整页空白。看 AI 分析包 fullPageAdSlots 确认结构。插件没有通用的整页跳过能力：要么针对该 App 做定向数据层剔除，要么停用隐藏该整页广告的规则让广告正常显示；不要再堆隐藏/归零规则。",
+        @"整页广告位（广告独占翻页器一页，如 UC 小说插页）：隐藏 / 归零必然整页空白。看 modules.pageAdSlot —— pageSkips > 0 说明 UIPageViewController 已跳过广告页；collectionTakeovers > 0 说明分页列表的数据数组已证实身份并过滤；log 里 pageslot.cv.unproven 说明数组身份没证实（不猜），可改用 FilterAdItems 模板规则。不要再堆隐藏/归零规则。",
+        @"开屏：modules.launchTerminator —— s0Installed 是预防层装上的钩子数，failCallbacks 是替 SDK 回调「无广告」的次数，timerFires / endCalls 是让倒计时走完 / 调结束方法的次数；downgrade 非空说明上次启动崩过、已自动降档。",
+        @"FilterAdItems 学习：modules.filterKeyLearning 按条目类列出 active（参与剔除）/ shadow（影子期）/ poisoned（命中过宽已停用）的键。",
     ];
     return report;
 }
