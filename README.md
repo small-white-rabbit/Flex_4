@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.7.39-green)](control)
+[![Version](https://img.shields.io/badge/version-1.7.41-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -84,6 +84,10 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
   **关于冷启动**：跨启动、按 App 落盘的「熟练度」是 `admemory.plist`（广告类族记忆，换 App 不清、撤销不加回），它已经持久化了；答案表只负责进程内不重复算。冷启动后要重算的只是「每个类一次」的类名分词，而类名硬证据为 YES 的类早已写进记忆，剩下 NO 结论是纯 C 字符串比较 —— 几百个类合计毫秒级一次性开销。为省这点开销再落盘一份结论，就得引入新的失效管理与文件权限处理，反而增加「点歪」的面，不划算。
 
   **明确不做**：不把「规则检查判为无效」自动写成答案（会把批量测试规则的误判固化，证据口径仍然只有类名硬证据 + 用户手动标记），不把 F6 的「这一行是空白」跨启动缓存（它的输入是运行时状态，不是不变的数字），也不新增任何全类表扫描或常驻定时器 —— 热路径仍受 1.7.23 的 4ms 预算与滚动期护栏约束。
+
+  **1.7.41 全局广告探索：开屏与明显广告优先，模糊候选降档**：① 开屏判定不再绑死「独立窗口 / 高层级」——整屏（面积 ≥0.72、不在滚动列表、不在 Cell 内）且带跳过 / 倒计时，或类名命中开屏命名，即归为 `Launch`，主 window 里铺满整屏渲染的开屏也能出现在「启动广告」分组；开屏类名补充 `StartView / StartAD / StartPage / OpenAd / ColdStart` 等国内命名。② 明显广告加成：广告 SDK 类 + 广告标识文本叠加 +6，消除 78 分卡在推荐线附近的抖动。③ 模糊候选降档：只有几何 / 形态证据（横幅尺寸、悬浮小窗、贴边、大图、异构模板）而没有任何语义 / SDK / 文本 / 跳过证据的候选钳制到 59 分以下，只留观察档，不再给推荐。④ 开屏候选不再被「混合内容宿主 / 通用复用模板 / 广告与正文混排」误扣分（主窗口整屏开屏同样满足大面积 + 含大图）。control / 两个 Info.plist / README 同步升版 1.7.41。
+
+  **1.7.40 启动跳过收尾即停 + 只对开屏窗口注入**：修复「中国移动首页信息流下滑闪退」与「启动广告跳过没用」两件互相纠缠的事。① **收尾仍在注入**：33 轮窗口的最后一轮先 `disarm` 再继续把这一轮扫描 + 合成点击跑完（`FLEXingScoutTrySkipVisibleLaunchAd` 也完全不看是否已武装），时间正好落在启动后约 10.5 秒——用户此时正在下滑首页信息流；现在窗口结束立即 `return`，未武装时入口直接返回 `NO`。② **注入范围过宽**：关闭词 / 无文字右上角按钮 / 广告类名关闭方法 / OCR 坐标点击 / HID 此前对所有窗口生效，首页信息流里的横幅「×」也会被点，等于替用户在滚动列表里乱点；现在注入类通道只允许在「提升层级窗口 / 广告类名窗口 / 盖在主窗口上的铺满整屏开屏容器」，且任一滚动容器处于拖动 / 减速 / 跟踪时一律不注入。③ **HID 兜底签名错误**：`IOHIDEventCreateDigitizerEvent` 按 12 参数、`…FingerEventWithQuality` 按 float 且多塞一个 eventRef 声明，与真实公开签名（15 / 19 个参数、`IOHIDFloat` 在 64 位上是 `double`）不符，寄存器错位后造出来的是坏事件，HID 通道等于没点；现已按公开签名改正。control / 两个 Info.plist / README 同步升版 1.7.40。
 
   **1.7.39 占位收回后不再「又出现」**：修复用户反馈的「空白占位塌陷收回后再度出现空白占位」（UC 首页信息流偶发，停留观察即可看到收回后又弹回，重启后不一定复现）。F6 的行记录有三条会被瞬时状态误删的路径，删掉记录就等于把刚收掉的行还原成空白，下一轮再收一次：① **条目变少就整批删** —— 信息流翻页时宿主常裁掉屏幕外的旧行（行数由多减少），旧逻辑 `newCount < oldCount` 直接清空该列表全部记录，所有已收掉的空白行一次性弹回；现在只删「新下标已越界」的记录，仍在范围内的下标继续保留。② **瞬时空快照** —— `reloadData` / 数据源重建 / 切频道中间态会短暂读到 0 个分区，旧逻辑据此判定所有记录失效；现在遇到空快照先跳过这一轮校验，等非空快照再验。③ **广告重新可见被当成「内容回来了」** —— 视频广告刷新素材或 cell 复用重绑时，被规则藏掉的广告会闪现一帧可见，旧逻辑立刻撤销记录；现在只有「可见内容里出现广告类视图」时保留坍陷并刷新记录存活时间，非广告的真实内容才还原。control / 两个 Info.plist / README 同步升版 1.7.39。
 

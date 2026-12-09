@@ -103,6 +103,11 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
                     // 否则最后一次触发永远等不到确认，坐标也就不会落盘。
                     FLEXingScoutFlushLaunchSkipPending();
                     FLEXingScoutDisarmLaunchSkipHooks();
+                    FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                    // 窗口到此结束：不再扫描、不再合成点击。旧版这一轮 disarm 之后
+                    // 还会继续往下跑完整的扫描 + 注入，正好撞在用户启动后下滑首页
+                    // 信息流的时刻（1.7.40 中国移动闪退的时间点）。
+                    return;
                 }
                 if (FLEXingScoutLaunchSkipDidFire()) {
                     // 提前确认成功会让第 33 轮的 Disarm 永远不执行；这里补一次，

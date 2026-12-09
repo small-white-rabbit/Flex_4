@@ -126,6 +126,9 @@ static const NSInteger kScoutSiblingTemplateMin    = 3;
 static const NSInteger kScoutAncestorScanDepth     = 4;
 static const NSInteger FLEXingScoutProtectedClamp  = 15;
 static const NSInteger FLEXingScoutBusinessClamp   = 40;
+// 开屏面积下限：开屏常带状态栏 / 底部安全区留白，拿不到严格的 0.9×0.85，
+// 只要整屏形态（≥0.72 面积）且不在滚动列表里就打「开屏形态」证据。
+static const CGFloat   kScoutLaunchCoverage       = 0.72;
 
 // SDK 集成证据与「全局方法控制点」都是纯 runtime 类表分析，与当前界面无关。
 // 这两步要遍历进程内全部 Objective-C 类，是打开探索页时最重的一段同步工作；
@@ -923,13 +926,24 @@ static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint
 // 私有 C 函数：dlsym 动态取符号，Makefile 不链 IOKit。typedef 用 IOKit 公开签名。
 typedef uint64_t FLEXingHIDAbsoluteTime;                 // AbsoluteTime
 typedef void *FLEXingHIDEventRef;
+// IOHIDEventCreateDigitizerEvent 的真实公开签名：
+// (allocator, timestamp, transducerType, index, identity, eventMask, buttonMask,
+//  x, y, z, tipPressure, barrelPressure, range, touch, options) —— 15 个参数，
+// IOHIDFloat 在 64 位上就是 double。旧版按 12 个参数、mask 写成 uint64_t 声明，
+// 寄存器整体错位，造出来的是坏事件（还有 4 个参数读到垃圾值），
+// 表现就是「HID 兜底点了完全没反应」。
 typedef FLEXingHIDEventRef (*FLEXingCreateDigitizerFn)(
-    CFAllocatorRef, FLEXingHIDAbsoluteTime, uint32_t, uint32_t, uint32_t,
-    uint64_t, double, double, double, uint32_t, FLEXingHIDEventRef, uint32_t);
+    CFAllocatorRef, FLEXingHIDAbsoluteTime, uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t, double, double, double, double, double, uint32_t, uint32_t, uint32_t);
+// IOHIDEventCreateDigitizerFingerEventWithQuality：
+// (allocator, timestamp, index, identity, eventMask, x, y, z, tipPressure, twist,
+//  range, touch, quality, density, irregularity, majorRadius, minorRadius,
+//  accuracy, options) —— 19 个参数，同样全是 double。旧版把 double 写成 float
+// 且多塞了一个 eventRef 参数，坐标与 touch 位全是垃圾。
 typedef FLEXingHIDEventRef (*FLEXingCreateFingerQualityFn)(
-    CFAllocatorRef, FLEXingHIDAbsoluteTime, uint32_t, uint32_t, uint64_t,
-    float, float, float, float, float, float, uint32_t,
-    float, float, float, float, float, float, FLEXingHIDEventRef, uint32_t);
+    CFAllocatorRef, FLEXingHIDAbsoluteTime, uint32_t, uint32_t, uint32_t,
+    double, double, double, double, double, double, uint32_t,
+    double, double, double, double, double, double, uint32_t);
 typedef void (*FLEXingHIDAppendFn)(FLEXingHIDEventRef, FLEXingHIDEventRef);
 
 /// 一次性 dlsym 三个符号；任一缺失则整条 HID 通道禁用，绝不调用空函数指针。
@@ -977,16 +991,22 @@ static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen) {
         hidTries++;
         FLEXingHIDAbsoluteTime ts = (FLEXingHIDAbsoluteTime)mach_absolute_time();
         // eventMask=3（Range|Touch）—— 与 AdSkip hidInjectTapAtPoint 反汇编一致。
-        const uint64_t kMaskDown = 3;
         FLEXingHIDEventRef digitizer = create(
-            kCFAllocatorDefault, ts, 3, 0, 0, kMaskDown,
-            pointOnScreen.x, pointOnScreen.y, 0.0, 0, NULL, 0);
+            kCFAllocatorDefault, ts,
+            /*transducerType*/ 3, /*index*/ 0, /*identity*/ 0,
+            /*eventMask*/ 3, /*buttonMask*/ 0,
+            pointOnScreen.x, pointOnScreen.y, 0.0,
+            /*tipPressure*/ 0.0, /*barrelPressure*/ 0.0,
+            /*range*/ 1, /*touch*/ 1, /*options*/ 0);
         if (digitizer) {
             FLEXingHIDEventRef quality = finger(
-                kCFAllocatorDefault, ts, 0, 0, kMaskDown,
-                (float)pointOnScreen.x, (float)pointOnScreen.y, 0.0f,
-                5.0f, 5.0f, 0.0f, 0,
-                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, digitizer, 0);
+                kCFAllocatorDefault, ts,
+                /*index*/ 0, /*identity*/ 0, /*eventMask*/ 3,
+                pointOnScreen.x, pointOnScreen.y, 0.0,
+                /*tipPressure*/ 0.0, /*twist*/ 0.0, /*range*/ 1.0,
+                /*touch*/ 1, /*quality*/ 1.0, /*density*/ 1.0, /*irregularity*/ 0.0,
+                /*majorRadius*/ 5.0, /*minorRadius*/ 5.0, /*accuracy*/ 0.0,
+                /*options*/ 0);
             if (quality) append(digitizer, quality);
             ((void (*)(id, SEL, void *))objc_msgSend)(app, handleSel, digitizer);
             CFRelease(digitizer);
@@ -1665,6 +1685,27 @@ void FLEXingScoutDisarmLaunchSkipHooks(void) {
 
 #pragma mark - 冷启动备用跳过（一次性、有界）
 
+/// 窗口里是否有正在拖动 / 减速 / 按住跟踪的滚动容器。
+/// 合成触摸与 HID 都是「按坐标点」，一旦落进正在滚动的列表，点中的是随滚动位移的
+/// 任意控件（信息流广告的关闭按钮、卡片、视频封面……）。宿主被我们点出来的跳转 /
+/// 释放会把主线程带崩（1.7.40 中国移动首页下滑闪退就是这条把关闭按钮点进了信息流）。
+/// 真实开屏按钮不会处在滚动状态，所以滚动中一律不注入，等滚动停下后的下一轮再做。
+static BOOL FLEXingScoutWindowIsScrolling(UIWindow *window) {
+    if (!window) return NO;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSInteger budget = 240;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([view isKindOfClass:UIScrollView.class]) {
+            UIScrollView *scroll = (UIScrollView *)view;
+            if (scroll.isDragging || scroll.isDecelerating || scroll.isTracking) return YES;
+        }
+        for (UIView *subview in view.subviews) [stack addObject:subview];
+    }
+    return NO;
+}
+
 /// 给 tweak 启动期调用的一次性跳过入口。主判据与 AdSkip 一致：严格跳过文案
 /// + 可触发控件；广告类名指纹与「提升层级窗口」只作旁证，不再作为文本/兜底
 /// 通道的前置门禁（混淆类名、盖在 Normal 主 window 上的开屏此前因此全部漏过）。
@@ -1675,6 +1716,9 @@ void FLEXingScoutDisarmLaunchSkipHooks(void) {
 /// 不做常驻轮询、不调亮度；全部限定在开关 + 10 秒窗口内。
 /// 返回 YES 仅代表「已确认成功 / 可收尾」，发起触发当轮返回 NO 继续观察。
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
+    // 未武装（10 秒窗口已收尾 / 已确认成功）时绝不再扫描与注入：旧版收尾那一轮
+    // 还会继续跑一次全量扫描 + 合成点击，正好赶在用户下滑首页信息流时。
+    if (!gFLEXingLaunchSkipArmed) return NO;
     UIApplication *app = UIApplication.sharedApplication;
     if (!app) return NO;
 
@@ -1722,6 +1766,13 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         if ([windowClass hasPrefix:@"FLEX"]) continue;
         BOOL elevatedWindow = window.windowLevel > UIWindowLevelNormal + 0.5;
         BOOL adClassWindow = FLEXingScoutIsAdRelatedClassName(windowClass);
+        // 注入类通道（合成触摸 / HID / 调关闭方法）只允许在「开屏自己的窗口」里做：
+        // 提升层级的独立窗口，或窗口类名本身带广告语义。普通主窗口里的关闭词 /
+        // 无文字右上角按钮 / 广告类名关闭方法 / OCR 坐标点击一律不投 —— 那是首页
+        // 信息流里的横幅与卡片，点下去等于替用户乱点，宿主很可能当场崩。
+        // 主窗口只保留「严格跳过文案」这一条纯文本通道（H5 开屏常盖在主窗口上）。
+        BOOL scrollingNow = FLEXingScoutWindowIsScrolling(window);
+        BOOL mayInject = (elevatedWindow || adClassWindow) && !scrollingNow;
 
         // 2026-12-07 补：网页跳过脚本不再只投「提升层级窗口」。H5 开屏常直接
         // 盖在 Normal 主 UIWindow 上，旧门禁让这类广告完全读不到跳过文案。
@@ -1731,6 +1782,7 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
 
         NSInteger budget = kLaunchSkipMaxNodesPerWindow;
         BOOL windowAdSignal = NO;   // 同窗口倒计时 / 广告标识 / 强转化 CTA
+        BOOL hasFullScreenAdOverlay = NO;   // 主窗口里铺满整屏的开屏容器
         NSMutableArray<UIView *> *candidates = [NSMutableArray array];
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
         NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
@@ -1757,6 +1809,19 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             if (view != window && (skipWord || corner || adClass) &&
                 candidates.count < kLaunchSkipMaxCandidates) [candidates addObject:view];
 
+            // 主窗口里也允许注入的唯一条件：存在「铺满整屏 + 带广告/跳过语义」的
+            // 开屏容器（国内 App 常把开屏直接盖在主 window 上）。信息流里的横幅
+            // 永远到不了这个尺寸，因此不会被当成开屏。
+            if (!hasFullScreenAdOverlay && view != window && (skipWord || corner || adClass)) {
+                CGRect inWindow = [view convertRect:view.bounds toView:window];
+                CGRect bounds = window.bounds;
+                if (bounds.size.width > 0 && bounds.size.height > 0 &&
+                    inWindow.size.width >= bounds.size.width * 0.85 &&
+                    inWindow.size.height >= bounds.size.height * 0.85) {
+                    hasFullScreenAdOverlay = YES;
+                }
+            }
+
             if (depth >= kLaunchSkipMaxDepth) continue;
             for (UIView *subview in view.subviews) {
                 [stack addObject:subview];
@@ -1764,39 +1829,44 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             }
         }
 
+        // 主窗口 + 铺满整屏的开屏容器：补开注入。文件系统里没有更可靠的「这是开屏」
+        // 信号，尺寸 + 广告/跳过语义已经是信息流横幅不可能满足的条件。
+        if (!mayInject && !scrollingNow && hasFullScreenAdOverlay) mayInject = YES;
+
         // 阶段 2：上下文已完整。广告上下文 = 窗口文本信号 || 提升层级 || 广告类名窗口。
         // 严格跳过词优先；右上角小按钮放宽到关闭词 / 关闭符号 / 无文字纯图片按钮。
-        BOOL adContext = windowAdSignal || elevatedWindow || adClassWindow;
+        BOOL adContext = windowAdSignal || elevatedWindow || adClassWindow || hasFullScreenAdOverlay;
         for (UIView *view in candidates) {
             NSString *text = FLEXingScoutTextFromView(view);
             NSString *className = NSStringFromClass(view.class) ?: @"";
             BOOL skipWord = FLEXingScoutTextMatchesAdSkip(text, NO);
             BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
-            BOOL closeWord = !skipWord && adContext && corner &&
+            BOOL closeWord = !skipWord && mayInject && adContext && corner &&
                              FLEXingScoutTextMatchesAdSkip(text, YES);
             // 无文字的右上角可交互小按钮：几何 + 广告上下文定位（纯图片跳过按钮）。
             BOOL cornerNoText = NO;
-            if (!skipWord && !closeWord && adContext && corner && text.length == 0) {
+            if (!skipWord && !closeWord && mayInject && adContext && corner && text.length == 0) {
                 cornerNoText = [view isKindOfClass:UIControl.class] ||
                                view.gestureRecognizers.count > 0 ||
                                FLEXingScoutSkipTarget(view, window) != nil ||
                                FLEXingScoutInteractiveTargetAtText(view, window) != nil;
             }
 
-            if (skipWord || closeWord || cornerNoText) {
+            if ((skipWord && !scrollingNow) || closeWord || cornerNoText) {
                 textCandidates++;
                 UIView *target = FLEXingScoutSkipTarget(view, window);
                 if (!target) target = FLEXingScoutInteractiveTargetAtText(view, window);
                 FLEXingTraceLaunch(@"adskip.skiptext",
-                    [NSString stringWithFormat:@"cls=%@ text=%@ target=%@ corner=%@ adCtx=%@",
+                    [NSString stringWithFormat:@"cls=%@ text=%@ target=%@ corner=%@ adCtx=%@ inject=%@",
                      className, text ?: @"", target ? NSStringFromClass(target.class) : @"none",
-                     corner ? @"YES" : @"NO", adContext ? @"YES" : @"NO"]);
+                     corner ? @"YES" : @"NO", adContext ? @"YES" : @"NO",
+                     mayInject ? @"YES" : @"NO"]);
                 // 统一走触发链：按通道族轮换，命中登记 pending，成功与否下一轮验证。
                 if (FLEXingScoutRunSkipTriggerChain(view, target, window, @"scan.")) {
                     triggered = YES;
                     break;
                 }
-            } else if (FLEXingScoutIsAdRelatedClassName(className) &&
+            } else if (mayInject && FLEXingScoutIsAdRelatedClassName(className) &&
                        FLEXingScoutTryCloseAdObject(view)) {
                 // 无跳过文案时的旁证通道：广告类名指纹 + 白名单关闭方法。
                 FLEXingScoutRegisterPendingSkip(view, @"scan.close");
@@ -1812,7 +1882,8 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         for (UIView *v in candidates) {
             if (FLEXingScoutIsSkipCornerView(v, window)) { sawCorner = YES; break; }
         }
-        if (!triggered && (windowAdSignal || elevatedWindow || adClassWindow || sawCorner)) {
+        if (!triggered && mayInject &&
+            (windowAdSignal || elevatedWindow || adClassWindow || sawCorner)) {
             CGPoint ocrPoint = CGPointZero;
             if (FLEXingScoutOCRSkipPointInWindow(window, &ocrPoint)) {
                 textCandidates++;
@@ -1910,9 +1981,14 @@ static FLEXingAdType FLEXingScoutClassAdType(NSString *className) {
 
 static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
     NSString *lower = className.lowercaseString;
-    return [lower containsString:@"splash"] || [lower containsString:@"launch"] ||
-           [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
-           [lower containsString:@"welcome"] || [lower containsString:@"startup"];
+    if ([lower containsString:@"splash"] || [lower containsString:@"launch"] ||
+        [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
+        [lower containsString:@"welcome"] || [lower containsString:@"startup"]) return YES;
+    // 国内 App 的开屏命名五花八门：StartView / StartAD / OpenAd / ColdStart / 开屏页。
+    // 只做「类名旁证」，真正评级还要整屏形态或跳过控件联合命中，不会单靠类名定罪。
+    return [lower containsString:@"startview"] || [lower containsString:@"startad"] ||
+           [lower containsString:@"startpage"] || [lower containsString:@"openad"] ||
+           [lower containsString:@"coldstart"] || [lower containsString:@"adstart"];
 }
 
 #pragma mark - 扫描中间态模型
@@ -1939,6 +2015,8 @@ static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
 @property (nonatomic) BOOL hasLargeImage;
 @property (nonatomic) BOOL sdkIntegrated;
 @property (nonatomic) BOOL highValueBusiness;
+// 类名命中开屏命名（Splash / Launch / StartView / ColdStart 等）。
+@property (nonatomic) BOOL launchClassToken;
 @property (nonatomic) BOOL isRootView;
 @property (nonatomic) NSInteger depth;
 @property (nonatomic) NSInteger subviewCount;
@@ -2379,6 +2457,35 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
         score += 18;
         [reasons addObject:@"存在强转化 CTA（立即下载 / 查看详情 / Install 等）"];
     }
+    // ── 启动广告（开屏）：整屏形态 + 跳过 / 倒计时，或开屏专用类名 ──────────
+    // 开屏是最该判、也最好判的一类：整屏单层、必须有跳过 / 倒计时、类名基本落在
+    // Splash / Launch / StartView / ColdStart / 广告 SDK 开屏类上。旧逻辑把它绑死在
+    // 「独立窗口 / 高层级」上，凡是在主 window 里铺满整屏渲染的开屏（国内 App 常见）
+    // 全部掉进观察档，探索页根本看不到启动广告建议。
+    BOOL launchGeometry = (p.fullScreen || p.areaRatio >= kScoutLaunchCoverage) &&
+                          !p.inProtectedScroll && !p.inCell;
+    BOOL launchSkipSignal = (p.skipHits > 0 || p.templateCountdownClose);
+    BOOL launchEvidence = (launchGeometry && (launchSkipSignal || p.launchClassToken)) ||
+                          (p.launchClassToken && p.skipHits > 0);
+    if (launchEvidence) {
+        score += launchSkipSignal ? 26 : 18;
+        hasStrong = YES;
+        [reasons addObject:launchSkipSignal
+            ? @"开屏形态：整屏 + 跳过 / 倒计时控件"
+            : @"开屏形态：整屏 + 开屏专用类名"];
+    }
+    if (p.launchClassToken) {
+        // 类名旁证：单独只给少量分，避免把 WelcomeViewController 之类正常页面当广告；
+        // 与整屏 / 跳过联合命中时会把开屏稳稳推到推荐档。
+        score += 14;
+        [reasons addObject:@"类名命中开屏命名（Splash / Launch / StartView 等）"];
+    }
+    // 明显的广告：SDK 类 + 广告标识文本同时命中，直接抬到推荐档（原本 78 分悬在
+    // 推荐线附近，补 6 分消除边界抖动）。
+    if (p.sdkIntegrated && p.strongTextHits > 0) {
+        score += 6;
+        [reasons addObject:@"广告 SDK 类且文本带广告标识（强特征叠加）"];
+    }
     if (p.inCell && p.cellSignature.length > 0 && totalCells >= 4) {
         NSInteger count = [signatureCounts[p.cellSignature] integerValue];
         if (count > 0 && count <= MAX(1, totalCells / 6)) {
@@ -2472,12 +2579,14 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
         score -= 50;
         [negatives addObject:@"子树含输入框 / 滑块 / 播放器控制栏等业务控件"];
     }
-    if (p.negativeTextHits > 0) {
+    if (p.negativeTextHits > 0 && !launchEvidence) {
+        // 开屏上的广告语 / 文案本来就可能很长，不按「长正文 = 业务内容」扣分。
         score -= 25;
         [negatives addObject:@"子树含长正文文本"];
     }
     BOOL rootLike = (p.depth <= 1 && !p.separateWindow && p.subviewCount > 4 &&
-                     p.strongTextHits == 0 && p.skipHits == 0 && p.ctaHits == 0);
+                     p.strongTextHits == 0 && p.skipHits == 0 && p.ctaHits == 0 &&
+                     !launchEvidence);
     if (rootLike) {
         score -= 30;
         [negatives addObject:@"疑似页面根视图（承载主业务交互）"];
@@ -2495,7 +2604,9 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
                      !p.separateWindow && !p.highWindowLevel);
     BOOL contentRich = (p.contentTextNodes >= kScoutMinContentNodes ||
                         p.businessControlHits > 0 || p.contentImageNodes >= 3);
-    if (!p.preciseTarget) {
+    // 开屏不受这套降权约束：整屏开屏在主窗口里同样满足「面积大 + 含图片」，
+    // 但它本身就是纯广告页，按混合容器扣分会把唯一的启动广告建议扣没。
+    if (!p.preciseTarget && !launchEvidence) {
         // 三条都要「确实承载了正常内容」才拒绝：纯广告素材的全屏遮罩、只有一个
         // 图标的小 banner 不会因为占比大或类名重复就被误拒。
         p.broadContentHost = weakName && mainHost && contentRich;
@@ -2523,7 +2634,7 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
 
     // 多维证据的负面闸门：都放在 genericContainer 判定之后，避免与既有
     // 「通用复用模板 -35」重复扣分。这是本轮防误杀的主要增益来源。
-    if (p.deepSubtree) {
+    if (p.deepSubtree && !launchEvidence) {
         score -= 12;
         [negatives addObject:@"子树节点多且含多条正文，更像完整业务模块"];
     }
@@ -2541,6 +2652,17 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
         [negatives addObject:@"高度接近系统导航栏 / TabBar / 状态栏"];
     }
 
+    // ── 不明朗候选降档 ────────────────────────────────────────────────────
+    // 只靠几何 / 形态（横幅尺寸、悬浮小窗、贴边、大图、异构模板）撑起来的候选，
+    // 完全相同地也长在正常模块上；没有类名语义、SDK、广告文本、跳过控件、开屏命名
+    // 之一时一律不给推荐档，只留观察 / 临时隐藏。这是「明显广告优先、模糊的降权」
+    // 的落点，避免为了多抓几个把误杀率一起抬上去。
+    BOOL hasSemanticEvidence = (p.strongTextHits > 0 || p.skipHits > 0 || p.ctaHits > 0 ||
+                                p.sdkName.length > 0 || p.sdkIntegrated ||
+                                p.suspiciousClass || p.ancestorAdSignal ||
+                                p.launchClassToken);
+    if (!hasSemanticEvidence) score = MIN(score, 59);
+
     BOOL conflicted = (hasStrong && negatives.count > 0);
     if (conflicted) score = MIN(score, 59);
     score = MAX(0, MIN(100, score));
@@ -2553,6 +2675,10 @@ static void FLEXingScoutEvaluateProfile(FLEXingScoutProfile *p,
     // ── 类型分类 ──────────────────────────────────────────────────────────
     FLEXingAdType type = FLEXingAdTypeEmbedded;
     if (p.fullScreen && (p.separateWindow || p.highWindowLevel) && p.skipHits > 0) {
+        type = FLEXingAdTypeLaunch;
+    } else if (launchEvidence && (p.launchClassToken || p.skipHits > 0)) {
+        // 主窗口内整屏渲染的开屏同样归到 Launch：动作走「跳过控件」，
+        // 与独立窗口开屏一致，探索页会出现在「启动广告」分组里。
         type = FLEXingAdTypeLaunch;
     } else if (p.fullScreen && (p.separateWindow || p.highWindowLevel) && !rootLike) {
         type = FLEXingAdTypeInterstitial;
@@ -3078,6 +3204,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     p.sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
     p.sdkIntegrated = [self.sdkIntegratedClasses containsObject:className];
     p.suspiciousClass = [FLEXingElementPriors isSuspiciousClassName:className];
+    p.launchClassToken = FLEXingScoutClassLooksLaunchRelated(className);
     p.protectedView = [FLEXingElementPriors isProtectedView:view];
     // D14：类名命中业务正向词（导航 / 输入 / 播放控制 / 评论 / 支付…）。
     p.businessPositive = FLEXingScoutClassNameIsBusinessPositive(className);
@@ -3291,12 +3418,18 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     }
     // 高分优先深挖：按轻量信号粗排，保证有限预算花在最可能是广告的视图上。
     [self.scanCandidates sortUsingComparator:^NSComparisonResult(FLEXingScoutProfile *a, FLEXingScoutProfile *b) {
+        // 开屏类名 / 整屏形态参与粗排：预算有限时优先深挖启动广告，避免被前面
+        // 大量浅层无信号视图挤掉（开屏是探索的重点目标）。
         NSInteger sa = (a.sdkIntegrated ? 40 : 0) + (a.sdkName.length ? 22 : 0) +
                        (a.suspiciousClass ? 18 : 0) + (a.fullScreen ? 20 : 0) +
+                       (a.launchClassToken ? 24 : 0) +
+                       (a.areaRatio >= kScoutLaunchCoverage ? 12 : 0) +
                        (a.bannerShaped ? 16 : 0) + (a.inCell ? 12 : 0) +
                        (a.ancestorAdSignal ? 8 : 0);
         NSInteger sb = (b.sdkIntegrated ? 40 : 0) + (b.sdkName.length ? 22 : 0) +
                        (b.suspiciousClass ? 18 : 0) + (b.fullScreen ? 20 : 0) +
+                       (b.launchClassToken ? 24 : 0) +
+                       (b.areaRatio >= kScoutLaunchCoverage ? 12 : 0) +
                        (b.bannerShaped ? 16 : 0) + (b.inCell ? 12 : 0) +
                        (b.ancestorAdSignal ? 8 : 0);
         if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
