@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.9.0-green)](control)
+[![Version](https://img.shields.io/badge/version-1.9.1-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -157,8 +157,8 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **路径诊断**：查看规则 / 偏好文件的实际落盘路径、容器规则文件自检、从目标 App 容器导入规则、清理或重建诊断文件。
 - trace、规则、学习坐标都由注入进程写**本进程容器** `Library/Preferences/`，管理 App 扫描全部容器读取；不会 read-modify-write 共享 plist 覆盖管理 App 刚写的配置。
 - 启动窗口统一使用 `FLEXingProcessElapsedSinceLaunch()`（`mach_absolute_time` + constructor 基准），不使用 `NSProcessInfo.systemUptime`（设备开机时长）。
-- **列表与数据证据**：智能识别中心新增分区，给出当前元素所在列表 / 第几组第几行 / 数据源 / 代理 / 宿主页面、Cell 绑定的数据模型及其广告语义字段、是否在数据出口里出现过同一对象，并把「是不是广告视图 / 广告数据模型 / 数据入口 / 显示位置 / 屏蔽风险」五个问题分开回答；列表 Cell 会明确提示不要用 Hidden / PersistentHidden，改用 FilterAdItems，并列出必须保留的相邻正常行。
-- **控制链线索只读**：智能识别中心的广告控制链以只读方式枚举 UIControl 的 target/action，候选需二次确认才进入规则编辑器；不执行 action、不模拟点击、不自动落规则，实际屏蔽由用户在规则编辑器确认目标、范围和动作。
+- **方法候选规则联动**：智能识别中心的「全部方法候选」与首页方法候选同源同序，按当前 App 的规则去重键显示「✅已添加 / ⚠️已停用」，规则热重载后自动同步；概览已移除 14 维评分明细展开区，「列表与数据证据」分区也已移除。
+- **控制链线索只读**：智能识别中心的广告控制链以只读方式枚举 UIControl 的 target/action，只有识别到候选时才显示该分区；候选需二次确认才进入规则编辑器，不执行 action、不模拟点击、不自动落规则，实际屏蔽由用户在规则编辑器确认目标、范围和动作。
 
 ### 独立管理 App「FLEXing」
 
@@ -182,7 +182,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 | `FlexPatch — 识别诊断` | FLEX → Globals | 几 KB 的判定证据（漏判排查） |
 | `FlexPatch — 规则检查` | FLEX → Globals | 看每条规则命中后广告是否真的消失 |
 | `ads` | FLEX 底部工具栏（views 之后） | 全局广告探索 |
-| 智能识别中心 | 选中元素后 | 概览 / **列表与数据证据（五问分开回答）** / 元素地图 / 广告控制链 / 方法候选 / 全局类 / 广告 SDK 一站式识别（另有 45 秒深度行为观察、30 秒列表运行时观察） |
+| 智能识别中心 | 选中元素后 | 概览 / 元素地图 / 广告控制链（仅有识别结果时显示） / 方法候选（含规则联动） / 全局类 / 广告 SDK 一站式识别（另有 45 秒深度行为观察；列表与数据证据分区已移除） |
 | 启动广告备用跳过 | 探索页右上 / 管理 App 两个设置页 | 无需手动操作，冷启动自动生效 |
 
 ---
@@ -226,7 +226,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 
 入口固定为 FLEX 底部工具栏 `ads` → `FLEXingRuleBridge` → `FLEXingGlobalAdScoutController`。
 
-- **两块分区**：视图控制点 / 全局方法·数据控制点；「潜在广告类」静态分区已停用。
+- **三块分区**：视图控制点 / 全局方法·数据控制点 / 潜在广告类（静态类名候选，默认不勾选、不参与顶部「全选清单」）。滚动到「潜在广告类」分区时左下角出现「全选潜在广告类」按钮，只勾本区尚未添加规则的候选，已有规则的类跳过；再点一次可取消本区全选。
 - **14 维组权重评分**（`Patches/FLEXingAdEvidenceModel.h/.m`）：类名与 SDK 指纹、祖先链、内部元素配方、标准广告位尺寸、窗口层级、子树形态、兄弟复现、页面切换 / 生命周期时序、跨页面复现、文本、交互反射、采纳率历史，加 D14 保护闸门。分档阈值统一为 `FLEXingAdScoreThresholdSuspect/KeyPoint/Recommend` = **30 / 60 / 80**；业务正向词钳制 ≤40、保护名单精确类钳制 ≤15。
 - **深度扫描**：右上角手动开启 45 秒有界观察窗（0.5 秒采样），采集宿主 VC 切换、生灭重载、倒计时递减、自动消失；关闭页面 / 手势下滑 / 点「停止观察」立即掐断，不常驻、不 swizzle。未覆盖 ≥2 个宿主页面时整组记「未采集」，绝不反向扣分。
 - **防误杀**：宽内容宿主 / 通用容器 / 混合容器不进清单、不生成类级规则，改为下钻到最浅的广告子视图锚点重新打分；Cell 内锚点强制走 F5 折叠 `contentView`。共用 Cell 类不生成类级规则。

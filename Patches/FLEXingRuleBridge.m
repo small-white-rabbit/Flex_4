@@ -420,6 +420,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 @interface FLEXingSmartMethodPickerController : UITableViewController
 @property (nonatomic, copy) NSArray<FLEXingMethodCandidate *> *candidates;
+/// 规则联动：候选的「已添加 / 已停用」标记与智能识别中心首页同源（按 L1 去重键比对）。
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, strong) NSDictionary<NSString *, FLEXingRule *> *rulesByKey;
 @property (nonatomic, copy) void (^onConfirm)(NSArray<FLEXingMethodCandidate *> *selected);
 /// 分析结果为空或想找更多方法时，打开 FLEX 原生完整方法列表。
 @property (nonatomic, copy) void (^onRequestAllMethods)(void);
@@ -497,6 +500,50 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     ];
     [self.navigationController setToolbarHidden:YES animated:NO];
     FLEXingApplyUniformAppearance(self);
+
+    // 与智能识别中心首页同一套规则口径：列表打开时补算一次，规则热重载后再同步。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_refreshRuleLinkage)
+                                                 name:FLEXingRuleStoreDidReloadNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_refreshRuleLinkage)
+                                                 name:FLEXingRulesChangedNotification
+                                               object:nil];
+    [self _refreshRuleLinkage];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+/// 按当前 bundle 的规则去重键给每个候选补「已添加 / 已停用」标记。
+/// 规则查询只读 plist，放到后台队列；命中结果回主线程再刷新表格。
+- (void)_refreshRuleLinkage {
+    NSString *bundleID = self.bundleID ?: @"";
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary<NSString *, FLEXingRule *> *rules =
+            [FLEXingRuleLookup rulesByDeduplicationKeyForBundle:bundleID];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.rulesByKey = rules;
+            for (FLEXingMethodCandidate *candidate in strongSelf.candidates) {
+                FLEXingRule *probe = [FLEXingRule newLocalRuleForBundle:bundleID];
+                probe.layer = FLEXingRuleLayerL1;
+                probe.className = candidate.className;
+                probe.selector = candidate.selector;
+                probe.isClassMethod = candidate.isClassMethod;
+                FLEXingRule *rule = probe.deduplicationKey.length > 0
+                    ? rules[probe.deduplicationKey] : nil;
+                candidate.hasRule = (rule != nil);
+                candidate.ruleEnabled = rule.enabled;
+                candidate.ruleUUID = rule.ruleUUID;
+            }
+            [strongSelf.tableView reloadData];
+        });
+    });
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -640,9 +687,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     } else if (candidate.score >= 40) {
         badge = @"🟠";
     }
-    cell.textLabel.text = [NSString stringWithFormat:@"%@ %.0f · %@%@",
+    NSString *ruleTag = candidate.hasRule
+        ? (candidate.ruleEnabled ? @"  ✅已添加" : @"  ⚠️已停用")
+        : @"";
+    cell.textLabel.text = [NSString stringWithFormat:@"%@ %.0f · %@%@%@",
                            badge, candidate.score,
-                           candidate.isClassMethod ? @"+" : @"-", candidate.selector];
+                           candidate.isClassMethod ? @"+" : @"-", candidate.selector, ruleTag];
+    cell.textLabel.textColor = candidate.hasRule ? UIColor.secondaryLabelColor : UIColor.labelColor;
 
     NSString *suggestion;
     if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
@@ -1755,6 +1806,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [[FLEXingSmartMethodPickerController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     picker.candidates = candidates ?: @[];
     picker.customTitle = title;
+    picker.bundleID = bundleID;
 
     __weak typeof(self) weakSelf = self;
     picker.onConfirm = ^(NSArray<FLEXingMethodCandidate *> *selected) {
