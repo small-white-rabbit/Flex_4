@@ -574,6 +574,25 @@ static BOOL FLEXingHealerViewInvisible(UIView *view) {
     return NO;
 }
 
+/// 只有布局意义、不承载内容的「薄分隔线」。
+/// 信息流广告被规则清空后，cell 里经常只剩一条 8pt 通栏 UIView 分隔线（雪球
+/// SNBPublicTimelineADBannerCell 的 tag 20150814）。它既不是 hidden、尺寸也不是 0，
+/// 旧判空会把它当成「这一行还有内容」，于是广告行永远收不掉，列表自愈也接管不了行高。
+/// 只认最保守的形态：恰好是 UIView 本身、无子视图、无手势、通栏宽度、高度 ≤10pt。
+/// 有子视图 / 手势 / 图片 / 文字的一律不算；正常内容行仍会因其它可见叶子被判为「有内容」。
+static BOOL FLEXingHealerViewIsInertSeparator(UIView *view) {
+    if (!view) return NO;
+    // 先做便宜的尺寸 / 结构判断，最后才比类，避免滚动期每个叶子都做字符串转换。
+    if (view.subviews.count > 0) return NO;
+    if (view.gestureRecognizers.count > 0) return NO;
+    CGSize size = view.bounds.size;
+    if (size.height <= 0.5 || size.height > 10.0) return NO;
+    if (size.width < 20.0) return NO;   // 通栏线才认；小方块可能是图标/角标占位
+    // 只认 UIView 本体：App 自定义分隔线类可能带业务语义，不在这里替它做决定。
+    if ([view class] != [UIView class]) return NO;
+    return YES;
+}
+
 /// 「整行几乎占满屏幕」：照片浏览器 / 全屏翻页 / 全屏大图帖子。
 /// 这类行刚出现时往往还没拿到图片（内部 scrollView 尺寸为 0、imageView 还是空的），
 /// 在 F6 眼里与「空白占位」长得一模一样；一旦收成 0.01 高，图片加载完也没有机会
@@ -666,6 +685,10 @@ static BOOL FLEXingHealerSubtreeAllInvisible(UIView *view, NSInteger depth,
 
     NSArray<UIView *> *subviews = view.subviews;
     if (subviews.count == 0) {
+        // 纯分隔线不承载内容：无论是否已坍陷，都不应该阻止「整行空白」的判定。
+        // 放在 ignoreZeroSize 之前：坍陷后它会被压成 0 高，但判空不能因此反过来
+        // 把「已收掉的行」当成「有内容」，否则又会退回自锁/弹回。
+        if (FLEXingHealerViewIsInertSeparator(view)) return YES;
         if (ignoreZeroSize) return NO;
         CGSize size = view.bounds.size;
         return size.width <= 0.5 || size.height <= 0.5;
