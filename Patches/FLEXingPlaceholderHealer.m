@@ -218,11 +218,28 @@ static inline NSNumber *FLEXingHealerRowKey(NSIndexPath *indexPath) {
     return @((NSUInteger)(indexPath.section) << 20 | (NSUInteger)(indexPath.item));
 }
 
+/// 只在主线程访问：身份指纹首次挡下误收时打一条日志，便于真机确认。
+static BOOL gHealerIdentityRejectLogged = NO;
+/// 上次表格空更新（beginUpdates/endUpdates）发起的时刻。indexPath 只会在
+/// 这个重排窗口里与 cell 短暂脱钩，所以身份指纹也只在这个窗口启用 ——
+/// 平时完全保持旧行为，宿主 delegate 动态改行高时不会被误判成「换了行」。
+static CFAbsoluteTime gHealerLastTableInvalidateAt = 0;
+static const CFAbsoluteTime kHealerIdentityWindow = 0.5;
+
 /// 尺寸钩子里的查询：这个 indexPath 是否已被扫描确认为空白行。
 /// 注意：**绝不在持锁期间调用 UIKit**（numberOfSections / numberOfItemsInSection 会回调
 /// App 的数据源，万一它触发别的列表布局，重入本锁就是死锁）。这里只做纯数组范围校验；
 /// 完整的数据快照校验放在扫描线程里做（每 0.6s 一次），不等价但足够安全。
-static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *indexPath) {
+///
+/// observedHeight ≥ 0 时额外做「身份指纹」校验：宿主 delegate 刚刚为这个 indexPath
+/// 算出的原始行高，必须与登记空白记录时那一行自己的高度对得上。
+/// indexPath 只是**位置**，beginUpdates/endUpdates 的重排窗口里会漂到相邻行上，
+/// 只按它查表就会把正常内容行返回成 0.01（内容溢出叠加到下一行）。
+/// 行高是这一行的固有属性，而且是钩子已经从宿主原始 IMP 拿到的值 —— 纯内存比对，
+/// 不查 UIKit、不重入、不会把主线程栈打穿（1.8.13 类名复核致崩的教训）。
+/// 传 -1 表示调用方拿不到可信的原始高度，退回旧口径。
+static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *indexPath,
+                                    CGFloat observedHeight) {
     if (!collectionView || !indexPath) return NO;
     NSInteger section = indexPath.section;
     NSInteger item = indexPath.item;
@@ -242,7 +259,31 @@ static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *i
                   row.confirms >= kHealerConfirmTicks &&
                   !row.protectedRow &&
                   CFAbsoluteTimeGetCurrent() - row.lastSeen <= kHealerRowTTL);
+    // 第四道闸（身份）：高度明显对不上 ⇒ 这个 indexPath 现在挂的不是当初那一行。
+    // 已经收成 0.01 的行不参与比对（否则会被判成「换了行」而弹回）；
+    // 记录没有有效高度（老记录 / 自动行高）时也不参与，保持向后兼容。
+    BOOL identityRejected = NO;
+    CGFloat expectedHeight = 0, actualHeight = 0;
+    if (blank && observedHeight > 0.5 && row.height > 0.5 &&
+        CFAbsoluteTimeGetCurrent() - gHealerLastTableInvalidateAt <= kHealerIdentityWindow) {
+        CGFloat delta = observedHeight - row.height;
+        if (delta < 0) delta = -delta;
+        CGFloat tolerance = row.height * 0.05;
+        if (tolerance < 2.0) tolerance = 2.0;
+        if (delta > tolerance) {
+            blank = NO;
+            identityRejected = YES;
+            expectedHeight = row.height;
+            actualHeight = observedHeight;
+        }
+    }
     [gStateLock unlock];
+    if (identityRejected && !gHealerIdentityRejectLogged) {
+        gHealerIdentityRejectLogged = YES;
+        NSLog(@"[FlexPatch] 占位自愈：行高身份指纹拦下一次 indexPath 错位"
+               "（登记 %.1fpt / 当前 %.1fpt），放行宿主原始高度",
+              expectedHeight, actualHeight);
+    }
     return blank;
 }
 
@@ -363,7 +404,9 @@ static CGSize FLEXingHealerSizeForItem(id self, SEL _cmd,
 
     // 整屏单页（照片浏览器 / 全屏翻页）：内容还没加载完时和空白行无法区分，直接放行。
     if (FLEXingHealerRowIsProtected(collectionView, size.height, nil)) return size;
-    if (!FLEXingHealerRowIsBlank(collectionView, indexPath)) return size;
+    // collection 侧的 sizeForItem 拿不到「这一行本该多高」的可信参照，
+    // 传 -1 只走旧的 indexPath 三闸；身份指纹目前只用于表格侧通道 4。
+    if (!FLEXingHealerRowIsBlank(collectionView, indexPath, -1)) return size;
     if (size.height <= 0.5) return size;   // 已经是零高度，不重复收
     return CGSizeMake(size.width, 0.01);   // 极小非零值，避免被当成「未计算」
 }
@@ -488,14 +531,15 @@ static CGFloat FLEXingHealerHeightForRow(id self, SEL _cmd,
     // cellForRowAtIndexPath: / visibleCells 会走 _visibleGlobalRowsInRect: →
     // UISectionRowData refresh → _dataSourceHeightForRowAtIndexPath:，又回到本钩子，
     // 主线程递归 56 次后碰到 STACK GUARD，EXC_BAD_ACCESS(KERN_PROTECTION_FAILURE)。
-    // 类名复核因此已整体撤销：错位风险交给「不用 forceCollapse / 不用 PersistentHidden」
-    // 从源头规避，而不是在尺寸回调里用会重入的 UIKit API 去补。
+    // 类名复核因此已整体撤销：改用「宿主原始行高」做身份指纹（见 RowIsBlank），
+    // 拿已经算好的 CGFloat 在纯内存里比对，既不查 UIKit 也不会重入；
+    // 再配合「隐藏即收不再 forceCollapse」去掉即时空更新，从源头缩小错位窗口。
     if (gHealerHeightHookDepth > 0) return height;
     gHealerHeightHookDepth = 1;
     BOOL shouldCollapse = NO;
     @try {
         if (!FLEXingHealerRowIsProtected(tableView, height, nil) &&
-            FLEXingHealerRowIsBlank(tableView, indexPath) &&
+            FLEXingHealerRowIsBlank(tableView, indexPath, height) &&
             height > 0.5) {
             shouldCollapse = YES;
         }
@@ -1664,11 +1708,18 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 首次隐藏时字典里往往还没这个列表的快照；RowIsBlank 需要它校验下标，
     // 缺了就当成「不空」，这一行要白等一轮扫描 —— 所以先补上。
     [self _prepareContainerSnapshot:container];
+    // 1.8.15：可复用 Cell 一律不走 forceCollapse。
+    // forceCollapse 会把 confirms 直接顶到 3，跳过 3 轮观察并立刻发一次
+    // beginUpdates/endUpdates 空更新；重排窗口里 indexPath 与 cell 的对应关系短暂
+    // 漂移，相邻正常行就可能被收成 0.01（contentView 不裁剪 → 叠加到下一行）。
+    // 更根本的是：调用方刚写进 Cell 的 hidden 会跟着复用池跑，所谓「确定性信号」
+    // 对可复用 Cell 并不成立。交给常规扫描 + 身份指纹自己确认，最多多留几秒空白，
+    // 换来的是不再制造这个错位窗口。普通 UIView（非 Cell）的隐藏即收不受影响。
     if (isTableCell) {
         // 表格行高来自 delegate，隐藏即收必须走通道 4，不能只装 cell 的 self-sizing 钩子。
-        [self _trackTableCell:cell inTableView:(UITableView *)container forceCollapse:YES];
+        [self _trackTableCell:cell inTableView:(UITableView *)container forceCollapse:NO];
     } else {
-        [self _trackCell:cell inCollectionView:(UICollectionView *)container forceCollapse:YES];
+        [self _trackCell:cell inCollectionView:(UICollectionView *)container forceCollapse:NO];
     }
 }
 
@@ -2170,6 +2221,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
                 return;
             }
             @try {
+                // 标记重排窗口起点：这段时间内 heightForRow 里的行高身份指纹生效，
+                // 挡住 indexPath 漂到相邻正常行造成的误收 / 内容叠加。
+                gHealerLastTableInvalidateAt = CFAbsoluteTimeGetCurrent();
                 [tableView beginUpdates];
                 [tableView endUpdates];
             } @catch (__unused NSException *exception) {
