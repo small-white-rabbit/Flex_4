@@ -3,14 +3,16 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.8.8-green)](control)
+[![Version](https://img.shields.io/badge/version-1.8.9-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.8.8**（版本号以 [control](control) 为单一来源）。
+当前版本 **1.8.9**（版本号以 [control](control) 为单一来源）。
+
+**1.8.9 测试台规则显示顺序切换**：测试台规则列表正上方新增「1→9 / 9→1」顺序切换与「记住」勾选——9→1 时最新添加的规则排最前（置顶规则仍固定在最上），便于马上调整新规则；勾选「记住」后下次进入测试台按同样顺序显示，取消勾选则回到默认 1→9。
 
 **1.8.8 ads 页批量选择回归原生交互**：全局广告探索清单的批量选择与其它页面（方法选择器 / 管理 App 规则列表 / FLEX 探查器）统一为 iOS 13+ 原生多选交互——两指拖动、长按行拖动连续选择，编辑态下按住左侧勾选框单指滑选，轻点逐行单选；移除上一版引入的自定义长按手势（它会抢占系统的 MultipleSelectionInteraction，导致滑选失效）。
 

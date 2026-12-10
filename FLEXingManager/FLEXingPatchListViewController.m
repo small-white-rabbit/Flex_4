@@ -197,6 +197,14 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, strong) UIButton *flexDiscloseButton;
 @property (nonatomic, strong) UIButton *flexCompactButton;
 @property (nonatomic, assign) BOOL flexQuickControlHidden;
+/// 规则显示顺序切换条（位于规则列表上方、FLEX 快速控制条之下）。
+@property (nonatomic, strong) UIView *sortOrderBar;
+@property (nonatomic, strong) UISegmentedControl *sortOrderControl;
+@property (nonatomic, strong) UIButton *rememberSortButton;
+/// YES = 9→1（最新添加的规则排最前，方便马上调整）；NO = 1→9（添加顺序）。
+@property (nonatomic, assign) BOOL sortDescending;
+/// 勾选后把当前顺序持久化，下次进入测试台按同样顺序显示；取消勾选则回到 1→9。
+@property (nonatomic, assign) BOOL rememberSortOrder;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
@@ -217,6 +225,11 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 
 - (void)setupHeaderView;
+- (void)setupSortOrderBarInHeader:(UIView *)container;
+- (void)refreshRememberSortButton;
+- (void)sortOrderChanged:(UISegmentedControl *)sender;
+- (void)rememberSortTapped:(UIButton *)sender;
+- (void)persistSortPreference;
 - (void)setupFlexQuickControlInHeader:(UIView *)container;
 - (void)updateFlexQuickControl;
 - (void)flexQuickSwitchChanged:(UISwitch *)sender;
@@ -229,6 +242,10 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 - (BOOL)hasActiveFilter;
 
 @end
+
+// 显示顺序偏好（测试台规则列表）
+static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListSortDescending";
+static NSString * const kFLEXingPatchListRememberSortKey   = @"FLEXingPatchListRememberSort";
 
 @implementation FLEXingPatchListViewController
 
@@ -311,6 +328,12 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
+
+    // 显示顺序偏好：只有勾选「记住」才沿用上次的顺序，否则每次进入都从 1→9 开始。
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    self.rememberSortOrder = [defaults boolForKey:kFLEXingPatchListRememberSortKey];
+    self.sortDescending = self.rememberSortOrder &&
+        [defaults boolForKey:kFLEXingPatchListSortDescendingKey];
 
     [self setupHeaderView];
     [self reloadRules];
@@ -617,8 +640,79 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.appWheel.heightAnchor constraintEqualToConstant:100],
     ]];
 
+    // 先建顺序切换条（固定在容器底部），FLEX 快速控制条再锚到它上方，
+    // 视觉顺序为：概况 → App 滚轮 → FLEX 快速控制条 → 顺序切换条 → 规则列表。
+    [self setupSortOrderBarInHeader:container];
     [self setupFlexQuickControlInHeader:container];
     self.tableView.tableHeaderView = container;
+}
+
+/// 规则列表正上方的显示顺序切换条：1→9 / 9→1 分段 + 「记住」勾选。
+- (void)setupSortOrderBarInHeader:(UIView *)container {
+    UIView *bar = [[UIView alloc] init];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.backgroundColor = UIColor.clearColor;
+    [container addSubview:bar];
+    self.sortOrderBar = bar;
+
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"1→9", @"9→1"]];
+    seg.selectedSegmentIndex = self.sortDescending ? 1 : 0;
+    seg.translatesAutoresizingMaskIntoConstraints = NO;
+    [seg addTarget:self action:@selector(sortOrderChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [bar addSubview:seg];
+    self.sortOrderControl = seg;
+
+    UIButton *remember = [UIButton buttonWithType:UIButtonTypeSystem];
+    remember.translatesAutoresizingMaskIntoConstraints = NO;
+    [remember addTarget:self action:@selector(rememberSortTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:remember];
+    self.rememberSortButton = remember;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+        [bar.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
+        [bar.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-6],
+        [bar.heightAnchor constraintEqualToConstant:34],
+        [seg.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [seg.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [seg.widthAnchor constraintEqualToConstant:132],
+        [remember.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [remember.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+    ]];
+    [self refreshRememberSortButton];
+}
+
+- (void)refreshRememberSortButton {
+    BOOL on = self.rememberSortOrder;
+    UIImage *icon = [UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle"];
+    [self.rememberSortButton setImage:icon forState:UIControlStateNormal];
+    [self.rememberSortButton setTitle:@"记住" forState:UIControlStateNormal];
+    self.rememberSortButton.tintColor = on
+        ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
+}
+
+- (void)sortOrderChanged:(UISegmentedControl *)sender {
+    self.sortDescending = (sender.selectedSegmentIndex == 1);
+    [self persistSortPreference];
+    // 只重排规则行，不动滚轮 / 概况，也不丢当前展开与选中状态。
+    [self rebuildSections];
+}
+
+- (void)rememberSortTapped:(UIButton *)sender {
+    self.rememberSortOrder = !self.rememberSortOrder;
+    [self persistSortPreference];
+    [self refreshRememberSortButton];
+}
+
+/// 勾选「记住」时才写顺序值；取消勾选只清记住标记，下次进入回到 1→9。
+- (void)persistSortPreference {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (self.rememberSortOrder) {
+        [defaults setBool:self.sortDescending forKey:kFLEXingPatchListSortDescendingKey];
+    }
+    [defaults setBool:self.rememberSortOrder forKey:kFLEXingPatchListRememberSortKey];
 }
 
 /// 当前 App 的 FLEX 开关：展开态显示状态文字 + UISwitch，收起态只留一个紧凑入口。
@@ -634,7 +728,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.flexQuickBar.topAnchor constraintEqualToAnchor:self.appWheel.bottomAnchor constant:4],
         [self.flexQuickBar.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
         [self.flexQuickBar.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
-        [self.flexQuickBar.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
+        [self.flexQuickBar.bottomAnchor constraintEqualToAnchor:self.sortOrderBar.topAnchor constant:-6],
         self.flexQuickBarHeightConstraint,
     ]];
 
@@ -1092,10 +1186,18 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [matching addObject:rule];
     }
 
-    // 规则行保持添加顺序；仅把「置顶」的规则整体提到本组最前面。
+    // 规则行默认按添加顺序（1→9）显示；仅把「置顶」的规则整体提到本组最前面。
+    // 切到 9→1 时非置顶部分按添加倒序排列，最新加的规则排最前，方便马上调整。
     NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:matching.count];
     for (FLEXingRule *rule in matching) if (rule.pinned) [ordered addObject:rule];
-    for (FLEXingRule *rule in matching) if (!rule.pinned) [ordered addObject:rule];
+    if (self.sortDescending) {
+        for (NSUInteger i = matching.count; i > 0; i--) {
+            FLEXingRule *rule = matching[(NSUInteger)(i - 1)];
+            if (!rule.pinned) [ordered addObject:rule];
+        }
+    } else {
+        for (FLEXingRule *rule in matching) if (!rule.pinned) [ordered addObject:rule];
+    }
 
     NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
     if (selectedBundle && ordered.count > 0) {
