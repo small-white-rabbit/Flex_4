@@ -246,6 +246,36 @@ static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *i
     return blank;
 }
 
+/// 取出某个 indexPath 上的空白记录当初登记的 cell 类名。
+/// beginUpdates/endUpdates 的空更新窗口里，tableView 会重新排布可见 cell，
+/// indexPath 与 cell 的对应关系可能短暂错位。只按 indexPath 判定会把相邻的正常行
+/// 一起收成 0.01 —— 内容还在、行高没了，contentView 又没裁剪，就会画到下一行上叠加。
+/// 把类名交给尺寸钩子复核一次即可挡住这种错位；拿到 nil 表示这行没登记过。
+static NSString *FLEXingHealerBlankRowCellClassName(UIScrollView *container,
+                                                    NSIndexPath *indexPath) {
+    if (!container || !indexPath) return nil;
+    NSString *name = nil;
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
+    FLEXingHealerBlankRow *row = state.rows[FLEXingHealerRowKey(indexPath)];
+    if (row && row.confirms >= kHealerConfirmTicks && !row.protectedRow) {
+        name = [row.cellClassName copy];
+    }
+    [gStateLock unlock];
+    return name;
+}
+
+/// KVO 会重写 -class 掩盖真实 isa，但不同采集路径偶尔仍会带上 NSKVONotifying_
+/// 前缀；比较时剥掉前缀，避免「其实同一个类」被误判成错位。
+static BOOL FLEXingHealerCellClassNamesMatch(NSString *a, NSString *b) {
+    if (a.length == 0 || b.length == 0) return NO;
+    if ([a isEqualToString:b]) return YES;
+    NSString *prefix = @"NSKVONotifying_";
+    NSString *sa = [a hasPrefix:prefix] ? [a substringFromIndex:prefix.length] : a;
+    NSString *sb = [b hasPrefix:prefix] ? [b substringFromIndex:prefix.length] : b;
+    return [sa isEqualToString:sb];
+}
+
 #pragma mark - 方法签名校验
 
 /// 只比对返回值前缀：结构体返回值（CGSize）与对象返回值（@）分别校验，
@@ -481,6 +511,19 @@ static CGFloat FLEXingHealerHeightForRow(id self, SEL _cmd,
     // 整屏单页 / 照片浏览器一律放行（不能只看「看起来是空白」就收掉）。
     if (FLEXingHealerRowIsProtected(tableView, height, nil)) return height;
     if (!FLEXingHealerRowIsBlank(tableView, indexPath)) return height;
+    // 收行高的空更新窗口里 indexPath 可能已经指向相邻的正常行：只要该行当前挂着
+    // 一个真实 cell 且类名与登记时对不上，就绝不收。宁可让空白行多留一轮扫描，
+    // 也不能把正常内容压成 0 高 —— cell 的 clipsToBounds 默认 NO，内容会溢出到
+    // 下一行上叠加，而且 hidden 状态还会跟着复用池继续污染别的行。
+    NSString *recordedClass = FLEXingHealerBlankRowCellClassName(tableView, indexPath);
+    if (recordedClass.length > 0) {
+        UITableViewCell *currentCell = [tableView cellForRowAtIndexPath:indexPath];
+        if (currentCell &&
+            !FLEXingHealerCellClassNamesMatch(recordedClass,
+                                              NSStringFromClass([currentCell class]))) {
+            return height;
+        }
+    }
     if (height <= 0.5) return height;
     return 0.01;
 }
