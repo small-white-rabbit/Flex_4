@@ -123,6 +123,24 @@ typedef NS_ENUM(NSInteger, FLEXingElementMapRelation) {
 /// UIControl → target → action 的只读控制链候选；只用于定位，不执行 action。
 @property (nonatomic, copy) NSArray<FLEXingAdControlChainCandidate *> *controlChainCandidates;
 
+// ─── 2026-12 审查：列表 / 数据证据与五问结论（纯展示，不参与持久化，不生成规则）───
+/// 当前元素所在列表：listClass / kind / dataSourceClass / delegateClass / hostViewController /
+/// cellClass / section / row / rowsInSection / totalRows / observation（列表运行时观察摘要，可能为空）。
+/// 当前元素不在任何 UITableView / UICollectionView 里时为 nil。
+@property (nonatomic, copy, nullable) NSDictionary<NSString *, id> *listContext;
+/// 宿主 Cell 的 strong / copy 属性此刻持有的数据模型（FLEXingDataFlowModelBindingsForCell）。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *modelBindings;
+/// 数据出口里与绑定模型相关的观察记录（指针命中 / 同类对象进入出口的事件）。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *dataOutletMatches;
+/// 五问结论：每项 @{ id, question, verdict, level(0~3), detail }。
+/// isAdObject / isAdDataModel / isInsertionPoint / isDisplayLocation / actionRisk；
+/// level 对前四问表示「是」的把握，对 actionRisk 表示风险高低。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *evidenceVerdicts;
+/// 广告行相邻、必须保留的正常行（仅当前可见的相邻 Cell）。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *protectedNeighbors;
+/// 动作风险提醒（例如「列表 Cell 不要用 Hidden / PersistentHidden」）。
+@property (nonatomic, copy) NSArray<NSString *> *actionRiskNotes;
+
 /// 关键点数量（父链 + 当前 + 子树中 isKeyPoint 的节点）。
 - (NSUInteger)keyPointCount;
 

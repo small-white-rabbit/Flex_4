@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.8.15-green)](control)
+[![Version](https://img.shields.io/badge/version-1.9.0-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -141,6 +141,13 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - FLEX 全局菜单【FlexPatch — 导出AI分析包】：导出**单个树形 JSON**，包含完整视图树、全部已加载类索引、关注类的完整方法与成员、ViewController 内部对象、规则规范 / 枚举 / 正反示例。
 - **广告链路类会自动补全**：除关注类外，还会把关注类的**整个广告类族**（同一广告基类的全部样式子类：大图 / 竖图 / 图集 / 视频 / 各渠道变体）和关注类所在**广告模块的全部类**（自营广告 SDK 的 ViewModel / SectionController / Adapter / Presenter）一并以完整方法元数据导出，并在类索引里标 `inAdChain`。信息流广告换个素材类型就换一个视图子类，只导出「关注类」会看不到数据层、也无法覆盖同族样式。广告已被规则藏掉、页面上根本看不到广告视图时，还会按「模块广告密度」（模块内类名带广告语义的占比 ≥ 50%）自动挑出自营广告模块整体导出。
 - 采集页只保留「关注目标 / 一句话描述 / 截图开关 / 脱敏开关」，分阶段采集、带进度 / 耗时 / 取消 / 超时，不联网、不上传。编辑描述时键盘上方有「完成」按钮，也可点空白 / 拖动收起；键盘高度会补进滚动区，底部导出按钮始终可滚动到。
+- **schemaVersion 3：关系证据**（旧字段全部保留）。分析包不再只回答「页面上有什么」，还回答「广告数据从哪来、经过谁、在哪显示」：
+  - `evidenceSummary` / `evidenceFusion`：由采集结果直接计数的证据概览，五个问题分开回答（是不是广告视图 / 广告数据模型 / 数据入口 / 显示位置 / 屏蔽是否误伤），`protectedNeighbors` 标出广告行相邻、必须保留的正常行，`recommendedNextCapture` 给出下一步该采什么。
+  - `listStructures`：每个 `UITableView` / `UICollectionView` 的 dataSource / delegate / 宿主 VC / 分区行数，可见 Cell 的 indexPath、reuseIdentifier、绑定模型；视图树 Cell 节点带 `listCell`。
+  - `dataFlow`：数据出口事件（首次出现 / 数量变化 / 新增对象及下标）、数组快照、过滤前后数量、Cell↔Model 绑定、对象关系（`relationKind` 区分 declaredReference / runtimeObservedReference / viewBinding / dataFlowEdge）。
+  - `lifecycle`：与「基线快照」或上一次导出的差异（新增 / 消失的类、列表行数、Cell 换位）。`controlChains`：列表链是否真的被调用 + UIControl target/action。`ruleEffects`：规则命中、对列表 Cell 做视图层隐藏的规则警告、误伤嫌疑行、F6 放行原因、配置改写逐路径审计。
+  - 详细类改为**分类别配额**（focus → 列表数据层 → 视图引用 → 广告链路 → 外部情报 → 其余），`coverage.classQuota` 记录每类请求 / 收录 / 丢弃。
+- 采集页新增两个**多阶段采集**按钮（不是采集字段，不改变 intent）：「记录生命周期基线」（广告出现前点一次）与「列表运行时观察 30 秒」（对当前可见列表的 dataSource / delegate 装只读钩子，记录 indexPath → Cell → 模型、行数变化与点击，到期经 `FLEXingHookRegistry` 自动摘除）。
 - `fullPageAdSlots` 会自动标出「广告独占翻页器一页」的结构（小说 / 漫画 / 图集常见）：给出页容器、滚动容器、铺满整页的广告覆盖视图与 `bodyContainerCount`，并注明 `f6Applicable:false`。这类结构隐藏广告后必然整页空白，视图层动作无效，别再堆隐藏 / 归零规则。
 - 规则回导与 `FLEXingRules-*.json` 同构（顶层数组、数值枚举、schema=1）；导入时校验类 / 方法 / typeEncoding / 视图树节点，规则默认禁用、高风险动作逐条二次确认；详见 [AI 分析包与规则回导](#ai-分析包与规则回导)。
 
@@ -150,6 +157,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **路径诊断**：查看规则 / 偏好文件的实际落盘路径、容器规则文件自检、从目标 App 容器导入规则、清理或重建诊断文件。
 - trace、规则、学习坐标都由注入进程写**本进程容器** `Library/Preferences/`，管理 App 扫描全部容器读取；不会 read-modify-write 共享 plist 覆盖管理 App 刚写的配置。
 - 启动窗口统一使用 `FLEXingProcessElapsedSinceLaunch()`（`mach_absolute_time` + constructor 基准），不使用 `NSProcessInfo.systemUptime`（设备开机时长）。
+- **列表与数据证据**：智能识别中心新增分区，给出当前元素所在列表 / 第几组第几行 / 数据源 / 代理 / 宿主页面、Cell 绑定的数据模型及其广告语义字段、是否在数据出口里出现过同一对象，并把「是不是广告视图 / 广告数据模型 / 数据入口 / 显示位置 / 屏蔽风险」五个问题分开回答；列表 Cell 会明确提示不要用 Hidden / PersistentHidden，改用 FilterAdItems，并列出必须保留的相邻正常行。
 - **控制链线索只读**：智能识别中心的广告控制链以只读方式枚举 UIControl 的 target/action，候选需二次确认才进入规则编辑器；不执行 action、不模拟点击、不自动落规则，实际屏蔽由用户在规则编辑器确认目标、范围和动作。
 
 ### 独立管理 App「FLEXing」
@@ -174,7 +182,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 | `FlexPatch — 识别诊断` | FLEX → Globals | 几 KB 的判定证据（漏判排查） |
 | `FlexPatch — 规则检查` | FLEX → Globals | 看每条规则命中后广告是否真的消失 |
 | `ads` | FLEX 底部工具栏（views 之后） | 全局广告探索 |
-| 智能识别中心 | 选中元素后 | 概览 / 元素地图 / 广告控制链 / 方法候选 / 全局类 / 广告 SDK 一站式识别（另有 45 秒深度行为观察） |
+| 智能识别中心 | 选中元素后 | 概览 / **列表与数据证据（五问分开回答）** / 元素地图 / 广告控制链 / 方法候选 / 全局类 / 广告 SDK 一站式识别（另有 45 秒深度行为观察、30 秒列表运行时观察） |
 | 启动广告备用跳过 | 探索页右上 / 管理 App 两个设置页 | 无需手动操作，冷启动自动生效 |
 
 ---
@@ -223,6 +231,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 - **深度扫描**：右上角手动开启 45 秒有界观察窗（0.5 秒采样），采集宿主 VC 切换、生灭重载、倒计时递减、自动消失；关闭页面 / 手势下滑 / 点「停止观察」立即掐断，不常驻、不 swizzle。未覆盖 ≥2 个宿主页面时整组记「未采集」，绝不反向扣分。
 - **防误杀**：宽内容宿主 / 通用容器 / 混合容器不进清单、不生成类级规则，改为下钻到最浅的广告子视图锚点重新打分；Cell 内锚点强制走 F5 折叠 `contentView`。共用 Cell 类不生成类级规则。
 - **清单准入**：只收 ≥80（Recommend）、非冲突、非 Temporary / DataLayerOnly 的高置信项，默认全勾选；观察 / 可疑 / 冲突项不进清单。点「清扫选中」即时处理并落盘为按 bundleID 隔离的持久规则，备注 `[全局广告探索]`、名称前缀 `全局广告清扫 ·`。**撤销能力已移除**，需要回退请到管理 App 删除对应规则。
+- **三类候选分区**（最后一个分区，只读、不参与全选 / 清扫）：视图 / 数据 / 配置分别计算置信度，14 维评分只用于视图类。数据类来自数据出口事件与快照、列表运行时观察的疑似广告行、可见 Cell 绑定的「像广告」模型（`isAd` 等字段为真或类名带广告语义）；配置类逐路径列出广告配置改写的原始值 / 改写值 / 命中次数，点一下即可按路径停用或恢复，做 A/B 验证。视图分组新增「类别」行，列表 Cell 组会提示优先改用数据层。
 - 清扫采纳与删除规则会写入独立的 `outcome-history.json`（注入侧只写本进程容器，管理 App 扫容器合并），同一指纹样本 ≥2 次才参与后续评分。
 
 ---
@@ -239,8 +248,9 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 
 ## AI 分析包与规则回导
 
-- 采集页字段固定为：关注目标（可选取当前页面 UI 或搜索添加类，写入 `focus.viewNodes`）、一句话描述、截图开关、文本脱敏开关。**不要再加其它字段**。
-- 输出为单个树形 JSON（`FlexPatchAIAnalysisTree`），不是 ZIP；采集硬预算 + 分阶段可取消：绝不 `object_getIvar` 解引用任意 ivar、ivar 只声明式读取、集合递归有界、视图树分批让出主线程、JSON 紧凑序列化。
+- 采集页字段固定为：关注目标（可选取当前页面 UI 或搜索添加类，写入 `focus.viewNodes`）、一句话描述、截图开关、文本脱敏开关、类引用开关。**不要再加其它字段**；「记录生命周期基线」「列表运行时观察」是独立动作按钮，不写入 intent。
+- 输出为单个树形 JSON（`FlexPatchAIAnalysisTree`，schemaVersion 3，兼容 2），不是 ZIP；采集硬预算 + 分阶段可取消：绝不 `object_getIvar` 解引用任意 ivar、ivar 只声明式读取、集合递归有界、视图树分批让出主线程、JSON 紧凑序列化。
+- **唯一例外**（schemaVersion 3）：Cell↔Model 绑定只解引用 Cell 类链上 **strong / copy 属性的后备 ivar**（Cell 存活期间必为有效对象），weak / assign / 无属性声明的 ivar 仍只记指针；模型上只读少量「广告语义」标量字段与 ≤40 字的字符串字段，不调用任何 getter。
 - 回导入口在采集页右上「导入规则」，必须基于本页刚导出的分析树；AI 输出与 `FLEXingRules-*.json` 同构：顶层数组、数值枚举、`FLEXingRule -toDictionary` 固定字段、schema=1，**禁止旧 envelope / 字符串枚举 / methodRef / targetRef / evidence / confidence / risk**。
 - `FLEXingAIRuleValidator` 运行时重校验类 / 方法 / typeEncoding / 视图树节点 / 规则字段；AI 规则一律默认禁用、高风险动作逐条二次确认，需真机验证后手动启用。普通规则导出保持原 JSON 与系统分享交互，不改成 ZIP。
 

@@ -3027,6 +3027,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger countBehaviorEvidence;
 /// 分组详情里的 14 维评分文案缓存（按类名），避免滚动时反复跑整树评分。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *dimensionScoreCache;
+/// 2026-12 审查：视图 / 数据 / 配置三类候选。evidenceRows 是最后一个分区的扁平行：
+/// @{ kind(summary/data/config/action), title, detail, tone, path?, disabled?, action? }。
+/// 该分区只读展示，不参与多选清扫；配置行可按路径停用 / 恢复改写做 A/B 验证。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *evidenceRows;
+- (void)_rebuildEvidenceRows;
+- (BOOL)_isEvidenceSection:(NSInteger)section;
 - (void)_presentExternalIntelDocumentPicker;
 - (void)_generateExternalIntelDrafts;
 - (void)_confirmExternalIntelExecutionToggle:(BOOL)enable;
@@ -3317,9 +3323,15 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             if (!strongSelf) return;
             NSDictionary *diagnostics = FLEXingDataFlowDiagnosticsForBundle(strongSelf.bundleID);
             NSArray<NSDictionary *> *outlets = diagnostics[@"outlets"];
-            if (outlets.count == 0) {
+            NSDictionary *observation = [diagnostics[@"listObservation"] isKindOfClass:NSDictionary.class]
+                ? diagnostics[@"listObservation"] : @{};
+            NSArray<NSDictionary *> *observedLists = [observation[@"lists"] isKindOfClass:NSArray.class]
+                ? observation[@"lists"] : @[];
+            NSArray<NSDictionary *> *events = [diagnostics[@"events"] isKindOfClass:NSArray.class]
+                ? diagnostics[@"events"] : @[];
+            if (outlets.count == 0 && observedLists.count == 0) {
                 FLEXingShowNotice(@"数据出口观察",
-                    @"还没有记录。先让 App 刷新一次列表，再回来查看。");
+                    @"还没有记录。先让 App 刷新一次列表，或在 AI 分析页启动「列表运行时观察」后滑动列表，再回来查看。");
                 return;
             }
             NSMutableArray<NSString *> *lines = [NSMutableArray array];
@@ -3336,6 +3348,21 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                         item[@"class"], item[@"seen"],
                         [picked componentsJoinedByString:@","] ?: @""]];
                 }
+            }
+            NSDictionary *lastEvent = events.lastObject;
+            if ([lastEvent isKindOfClass:NSDictionary.class]) {
+                [lines addObject:[NSString stringWithFormat:@"数据出口事件 %lu 条；最近：%@ -%@ %@→%@（新增 %@，疑似广告 %lu）",
+                    (unsigned long)events.count, lastEvent[@"hostClass"] ?: @"", lastEvent[@"selector"] ?: @"",
+                    lastEvent[@"beforeCount"] ?: @0, lastEvent[@"afterCount"] ?: @0, lastEvent[@"insertedCount"] ?: @0,
+                    (unsigned long)[lastEvent[@"adLikeObjects"] count]]];
+            }
+            NSInteger listShown = 0;
+            for (NSDictionary *list in observedLists) {
+                if (listShown++ >= 3) break;
+                [lines addObject:[NSString stringWithFormat:@"列表 %@（数据源 %@）：取值 %@ 次 · 覆盖 %@ 行 · 疑似广告行 %lu",
+                    list[@"listClass"] ?: @"?", list[@"dataSourceClass"] ?: @"?",
+                    list[@"cellForCalls"] ?: @0, list[@"distinctRows"] ?: @0,
+                    (unsigned long)[list[@"adLikeRows"] count]]];
             }
             FLEXingShowNotice(@"数据出口观察（只读）", [lines componentsJoinedByString:@"\n"]);
         }]];
@@ -4258,6 +4285,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     }
 
     [self _refreshAppliedState];
+    @try { [self _rebuildEvidenceRows]; } @catch (__unused NSException *exception) { self.evidenceRows = @[]; }
     [self _applyDefaultSelection];
     [self.tableView reloadData];
     [self _updateCleanButton];
@@ -4696,17 +4724,39 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+- (NSInteger)_evidenceSectionIndex {
     return 1 + (self.methodGroups.count > 0 ? 1 : 0) + (self.staticGroups.count > 0 ? 1 : 0);
 }
 
+- (BOOL)_isEvidenceSection:(NSInteger)section {
+    return section == [self _evidenceSectionIndex];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    // 最后一个分区固定为「视图 / 数据 / 配置」三类候选（扫描结束后才有行）。
+    return [self _evidenceSectionIndex] + 1;
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 证据分区只读：不出现多选勾选框，也不会被「全选 / 清扫」带上。
+    return ![self _isEvidenceSection:indexPath.section];
+}
+
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
+    return ![self _isEvidenceSection:indexPath.section];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if ([self _isEvidenceSection:section]) return (NSInteger)self.evidenceRows.count;
     if ([self _isMethodSection:section]) return (NSInteger)self.methodGroups.count;
     if ([self _isStaticSection:section]) return (NSInteger)self.staticGroups.count;
     return (NSInteger)self.groups.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if ([self _isEvidenceSection:section]) {
+        return self.evidenceRows.count > 0 ? @"三类候选：视图 / 数据 / 配置（只读，各自置信度，不参与清扫）" : nil;
+    }
     if ([self _isMethodSection:section]) {
         return [NSString stringWithFormat:
             @"全局方法 / 数据控制点（含启动·信息流关键点，权限更高）· %lu 类 · 扫描 %ld 个广告类",
@@ -4735,6 +4785,22 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
     }
     cell.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+
+    if ([self _isEvidenceSection:indexPath.section]) {
+        NSDictionary *entry = indexPath.row < (NSInteger)self.evidenceRows.count ? self.evidenceRows[(NSUInteger)indexPath.row] : @{};
+        cell.textLabel.text = entry[@"title"] ?: @"";
+        cell.detailTextLabel.text = entry[@"detail"] ?: @"";
+        cell.detailTextLabel.numberOfLines = 0;
+        NSString *tone = entry[@"tone"];
+        cell.textLabel.textColor = [tone isEqualToString:@"strong"] ? [UIColor systemGreenColor]
+            : ([tone isEqualToString:@"warn"] ? [UIColor systemOrangeColor]
+            : ([tone isEqualToString:@"muted"] ? [UIColor secondaryLabelColor]
+            : ([tone isEqualToString:@"action"] ? [UIColor systemBlueColor] : [UIColor labelColor])));
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        BOOL actionable = [entry[@"kind"] isEqualToString:@"config"] || [entry[@"action"] length] > 0;
+        cell.accessoryType = actionable ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+        return cell;
+    }
 
     if ([self _isMethodSection:indexPath.section]) {
         FLEXingGlobalAdMethodGroup *group = self.methodGroups[indexPath.row];
@@ -4851,6 +4917,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     }
     if (!isStatic && group.isReusableCell) {
         [lines addObject:@"复用 Cell：只坍陷 contentView，不整条隐藏（抗复用污染）"];
+        [lines addObject:@"类别：视图广告 · 列表 Cell —— 与正常内容同列表时，优先看下方「数据候选」用 FilterAdItems 从数据层剔除"];
+    } else {
+        [lines addObject:isStatic ? @"类别：视图广告（类表推断，未在界面出现）" : @"类别：视图广告"];
     }
     if (isStatic) [lines addObject:@"当前界面未出现，添加后新实例生效（默认不勾选）"];
 
@@ -4867,7 +4936,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 // 单指滑选也是系统自带行为。不挂任何自定义手势，避免抢占 MultipleSelectionInteraction。
 - (BOOL)tableView:(UITableView *)tableView
 shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
-    return !self.scanning;
+    return !self.scanning && ![self _isEvidenceSection:indexPath.section];
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -4881,7 +4950,284 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self _isEvidenceSection:indexPath.section]) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        [self _handleEvidenceRowAtIndex:indexPath.row];
+        [self _updateCleanButton];
+        return;
+    }
     [self _updateCleanButton];
+}
+
+#pragma mark - 三类候选（视图 / 数据 / 配置）
+
+static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
+    for (NSDictionary *field in [fields isKindOfClass:NSArray.class] ? fields : @[]) {
+        if (![field isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [field[@"name"] isKindOfClass:NSString.class] ? [field[@"name"] lowercaseString] : @"";
+        BOOL strongName = NO;
+        for (NSString *word in @[@"isad", @"advert", @"sponsor", @"promot", @"commercial"]) {
+            if ([name containsString:word]) { strongName = YES; break; }
+        }
+        if (!strongName) continue;
+        id value = field[@"value"];
+        if ([value isKindOfClass:NSNumber.class] && [value doubleValue] != 0) return YES;
+        if ([value isKindOfClass:NSString.class]) {
+            NSString *lower = [(NSString *)value lowercaseString];
+            if (lower.length > 0 && ![lower isEqualToString:@"0"] && ![lower isEqualToString:@"false"] &&
+                ![lower isEqualToString:@"no"]) return YES;
+        }
+    }
+    return NO;
+}
+
+/// 当前可见列表里，绑定了「像广告」模型的 Cell（只读：可见 Cell + strong 属性绑定）。
+- (NSArray<NSDictionary *> *)_visibleListDataCandidates {
+    NSMutableArray<UIView *> *lists = [NSMutableArray array];
+    NSMutableArray<UIView *> *queue = [NSMutableArray array];
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (window.hidden || window.alpha <= 0.01) continue;
+        if ([NSStringFromClass(window.class) hasPrefix:@"FLEX"]) continue;
+        [queue addObject:window];
+    }
+    NSUInteger head = 0;
+    while (head < queue.count && head < 5000 && lists.count < 8) {
+        UIView *view = queue[head++];
+        NSString *name = NSStringFromClass(view.class) ?: @"";
+        if ([name hasPrefix:@"FLEX"] || [name hasPrefix:@"FlexPatch"] || view.hidden) continue;
+        if ([view isKindOfClass:UITableView.class] || [view isKindOfClass:UICollectionView.class]) [lists addObject:view];
+        if (queue.count < 8000) [queue addObjectsFromArray:view.subviews ?: @[]];
+    }
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *byModel = [NSMutableDictionary dictionary];
+    NSUInteger scanned = 0;
+    for (UIView *list in lists) {
+        NSArray *cells = [list isKindOfClass:UITableView.class] ? ((UITableView *)list).visibleCells
+                                                                : ((UICollectionView *)list).visibleCells;
+        id dataSource = [list isKindOfClass:UITableView.class] ? ((UITableView *)list).dataSource : ((UICollectionView *)list).dataSource;
+        NSString *dataSourceClass = dataSource ? (NSStringFromClass([dataSource class]) ?: @"") : @"";
+        NSUInteger total = cells.count;
+        for (UIView *cell in cells) {
+            if (scanned++ >= 120) break;
+            NSArray *bindings = FLEXingDataFlowModelBindingsForCell(cell) ?: @[];
+            for (NSDictionary *binding in bindings) {
+                BOOL truthy = FLEXingScoutFieldsTruthyAd(binding[@"fields"]);
+                BOOL adClass = [binding[@"classLooksLikeAd"] boolValue];
+                if (!truthy && !adClass) continue;
+                NSString *modelClass = binding[@"runtimeClass"] ?: @"";
+                NSString *key = [NSString stringWithFormat:@"%@|%@", dataSourceClass, modelClass];
+                NSMutableDictionary *row = byModel[key];
+                if (!row) {
+                    row = [@{@"modelClass": modelClass, @"dataSourceClass": dataSourceClass,
+                             @"listClass": NSStringFromClass(list.class) ?: @"", @"cellClasses": [NSMutableOrderedSet orderedSet],
+                             @"count": @0, @"visibleInList": @(total), @"truthy": @NO, @"adClass": @(adClass),
+                             @"matched": @NO, @"fields": binding[@"fields"] ?: @[], @"property": binding[@"property"] ?: @""} mutableCopy];
+                    byModel[key] = row;
+                }
+                [(NSMutableOrderedSet *)row[@"cellClasses"] addObject:NSStringFromClass(cell.class) ?: @""];
+                row[@"count"] = @([row[@"count"] unsignedIntegerValue] + 1);
+                if (truthy) row[@"truthy"] = @YES;
+                if ([binding[@"evidence"] isEqualToString:@"dataflow_pointer_match"]) row[@"matched"] = @YES;
+                break;
+            }
+        }
+    }
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSString *key in byModel) {
+        NSMutableDictionary *row = byModel[key];
+        row[@"cellClasses"] = [(NSMutableOrderedSet *)row[@"cellClasses"] array];
+        [result addObject:[row copy]];
+    }
+    return result;
+}
+
+- (void)_rebuildEvidenceRows {
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    NSString *bundleID = self.bundleID ?: @"";
+
+    // ── 视图类 ──
+    NSInteger viewRecommend = 0, viewSuspect = 0, listCellGroups = 0;
+    for (FLEXingGlobalAdGroup *group in self.groups) {
+        if (group.tier == FLEXingScoutTierRecommend) viewRecommend++;
+        else if (group.tier == FLEXingScoutTierSuspect) viewSuspect++;
+        if (group.isReusableCell) listCellGroups++;
+    }
+    NSString *viewConfidence = viewRecommend > 0 ? @"高" : (viewSuspect > 0 || self.groups.count > 0 ? @"中" : @"无");
+
+    // ── 数据类：数据出口事件 / 快照 + 列表观察 + 可见 Cell 绑定 ──
+    NSDictionary *diagnostics = FLEXingDataFlowDiagnosticsForBundle(bundleID) ?: @{};
+    NSMutableArray<NSDictionary *> *dataRows = [NSMutableArray array];
+    NSInteger dataHigh = 0, dataMedium = 0;
+    NSMutableSet<NSString *> *outletKeys = [NSMutableSet set];
+    NSArray *events = [diagnostics[@"events"] isKindOfClass:NSArray.class] ? diagnostics[@"events"] : @[];
+    for (NSDictionary *event in events.reverseObjectEnumerator) {
+        NSArray *adLike = [event[@"adLikeObjects"] isKindOfClass:NSArray.class] ? event[@"adLikeObjects"] : @[];
+        if (adLike.count == 0) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@", event[@"hostClass"] ?: @"", event[@"selector"] ?: @""];
+        if ([outletKeys containsObject:key] || dataRows.count >= 12) continue;
+        [outletKeys addObject:key];
+        dataHigh++;
+        NSDictionary *first = adLike.firstObject;
+        [dataRows addObject:@{@"kind": @"data", @"tone": @"strong",
+            @"title": [NSString stringWithFormat:@"数据入口 · 高 · -[%@ %@]", event[@"hostClass"] ?: @"?", event[@"selector"] ?: @""],
+            @"detail": [NSString stringWithFormat:@"观察到广告对象 %@ 进入该出口（第 %@ 位，数组 %@ → %@ 条，%lu 个疑似广告）。可直接在此出口建 FilterAdItems(13)。",
+                        first[@"className"] ?: @"", first[@"index"] ?: @0, event[@"beforeCount"] ?: @0,
+                        event[@"afterCount"] ?: @0, (unsigned long)adLike.count]}];
+    }
+    NSArray *snapshots = [diagnostics[@"arraySnapshots"] isKindOfClass:NSArray.class] ? diagnostics[@"arraySnapshots"] : @[];
+    for (NSDictionary *snapshot in snapshots) {
+        if ([snapshot[@"firstAdIndex"] integerValue] < 0 || dataRows.count >= 12) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@", snapshot[@"hostClass"] ?: @"", snapshot[@"selector"] ?: @""];
+        if ([outletKeys containsObject:key]) continue;
+        [outletKeys addObject:key];
+        dataHigh++;
+        [dataRows addObject:@{@"kind": @"data", @"tone": @"strong",
+            @"title": [NSString stringWithFormat:@"数据出口 · 高 · -[%@ %@]", snapshot[@"hostClass"] ?: @"?", snapshot[@"selector"] ?: @""],
+            @"detail": [NSString stringWithFormat:@"最近一次返回 %@ 条，第 %@ 位起出现广告类；已被调用 %@ 次。",
+                        snapshot[@"lastCount"] ?: @0, snapshot[@"firstAdIndex"] ?: @0, snapshot[@"calls"] ?: @0]}];
+    }
+    NSDictionary *observation = [diagnostics[@"listObservation"] isKindOfClass:NSDictionary.class] ? diagnostics[@"listObservation"] : @{};
+    for (NSDictionary *list in [observation[@"lists"] isKindOfClass:NSArray.class] ? observation[@"lists"] : @[]) {
+        NSArray *adRows = [list[@"adLikeRows"] isKindOfClass:NSArray.class] ? list[@"adLikeRows"] : @[];
+        if (adRows.count == 0 || dataRows.count >= 12) continue;
+        dataMedium++;
+        NSDictionary *first = adRows.firstObject;
+        NSUInteger normalNeighbors = 0;
+        for (NSDictionary *adRow in adRows) {
+            for (NSDictionary *neighbor in [adRow[@"neighbors"] isKindOfClass:NSArray.class] ? adRow[@"neighbors"] : @[]) {
+                if (![neighbor[@"looksLikeAd"] boolValue]) normalNeighbors++;
+            }
+        }
+        [dataRows addObject:@{@"kind": @"data", @"tone": @"normal",
+            @"title": [NSString stringWithFormat:@"列表观察 · 中 · %@（数据源 %@）", list[@"listClass"] ?: @"?", list[@"dataSourceClass"] ?: @"?"],
+            @"detail": [NSString stringWithFormat:@"观察到 %lu 个疑似广告行，例如第 %@ 组第 %@ 行 %@%@；相邻正常行 %lu 个必须保留。数据源是展示侧，上游入口仍需数据流确认。",
+                        (unsigned long)adRows.count, first[@"section"] ?: @0, first[@"row"] ?: @0, first[@"cellClass"] ?: @"",
+                        [first[@"modelClass"] length] > 0 ? [NSString stringWithFormat:@"（模型 %@）", first[@"modelClass"]] : @"",
+                        (unsigned long)normalNeighbors]}];
+    }
+    for (NSDictionary *candidate in [self _visibleListDataCandidates]) {
+        if (dataRows.count >= 12) break;
+        BOOL matched = [candidate[@"matched"] boolValue];
+        BOOL truthy = [candidate[@"truthy"] boolValue];
+        BOOL adClass = [candidate[@"adClass"] boolValue];
+        NSString *level = matched ? @"高" : ((truthy && adClass) ? @"高" : @"中");
+        if ([level isEqualToString:@"高"]) dataHigh++; else dataMedium++;
+        NSMutableArray<NSString *> *fieldParts = [NSMutableArray array];
+        for (NSDictionary *field in [candidate[@"fields"] isKindOfClass:NSArray.class] ? candidate[@"fields"] : @[]) {
+            if (fieldParts.count >= 4) break;
+            [fieldParts addObject:[NSString stringWithFormat:@"%@=%@", field[@"name"] ?: @"?", field[@"value"] ?: @""]];
+        }
+        NSArray *cellClasses = candidate[@"cellClasses"] ?: @[];
+        [dataRows addObject:@{@"kind": @"data", @"tone": [level isEqualToString:@"高"] ? @"strong" : @"normal",
+            @"title": [NSString stringWithFormat:@"广告数据模型 · %@ · %@", level, candidate[@"modelClass"] ?: @""],
+            @"detail": [NSString stringWithFormat:@"可见 %@ 个 Cell（%@）通过 .%@ 绑定该模型%@；列表 %@，数据源 %@。%@",
+                        candidate[@"count"] ?: @0, [cellClasses componentsJoinedByString:@" / "], candidate[@"property"] ?: @"",
+                        fieldParts.count > 0 ? [NSString stringWithFormat:@"（%@）", [fieldParts componentsJoinedByString:@", "]] : @"",
+                        candidate[@"listClass"] ?: @"", candidate[@"dataSourceClass"] ?: @"",
+                        matched ? @"同一对象也出现在数据出口里（最强证据）。"
+                                : @"尚未在数据出口里见过它：可在 AI 分析页启动「列表运行时观察」，或对数据源返回数组的方法建 FilterAdItems 草稿后刷新。"]}];
+    }
+    NSString *dataConfidence = dataHigh > 0 ? @"高" : (dataMedium > 0 ? @"中" : @"无");
+
+    // ── 配置类：广告配置改写逐路径审计 ──
+    NSDictionary *config = FLEXingAdConfigRewriteDiagnosticsForBundle(bundleID) ?: @{};
+    NSUInteger configKeys = [config[@"configKeyCount"] unsignedIntegerValue];
+    NSArray *paths = [config[@"paths"] isKindOfClass:NSArray.class] ? config[@"paths"] : @[];
+    NSString *configConfidence = paths.count > 0 ? @"中" : (configKeys > 0 ? @"低" : @"无");
+
+    [rows addObject:@{@"kind": @"summary", @"tone": @"normal",
+        @"title": [NSString stringWithFormat:@"视图 %lu（%@）· 数据 %lu（%@）· 配置 %lu（%@）",
+                   (unsigned long)self.groups.count, viewConfidence, (unsigned long)dataRows.count, dataConfidence,
+                   (unsigned long)paths.count, configConfidence],
+        @"detail": [NSString stringWithFormat:@"三类分别计算置信度，14 维评分只用于视图类。%@"
+                    @"证据可靠度：广告数据进入数组 > 模型与 Cell 绑定 > 广告标记字段 > SDK > 外部情报 > 类名 / 视觉。",
+                    listCellGroups > 0 ? [NSString stringWithFormat:@"视图类里有 %ld 组是列表 Cell，与正常内容同列表时请优先用数据类候选。", (long)listCellGroups] : @""]}];
+
+    if (dataRows.count == 0) {
+        [rows addObject:@{@"kind": @"data", @"tone": @"muted", @"title": @"数据候选：暂无",
+            @"detail": @"数据出口只在已接管的方法上记录；当前可见 Cell 也没有绑定像广告的模型。可点下方「列表运行时观察」，滑动列表后再「刷新」。"}];
+    } else {
+        [rows addObjectsFromArray:dataRows];
+    }
+
+    if (paths.count == 0) {
+        [rows addObject:@{@"kind": @"summary", @"tone": @"muted",
+            @"title": configKeys > 0 ? [NSString stringWithFormat:@"配置候选：已导入 %lu 个配置键，尚未命中", (unsigned long)configKeys]
+                                     : @"配置候选：当前情报没有配置键",
+            @"detail": configKeys > 0 ? (([config[@"enabled"] boolValue]) ? @"改写已开启，但 App 还没解析到含这些键的 JSON（可能需要重新拉取配置或重启 App）。"
+                                                                        : @"广告配置改写当前关闭（页头「外部情报」里可开启）。")
+                                      : @"服务端配置驱动的广告需要先导入含 adConfigKeys 的外部情报。"}];
+    } else {
+        NSUInteger shown = 0;
+        for (NSDictionary *path in paths) {
+            if (shown++ >= 12) break;
+            BOOL disabled = [path[@"disabled"] boolValue];
+            [rows addObject:@{@"kind": @"config", @"tone": disabled ? @"muted" : @"warn",
+                @"path": path[@"path"] ?: @"", @"disabled": @(disabled),
+                @"title": [NSString stringWithFormat:@"配置改写%@ · %@", disabled ? @"（已停用）" : @"", path[@"path"] ?: @""],
+                @"detail": [NSString stringWithFormat:@"%@ → %@ · 命中 %@ 次 · 匹配方式 %@。点此%@该路径的改写，用于 A/B 验证它是否真的控制广告。",
+                            path[@"originalValue"] ?: @"", path[@"replacementValue"] ?: @"", path[@"hits"] ?: @0,
+                            [path[@"matchedBy"] isEqualToString:@"path"] ? @"情报路径" : @"字段名全局匹配",
+                            disabled ? @"恢复" : @"停用"]}];
+        }
+        NSArray *shared = [config[@"sameKeyMultiplePaths"] isKindOfClass:NSArray.class] ? config[@"sameKeyMultiplePaths"] : @[];
+        if (shared.count > 0) {
+            NSDictionary *first = shared.firstObject;
+            [rows addObject:@{@"kind": @"summary", @"tone": @"warn",
+                @"title": [NSString stringWithFormat:@"⚠️ %lu 个配置字段出现在多个路径", (unsigned long)shared.count],
+                @"detail": [NSString stringWithFormat:@"例如 %@ 出现在 %@。同名字段不一定同义，请逐条停用验证，不要一刀切。",
+                            first[@"key"] ?: @"", [first[@"paths"] componentsJoinedByString:@"、"] ?: @""]}];
+        }
+    }
+
+    NSString *observeDetail = FLEXingDataFlowListObservationActive()
+        ? [NSString stringWithFormat:@"观察进行中，剩余约 %.0f 秒；关闭本页滑动列表后再回来「刷新」。", FLEXingDataFlowListObservationRemaining()]
+        : @"对当前 App 可见列表的数据源 / 代理做 30 秒只读观察，到期自动摘除钩子。";
+    [rows addObject:@{@"kind": @"action", @"action": @"observe", @"tone": @"action",
+                      @"title": @"启动列表运行时观察（30 秒）", @"detail": observeDetail}];
+    [rows addObject:@{@"kind": @"action", @"action": @"refresh", @"tone": @"action",
+                      @"title": @"刷新数据 / 配置候选", @"detail": @"不重新扫描视图，只重新读取数据出口、列表观察与配置改写审计。"}];
+    self.evidenceRows = rows;
+}
+
+- (void)_handleEvidenceRowAtIndex:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.evidenceRows.count) return;
+    NSDictionary *entry = self.evidenceRows[(NSUInteger)index];
+    NSString *action = entry[@"action"];
+    NSInteger section = [self _evidenceSectionIndex];
+    if ([action isEqualToString:@"refresh"]) {
+        [self _rebuildEvidenceRows];
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)section] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
+    if ([action isEqualToString:@"observe"]) {
+        NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+        for (UIWindow *window in UIApplication.sharedApplication.windows) {
+            if (window.hidden || window.alpha <= 0.01) continue;
+            if ([NSStringFromClass(window.class) hasPrefix:@"FLEX"]) continue;
+            [windows addObject:window];
+        }
+        NSDictionary *result = FLEXingDataFlowStartListObservation(windows, 30.0);
+        NSString *error = result[@"error"];
+        FLEXingShowNotice(@"列表运行时观察", error.length > 0 ? error
+            : [NSString stringWithFormat:@"已对 %@ 个列表启动 %.0f 秒只读观察（%@ 个钩子）。关闭本页滑动列表，再回来点「刷新数据 / 配置候选」。",
+               result[@"listCount"] ?: @0, [result[@"durationSeconds"] doubleValue], result[@"activeHooks"] ?: @0]);
+        [self _rebuildEvidenceRows];
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)section] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
+    if ([entry[@"kind"] isEqualToString:@"config"]) {
+        NSString *path = entry[@"path"];
+        if (path.length == 0) return;
+        BOOL disabled = [entry[@"disabled"] boolValue];
+        FLEXingAdConfigRewriteSetPathDisabled(self.bundleID, path, !disabled);
+        FLEXingShowNotice(disabled ? @"已恢复该路径改写" : @"已停用该路径改写",
+            [NSString stringWithFormat:@"%@\n下一次 JSON 解析生效（已解析的数据不会回滚，必要时重启 App）。对比广告是否%@，即可判断这条路径是否真的控制广告。",
+             path, disabled ? @"再次消失" : @"重新出现"]);
+        [self _rebuildEvidenceRows];
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)section] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
+    FLEXingShowNotice(entry[@"title"] ?: @"", entry[@"detail"] ?: @"");
 }
 
 - (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -5082,6 +5428,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSInteger persistentCount = 0, collapseCount = 0, skipCount = 0;
     NSInteger temporaryCount = 0, dataLayerCount = 0, preciseCount = 0;
     for (NSIndexPath *indexPath in selected) {
+        if ([self _isEvidenceSection:indexPath.section]) continue;   // 证据分区只读，不参与清扫
         if ([self _isMethodSection:indexPath.section]) {
             FLEXingGlobalAdMethodGroup *group = self.methodGroups[indexPath.row];
             [methodGroups addObject:group];

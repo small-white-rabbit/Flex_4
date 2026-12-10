@@ -14,9 +14,12 @@
 #import "FLEXingAdCaseStore.h"
 #import "FLEXingAdEvidenceModel.h"
 #import "FLEXingAdControlChainAnalyzer.h"
+#import "FLEXingDataFlowAnalyzer.h"
 
 typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     FLEXingSmartCenterSectionOverview = 0,
+    /// 2026-12 审查：列表位置 / 绑定模型 / 数据出口匹配 / 五问结论 / 动作风险。
+    FLEXingSmartCenterSectionListEvidence,
     FLEXingSmartCenterSectionMap,
     FLEXingSmartCenterSectionControlChain,
     FLEXingSmartCenterSectionMethods,
@@ -58,6 +61,8 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
 @property (nonatomic, strong, nullable) FLEXingNavigationObservationSession *behaviorSession;
 @property (nonatomic, strong, nullable) UIBarButtonItem *behaviorScanItem;
 @property (nonatomic) BOOL pageDismissed;
+/// 「列表与数据证据」分区的扁平行：@{ title, detail, action(nil / observe / rebuild), level, tone }。
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *evidenceRows;
 - (void)_startBehaviorObservation;
 - (void)_reloadReusableCase;
 - (void)_confirmFalsePositiveForNode:(FLEXingElementMapNode *)node;
@@ -169,9 +174,178 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
         strongSelf.report = report;
         strongSelf.loading = NO;
         [strongSelf _rebuildMapRows];
+        [strongSelf _rebuildEvidenceRows];
         [strongSelf _reloadReusableCase];
         [strongSelf.tableView reloadData];
     });
+}
+
+// ─── 列表与数据证据 ─────────────────────────────────────────────────────────
+
+- (void)_rebuildEvidenceRows {
+    FLEXingSmartReport *report = self.report;
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    if (!report) { self.evidenceRows = rows; return; }
+    NSDictionary *context = report.listContext;
+
+    if (context) {
+        NSInteger section = [context[@"section"] integerValue];
+        NSString *position = section >= 0
+            ? [NSString stringWithFormat:@"第 %@ 组第 %@ 行 / 本组 %@ 行", context[@"section"], context[@"row"], context[@"rowsInSection"]]
+            : @"行号未知（目标是列表本身或 Cell 未入列表）";
+        [rows addObject:@{
+            @"title": [NSString stringWithFormat:@"所在列表：%@ · %@", context[@"listClass"] ?: @"", position],
+            @"detail": [NSString stringWithFormat:@"Cell：%@\n数据源：%@\n代理：%@\n宿主页面：%@",
+                        [context[@"cellClass"] length] > 0 ? context[@"cellClass"] : @"（无）",
+                        [context[@"dataSourceClass"] length] > 0 ? context[@"dataSourceClass"] : @"（无）",
+                        [context[@"delegateClass"] length] > 0 ? context[@"delegateClass"] : @"（无）",
+                        [context[@"hostViewController"] length] > 0 ? context[@"hostViewController"] : @"未知"],
+            @"tone": @"normal"
+        }];
+    } else {
+        [rows addObject:@{@"title": @"当前元素不在列表里",
+                          @"detail": @"不属于 UITableView / UICollectionView；以下结论按普通视图给出。",
+                          @"tone": @"normal"}];
+    }
+
+    for (NSDictionary *verdict in report.evidenceVerdicts) {
+        NSInteger level = [verdict[@"level"] integerValue];
+        BOOL isRisk = [verdict[@"id"] isEqualToString:@"actionRisk"];
+        NSString *tone = isRisk ? (level >= 3 ? @"danger" : (level >= 2 ? @"warn" : @"normal"))
+                                : (level >= 3 ? @"strong" : @"normal");
+        [rows addObject:@{@"title": [NSString stringWithFormat:@"%@ → %@", verdict[@"question"] ?: @"", verdict[@"verdict"] ?: @""],
+                          @"detail": verdict[@"detail"] ?: @"", @"tone": tone}];
+    }
+
+    NSUInteger shown = 0;
+    for (NSDictionary *binding in report.modelBindings) {
+        if (shown++ >= 3) break;
+        NSMutableArray<NSString *> *fields = [NSMutableArray array];
+        for (NSDictionary *field in [binding[@"fields"] isKindOfClass:NSArray.class] ? binding[@"fields"] : @[]) {
+            if (fields.count >= 6) break;
+            [fields addObject:[NSString stringWithFormat:@"%@=%@", field[@"name"] ?: @"?", field[@"value"] ?: @""]];
+        }
+        NSArray *keys = [binding[@"dictionaryKeys"] isKindOfClass:NSArray.class] ? binding[@"dictionaryKeys"] : nil;
+        BOOL matched = [binding[@"evidence"] isEqualToString:@"dataflow_pointer_match"];
+        NSString *fieldLine = fields.count > 0 ? [fields componentsJoinedByString:@", "]
+            : (keys.count > 0 ? [NSString stringWithFormat:@"字典键：%@", [[keys subarrayWithRange:NSMakeRange(0, MIN(keys.count, (NSUInteger)8))] componentsJoinedByString:@", "]]
+                              : @"未读到广告语义字段");
+        [rows addObject:@{
+            @"title": [NSString stringWithFormat:@"绑定模型：%@%@", binding[@"runtimeClass"] ?: @"",
+                       [binding[@"classLooksLikeAd"] boolValue] ? @" · 类名像广告" : @""],
+            @"detail": [NSString stringWithFormat:@"%@.%@（声明 %@）\n%@\n%@",
+                        binding[@"ownerClass"] ?: @"", binding[@"property"] ?: @"",
+                        [binding[@"declaredClass"] length] > 0 ? binding[@"declaredClass"] : @"id",
+                        fieldLine,
+                        matched ? @"✓ 同一对象出现在数据出口里（最强证据）" : @"未在数据出口里见过该对象"],
+            @"tone": matched ? @"strong" : @"normal"
+        }];
+    }
+
+    for (NSDictionary *match in report.dataOutletMatches) {
+        if (rows.count >= 16) break;
+        BOOL pointer = [match[@"kind"] isEqualToString:@"pointer"];
+        NSString *host = match[@"hostClass"] ?: @"";
+        [rows addObject:@{
+            @"title": [NSString stringWithFormat:@"数据出口：%@%@", host.length > 0 ? [host stringByAppendingString:@" "] : @"",
+                       match[@"selector"] ?: @""],
+            @"detail": pointer
+                ? [NSString stringWithFormat:@"绑定的 %@ 对象正是该出口返回数组的第 %@ 位（事件 %@）。",
+                   match[@"modelClass"] ?: @"", match[@"index"] ?: @0, match[@"eventId"] ?: @""]
+                : [NSString stringWithFormat:@"同类 %@ 进入过该出口：%@ → %@ 条，位置 %@（%@）。",
+                   match[@"modelClass"] ?: @"", match[@"beforeCount"] ?: @0, match[@"afterCount"] ?: @0,
+                   match[@"index"] ?: @0, match[@"eventType"] ?: @""],
+            @"tone": @"strong"
+        }];
+    }
+
+    if (report.protectedNeighbors.count > 0) {
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (NSDictionary *neighbor in report.protectedNeighbors) {
+            [lines addObject:[NSString stringWithFormat:@"%@ 第 %@ 行：%@%@", [neighbor[@"looksLikeAd"] boolValue] ? @"⚠️" : @"✓",
+                              neighbor[@"row"] ?: @0, neighbor[@"cellClass"] ?: @"",
+                              [neighbor[@"modelClass"] length] > 0 ? [NSString stringWithFormat:@"（%@）", neighbor[@"modelClass"]] : @""]];
+        }
+        [rows addObject:@{@"title": @"相邻行（✓ = 正常内容，屏蔽后必须保留）",
+                          @"detail": [lines componentsJoinedByString:@"\n"], @"tone": @"normal"}];
+    }
+
+    if (context) {
+        NSDictionary *observation = [context[@"observation"] isKindOfClass:NSDictionary.class] ? context[@"observation"] : nil;
+        NSString *detail;
+        if (FLEXingDataFlowListObservationActive()) {
+            detail = [NSString stringWithFormat:@"观察进行中，剩余约 %.0f 秒。返回 App 滑动列表后点「重新分析」。",
+                      FLEXingDataFlowListObservationRemaining()];
+        } else if (observation) {
+            detail = [NSString stringWithFormat:@"上次观察：取值 %@ 次 · 覆盖 %@ 行 · 疑似广告行 %lu。点此再观察 30 秒。",
+                      observation[@"cellForCalls"] ?: @0, observation[@"distinctRows"] ?: @0,
+                      (unsigned long)[observation[@"adLikeRows"] count]];
+        } else {
+            detail = @"对当前列表的数据源 / 代理做 30 秒只读观察：记录 indexPath → Cell → 模型、行数变化与点击，到期自动摘除钩子。";
+        }
+        [rows addObject:@{@"title": @"启动列表运行时观察（30 秒）", @"detail": detail, @"action": @"observe", @"tone": @"action"}];
+        [rows addObject:@{@"title": @"重新分析（读取最新观察数据）", @"detail": @"观察结束或滑动列表后点此刷新本页结论。",
+                          @"action": @"rebuild", @"tone": @"action"}];
+    }
+    self.evidenceRows = rows;
+}
+
+- (void)_configureEvidenceCell:(UITableViewCell *)cell row:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.evidenceRows.count) {
+        cell.textLabel.text = @"暂无列表 / 数据证据";
+        cell.detailTextLabel.text = @"";
+        return;
+    }
+    NSDictionary *entry = self.evidenceRows[(NSUInteger)row];
+    cell.textLabel.text = entry[@"title"] ?: @"";
+    cell.detailTextLabel.text = entry[@"detail"] ?: @"";
+    cell.detailTextLabel.numberOfLines = 0;
+    NSString *tone = entry[@"tone"];
+    if ([tone isEqualToString:@"danger"]) {
+        cell.textLabel.textColor = UIColor.systemRedColor;
+    } else if ([tone isEqualToString:@"warn"]) {
+        cell.textLabel.textColor = UIColor.systemOrangeColor;
+    } else if ([tone isEqualToString:@"strong"]) {
+        cell.textLabel.textColor = UIColor.systemGreenColor;
+    } else if ([tone isEqualToString:@"action"]) {
+        cell.textLabel.textColor = cell.tintColor ?: UIColor.systemBlueColor;
+    }
+    BOOL actionable = [entry[@"action"] length] > 0;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessoryType = actionable ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+}
+
+- (void)_handleEvidenceSelectionAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.row >= (NSInteger)self.evidenceRows.count) return;
+    NSDictionary *entry = self.evidenceRows[(NSUInteger)indexPath.row];
+    NSString *action = entry[@"action"];
+    if ([action isEqualToString:@"rebuild"]) {
+        [self _startBuild];
+        return;
+    }
+    if ([action isEqualToString:@"observe"]) {
+        UIWindow *window = self.report.targetView.window;
+        NSDictionary *result = FLEXingDataFlowStartListObservation(window ? @[window] : nil, 30.0);
+        NSString *error = result[@"error"];
+        NSString *message = error.length > 0 ? error
+            : [NSString stringWithFormat:@"已对 %@ 个列表启动 %.0f 秒只读观察（%@ 个钩子）。\n关闭本页，在 App 里上下滑动、必要时点一下广告附近的条目，再回来点「重新分析」。",
+               result[@"listCount"] ?: @0, [result[@"durationSeconds"] doubleValue], result[@"activeHooks"] ?: @0];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"列表运行时观察"
+            message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        [self _rebuildEvidenceRows];
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:FLEXingSmartCenterSectionListEvidence]
+                      withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:entry[@"title"] ?: @""
+        message:entry[@"detail"] ?: @"" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"复制" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n%@", entry[@"title"] ?: @"", entry[@"detail"] ?: @""];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)_rulesDidChange {
@@ -596,6 +770,7 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case FLEXingSmartCenterSectionOverview: return @"概览";
+        case FLEXingSmartCenterSectionListEvidence: return @"列表与数据证据（五问分开回答）";
         case FLEXingSmartCenterSectionMap:      return @"元素地图（父链 → 当前 → 子树）";
         case FLEXingSmartCenterSectionControlChain: return @"广告控制链（控件 → Target → Action）";
         case FLEXingSmartCenterSectionMethods:  return @"方法候选";
@@ -608,6 +783,9 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FLEXingSmartCenterSectionMap && self.report) {
         return @"点击行可为该元素添加规则；右侧 ⓘ 展开 / 折叠子节点。";
+    }
+    if (section == FLEXingSmartCenterSectionListEvidence && self.report) {
+        return @"识别与执行分开：视图评分高不等于可以安全屏蔽。绿色为强证据，红色为高风险。点行查看全文 / 复制。";
     }
     if (section == FLEXingSmartCenterSectionControlChain) {
         return @"只读枚举 UIControl 的 target/action，不模拟点击、不执行方法。选择候选后可将控件交给规则编辑器进一步确认。";
@@ -628,6 +806,8 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
     switch (section) {
         case FLEXingSmartCenterSectionOverview:
             return 6 + (self.reusableCase ? 1 : 0);
+        case FLEXingSmartCenterSectionListEvidence:
+            return self.evidenceRows.count > 0 ? (NSInteger)self.evidenceRows.count : 1;
         case FLEXingSmartCenterSectionMap:
             return self.mapRows.count > 0 ? (NSInteger)self.mapRows.count : 1;
         case FLEXingSmartCenterSectionControlChain:
@@ -677,6 +857,9 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
     switch (indexPath.section) {
         case FLEXingSmartCenterSectionOverview:
             [self _configureOverviewCell:cell row:indexPath.row];
+            break;
+        case FLEXingSmartCenterSectionListEvidence:
+            [self _configureEvidenceCell:cell row:indexPath.row];
             break;
         case FLEXingSmartCenterSectionMap:
             [self _configureMapCell:cell row:indexPath.row];
@@ -984,6 +1167,9 @@ static NSString *FLEXingSmartCenterDimensionSummary(FLEXingElementScore *score) 
             }
             break;
         }
+        case FLEXingSmartCenterSectionListEvidence:
+            [self _handleEvidenceSelectionAtIndexPath:indexPath];
+            break;
         case FLEXingSmartCenterSectionMap:
             [self _handleMapSelectionAtIndexPath:indexPath];
             break;

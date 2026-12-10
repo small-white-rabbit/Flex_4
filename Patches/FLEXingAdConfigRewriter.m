@@ -21,6 +21,10 @@ static NSString *FLEXingAdRewriteEnabledKey(NSString *bundleID) {
     return [@"FLEXing.adConfigRewrite." stringByAppendingString:bundleID ?: @""];
 }
 
+static NSString *FLEXingAdRewriteDisabledPathsKey(NSString *bundleID) {
+    return [@"FLEXing.adConfigRewrite.disabledPaths." stringByAppendingString:bundleID ?: @""];
+}
+
 BOOL FLEXingAdConfigRewriteEnabledForBundle(NSString *bundleID) {
     if (bundleID.length == 0) return NO;
     NSNumber *stored = [[NSUserDefaults standardUserDefaults]
@@ -40,6 +44,216 @@ void FLEXingAdConfigRewriteSetEnabledForBundle(NSString *bundleID, BOOL enabled)
 NSArray<NSString *> *FLEXingAdConfigRewriteKeysForBundle(NSString *bundleID) {
     if (bundleID.length == 0) return @[];
     return FLEXingExternalLexiconRawAdConfigKeysForBundle(bundleID) ?: @[];
+}
+
+#pragma mark - 审计 / 按路径停用
+
+static const NSUInteger kFLEXingAdRewriteMaxAuditPaths = 120;
+static const NSUInteger kFLEXingAdRewriteMaxChangesPerParse = 200;
+
+static NSLock *gFLEXingAdRewriteAuditLock;
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *gFLEXingAdRewriteAudit;
+static NSSet<NSString *> *gFLEXingAdRewriteDisabledPaths;   // 当前进程 App 的停用路径缓存
+static int64_t gFLEXingAdRewriteParses = 0;
+static int64_t gFLEXingAdRewriteRewrittenParses = 0;
+static int64_t gFLEXingAdRewriteChangedValues = 0;
+static int64_t gFLEXingAdRewriteSkippedDisabled = 0;
+static int64_t gFLEXingAdRewriteAuditDropped = 0;
+
+static NSLock *FLEXingAdRewriteAuditLock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gFLEXingAdRewriteAuditLock = [NSLock new];
+        gFLEXingAdRewriteAudit = [NSMutableDictionary dictionary];
+    });
+    return gFLEXingAdRewriteAuditLock;
+}
+
+NSArray<NSString *> *FLEXingAdConfigRewriteDisabledPathsForBundle(NSString *bundleID) {
+    if (bundleID.length == 0) return @[];
+    NSArray *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:FLEXingAdRewriteDisabledPathsKey(bundleID)];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (id value in stored ?: @[]) {
+        if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) [paths addObject:value];
+    }
+    return paths;
+}
+
+static NSSet<NSString *> *FLEXingAdRewriteDisabledPathSet(void) {
+    NSLock *lock = FLEXingAdRewriteAuditLock();
+    [lock lock];
+    NSSet<NSString *> *cached = gFLEXingAdRewriteDisabledPaths;
+    [lock unlock];
+    if (cached) return cached;
+    NSSet<NSString *> *loaded = [NSSet setWithArray:FLEXingAdConfigRewriteDisabledPathsForBundle(gFLEXingAdRewriteBundleID)];
+    [lock lock];
+    gFLEXingAdRewriteDisabledPaths = loaded;
+    [lock unlock];
+    return loaded;
+}
+
+void FLEXingAdConfigRewriteSetPathDisabled(NSString *bundleID, NSString *path, BOOL disabled) {
+    if (bundleID.length == 0 || path.length == 0) return;
+    NSMutableOrderedSet<NSString *> *paths =
+        [NSMutableOrderedSet orderedSetWithArray:FLEXingAdConfigRewriteDisabledPathsForBundle(bundleID)];
+    if (disabled) {
+        [paths addObject:path];
+    } else {
+        [paths removeObject:path];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:paths.array forKey:FLEXingAdRewriteDisabledPathsKey(bundleID)];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    if ([bundleID isEqualToString:gFLEXingAdRewriteBundleID ?: @""]) {
+        NSLock *lock = FLEXingAdRewriteAuditLock();
+        [lock lock];
+        gFLEXingAdRewriteDisabledPaths = [NSSet setWithArray:paths.array];
+        [lock unlock];
+    }
+}
+
+void FLEXingAdConfigRewriteResetAudit(void) {
+    NSLock *lock = FLEXingAdRewriteAuditLock();
+    [lock lock];
+    [gFLEXingAdRewriteAudit removeAllObjects];
+    [lock unlock];
+    gFLEXingAdRewriteParses = 0;
+    gFLEXingAdRewriteRewrittenParses = 0;
+    gFLEXingAdRewriteChangedValues = 0;
+    gFLEXingAdRewriteSkippedDisabled = 0;
+    gFLEXingAdRewriteAuditDropped = 0;
+}
+
+/// 审计里的值只保留类型与简短文本，避免把整段配置写进诊断。
+static NSString *FLEXingAdRewriteValueText(id value) {
+    if (!value) return @"(nil)";
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *text = value;
+        return text.length > 40 ? [[text substringToIndex:40] stringByAppendingString:@"…"] : text;
+    }
+    if ([value isKindOfClass:NSNumber.class]) {
+        if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
+            return [value boolValue] ? @"true" : @"false";
+        }
+        return [value stringValue] ?: @"";
+    }
+    return NSStringFromClass([value class]) ?: @"?";
+}
+
+static NSString *FLEXingAdRewriteValueType(id value) {
+    if ([value isKindOfClass:NSString.class]) return @"string";
+    if ([value isKindOfClass:NSNumber.class]) {
+        return CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ? @"boolean" : @"number";
+    }
+    return NSStringFromClass([value class]) ?: @"?";
+}
+
+/// 由路径栈 + 当前键拼出完整路径。数组层用「[]」直接接在上一段后面：data.items[].showAd。
+static NSString *FLEXingAdRewritePath(NSArray<NSString *> *stack, NSString *key) {
+    NSMutableString *path = [NSMutableString string];
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithArray:stack ?: @[]];
+    if (key.length > 0) [parts addObject:key];
+    for (NSString *part in parts) {
+        if ([part isEqualToString:@"[]"]) {
+            [path appendString:@"[]"];
+            continue;
+        }
+        if (path.length > 0) [path appendString:@"."];
+        [path appendString:part];
+    }
+    return path;
+}
+
+static void FLEXingAdRewriteNoteChange(NSMutableArray *changes, NSString *path, NSString *key,
+                                       id original, id replacement, NSString *matchedBy) {
+    if (!changes || changes.count >= kFLEXingAdRewriteMaxChangesPerParse) return;
+    [changes addObject:@{
+        @"path": path ?: @"",
+        @"key": key ?: @"",
+        @"originalValue": FLEXingAdRewriteValueText(original),
+        @"originalType": FLEXingAdRewriteValueType(original),
+        @"replacementValue": FLEXingAdRewriteValueText(replacement),
+        @"matchedBy": matchedBy ?: @""
+    }];
+}
+
+static void FLEXingAdRewriteCommitChanges(NSArray<NSDictionary *> *changes) {
+    if (changes.count == 0) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSLock *lock = FLEXingAdRewriteAuditLock();
+    [lock lock];
+    for (NSDictionary *change in changes) {
+        NSString *path = change[@"path"];
+        if (path.length == 0) continue;
+        NSMutableDictionary *entry = gFLEXingAdRewriteAudit[path];
+        if (!entry) {
+            if (gFLEXingAdRewriteAudit.count >= kFLEXingAdRewriteMaxAuditPaths) {
+                gFLEXingAdRewriteAuditDropped++;
+                continue;
+            }
+            entry = [change mutableCopy];
+            entry[@"hits"] = @0;
+            entry[@"firstHitTime"] = @(now);
+            entry[@"distinctOriginalValues"] = [NSMutableArray array];
+            gFLEXingAdRewriteAudit[path] = entry;
+        }
+        entry[@"hits"] = @([entry[@"hits"] unsignedIntegerValue] + 1);
+        entry[@"lastHitTime"] = @(now);
+        entry[@"lastOriginalValue"] = change[@"originalValue"] ?: @"";
+        NSMutableArray *distinct = entry[@"distinctOriginalValues"];
+        NSString *original = change[@"originalValue"] ?: @"";
+        if (distinct.count < 6 && ![distinct containsObject:original]) [distinct addObject:original];
+    }
+    [lock unlock];
+}
+
+NSDictionary<NSString *, id> *FLEXingAdConfigRewriteDiagnosticsForBundle(NSString *bundleID) {
+    NSString *bundle = bundleID.length > 0 ? bundleID : (gFLEXingAdRewriteBundleID ?: @"");
+    NSMutableArray *paths = [NSMutableArray array];
+    NSLock *lock = FLEXingAdRewriteAuditLock();
+    [lock lock];
+    for (NSString *path in gFLEXingAdRewriteAudit) {
+        NSMutableDictionary *row = [gFLEXingAdRewriteAudit[path] mutableCopy];
+        row[@"distinctOriginalValues"] = [row[@"distinctOriginalValues"] copy] ?: @[];
+        [paths addObject:[row copy]];
+    }
+    [lock unlock];
+    NSSet<NSString *> *disabled = [NSSet setWithArray:FLEXingAdConfigRewriteDisabledPathsForBundle(bundle)];
+    NSMutableArray *annotated = [NSMutableArray array];
+    for (NSDictionary *row in paths) {
+        NSMutableDictionary *copy = [row mutableCopy];
+        copy[@"disabled"] = @([disabled containsObject:row[@"path"] ?: @""]);
+        [annotated addObject:copy];
+    }
+    [annotated sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"hits"] compare:a[@"hits"]];
+    }];
+    // 同一字段名出现在多个路径：逐条列出，提示分别验证。
+    NSMutableDictionary<NSString *, NSMutableArray *> *byKey = [NSMutableDictionary dictionary];
+    for (NSDictionary *row in annotated) {
+        NSString *key = row[@"key"] ?: @"";
+        if (key.length == 0) continue;
+        if (!byKey[key]) byKey[key] = [NSMutableArray array];
+        [byKey[key] addObject:row[@"path"] ?: @""];
+    }
+    NSMutableArray *sharedKeys = [NSMutableArray array];
+    for (NSString *key in byKey) {
+        if (byKey[key].count > 1) [sharedKeys addObject:@{@"key": key, @"paths": [byKey[key] copy]}];
+    }
+    return @{
+        @"enabled": @(FLEXingAdConfigRewriteEnabledForBundle(bundle)),
+        @"configKeyCount": @(FLEXingAdConfigRewriteKeysForBundle(bundle).count),
+        @"parses": @(gFLEXingAdRewriteParses),
+        @"rewrittenParses": @(gFLEXingAdRewriteRewrittenParses),
+        @"changedValues": @(gFLEXingAdRewriteChangedValues),
+        @"skippedDisabled": @(gFLEXingAdRewriteSkippedDisabled),
+        @"auditDropped": @(gFLEXingAdRewriteAuditDropped),
+        @"paths": annotated,
+        @"sameKeyMultiplePaths": sharedKeys,
+        @"disabledPaths": disabled.allObjects ?: @[],
+        @"verification": @"改写只证明「字段被置 0」，不证明广告因此消失。验证方法：对单条路径调用按路径停用（A），"
+                         @"重新拉取配置后对比广告是否重新出现（B）；同名字段在不同路径必须分别验证。"
+                         @"关闭总开关或停用路径后，下一次解析即保留原始值，重启 App 可完全还原。"
+    };
 }
 
 #pragma mark - JSON 深层改写
@@ -69,8 +283,12 @@ static id FLEXingAdReplacementForEntry(NSDictionary *entry) {
 }
 
 /// 无 path 的扁平键：沿用「字段名全局匹配」，兼容旧情报与内置键表。
+/// stack 记录当前路径，用于审计与按路径停用；changes 收集本次解析的改写明细。
 static NSInteger FLEXingAdRewriteNode(id node, NSSet<NSString *> *keys,
-                                      NSInteger depth, NSInteger *budget) {
+                                      NSInteger depth, NSInteger *budget,
+                                      NSMutableArray<NSString *> *stack,
+                                      NSMutableArray *changes,
+                                      NSSet<NSString *> *disabledPaths) {
     if (!node || *budget <= 0 || depth > 10) return 0;
     NSInteger changed = 0;
 
@@ -84,26 +302,35 @@ static NSInteger FLEXingAdRewriteNode(id node, NSSet<NSString *> *keys,
                 ![value isKindOfClass:NSDictionary.class] &&
                 ![value isKindOfClass:NSArray.class] &&
                 ![value isKindOfClass:NSNull.class]) {
+                NSString *path = FLEXingAdRewritePath(stack, key);
+                if ([disabledPaths containsObject:path]) {
+                    gFLEXingAdRewriteSkippedDisabled++;
+                    continue;
+                }
                 // 扁平键没有路径约束，只改「布尔 / 数字 / 布尔字符串」这类开关值，
                 // 避免把同名业务字段的文案、枚举字符串清空。
-                BOOL changedValue = NO;
+                id replacement = nil;
                 if ([value isKindOfClass:NSNumber.class]) {
-                    dict[key] = @0;
-                    changedValue = YES;
+                    replacement = @0;
                 } else if ([value isKindOfClass:NSString.class]) {
                     NSString *lower = [(NSString *)value lowercaseString];
                     if ([lower isEqualToString:@"1"] || [lower isEqualToString:@"true"] ||
                         [lower isEqualToString:@"yes"] || [lower isEqualToString:@"on"]) {
-                        dict[key] = @"0";
-                        changedValue = YES;
+                        replacement = @"0";
                     }
                 }
-                if (changedValue) changed++;
+                if (replacement) {
+                    FLEXingAdRewriteNoteChange(changes, path, key, value, replacement, @"flatKey");
+                    dict[key] = replacement;
+                    changed++;
+                }
                 continue;
             }
             if ([value isKindOfClass:NSMutableDictionary.class] ||
                 [value isKindOfClass:NSMutableArray.class]) {
-                changed += FLEXingAdRewriteNode(value, keys, depth + 1, budget);
+                [stack addObject:[key isKindOfClass:NSString.class] ? key : @"?"];
+                changed += FLEXingAdRewriteNode(value, keys, depth + 1, budget, stack, changes, disabledPaths);
+                [stack removeLastObject];
             }
         }
     } else if ([node isKindOfClass:NSMutableArray.class]) {
@@ -111,7 +338,9 @@ static NSInteger FLEXingAdRewriteNode(id node, NSSet<NSString *> *keys,
             if ((*budget)-- <= 0) break;
             if ([value isKindOfClass:NSMutableDictionary.class] ||
                 [value isKindOfClass:NSMutableArray.class]) {
-                changed += FLEXingAdRewriteNode(value, keys, depth + 1, budget);
+                [stack addObject:@"[]"];
+                changed += FLEXingAdRewriteNode(value, keys, depth + 1, budget, stack, changes, disabledPaths);
+                [stack removeLastObject];
             }
         }
     }
@@ -141,7 +370,10 @@ static NSMutableDictionary *FLEXingAdPathTrie(NSArray<NSDictionary<NSString *, i
 }
 
 static NSInteger FLEXingAdRewriteTrieNode(id node, NSDictionary *trie,
-                                          NSInteger depth, NSInteger *budget) {
+                                          NSInteger depth, NSInteger *budget,
+                                          NSMutableArray<NSString *> *stack,
+                                          NSMutableArray *changes,
+                                          NSSet<NSString *> *disabledPaths) {
     if (!node || trie.count == 0 || *budget <= 0 || depth > 12) return 0;
     NSInteger changed = 0;
 
@@ -160,13 +392,24 @@ static NSInteger FLEXingAdRewriteTrieNode(id node, NSDictionary *trie,
                 ![value isKindOfClass:NSArray.class] &&
                 ![value isKindOfClass:NSNull.class] &&
                 FLEXingAdValueMatchesExpectedType(value, entry[@"expectedType"])) {
-                dict[key] = FLEXingAdReplacementForEntry(entry);
+                NSString *path = FLEXingAdRewritePath(stack, key);
+                NSString *declaredPath = [entry[@"path"] isKindOfClass:NSString.class] ? entry[@"path"] : @"";
+                if ([disabledPaths containsObject:path] ||
+                    (declaredPath.length > 0 && [disabledPaths containsObject:declaredPath])) {
+                    gFLEXingAdRewriteSkippedDisabled++;
+                    continue;
+                }
+                id replacement = FLEXingAdReplacementForEntry(entry);
+                FLEXingAdRewriteNoteChange(changes, path, key, value, replacement, @"path");
+                dict[key] = replacement;
                 changed++;
                 continue;
             }
             if ([value isKindOfClass:NSMutableDictionary.class] ||
                 [value isKindOfClass:NSMutableArray.class]) {
-                changed += FLEXingAdRewriteTrieNode(value, next, depth + 1, budget);
+                [stack addObject:key];
+                changed += FLEXingAdRewriteTrieNode(value, next, depth + 1, budget, stack, changes, disabledPaths);
+                [stack removeLastObject];
             }
         }
     } else if ([node isKindOfClass:NSMutableArray.class]) {
@@ -174,7 +417,9 @@ static NSInteger FLEXingAdRewriteTrieNode(id node, NSDictionary *trie,
             if ((*budget)-- <= 0) break;
             if ([value isKindOfClass:NSMutableDictionary.class] ||
                 [value isKindOfClass:NSMutableArray.class]) {
-                changed += FLEXingAdRewriteTrieNode(value, trie, depth + 1, budget);
+                [stack addObject:@"[]"];
+                changed += FLEXingAdRewriteTrieNode(value, trie, depth + 1, budget, stack, changes, disabledPaths);
+                [stack removeLastObject];
             }
         }
     }
@@ -232,16 +477,25 @@ static id FLEXingHookJSONObjectWithData(Class self, SEL cmd, NSData *data,
             }
         }
 
+        gFLEXingAdRewriteParses++;
+        NSSet<NSString *> *disabledPaths = FLEXingAdRewriteDisabledPathSet() ?: [NSSet set];
         id mutable = FLEXingAdDeepMutableCopy(original, 0);
         NSInteger budget = 60000;
         NSInteger changed = 0;
+        NSMutableArray *changes = [NSMutableArray array];
         if (flatKeys.count > 0) {
-            changed += FLEXingAdRewriteNode(mutable, flatKeys, 0, &budget);
+            NSMutableArray<NSString *> *stack = [NSMutableArray array];
+            changed += FLEXingAdRewriteNode(mutable, flatKeys, 0, &budget, stack, changes, disabledPaths);
         }
         if (pathEntries.count > 0) {
-            changed += FLEXingAdRewriteTrieNode(mutable, FLEXingAdPathTrie(pathEntries), 0, &budget);
+            NSMutableArray<NSString *> *stack = [NSMutableArray array];
+            changed += FLEXingAdRewriteTrieNode(mutable, FLEXingAdPathTrie(pathEntries), 0, &budget,
+                                                stack, changes, disabledPaths);
         }
         if (changed > 0) {
+            gFLEXingAdRewriteRewrittenParses++;
+            gFLEXingAdRewriteChangedValues += changed;
+            FLEXingAdRewriteCommitChanges(changes);
             NSLog(@"[FlexPatch] 广告配置改写：命中 %ld 个键（%@）",
                   (long)changed, gFLEXingAdRewriteBundleID);
             return mutable;

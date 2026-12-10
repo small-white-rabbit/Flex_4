@@ -487,10 +487,12 @@ static id FLEXingDFFilterItems(id items, FLEXingDFHook *hook) {
     NSArray *array = (NSArray *)items;
     if (array.count == 0) return items;
 
-    // 数据出口观察（只读）：记录 selector → 条目类 → 反射字段名，
-    // 用于定位「广告数据从哪里进入页面」，不参与任何过滤决策。
+    // 数据出口观察（只读）：记录 宿主类 / selector → 条目类 → 反射字段名，以及数组前后差异
+    // （新增对象、数量变化、广告类首次出现的位置），用于定位「广告数据从哪里进入页面」，
+    // 不参与任何过滤决策。
+    NSString *hostClassName = hook.cls ? ([NSString stringWithUTF8String:class_getName(hook.cls)] ?: @"") : @"";
     if (hook.selector.length > 0) {
-        FLEXingDataFlowObserveOutlet(hook.selector, array);
+        FLEXingDataFlowObserveOutletFromHost(hostClassName, hook.selector, array);
     }
 
     NSMutableArray *kept = [NSMutableArray arrayWithCapacity:array.count];
@@ -521,6 +523,10 @@ static id FLEXingDFFilterItems(id items, FLEXingDFHook *hook) {
             continue;
         }
         [kept addObject:item];
+    }
+    // 规则效果证据：过滤前后的数量（只在确实剔除时记录，避免每次刷新都写一条）。
+    if (dropped && hook.selector.length > 0) {
+        FLEXingDataFlowNoteFilterOutcome(hostClassName, hook.selector, array.count, kept.count);
     }
     // 没有广告时返回原数组，保持对象身份，避免影响依赖指针比较的逻辑。
     return dropped ? kept : items;

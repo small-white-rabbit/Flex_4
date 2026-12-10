@@ -25,7 +25,9 @@ typedef NS_ENUM(NSUInteger, FLEXingAICapturePhase) {
 
 @interface FLEXingAIContextBundle : NSObject
 @property (nonatomic, copy) NSString *captureId;
-/// 单文件导出的完整根对象；包含 capture、intent、focus、viewTree、objectGraph、runtime、existingRules、ruleGuide。
+/// 单文件导出的完整根对象；包含 capture、intent、focus、viewTree、objectGraph、runtime、existingRules、ruleGuide，
+/// 以及 schemaVersion 3 新增的 evidenceSummary、evidenceFusion、listStructures、dataFlow、lifecycle、
+/// controlChains、ruleEffects（旧字段全部保留，兼容 schemaVersion 2 的读取方）。
 @property (nonatomic, strong) NSDictionary *rootObject;
 /// rootObject 的 JSON 数据，由 +dataForBundle: 生成。
 @property (nonatomic, strong) NSData *analysisData;
@@ -57,6 +59,10 @@ typedef void (^FLEXingAICaptureCompletionBlock)(FLEXingAIContextBundle *bundle);
                      progress:(nullable FLEXingAICaptureProgressBlock)progress
                     cancelled:(nullable FLEXingAICaptureCancelBlock)cancelled
                    completion:(FLEXingAICaptureCompletionBlock)completion;
+
+/// 多阶段采集：在广告出现前记录一份轻量「生命周期基线」（视图类计数、VC、列表行数、可见 Cell）。
+/// 之后导出的分析包会在 lifecycle.diff 中给出与最近一份快照的差异。必须在主线程调用；返回快照摘要。
++ (NSDictionary *)recordLifecycleBaselineWithLabel:(nullable NSString *)label;
 
 /// 可在后台线程调用：紧凑 JSON 序列化，并回填 analysisData / estimatedTokens。
 + (NSData *)dataForBundle:(FLEXingAIContextBundle *)bundle;

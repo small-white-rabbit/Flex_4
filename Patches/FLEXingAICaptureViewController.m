@@ -13,6 +13,7 @@
 #import "FLEXingAITargetPickerController.h"
 #import "FLEXingAIRuleValidator.h"
 #import "FLEXingRuleStore.h"
+#import "FLEXingDataFlowAnalyzer.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingShareCenter.h"
 
@@ -180,6 +181,8 @@
 @property (nonatomic, strong) NSDate *startDate;
 @property (nonatomic, strong) FLEXingAICancelToken *cancelToken;
 @property (nonatomic) BOOL capturing;
+@property (nonatomic, strong) UILabel *multiStageLabel;
+@property (nonatomic, copy) NSString *lastBaselineText;
 @end
 
 @implementation FLEXingAICaptureViewController
@@ -257,6 +260,26 @@
     [stack addArrangedSubview:[self switchRowWithTitle:@"文本脱敏（手机号/邮箱/证件号）" value:self.intent.privacyRedact action:@selector(privacyChanged:)]];
     [stack addArrangedSubview:[self switchRowWithTitle:@"扫描类引用关系（额外耗时，可取消）" value:self.intent.includeClassReferences action:@selector(classReferencesChanged:)]];
 
+    // ── 多阶段采集（可选）──────────────────────────────────────────────
+    // 一次性快照说明不了「广告是怎么进来的」：基线 + 导出 = 生命周期对比；
+    // 列表运行时观察 = 有限时长记录 indexPath → Cell → 模型与数据源调用，用于定位数据入口。
+    [stack addArrangedSubview:[self sectionLabel:@"多阶段采集（可选）"]];
+    UIStackView *stageRow = [[UIStackView alloc] init];
+    stageRow.axis = UILayoutConstraintAxisHorizontal;
+    stageRow.distribution = UIStackViewDistributionFillEqually;
+    stageRow.spacing = 10;
+    [stageRow addArrangedSubview:[self actionButton:@"记录生命周期基线" action:@selector(recordLifecycleBaseline)]];
+    [stageRow addArrangedSubview:[self actionButton:@"列表运行时观察 30 秒" action:@selector(startListObservation)]];
+    NSLayoutConstraint *stageRowHeight = [stageRow.heightAnchor constraintEqualToConstant:44];
+    stageRowHeight.active = YES;
+    [stack addArrangedSubview:stageRow];
+    self.multiStageLabel = [[UILabel alloc] init];
+    self.multiStageLabel.numberOfLines = 0;
+    self.multiStageLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.multiStageLabel.textColor = UIColor.secondaryLabelColor;
+    [stack addArrangedSubview:self.multiStageLabel];
+    [self refreshMultiStageLabel];
+
     // ── 进度区 ────────────────────────────────────────────────
     self.progressContainer = [[UIStackView alloc] init];
     self.progressContainer.axis = UILayoutConstraintAxisVertical;
@@ -308,6 +331,11 @@
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [center addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshMultiStageLabel];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -457,6 +485,58 @@
 - (void)screenshotChanged:(UISwitch *)sender { self.intent.screenshot = sender.isOn; }
 - (void)privacyChanged:(UISwitch *)sender { self.intent.privacyRedact = sender.isOn; }
 - (void)classReferencesChanged:(UISwitch *)sender { self.intent.includeClassReferences = sender.isOn; }
+
+#pragma mark - 多阶段采集
+
+- (void)refreshMultiStageLabel {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    if (self.lastBaselineText.length > 0) [lines addObject:self.lastBaselineText];
+    if (FLEXingDataFlowListObservationActive()) {
+        [lines addObject:[NSString stringWithFormat:@"列表运行时观察进行中，剩余约 %.0f 秒：请关闭本页去滑动 / 点击列表，再回来导出。",
+                          FLEXingDataFlowListObservationRemaining()]];
+    }
+    if (lines.count == 0) {
+        [lines addObject:@"基线：广告出现前点一次，出现 / 刷新后再导出，分析包 lifecycle 给出前后差异。"
+                         @"观察：对当前可见列表的数据源做 30 秒只读观察，记录 indexPath → Cell → 模型，到期自动摘除。"];
+    }
+    self.multiStageLabel.text = [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)recordLifecycleBaseline {
+    NSDictionary *brief = [FLEXingAIContextBuilder recordLifecycleBaselineWithLabel:@"baseline"];
+    self.lastBaselineText = [NSString stringWithFormat:@"已记录基线：%@ 个视图 · %@ 个列表 · %@ 个可见 Cell。",
+                             brief[@"viewCount"] ?: @0, brief[@"listCount"] ?: @0, brief[@"visibleCellCount"] ?: @0];
+    [self refreshMultiStageLabel];
+    FLEXingShowNotice(@"已记录生命周期基线",
+        @"等广告出现或列表刷新后，回到本页点「采集并导出」，分析包的 lifecycle.diff 会列出新增 / 消失的类、列表行数变化和换位的 Cell。");
+}
+
+- (void)startListObservation {
+    NSDictionary *result = FLEXingDataFlowStartListObservation(nil, 30.0);
+    NSString *error = result[@"error"];
+    if (error.length > 0) {
+        FLEXingShowNotice(@"无法启动列表观察", error);
+        return;
+    }
+    NSUInteger listCount = [result[@"listCount"] unsignedIntegerValue];
+    NSUInteger hookCount = [result[@"activeHooks"] unsignedIntegerValue];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    if (listCount == 0) {
+        [lines addObject:@"当前页面没有可见的 UITableView / UICollectionView。请回到广告所在的列表页再启动。"];
+    } else {
+        [lines addObject:[NSString stringWithFormat:@"已对 %lu 个列表启动 %.0f 秒只读观察（%lu 个钩子）。",
+                          (unsigned long)listCount, [result[@"durationSeconds"] doubleValue], (unsigned long)hookCount]];
+        [lines addObject:@"请关闭本页，在 App 里上下滑动、必要时点一下广告附近的条目，然后回来点「采集并导出」。"];
+    }
+    NSArray *skipped = [result[@"skipped"] isKindOfClass:NSArray.class] ? result[@"skipped"] : @[];
+    NSUInteger shown = 0;
+    for (NSDictionary *row in skipped) {
+        if (shown++ >= 3) break;
+        [lines addObject:[NSString stringWithFormat:@"未观察：%@ -%@（%@）", row[@"class"] ?: @"?", row[@"selector"] ?: @"?", row[@"reason"] ?: @""]];
+    }
+    [self refreshMultiStageLabel];
+    FLEXingShowNotice(@"列表运行时观察", [lines componentsJoinedByString:@"\n"]);
+}
 
 #pragma mark - 导出
 

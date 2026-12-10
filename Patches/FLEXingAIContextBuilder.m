@@ -13,11 +13,24 @@
 //  4. 详细类只对「关注类 + 视图树引用类 + 主程序类」导出，系统类仅给方法证据；
 //     类方法不再逐 IMP 调用 dladdr（旧实现几万次符号查找）。
 //  5. JSON 使用紧凑序列化，不再 PrettyPrinted + SortedKeys。
+//  6. schemaVersion 3（2026-12 审查）：在不破坏旧字段的前提下补齐「广告数据从哪来、
+//     经过谁、在哪显示」的关系证据：listStructures（列表 / Cell / indexPath / 数据源）、
+//     dataFlow（数据出口事件、数组快照、Cell↔Model 绑定、对象关系）、lifecycle（多阶段对比）、
+//     controlChains、ruleEffects（规则命中 / 过滤前后数量 / F6 / 配置改写审计 / 误伤嫌疑）、
+//     evidenceSummary 与 evidenceFusion（五个问题分开回答）。详细类改为分类别配额。
+//     Cell 绑定只解引用 strong / copy 属性的后备 ivar（Cell 存活期间必为有效对象），其余 ivar 仍只记指针。
 //
 
 #import "FLEXingAIContextBuilder.h"
 #import "FLEXingAIRuleSpec.h"
 #import "FLEXingRuleStore.h"
+#import "FLEXingDataFlowAnalyzer.h"
+#import "FLEXingAdConfigRewriter.h"
+#import "FLEXingAdControlChainAnalyzer.h"
+#import "FLEXingFeedAdDataFilter.h"
+#import "FLEXingFeedAdHider.h"
+#import "FLEXingPlaceholderHealer.h"
+#import "FLEXingUnitEngine.h"
 #import "Shared/FLEXingExternalAdLexicon.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -59,6 +72,20 @@ static const NSUInteger kFLEXingAIMaxRefScanClasses     = 800;
 static const NSUInteger kFLEXingAIRefBatchSize          = 10;
 static const NSUInteger kFLEXingAIMaxRefRows            = 120;
 static const NSUInteger kFLEXingAIMaxRefTypeRows        = 30;
+
+// schemaVersion 3：关系证据预算。
+static const NSUInteger kFLEXingAIMaxListStructures     = 24;   // 列表容器
+static const NSUInteger kFLEXingAIMaxCellsPerList       = 200;  // 单列表记录的可见 Cell
+static const NSUInteger kFLEXingAIMaxBindingCells       = 150;  // 做 Cell↔Model 绑定扫描的 Cell 数
+static const NSUInteger kFLEXingAIMaxModelBindingRows   = 300;
+static const NSUInteger kFLEXingAIMaxObjectRelations    = 400;
+static const NSUInteger kFLEXingAIMaxControlChainRows   = 24;
+static const NSUInteger kFLEXingAIMaxLifecycleSnapshots = 4;
+static const NSUInteger kFLEXingAIMaxLifecycleViews     = 5000;
+// 详细类分类别配额（总量仍受 kFLEXingAIMaxDetailedClasses 约束）。
+static const NSUInteger kFLEXingAIQuotaListDataLayer    = 150;  // DataSource / Delegate / Adapter / ViewModel / 绑定模型
+static const NSUInteger kFLEXingAIQuotaViewReferenced   = 200;  // 当前视图树引用类（首轮）
+static const NSUInteger kFLEXingAIQuotaExternalIntel    = 120;  // 外部情报命中类
 
 /// 定义在文件后部（自诊断一节），这里先声明，供类索引阶段挑选广告链路类使用。
 static BOOL FLEXingAILooksLikeAdClass(NSString *name);
@@ -422,6 +449,16 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 @property (nonatomic) NSUInteger refHead;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *refByTarget;
 
+// schemaVersion 3：关系证据（视图树阶段同步采集，finish 时汇总）。
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *listRows;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *listByPointer;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *modelBindingRows;
+@property (nonatomic, strong) NSMutableOrderedSet<NSString *> *listRelatedClasses;
+@property (nonatomic) NSUInteger bindingScanCount;
+@property (nonatomic) NSUInteger listCellTotal;
+@property (nonatomic, strong) NSDictionary *classQuota;
+@property (nonatomic, strong) NSDictionary *dataFlowSnapshot;
+
 @property (nonatomic, strong) NSDateFormatter *dateFormatter;
 @property (nonatomic, strong) NSDateFormatter *isoFormatter;
 
@@ -483,6 +520,10 @@ static NSMutableSet *gFLEXingAIActiveSessions;
                              [self.dateFormatter stringFromDate:[NSDate date]],
                              [[[[NSUUID UUID] UUIDString] substringToIndex:4] uppercaseString]];
     self.windows = FLEXingAIAppWindows();
+    // 数据流快照先取一份给「详细类配额」用（数据出口宿主类 / 条目类 / 观察到的数据源）；
+    // finish 时会重新取最新快照写入 dataFlow。
+    @try { self.dataFlowSnapshot = FLEXingDataFlowDiagnosticsForBundle(nil) ?: @{}; }
+    @catch (NSException *exception) { self.dataFlowSnapshot = @{}; }
     self.phase = FLEXingAICapturePhasePreparing;
     [self step];
 }
@@ -732,8 +773,197 @@ static NSMutableSet *gFLEXingAIActiveSessions;
         @"siblingIndexTargeting": @YES,
         @"preciseTargeting": @YES
     };
+    // schemaVersion 3：列表容器 / Cell 的关系证据（indexPath、数据源、绑定模型）。
+    [self annotateListInfoForView:view node:node nodeId:nodeId];
     node[@"children"] = [NSMutableArray array];
     return node;
+}
+
+/// 把非系统类（及其非系统父类）记入「列表 / 数据层」配额候选。
+- (void)noteListRelatedClass:(Class)cls {
+    NSUInteger depth = 0;
+    while (cls && depth < 6 && self.listRelatedClasses.count < 400) {
+        if (FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) break;
+        NSString *name = NSStringFromClass(cls) ?: @"";
+        if (name.length == 0 || [name hasPrefix:@"FLEX"] || [name hasPrefix:@"FlexPatch"]) break;
+        [self.listRelatedClasses addObject:name];
+        cls = class_getSuperclass(cls);
+        depth++;
+    }
+}
+
+static NSString *FLEXingAIHostControllerClass(UIView *view) {
+    @try {
+        UIResponder *responder = view.nextResponder;
+        NSInteger depth = 0;
+        while (responder && depth < 64) {
+            if ([responder isKindOfClass:UIViewController.class]) return NSStringFromClass(responder.class) ?: @"";
+            responder = responder.nextResponder;
+            depth++;
+        }
+    } @catch (NSException *exception) {
+    }
+    return @"";
+}
+
+/// 列表容器：数据源 / 代理 / 分区行数 / 宿主 VC；Cell：所属列表、indexPath、复用标识、绑定模型。
+/// 只调用 UIKit 公开的只读 API（numberOfSections / numberOfRowsInSection / indexPathForCell），
+/// 绑定扫描见 FLEXingDataFlowModelBindingsForCell（只解引用 strong / copy 属性）。
+- (void)annotateListInfoForView:(UIView *)view node:(NSMutableDictionary *)node nodeId:(NSString *)nodeId {
+    @try {
+        BOOL isTable = [view isKindOfClass:UITableView.class];
+        BOOL isCollection = [view isKindOfClass:UICollectionView.class];
+        if ((isTable || isCollection) && self.listRows.count < kFLEXingAIMaxListStructures) {
+            NSString *pointer = FLEXingAIPointer(view);
+            id dataSource = isTable ? ((UITableView *)view).dataSource : ((UICollectionView *)view).dataSource;
+            id delegate = isTable ? ((UITableView *)view).delegate : ((UICollectionView *)view).delegate;
+            NSMutableDictionary *list = [NSMutableDictionary dictionary];
+            list[@"nodeId"] = nodeId ?: @"";
+            list[@"pointer"] = pointer;
+            list[@"className"] = NSStringFromClass(view.class) ?: @"";
+            list[@"kind"] = isTable ? @"UITableView" : @"UICollectionView";
+            list[@"dataSourceClass"] = dataSource ? (NSStringFromClass(object_getClass(dataSource)) ?: @"") : @"";
+            list[@"dataSourcePointer"] = dataSource ? FLEXingAIPointer(dataSource) : @"0x0";
+            list[@"delegateClass"] = delegate ? (NSStringFromClass(object_getClass(delegate)) ?: @"") : @"";
+            list[@"delegatePointer"] = delegate ? FLEXingAIPointer(delegate) : @"0x0";
+            list[@"hostViewController"] = FLEXingAIHostControllerClass(view);
+            list[@"frame"] = FLEXingAIRectDictionary(view.frame);
+            NSInteger sections = isTable ? [(UITableView *)view numberOfSections]
+                                         : [(UICollectionView *)view numberOfSections];
+            list[@"numberOfSections"] = @(sections);
+            NSMutableArray *rowsPerSection = [NSMutableArray array];
+            NSInteger totalRows = 0;
+            for (NSInteger section = 0; section < sections && section < 50; section++) {
+                NSInteger rows = isTable ? [(UITableView *)view numberOfRowsInSection:section]
+                                         : [(UICollectionView *)view numberOfItemsInSection:section];
+                totalRows += rows;
+                if (rowsPerSection.count < 20) [rowsPerSection addObject:@(rows)];
+            }
+            list[@"rowsPerSection"] = rowsPerSection;
+            list[@"rowsPerSectionTruncated"] = @(sections > 20);
+            list[@"totalRows"] = @(totalRows);
+            NSMutableDictionary *responds = [NSMutableDictionary dictionary];
+            if (isTable) {
+                responds[@"tableView:cellForRowAtIndexPath:"] = @([dataSource respondsToSelector:@selector(tableView:cellForRowAtIndexPath:)]);
+                responds[@"tableView:numberOfRowsInSection:"] = @([dataSource respondsToSelector:@selector(tableView:numberOfRowsInSection:)]);
+                responds[@"tableView:heightForRowAtIndexPath:"] = @([delegate respondsToSelector:@selector(tableView:heightForRowAtIndexPath:)]);
+                responds[@"tableView:estimatedHeightForRowAtIndexPath:"] = @([delegate respondsToSelector:@selector(tableView:estimatedHeightForRowAtIndexPath:)]);
+                responds[@"tableView:willDisplayCell:forRowAtIndexPath:"] = @([delegate respondsToSelector:@selector(tableView:willDisplayCell:forRowAtIndexPath:)]);
+                responds[@"tableView:didEndDisplayingCell:forRowAtIndexPath:"] = @([delegate respondsToSelector:@selector(tableView:didEndDisplayingCell:forRowAtIndexPath:)]);
+                responds[@"tableView:didSelectRowAtIndexPath:"] = @([delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]);
+            } else {
+                responds[@"collectionView:cellForItemAtIndexPath:"] = @([dataSource respondsToSelector:@selector(collectionView:cellForItemAtIndexPath:)]);
+                responds[@"collectionView:numberOfItemsInSection:"] = @([dataSource respondsToSelector:@selector(collectionView:numberOfItemsInSection:)]);
+                responds[@"collectionView:layout:sizeForItemAtIndexPath:"] = @([delegate respondsToSelector:@selector(collectionView:layout:sizeForItemAtIndexPath:)]);
+                responds[@"collectionView:willDisplayCell:forItemAtIndexPath:"] = @([delegate respondsToSelector:@selector(collectionView:willDisplayCell:forItemAtIndexPath:)]);
+                responds[@"collectionView:didEndDisplayingCell:forItemAtIndexPath:"] = @([delegate respondsToSelector:@selector(collectionView:didEndDisplayingCell:forItemAtIndexPath:)]);
+                responds[@"collectionView:didSelectItemAtIndexPath:"] = @([delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]);
+            }
+            list[@"respondsTo"] = responds;
+            list[@"cells"] = [NSMutableArray array];
+            list[@"runtimeObservation"] = FLEXingDataFlowListObservationForList(view) ?: [NSNull null];
+            self.listByPointer[pointer] = list;
+            [self.listRows addObject:list];
+            node[@"list"] = @{
+                @"kind": list[@"kind"],
+                @"dataSourceClass": list[@"dataSourceClass"],
+                @"delegateClass": list[@"delegateClass"],
+                @"numberOfSections": @(sections),
+                @"totalRows": @(totalRows),
+                @"hint": @"完整结构见顶层 listStructures（按 nodeId 关联）"
+            };
+            if (dataSource) {
+                [self noteListRelatedClass:object_getClass(dataSource)];
+                [self recordObject:dataSource kind:@"listDataSource" extra:@{@"listNodeId": nodeId ?: @""}];
+            }
+            if (delegate && delegate != dataSource) {
+                [self noteListRelatedClass:object_getClass(delegate)];
+                [self recordObject:delegate kind:@"listDelegate" extra:@{@"listNodeId": nodeId ?: @""}];
+            }
+            NSString *host = list[@"hostViewController"];
+            if (host.length > 0) [self noteListRelatedClass:NSClassFromString(host)];
+            return;
+        }
+
+        BOOL isTableCell = [view isKindOfClass:UITableViewCell.class];
+        BOOL isCollectionCell = [view isKindOfClass:UICollectionViewCell.class];
+        if (!isTableCell && !isCollectionCell) return;
+        UIView *container = view.superview;
+        NSInteger guard = 0;
+        while (container && guard++ < 8 &&
+               !([container isKindOfClass:UITableView.class] || [container isKindOfClass:UICollectionView.class])) {
+            container = container.superview;
+        }
+        if (!container) return;
+        NSString *listPointer = FLEXingAIPointer(container);
+        NSMutableDictionary *list = self.listByPointer[listPointer];
+        NSIndexPath *indexPath = nil;
+        if (isTableCell && [container isKindOfClass:UITableView.class]) {
+            indexPath = [(UITableView *)container indexPathForCell:(UITableViewCell *)view];
+        } else if (isCollectionCell && [container isKindOfClass:UICollectionView.class]) {
+            indexPath = [(UICollectionView *)container indexPathForCell:(UICollectionViewCell *)view];
+        }
+        NSString *reuse = isTableCell ? ((UITableViewCell *)view).reuseIdentifier
+                                      : ((UICollectionViewCell *)view).reuseIdentifier;
+        NSString *cellClass = NSStringFromClass(view.class) ?: @"";
+        BOOL hasIndexPath = indexPath && indexPath.length >= 2;
+        NSMutableDictionary *cell = [NSMutableDictionary dictionary];
+        cell[@"listNodeId"] = list[@"nodeId"] ?: @"";
+        cell[@"listPointer"] = listPointer;
+        cell[@"listClass"] = NSStringFromClass(container.class) ?: @"";
+        cell[@"section"] = hasIndexPath ? @([indexPath indexAtPosition:0]) : (id)[NSNull null];
+        cell[@"row"] = hasIndexPath ? @([indexPath indexAtPosition:1]) : (id)[NSNull null];
+        cell[@"reuseIdentifier"] = reuse ?: @"";
+        cell[@"cellClassLooksLikeAd"] = @(FLEXingAILooksLikeAdClass(cellClass));
+
+        NSArray<NSDictionary *> *bindings = @[];
+        if (self.bindingScanCount < kFLEXingAIMaxBindingCells) {
+            self.bindingScanCount = self.bindingScanCount + 1;
+            bindings = FLEXingDataFlowModelBindingsForCell(view) ?: @[];
+        }
+        NSDictionary *firstBinding = bindings.firstObject;
+        cell[@"boundModels"] = bindings;
+        cell[@"bindingEvidence"] = firstBinding[@"evidence"] ?: (self.bindingScanCount >= kFLEXingAIMaxBindingCells ? @"not_scanned_budget" : @"none");
+        cell[@"modelClass"] = firstBinding[@"runtimeClass"] ?: @"";
+        cell[@"modelLooksLikeAd"] = @(FLEXingAILooksLikeAdClass(firstBinding[@"runtimeClass"] ?: @""));
+        node[@"listCell"] = cell;
+
+        for (NSDictionary *binding in bindings) {
+            NSString *modelClass = binding[@"runtimeClass"];
+            if (modelClass.length > 0) [self noteListRelatedClass:NSClassFromString(modelClass)];
+            if (self.modelBindingRows.count >= kFLEXingAIMaxModelBindingRows) continue;
+            NSMutableDictionary *row = [binding mutableCopy];
+            row[@"cellNodeId"] = nodeId ?: @"";
+            row[@"cellClass"] = cellClass;
+            row[@"listNodeId"] = cell[@"listNodeId"];
+            row[@"section"] = cell[@"section"];
+            row[@"row"] = cell[@"row"];
+            [self.modelBindingRows addObject:row];
+        }
+
+        NSMutableArray *cells = list[@"cells"];
+        if ([cells isKindOfClass:NSMutableArray.class] && cells.count < kFLEXingAIMaxCellsPerList) {
+            CGRect frame = view.frame;
+            [cells addObject:@{
+                @"nodeId": nodeId ?: @"",
+                @"section": cell[@"section"],
+                @"row": cell[@"row"],
+                @"cellClass": cellClass,
+                @"reuseIdentifier": reuse ?: @"",
+                @"frame": FLEXingAIRectDictionary(frame),
+                @"hidden": @(view.hidden),
+                @"alpha": FLEXingAINumber(view.alpha),
+                @"contentHidden": @(isTableCell ? ((UITableViewCell *)view).contentView.hidden
+                                                : ((UICollectionViewCell *)view).contentView.hidden),
+                @"modelClass": cell[@"modelClass"],
+                @"bindingEvidence": cell[@"bindingEvidence"],
+                @"cellClassLooksLikeAd": cell[@"cellClassLooksLikeAd"],
+                @"modelLooksLikeAd": cell[@"modelLooksLikeAd"]
+            }];
+            self.listCellTotal = self.listCellTotal + 1;
+        }
+    } @catch (NSException *exception) {
+    }
 }
 
 - (NSArray<NSDictionary *> *)constraintRowsForView:(UIView *)view nodeId:(NSString *)nodeId {
@@ -1088,11 +1318,130 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
         return [left[@"className"] compare:right[@"className"]];
     }];
 
-    // 详细类集合：关注类优先，其次视图树引用的非系统类，再补主程序类；有硬上限。
+    // 详细类集合（schemaVersion 3：分类别配额）。旧实现所有候选共用一个 900 上限，
+    // 广告链路类（最多 600）排在视图树引用类前面，DataSource / Adapter / ViewModel 又没有专门通道，
+    // 大 App 里正是这些「插入点」类最容易被挤掉。现在按类别分配额度并记录每类的请求 / 收录 / 丢弃：
+    //   focus（不裁剪）→ listDataLayer（列表数据源 / 代理 / 宿主 VC / 绑定模型 / 数据出口）
+    //   → viewReferenced 首轮 → adChain → externalIntel → viewReferenced 剩余 → mainExecutable。
     NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *quota = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *quotaOrder = [NSMutableArray array];
+    NSUInteger (^addTier)(NSString *, NSArray<NSString *> *, NSUInteger) =
+        ^NSUInteger(NSString *tier, NSArray<NSString *> *candidates, NSUInteger tierLimit) {
+        NSMutableDictionary *row = quota[tier];
+        if (!row) {
+            row = [@{@"tier": tier, @"limit": @(tierLimit), @"requested": @0, @"taken": @0,
+                     @"alreadyIncluded": @0, @"droppedByTierLimit": @0, @"droppedByTotalLimit": @0} mutableCopy];
+            quota[tier] = row;
+            [quotaOrder addObject:tier];
+        }
+        NSUInteger taken = 0;
+        for (NSString *name in candidates) {
+            if (![name isKindOfClass:NSString.class] || name.length == 0) continue;
+            row[@"requested"] = @([row[@"requested"] unsignedIntegerValue] + 1);
+            if ([names containsObject:name]) {
+                row[@"alreadyIncluded"] = @([row[@"alreadyIncluded"] unsignedIntegerValue] + 1);
+                continue;
+            }
+            if (taken >= tierLimit) {
+                row[@"droppedByTierLimit"] = @([row[@"droppedByTierLimit"] unsignedIntegerValue] + 1);
+                continue;
+            }
+            if (names.count >= kFLEXingAIMaxDetailedClasses) {
+                row[@"droppedByTotalLimit"] = @([row[@"droppedByTotalLimit"] unsignedIntegerValue] + 1);
+                continue;
+            }
+            [names addObject:name];
+            taken++;
+        }
+        row[@"taken"] = @([row[@"taken"] unsignedIntegerValue] + taken);
+        return taken;
+    };
+
+    NSMutableArray<NSString *> *focusCandidates = [NSMutableArray array];
     for (NSString *name in self.intent.focusClassNames) {
-        if (name.length > 0) [names addObject:name];
+        if (name.length > 0) [focusCandidates addObject:name];
     }
+    addTier(@"focus", focusCandidates, kFLEXingAIMaxDetailedClasses);
+
+    // 列表 / 数据层：视图树阶段记下的数据源、代理、宿主 VC、Cell 绑定模型（含非系统父类），
+    // 数据出口宿主类与条目类，再按「同前缀 / 同模块 + 数据层命名」补 Adapter / ViewModel / Presenter。
+    NSMutableOrderedSet<NSString *> *dataLayer = [NSMutableOrderedSet orderedSet];
+    for (NSString *name in self.listRelatedClasses) {
+        Class cls = NSClassFromString(name);
+        if (cls && !FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) [dataLayer addObject:name];
+    }
+    NSDictionary *flowSnapshot = self.dataFlowSnapshot ?: @{};
+    for (NSDictionary *snapshot in [flowSnapshot[@"arraySnapshots"] isKindOfClass:NSArray.class] ? flowSnapshot[@"arraySnapshots"] : @[]) {
+        NSString *host = snapshot[@"hostClass"];
+        if ([host isKindOfClass:NSString.class] && host.length > 0) [dataLayer addObject:host];
+        for (NSDictionary *bucket in [snapshot[@"classHistogram"] isKindOfClass:NSArray.class] ? snapshot[@"classHistogram"] : @[]) {
+            NSString *itemClass = bucket[@"className"];
+            Class cls = [itemClass isKindOfClass:NSString.class] ? NSClassFromString(itemClass) : Nil;
+            if (cls && !FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) [dataLayer addObject:itemClass];
+        }
+    }
+    NSDictionary *observation = [flowSnapshot[@"listObservation"] isKindOfClass:NSDictionary.class] ? flowSnapshot[@"listObservation"] : @{};
+    for (NSDictionary *list in [observation[@"lists"] isKindOfClass:NSArray.class] ? observation[@"lists"] : @[]) {
+        for (NSString *key in @[@"dataSourceClass", @"delegateClass"]) {
+            NSString *name = list[key];
+            Class cls = [name isKindOfClass:NSString.class] && name.length > 0 ? NSClassFromString(name) : Nil;
+            if (cls && !FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) [dataLayer addObject:name];
+        }
+        NSDictionary *models = [list[@"modelClassHistogram"] isKindOfClass:NSDictionary.class] ? list[@"modelClassHistogram"] : @{};
+        for (NSString *name in models) {
+            Class cls = NSClassFromString(name);
+            if (cls && !FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) [dataLayer addObject:name];
+        }
+    }
+    NSMutableSet<NSString *> *dataPrefixes = [NSMutableSet set];
+    for (NSDictionary *list in self.listRows) {
+        for (NSString *key in @[@"dataSourceClass", @"delegateClass", @"hostViewController"]) {
+            NSString *name = list[key];
+            if (![name isKindOfClass:NSString.class] || name.length < 3) continue;
+            NSRange dot = [name rangeOfString:@"."];
+            if (dot.location != NSNotFound && dot.location > 0) {
+                [dataPrefixes addObject:[name substringToIndex:dot.location + 1]];
+                continue;
+            }
+            NSUInteger run = 0;
+            while (run < name.length && [[NSCharacterSet uppercaseLetterCharacterSet] characterIsMember:[name characterAtIndex:run]]) run++;
+            if (run >= 3 && run < name.length) run -= 1;   // SNBPublic… → SNB
+            if (run >= 2 && run <= 6) [dataPrefixes addObject:[name substringToIndex:run]];
+        }
+    }
+    if (dataPrefixes.count > 0) {
+        NSArray<NSString *> *dataTokens = @[@"DataSource", @"Adapter", @"ViewModel", @"Presenter",
+                                            @"SectionController", @"Provider", @"ListManager", @"FeedManager",
+                                            @"Interactor", @"Builder", @"Assembler", @"Inserter"];
+        NSUInteger extra = 0;
+        for (NSDictionary *entry in self.loadedClassIndex) {
+            if (extra >= 60) break;
+            if ([entry[@"isSystemImage"] boolValue]) continue;
+            NSString *name = entry[@"className"];
+            if (name.length == 0 || [dataLayer containsObject:name]) continue;
+            BOOL prefixed = NO;
+            for (NSString *prefix in dataPrefixes) {
+                if ([name hasPrefix:prefix]) { prefixed = YES; break; }
+            }
+            if (!prefixed) continue;
+            for (NSString *token in dataTokens) {
+                if ([name containsString:token]) { [dataLayer addObject:name]; extra++; break; }
+            }
+        }
+    }
+    addTier(@"listDataLayer", dataLayer.array, kFLEXingAIQuotaListDataLayer);
+
+    // 当前视图树引用的非系统类（首轮配额，剩余部分在广告链路之后补齐）。
+    NSArray<NSString *> *sortedReferenced = [self.referencedClasses.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *referencedAppClasses = [NSMutableArray array];
+    for (NSString *name in sortedReferenced) {
+        Class cls = NSClassFromString(name);
+        if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
+        [referencedAppClasses addObject:name];
+    }
+    addTier(@"viewReferenced", referencedAppClasses, kFLEXingAIQuotaViewReferenced);
+
     // 广告链路类：关注类的整族样式视图 + 自营广告模块的数据层类。
     // 这些类不一定会出现在当前视图树里（换素材类型才用得上），但一旦缺失，
     // 导出包就无法回答「广告是在哪一层被插进列表的」。
@@ -1114,15 +1463,18 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
     // 红果这类 App 的插入广告在数据层（BDAD / SS*Ad*），视图树里看不到；
     // 不把它们拉进 detailedClasses，智能识别和规则校验就永远找不到关键点。
     NSString *intelBundle = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSMutableArray<NSString *> *intelPresent = [NSMutableArray array];
     for (NSString *name in FLEXingExternalLexiconAdClassesForBundle(intelBundle)) {
-        if (adSeeds.count >= 240) break;
-        if (name.length == 0 || [adSeeds containsObject:name]) continue;
-        Class cls = NSClassFromString(name);
+        NSString *bare = [name hasPrefix:@"+"] ? [name substringFromIndex:1] : name;
+        if (bare.length == 0) continue;
+        Class cls = NSClassFromString(bare);
         if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
-        [adSeeds addObject:name];
+        if (![intelPresent containsObject:bare]) [intelPresent addObject:bare];
+        if (adSeeds.count >= 240 || [adSeeds containsObject:bare]) continue;
+        [adSeeds addObject:bare];
     }
     // 已有规则引用过的广告类：历史探索/用户已经证明它们在场，
-    // 哪怕当前页面没出现，也要保留在详细类里，避免 900 上限把它们裁掉。
+    // 哪怕当前页面没出现，也要保留在详细类里，避免上限把它们裁掉。
     for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:intelBundle]) {
         if (adSeeds.count >= 300) break;
         NSString *name = rule.className;
@@ -1132,30 +1484,44 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
         if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
         [adSeeds addObject:name];
     }
+    NSUInteger remainingForAdChain = kFLEXingAIMaxDetailedClasses > names.count ? kFLEXingAIMaxDetailedClasses - names.count : 0;
     NSArray<NSString *> *adChain =
         FLEXingAIAdChainClassNames(self.loadedClassIndex,
                                    adSeeds,
-                                   MIN(kFLEXingAIMaxDetailedClasses, names.count + kFLEXingAIMaxAdChainClasses));
-    for (NSString *name in adChain) {
-        if (names.count >= kFLEXingAIMaxDetailedClasses) break;
-        [names addObject:name];
-    }
+                                   MIN(kFLEXingAIMaxAdChainClasses, remainingForAdChain + adSeeds.count));
+    addTier(@"adChain", adChain, kFLEXingAIMaxAdChainClasses);
     self.adChainNames = adChain;
-    NSArray<NSString *> *sortedReferenced = [self.referencedClasses.allObjects sortedArrayUsingSelector:@selector(compare:)];
-    for (NSString *name in sortedReferenced) {
-        if (names.count >= kFLEXingAIMaxDetailedClasses) break;
-        Class cls = NSClassFromString(name);
-        if (!cls || FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls))) continue;
-        [names addObject:name];
-    }
+    addTier(@"externalIntel", intelPresent, kFLEXingAIQuotaExternalIntel);
+    addTier(@"viewReferencedRest", referencedAppClasses, kFLEXingAIMaxDetailedClasses);
+
+    NSMutableArray<NSString *> *mainClasses = [NSMutableArray array];
     for (NSDictionary *entry in self.loadedClassIndex) {
-        if (names.count >= kFLEXingAIMaxDetailedClasses) break;
         if ([entry[@"isSystemImage"] boolValue]) continue;
         NSString *path = entry[@"imagePath"] ?: @"";
-        if (mainExecutable.length > 0 && [path isEqualToString:mainExecutable]) [names addObject:entry[@"className"]];
+        if (mainExecutable.length > 0 && [path isEqualToString:mainExecutable]) [mainClasses addObject:entry[@"className"]];
     }
+    addTier(@"mainExecutable", mainClasses, kFLEXingAIMaxDetailedClasses);
+
+    NSUInteger droppedTotal = 0;
+    NSMutableArray *quotaRows = [NSMutableArray array];
+    for (NSString *tier in quotaOrder) {
+        NSDictionary *row = quota[tier];
+        droppedTotal += [row[@"droppedByTotalLimit"] unsignedIntegerValue];
+        if (![tier isEqualToString:@"mainExecutable"] && ![tier isEqualToString:@"viewReferencedRest"]) {
+            droppedTotal += [row[@"droppedByTierLimit"] unsignedIntegerValue];
+        }
+        [quotaRows addObject:[row copy]];
+    }
+    self.classQuota = @{
+        @"totalLimit": @(kFLEXingAIMaxDetailedClasses),
+        @"detailedClassCount": @(names.count),
+        @"droppedCandidates": @(droppedTotal),
+        @"tiers": quotaRows,
+        @"note": @"按类别分配详细类额度：focus 不裁剪；listDataLayer = 列表数据源 / 代理 / 宿主 VC / 绑定模型 / 数据出口及同前缀的 Adapter·ViewModel·Presenter；"
+                 @"viewReferencedRest 与 mainExecutable 只用剩余额度。droppedBy* > 0 表示该类别有候选没导出详细元数据（仍在 loadedClasses 索引中），不代表类不存在。"
+    };
     if (names.count >= kFLEXingAIMaxDetailedClasses) {
-        [self markTruncated:[NSString stringWithFormat:@"详细类元数据超过 %lu 个，已按优先级收窄", (unsigned long)kFLEXingAIMaxDetailedClasses]];
+        [self markTruncated:[NSString stringWithFormat:@"详细类元数据超过 %lu 个，已按类别配额收窄（见 coverage.classQuota）", (unsigned long)kFLEXingAIMaxDetailedClasses]];
     }
     self.detailedNames = names.array;
 
@@ -1486,6 +1852,8 @@ static NSArray<NSDictionary *> *FLEXingAIClassReferenceRows(NSDictionary<NSStrin
         if (sources.count == 0) continue;
         [rows addObject:@{
             @"className": target,
+            @"relationKind": @"declaredReference",
+            @"evidence": @"declared_ivar_property_or_signature",
             @"referencedByCount": @(sources.count),
             @"referencedBy": sources.copy
         }];
@@ -2243,6 +2611,877 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     return @{@"truncated": @(truncated), @"notes": notes ?: @[], @"observations": observations};
 }
 
+#pragma mark - schemaVersion 3：JSON 安全化
+
+/// 把任意诊断对象转换成 NSJSONSerialization 可接受的结构：集合有界、非 JSON 类型降级为字符串、
+/// NaN / Inf 归零。用于来自其它模块的诊断字典，以及整包校验失败时的兜底。
+static id FLEXingAIJSONSafe(id object, NSUInteger depth) {
+    if (!object) return [NSNull null];
+    if (depth > 96) return @"(depth-limit)";
+    if ([object isKindOfClass:NSString.class]) return object;
+    if ([object isKindOfClass:NSNumber.class]) {
+        double value = [object doubleValue];
+        return isfinite(value) ? object : @0;
+    }
+    if ([object isKindOfClass:NSNull.class]) return object;
+    if ([object isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *copy = [NSMutableDictionary dictionaryWithCapacity:[object count]];
+        for (id key in (NSDictionary *)object) {
+            NSString *stringKey = [key isKindOfClass:NSString.class] ? key : ([key description] ?: @"?");
+            copy[stringKey] = FLEXingAIJSONSafe(((NSDictionary *)object)[key], depth + 1);
+        }
+        return copy;
+    }
+    if ([object isKindOfClass:NSArray.class] || [object isKindOfClass:NSSet.class] ||
+        [object isKindOfClass:NSOrderedSet.class]) {
+        NSArray *items = [object isKindOfClass:NSArray.class] ? object
+                       : ([object isKindOfClass:NSSet.class] ? [(NSSet *)object allObjects] : [(NSOrderedSet *)object array]);
+        NSMutableArray *copy = [NSMutableArray arrayWithCapacity:MIN(items.count, (NSUInteger)3000)];
+        for (id value in items) {
+            if (copy.count >= 3000) break;
+            [copy addObject:FLEXingAIJSONSafe(value, depth + 1)];
+        }
+        return copy;
+    }
+    if ([object isKindOfClass:NSDate.class]) return @([(NSDate *)object timeIntervalSince1970]);
+    NSString *text = [object description];
+    return text.length > 0 ? (text.length > 200 ? [text substringToIndex:200] : text) : @"";
+}
+
+#pragma mark - schemaVersion 3：多阶段采集（生命周期对比）
+
+// 只在主线程读写（采集会话与「记录基线」入口都在主线程）。
+static NSMutableArray<NSDictionary *> *gFLEXingAILifecycleSnapshots;
+
+static void FLEXingAICollectControllers(UIViewController *controller, NSMutableOrderedSet<NSString *> *out, NSUInteger depth) {
+    if (!controller || depth > 8 || out.count >= 60) return;
+    NSString *name = NSStringFromClass(controller.class) ?: @"";
+    if ([name hasPrefix:@"FLEX"] || [name hasPrefix:@"FlexPatch"]) return;
+    [out addObject:name];
+    @try {
+        for (UIViewController *child in controller.childViewControllers) {
+            FLEXingAICollectControllers(child, out, depth + 1);
+        }
+        UIViewController *presented = controller.presentedViewController;
+        if (presented && presented.presentingViewController == controller) {
+            FLEXingAICollectControllers(presented, out, depth + 1);
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+/// 轻量生命周期快照：类实例计数、ViewController、列表行数与可见 Cell（指针 → 类 / indexPath）。
+/// 只走 UIKit 只读 API，不读 ivar。
+static NSDictionary *FLEXingAILifecycleSummary(NSArray<UIWindow *> *windows, NSString *snapshotId, NSString *label) {
+    NSMutableDictionary<NSString *, NSNumber *> *classCounts = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *lists = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSDictionary *> *cells = [NSMutableDictionary dictionary];
+    NSMutableOrderedSet<NSString *> *controllers = [NSMutableOrderedSet orderedSet];
+    NSMutableArray *stack = [NSMutableArray array];
+    for (UIWindow *window in windows ?: @[]) {
+        [stack addObject:window];
+        @try { FLEXingAICollectControllers(window.rootViewController, controllers, 0); } @catch (NSException *exception) { }
+    }
+    NSUInteger visited = 0;
+    BOOL truncated = NO;
+    while (stack.count > 0) {
+        if (visited >= kFLEXingAIMaxLifecycleViews) { truncated = YES; break; }
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (![view isKindOfClass:UIView.class] || FLEXingAIIsOwnView(view)) continue;
+        visited++;
+        NSString *className = NSStringFromClass(view.class) ?: @"?";
+        classCounts[className] = @([classCounts[className] unsignedIntegerValue] + 1);
+        @try {
+            BOOL isTable = [view isKindOfClass:UITableView.class];
+            BOOL isCollection = [view isKindOfClass:UICollectionView.class];
+            if ((isTable || isCollection) && lists.count < kFLEXingAIMaxListStructures) {
+                NSInteger sections = isTable ? [(UITableView *)view numberOfSections] : [(UICollectionView *)view numberOfSections];
+                NSInteger total = 0;
+                for (NSInteger section = 0; section < sections && section < 50; section++) {
+                    total += isTable ? [(UITableView *)view numberOfRowsInSection:section]
+                                     : [(UICollectionView *)view numberOfItemsInSection:section];
+                }
+                lists[FLEXingAIPointer(view)] = [@{@"pointer": FLEXingAIPointer(view), @"className": className,
+                                                   @"sections": @(sections), @"totalRows": @(total),
+                                                   @"cellClassCounts": [NSMutableDictionary dictionary]} mutableCopy];
+            } else if (([view isKindOfClass:UITableViewCell.class] || [view isKindOfClass:UICollectionViewCell.class]) &&
+                       cells.count < 400) {
+                UIView *container = view.superview;
+                NSInteger guard = 0;
+                while (container && guard++ < 8 &&
+                       !([container isKindOfClass:UITableView.class] || [container isKindOfClass:UICollectionView.class])) {
+                    container = container.superview;
+                }
+                NSIndexPath *indexPath = nil;
+                if ([container isKindOfClass:UITableView.class] && [view isKindOfClass:UITableViewCell.class]) {
+                    indexPath = [(UITableView *)container indexPathForCell:(UITableViewCell *)view];
+                } else if ([container isKindOfClass:UICollectionView.class] && [view isKindOfClass:UICollectionViewCell.class]) {
+                    indexPath = [(UICollectionView *)container indexPathForCell:(UICollectionViewCell *)view];
+                }
+                BOOL hasIndexPath = indexPath && indexPath.length >= 2;
+                NSString *listPointer = container ? FLEXingAIPointer(container) : @"";
+                cells[FLEXingAIPointer(view)] = @{
+                    @"objectId": FLEXingAIPointer(view), @"className": className, @"listPointer": listPointer,
+                    @"section": hasIndexPath ? @([indexPath indexAtPosition:0]) : (id)[NSNull null],
+                    @"row": hasIndexPath ? @([indexPath indexAtPosition:1]) : (id)[NSNull null],
+                    @"hidden": @(view.hidden)
+                };
+                NSMutableDictionary *list = lists[listPointer];
+                NSMutableDictionary *counts = list[@"cellClassCounts"];
+                if ([counts isKindOfClass:NSMutableDictionary.class]) {
+                    counts[className] = @([counts[className] unsignedIntegerValue] + 1);
+                }
+            }
+        } @catch (NSException *exception) {
+        }
+        NSArray<UIView *> *subviews = nil;
+        @try { subviews = view.subviews; } @catch (NSException *exception) { subviews = @[]; }
+        for (NSInteger i = (NSInteger)subviews.count - 1; i >= 0; i--) [stack addObject:subviews[(NSUInteger)i]];
+    }
+    // 只保留数量最多的 600 个类，控制内存。
+    NSDictionary *trimmedCounts = classCounts;
+    if (classCounts.count > 600) {
+        NSArray *sorted = [classCounts.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            return [classCounts[b] compare:classCounts[a]];
+        }];
+        NSMutableDictionary *top = [NSMutableDictionary dictionary];
+        for (NSUInteger i = 0; i < 600; i++) top[sorted[i]] = classCounts[sorted[i]];
+        trimmedCounts = top;
+    }
+    NSMutableDictionary *immutableLists = [NSMutableDictionary dictionary];
+    for (NSString *pointer in lists) {
+        NSMutableDictionary *row = [lists[pointer] mutableCopy];
+        row[@"cellClassCounts"] = [row[@"cellClassCounts"] copy] ?: @{};
+        immutableLists[pointer] = [row copy];
+    }
+    return @{
+        @"snapshotId": snapshotId ?: @"",
+        @"label": label ?: @"",
+        @"capturedAt": @(CFAbsoluteTimeGetCurrent()),
+        @"viewCount": @(visited),
+        @"truncated": @(truncated),
+        @"classCounts": [trimmedCounts copy],
+        @"controllers": controllers.array ?: @[],
+        @"lists": [immutableLists copy],
+        @"cells": [cells copy]
+    };
+}
+
+static NSDictionary *FLEXingAILifecycleBrief(NSDictionary *summary) {
+    if (![summary isKindOfClass:NSDictionary.class]) return @{};
+    double capturedAt = [summary[@"capturedAt"] doubleValue];
+    return @{
+        @"snapshotId": summary[@"snapshotId"] ?: @"",
+        @"label": summary[@"label"] ?: @"",
+        @"secondsAgo": FLEXingAINumber(CFAbsoluteTimeGetCurrent() - capturedAt),
+        @"viewCount": summary[@"viewCount"] ?: @0,
+        @"listCount": @([summary[@"lists"] count]),
+        @"visibleCellCount": @([summary[@"cells"] count]),
+        @"controllers": summary[@"controllers"] ?: @[],
+        @"truncated": summary[@"truncated"] ?: @NO
+    };
+}
+
+static void FLEXingAILifecycleStore(NSDictionary *summary) {
+    if (!summary) return;
+    if (!gFLEXingAILifecycleSnapshots) gFLEXingAILifecycleSnapshots = [NSMutableArray array];
+    [gFLEXingAILifecycleSnapshots addObject:summary];
+    while (gFLEXingAILifecycleSnapshots.count > kFLEXingAIMaxLifecycleSnapshots) {
+        [gFLEXingAILifecycleSnapshots removeObjectAtIndex:0];
+    }
+}
+
+static NSArray *FLEXingAILifecycleTrim(NSMutableArray *rows, NSString *sortKey, BOOL absolute) {
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double left = [a[sortKey] doubleValue];
+        double right = [b[sortKey] doubleValue];
+        if (absolute) { left = fabs(left); right = fabs(right); }
+        if (left == right) {
+            NSString *leftName = [a[@"className"] isKindOfClass:NSString.class] ? a[@"className"] : @"";
+            NSString *rightName = [b[@"className"] isKindOfClass:NSString.class] ? b[@"className"] : @"";
+            return [leftName compare:rightName];
+        }
+        return left > right ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    if (rows.count > 60) return [rows subarrayWithRange:NSMakeRange(0, 60)];
+    return [rows copy];
+}
+
+/// 两次快照的差异：类实例增减、VC 切换、列表行数与 Cell 类分布变化、Cell 对象新增 / 消失 / 换位（复用）。
+static NSDictionary *FLEXingAILifecycleDiff(NSDictionary *before, NSDictionary *after) {
+    NSDictionary *beforeCounts = before[@"classCounts"] ?: @{};
+    NSDictionary *afterCounts = after[@"classCounts"] ?: @{};
+    NSMutableArray *added = [NSMutableArray array];
+    NSMutableArray *removed = [NSMutableArray array];
+    NSMutableArray *changed = [NSMutableArray array];
+    for (NSString *name in afterCounts) {
+        NSInteger a = [afterCounts[name] integerValue];
+        NSInteger b = [beforeCounts[name] integerValue];
+        if (b == 0) {
+            [added addObject:@{@"className": name, @"after": @(a), @"looksLikeAd": @(FLEXingAILooksLikeAdClass(name))}];
+        } else if (a != b) {
+            [changed addObject:@{@"className": name, @"before": @(b), @"after": @(a), @"delta": @(a - b),
+                                 @"looksLikeAd": @(FLEXingAILooksLikeAdClass(name))}];
+        }
+    }
+    for (NSString *name in beforeCounts) {
+        if (afterCounts[name]) continue;
+        [removed addObject:@{@"className": name, @"before": beforeCounts[name] ?: @0,
+                             @"looksLikeAd": @(FLEXingAILooksLikeAdClass(name))}];
+    }
+    NSSet *beforeControllers = [NSSet setWithArray:before[@"controllers"] ?: @[]];
+    NSSet *afterControllers = [NSSet setWithArray:after[@"controllers"] ?: @[]];
+    NSMutableArray *controllersAdded = [NSMutableArray array];
+    NSMutableArray *controllersRemoved = [NSMutableArray array];
+    for (NSString *name in after[@"controllers"] ?: @[]) if (![beforeControllers containsObject:name]) [controllersAdded addObject:name];
+    for (NSString *name in before[@"controllers"] ?: @[]) if (![afterControllers containsObject:name]) [controllersRemoved addObject:name];
+
+    NSDictionary *beforeLists = before[@"lists"] ?: @{};
+    NSDictionary *afterLists = after[@"lists"] ?: @{};
+    NSMutableArray *listChanges = [NSMutableArray array];
+    NSMutableArray *listsAdded = [NSMutableArray array];
+    NSMutableArray *listsRemoved = [NSMutableArray array];
+    for (NSString *pointer in afterLists) {
+        NSDictionary *a = afterLists[pointer];
+        NSDictionary *b = beforeLists[pointer];
+        if (!b) { [listsAdded addObject:@{@"pointer": pointer, @"className": a[@"className"] ?: @"", @"totalRows": a[@"totalRows"] ?: @0}]; continue; }
+        NSDictionary *ac = a[@"cellClassCounts"] ?: @{};
+        NSDictionary *bc = b[@"cellClassCounts"] ?: @{};
+        NSMutableSet *names = [NSMutableSet setWithArray:ac.allKeys];
+        [names addObjectsFromArray:bc.allKeys];
+        NSMutableArray *cellDelta = [NSMutableArray array];
+        for (NSString *name in names) {
+            NSInteger x = [bc[name] integerValue];
+            NSInteger y = [ac[name] integerValue];
+            if (x != y) [cellDelta addObject:@{@"cellClass": name, @"before": @(x), @"after": @(y),
+                                               @"looksLikeAd": @(FLEXingAILooksLikeAdClass(name))}];
+        }
+        BOOL rowsChanged = ![a[@"totalRows"] isEqual:b[@"totalRows"]] || ![a[@"sections"] isEqual:b[@"sections"]];
+        if (!rowsChanged && cellDelta.count == 0) continue;
+        [listChanges addObject:@{@"pointer": pointer, @"className": a[@"className"] ?: @"",
+                                 @"beforeRows": b[@"totalRows"] ?: @0, @"afterRows": a[@"totalRows"] ?: @0,
+                                 @"beforeSections": b[@"sections"] ?: @0, @"afterSections": a[@"sections"] ?: @0,
+                                 @"visibleCellClassDelta": cellDelta}];
+    }
+    for (NSString *pointer in beforeLists) {
+        if (afterLists[pointer]) continue;
+        NSDictionary *b = beforeLists[pointer];
+        [listsRemoved addObject:@{@"pointer": pointer, @"className": b[@"className"] ?: @"", @"totalRows": b[@"totalRows"] ?: @0}];
+    }
+
+    NSDictionary *beforeCells = before[@"cells"] ?: @{};
+    NSDictionary *afterCells = after[@"cells"] ?: @{};
+    NSMutableArray *addedObjects = [NSMutableArray array];
+    NSMutableArray *removedObjects = [NSMutableArray array];
+    NSMutableArray *changedObjects = [NSMutableArray array];
+    for (NSString *pointer in afterCells) {
+        NSDictionary *a = afterCells[pointer];
+        NSDictionary *b = beforeCells[pointer];
+        if (!b) {
+            if (addedObjects.count < 60) {
+                NSMutableDictionary *row = [a mutableCopy];
+                row[@"looksLikeAd"] = @(FLEXingAILooksLikeAdClass(a[@"className"] ?: @""));
+                [addedObjects addObject:row];
+            }
+            continue;
+        }
+        BOOL moved = ![a[@"section"] isEqual:b[@"section"]] || ![a[@"row"] isEqual:b[@"row"]] ||
+                     ![a[@"className"] isEqual:b[@"className"]];
+        if (moved && changedObjects.count < 60) {
+            [changedObjects addObject:@{@"objectId": pointer, @"className": a[@"className"] ?: @"",
+                                        @"before": @{@"section": b[@"section"] ?: [NSNull null], @"row": b[@"row"] ?: [NSNull null], @"className": b[@"className"] ?: @""},
+                                        @"after": @{@"section": a[@"section"] ?: [NSNull null], @"row": a[@"row"] ?: [NSNull null]},
+                                        @"meaning": @"同一 Cell 对象换了位置 / 类：复用或数据刷新"}];
+        }
+    }
+    for (NSString *pointer in beforeCells) {
+        if (afterCells[pointer] || removedObjects.count >= 60) continue;
+        NSMutableDictionary *row = [beforeCells[pointer] mutableCopy];
+        row[@"looksLikeAd"] = @(FLEXingAILooksLikeAdClass(row[@"className"] ?: @""));
+        [removedObjects addObject:row];
+    }
+    NSMutableArray *adLike = [NSMutableArray array];
+    for (NSArray *group in @[added, removed, changed, addedObjects, removedObjects]) {
+        for (NSDictionary *row in group) {
+            if (adLike.count >= 40) break;
+            if ([row[@"looksLikeAd"] boolValue]) [adLike addObject:row];
+        }
+    }
+    return @{
+        @"from": FLEXingAILifecycleBrief(before),
+        @"to": FLEXingAILifecycleBrief(after),
+        @"elapsedSeconds": FLEXingAINumber([after[@"capturedAt"] doubleValue] - [before[@"capturedAt"] doubleValue]),
+        @"addedClasses": FLEXingAILifecycleTrim(added, @"after", NO),
+        @"removedClasses": FLEXingAILifecycleTrim(removed, @"before", NO),
+        @"changedClassCounts": FLEXingAILifecycleTrim(changed, @"delta", YES),
+        @"controllersAdded": controllersAdded,
+        @"controllersRemoved": controllersRemoved,
+        @"listChanges": listChanges,
+        @"listsAdded": listsAdded,
+        @"listsRemoved": listsRemoved,
+        @"addedObjects": addedObjects,
+        @"removedObjects": removedObjects,
+        @"changedObjects": changedObjects,
+        @"adLikeChanges": adLike,
+        @"note": @"对象是当前视图树里的 Cell（指针仅本次运行有效）；类计数只统计视图。新增的疑似广告类 / 行数变化 / 同一 Cell 换位，"
+                 @"是「随机插入广告」与「隐藏后布局错位」的直接线索。"
+    };
+}
+
+#pragma mark - schemaVersion 3：规则效果与证据融合工具
+
+static BOOL FLEXingAIClassIsListCell(NSString *className) {
+    if (className.length == 0) return NO;
+    Class cls = objc_getClass(className.UTF8String);
+    Class tableCell = UITableViewCell.class;
+    Class collectionCell = UICollectionViewCell.class;
+    NSUInteger depth = 0;
+    // 手动沿 superclass 比较，不向目标类发消息（避免触发 +initialize）。
+    while (cls && depth++ < 32) {
+        if (cls == tableCell || cls == collectionCell) return YES;
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
+/// 对列表 Cell 做视图层隐藏 / 坍陷的规则：Row 仍留在数据源里，隐藏只是把 Cell 藏起来，
+/// 复用与布局刷新时容易让相邻的正常 Cell 错位或被一起波及（雪球 SNBPublicTimelineADBannerCell 即此类）。
+static BOOL FLEXingAIRuleHidesListCell(FLEXingRule *rule) {
+    switch (rule.action) {
+        case FLEXingRuleActionHidden:
+        case FLEXingRuleActionAlphaZero:
+        case FLEXingRuleActionRemoveFromSuperview:
+        case FLEXingRuleActionPersistentHidden:
+        case FLEXingRuleActionCollapseAdCell:
+        case FLEXingRuleActionReclaimFrame:
+        case FLEXingRuleActionReclaimConstraints:
+            return FLEXingAIClassIsListCell(rule.className ?: @"");
+        default:
+            return NO;
+    }
+}
+
+static BOOL FLEXingAIFieldsHaveTruthyAdHint(NSArray *fields) {
+    for (NSDictionary *field in [fields isKindOfClass:NSArray.class] ? fields : @[]) {
+        if (![field isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [field[@"name"] isKindOfClass:NSString.class] ? [field[@"name"] lowercaseString] : @"";
+        BOOL strongName = NO;
+        for (NSString *word in @[@"isad", @"advert", @"sponsor", @"promot", @"commercial", @"isad"]) {
+            if ([name containsString:word]) { strongName = YES; break; }
+        }
+        if (!strongName) continue;
+        id value = field[@"value"];
+        if ([value isKindOfClass:NSNumber.class] && [value doubleValue] != 0) return YES;
+        if ([value isKindOfClass:NSString.class]) {
+            NSString *lower = [(NSString *)value lowercaseString];
+            if (lower.length > 0 && ![lower isEqualToString:@"0"] && ![lower isEqualToString:@"false"] &&
+                ![lower isEqualToString:@"no"]) return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL FLEXingAIRowFrameCollapsed(NSDictionary *cell) {
+    NSDictionary *frame = [cell[@"frame"] isKindOfClass:NSDictionary.class] ? cell[@"frame"] : nil;
+    return frame && [frame[@"height"] doubleValue] < 1.0;
+}
+
+#pragma mark - schemaVersion 3：分节组装
+
+- (NSDictionary *)lifecycleSection {
+    NSDictionary *previous = gFLEXingAILifecycleSnapshots.lastObject;
+    NSDictionary *current = FLEXingAILifecycleSummary(self.windows ?: @[], self.bundle.captureId ?: @"", @"export");
+    NSDictionary *diff = previous ? FLEXingAILifecycleDiff(previous, current) : nil;
+    FLEXingAILifecycleStore(current);
+    NSMutableArray *briefs = [NSMutableArray array];
+    for (NSDictionary *summary in gFLEXingAILifecycleSnapshots) [briefs addObject:FLEXingAILifecycleBrief(summary)];
+    return @{
+        @"mode": diff ? @"lifecycle_compare" : @"single_snapshot",
+        @"snapshots": briefs,
+        @"comparedWith": previous ? FLEXingAILifecycleBrief(previous) : (id)[NSNull null],
+        @"diff": diff ?: (id)[NSNull null],
+        @"howTo": @"在广告出现前点「记录基线快照」，等广告出现 / 刷新后再导出，diff 即为前后差异；同一次运行内连续导出也会自动与上一次导出对比（最多保留 4 份）。"
+    };
+}
+
+- (NSDictionary *)dataFlowSectionWithDiagnostics:(NSDictionary *)diagnostics classReferenceCount:(NSUInteger)referenceCount {
+    NSMutableDictionary *section = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"schemaVersion", @"outlets", @"events", @"eventsDropped", @"arraySnapshots", @"snapshotsDropped",
+                            @"filterOutcomes", @"objectRegistry", @"listObservation", @"limits", @"notes"]) {
+        id value = diagnostics[key];
+        if (value) section[key] = value;
+    }
+    section[@"modelBindings"] = [self.modelBindingRows copy] ?: @[];
+    NSMutableArray *relations = [NSMutableArray array];
+    void (^addRelation)(NSDictionary *) = ^(NSDictionary *row) {
+        if (row && relations.count < kFLEXingAIMaxObjectRelations) [relations addObject:row];
+    };
+    for (NSDictionary *list in self.listRows) {
+        NSDictionary *from = @{@"nodeId": list[@"nodeId"] ?: @"", @"className": list[@"className"] ?: @""};
+        NSString *dataSource = list[@"dataSourceClass"];
+        if (dataSource.length > 0) {
+            addRelation(@{@"relationKind": @"runtimeObservedReference", @"role": @"dataSource", @"from": from,
+                          @"to": @{@"objectId": list[@"dataSourcePointer"] ?: @"", @"className": dataSource},
+                          @"evidence": @"live_property_read"});
+        }
+        NSString *delegate = list[@"delegateClass"];
+        if (delegate.length > 0) {
+            addRelation(@{@"relationKind": @"runtimeObservedReference", @"role": @"delegate", @"from": from,
+                          @"to": @{@"objectId": list[@"delegatePointer"] ?: @"", @"className": delegate},
+                          @"evidence": @"live_property_read"});
+        }
+        NSString *host = list[@"hostViewController"];
+        if (host.length > 0) {
+            addRelation(@{@"relationKind": @"runtimeObservedReference", @"role": @"hostViewController", @"from": from,
+                          @"to": @{@"className": host}, @"evidence": @"responder_chain"});
+        }
+    }
+    for (NSDictionary *binding in self.modelBindingRows) {
+        addRelation(@{@"relationKind": @"viewBinding", @"role": @"cellModel",
+                      @"from": @{@"nodeId": binding[@"cellNodeId"] ?: @"", @"className": binding[@"cellClass"] ?: @""},
+                      @"to": @{@"objectId": binding[@"objectId"] ?: @"", @"className": binding[@"runtimeClass"] ?: @""},
+                      @"via": binding[@"property"] ?: @"", @"evidence": binding[@"evidence"] ?: @""});
+    }
+    NSArray *events = [diagnostics[@"events"] isKindOfClass:NSArray.class] ? diagnostics[@"events"] : @[];
+    for (NSDictionary *event in events) {
+        NSArray *adLike = [event[@"adLikeObjects"] isKindOfClass:NSArray.class] ? event[@"adLikeObjects"] : @[];
+        NSArray *inserted = [event[@"insertedObjects"] isKindOfClass:NSArray.class] ? event[@"insertedObjects"] : @[];
+        NSArray *objects = adLike.count > 0 ? adLike : inserted;
+        NSUInteger perEvent = 0;
+        for (NSDictionary *object in objects) {
+            if (perEvent++ >= 3) break;
+            addRelation(@{@"relationKind": @"dataFlowEdge", @"role": @"outletItem",
+                          @"from": @{@"className": event[@"hostClass"] ?: @"", @"selector": event[@"selector"] ?: @""},
+                          @"to": object ?: @{}, @"eventId": event[@"eventId"] ?: @"",
+                          @"eventType": event[@"eventType"] ?: @"", @"evidence": @"runtime_observed"});
+        }
+    }
+    section[@"objectRelations"] = relations;
+    section[@"declaredReferenceCount"] = @(referenceCount);
+    section[@"relationKinds"] = @{
+        @"declaredReference": @"声明级关系：ivar / property / 方法签名里出现了某个类（runtime.classReferences），不代表运行时真的持有。",
+        @"runtimeObservedReference": @"运行时读取到的真实关联：列表的 dataSource / delegate、宿主 VC、列表观察期间的实际调用。",
+        @"viewBinding": @"Cell 与数据模型：Cell 的 strong / copy 属性此刻持有的对象；dataflow_pointer_match 表示该对象同时出现在数据出口里（最强证据）。",
+        @"dataFlowEdge": @"数据在方法之间的流转：数据出口返回的数组新增 / 删除了哪些对象，以及列表行数变化。"
+    };
+    return section;
+}
+
+- (NSDictionary *)controlChainSection {
+    NSMutableArray *listChains = [NSMutableArray array];
+    for (NSDictionary *list in self.listRows) {
+        NSDictionary *observed = [list[@"runtimeObservation"] isKindOfClass:NSDictionary.class] ? list[@"runtimeObservation"] : nil;
+        NSDictionary *calls = observed ? @{
+            @"cellFor": observed[@"cellForCalls"] ?: @0, @"numberOfRows": observed[@"numberOfRowsCalls"] ?: @0,
+            @"height": observed[@"heightCalls"] ?: @0, @"size": observed[@"sizeCalls"] ?: @0,
+            @"willDisplay": observed[@"willDisplayCalls"] ?: @0, @"didSelect": observed[@"didSelectCalls"] ?: @0
+        } : nil;
+        [listChains addObject:@{
+            @"listNodeId": list[@"nodeId"] ?: @"",
+            @"listClass": list[@"className"] ?: @"",
+            @"dataSourceClass": list[@"dataSourceClass"] ?: @"",
+            @"delegateClass": list[@"delegateClass"] ?: @"",
+            @"hostViewController": list[@"hostViewController"] ?: @"",
+            @"respondsTo": list[@"respondsTo"] ?: @{},
+            @"observedCalls": calls ?: (id)[NSNull null],
+            @"implementers": observed[@"implementers"] ?: @{},
+            @"recentSelects": observed[@"selects"] ?: @[],
+            @"evidence": calls ? @"runtime_observed" : @"declared_only"
+        }];
+    }
+    NSMutableArray *controls = [NSMutableArray array];
+    for (UIWindow *window in self.windows) {
+        if (controls.count >= kFLEXingAIMaxControlChainRows) break;
+        NSArray<FLEXingAdControlChainCandidate *> *candidates = @[];
+        @try {
+            candidates = [FLEXingAdControlChainAnalyzer candidatesForView:window maxDepth:10 maxCount:12] ?: @[];
+        } @catch (NSException *exception) {
+            candidates = @[];
+        }
+        for (FLEXingAdControlChainCandidate *candidate in candidates) {
+            if (controls.count >= kFLEXingAIMaxControlChainRows) break;
+            if (candidate.readOnlyEvidence) continue;   // 列表链已在 listChains 中给出
+            [controls addObject:@{
+                @"title": candidate.title ?: @"",
+                @"controlClassName": candidate.controlClassName ?: @"",
+                @"targetClassNames": candidate.targetClassNames ?: @"",
+                @"actionNames": candidate.actionNames ?: @"",
+                @"chainSummary": candidate.chainSummary ?: @"",
+                @"reason": candidate.reason ?: @"",
+                @"score": FLEXingAINumber(candidate.score),
+                @"strongSignal": @(candidate.strongSignal),
+                @"evidence": @"declared_target_action"
+            }];
+        }
+    }
+    return @{
+        @"listChains": listChains,
+        @"controlTargets": controls,
+        @"note": @"listChains.evidence=declared_only 只说明 dataSource / delegate 实现了这些方法；runtime_observed 才说明观察期间真的被调用过"
+                 @"（含 indexPath → Cell → 模型）。controlTargets 是 UIControl 的 target/action，只读，从未被触发。"
+    };
+}
+
+- (NSDictionary *)ruleEffectsSectionWithRules:(NSArray<FLEXingRule *> *)rules
+                                  diagnostics:(NSDictionary *)diagnostics
+                                     bundleID:(NSString *)bundleID {
+    NSDictionary *hits = @{};
+    @try { hits = [[FLEXingUnitEngine sharedEngine] hitSnapshot] ?: @{}; } @catch (NSException *exception) { hits = @{}; }
+    NSMutableArray *ruleRows = [NSMutableArray array];
+    NSMutableArray *cellWarnings = [NSMutableArray array];
+    for (FLEXingRule *rule in rules) {
+        if (ruleRows.count >= 300) break;
+        @try {
+            NSString *uuid = rule.ruleUUID ?: @"";
+            NSDictionary *hit = [hits[uuid] isKindOfClass:NSDictionary.class] ? hits[uuid] : @{};
+            [ruleRows addObject:@{
+                @"ruleUUID": uuid,
+                @"name": rule.name ?: @"",
+                @"className": rule.className ?: @"",
+                @"selector": rule.selector ?: @"",
+                @"action": @(rule.action),
+                @"actionName": FLEXingRuleActionDisplayName(rule.action) ?: @"",
+                @"layer": @(rule.layer),
+                @"enabled": @(rule.enabled),
+                @"installStatus": rule.installStatus ?: @"",
+                @"hitsThisRun": FLEXingAIJSONSafe(hit[@"count"] ?: @0, 0),
+                @"lastHit": FLEXingAIJSONSafe(hit[@"last"] ?: @0, 0),
+                @"storedHitCount": @(rule.hitCount)
+            }];
+            if (FLEXingAIRuleHidesListCell(rule)) {
+                [cellWarnings addObject:@{
+                    @"ruleUUID": uuid,
+                    @"name": rule.name ?: @"",
+                    @"className": rule.className ?: @"",
+                    @"action": @(rule.action),
+                    @"actionName": FLEXingRuleActionDisplayName(rule.action) ?: @"",
+                    @"enabled": @(rule.enabled),
+                    @"warning": @"该规则对 UITableViewCell / UICollectionViewCell 做视图层隐藏 / 坍陷：Row 仍留在数据源与布局记录里，"
+                                @"复用和刷新时相邻正常 Cell 可能错位、短暂显示或被一并隐藏。应改为数据层：在 evidenceFusion.insertionPoints 的出口上用 "
+                                @"FilterAdItems(13)，或在插入点用 SkipAdInsertion(17)；数据层无法处理时才考虑 CollapseAdCell(19)，"
+                                @"且不要只把行高设 0 而不处理数据源数量。"
+                }];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+
+    NSMutableArray *suspects = [NSMutableArray array];
+    for (NSDictionary *list in self.listRows) {
+        for (NSDictionary *cell in [list[@"cells"] isKindOfClass:NSArray.class] ? list[@"cells"] : @[]) {
+            if (suspects.count >= 60) break;
+            if ([cell[@"cellClassLooksLikeAd"] boolValue] || [cell[@"modelLooksLikeAd"] boolValue]) continue;
+            NSString *reason = nil;
+            if ([cell[@"hidden"] boolValue]) reason = @"Cell.hidden = YES";
+            else if ([cell[@"alpha"] doubleValue] < 0.05) reason = @"Cell.alpha ≈ 0";
+            else if ([cell[@"contentHidden"] boolValue]) reason = @"contentView.hidden = YES";
+            else if (FLEXingAIRowFrameCollapsed(cell)) reason = @"Cell 高度 < 1pt";
+            if (!reason) continue;
+            [suspects addObject:@{
+                @"listNodeId": list[@"nodeId"] ?: @"", @"listClass": list[@"className"] ?: @"",
+                @"nodeId": cell[@"nodeId"] ?: @"", @"cellClass": cell[@"cellClass"] ?: @"",
+                @"section": cell[@"section"] ?: [NSNull null], @"row": cell[@"row"] ?: [NSNull null],
+                @"modelClass": cell[@"modelClass"] ?: @"", @"reason": reason,
+                @"meaning": @"类名与绑定模型都不像广告，却处于隐藏 / 透明 / 坍陷状态：可能是规则误伤，也可能是 App 自身占位，需人工核对。"
+            }];
+        }
+    }
+
+    NSDictionary *dataFilter = @{};
+    NSDictionary *healer = @{};
+    NSDictionary *hider = @{};
+    NSDictionary *config = @{};
+    @try { dataFilter = [[FLEXingFeedAdDataFilter sharedFilter] diagnostics] ?: @{}; } @catch (NSException *exception) { }
+    @try { healer = [[FLEXingPlaceholderHealer sharedHealer] diagnostics] ?: @{}; } @catch (NSException *exception) { }
+    @try { hider = [[FLEXingFeedAdHider sharedHider] diagnostics] ?: @{}; } @catch (NSException *exception) { }
+    @try { config = FLEXingAdConfigRewriteDiagnosticsForBundle(bundleID) ?: @{}; } @catch (NSException *exception) { }
+    return @{
+        @"rules": ruleRows,
+        @"listCellViewLayerWarnings": cellWarnings,
+        @"collateralSuspects": suspects,
+        @"dataFilter": FLEXingAIJSONSafe(dataFilter, 0),
+        @"dataFilterOutcomes": diagnostics[@"filterOutcomes"] ?: @[],
+        @"placeholderHealerF6": FLEXingAIJSONSafe(healer, 0),
+        @"feedAdHider": FLEXingAIJSONSafe(hider, 0),
+        @"configRewrite": FLEXingAIJSONSafe(config, 0),
+        @"note": @"hitsThisRun 来自本进程规则引擎；dataFilterOutcomes 是数据层过滤前后的真实数量；placeholderHealerF6.protectedBy / exitCalls 说明 F6 放行或收缩的原因；"
+                 @"collateralSuspects 是「非广告却被隐藏」的嫌疑行；configRewrite.paths 逐路径列出原始值与改写值。"
+    };
+}
+
+- (NSDictionary *)evidenceSectionWithAdCandidates:(NSArray *)adCandidates
+                                         dataFlow:(NSDictionary *)dataFlow
+                                      ruleEffects:(NSDictionary *)ruleEffects
+                                        lifecycle:(NSDictionary *)lifecycle
+                                   configKeyCount:(NSUInteger)configKeyCount {
+    // ── 展示位置与受保护邻居（静态视图树）──
+    NSMutableArray *displayLocations = [NSMutableArray array];
+    NSMutableArray *protectedNeighbors = [NSMutableArray array];
+    NSMutableSet<NSString *> *protectedKeys = [NSMutableSet set];
+    NSUInteger unresolved = 0;
+    NSUInteger cellTotal = 0;
+    for (NSDictionary *list in self.listRows) {
+        NSArray *cells = [list[@"cells"] isKindOfClass:NSArray.class] ? list[@"cells"] : @[];
+        NSMutableArray *sorted = [NSMutableArray array];
+        for (NSDictionary *cell in cells) {
+            cellTotal++;
+            if ([cell[@"bindingEvidence"] isEqualToString:@"none"]) unresolved++;
+            if ([cell[@"section"] isKindOfClass:NSNumber.class] && [cell[@"row"] isKindOfClass:NSNumber.class]) [sorted addObject:cell];
+        }
+        [sorted sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSComparisonResult s = [a[@"section"] compare:b[@"section"]];
+            return s != NSOrderedSame ? s : [a[@"row"] compare:b[@"row"]];
+        }];
+        for (NSUInteger i = 0; i < sorted.count; i++) {
+            NSDictionary *cell = sorted[i];
+            BOOL adCell = [cell[@"cellClassLooksLikeAd"] boolValue];
+            BOOL adModel = [cell[@"modelLooksLikeAd"] boolValue];
+            if (!adCell && !adModel) continue;
+            if (displayLocations.count < 40) {
+                [displayLocations addObject:@{
+                    @"listNodeId": list[@"nodeId"] ?: @"", @"listClass": list[@"className"] ?: @"",
+                    @"dataSourceClass": list[@"dataSourceClass"] ?: @"",
+                    @"nodeId": cell[@"nodeId"] ?: @"", @"section": cell[@"section"], @"row": cell[@"row"],
+                    @"cellClass": cell[@"cellClass"] ?: @"", @"modelClass": cell[@"modelClass"] ?: @"",
+                    @"evidence": adModel ? (adCell ? @"cell_and_model_class" : @"model_class") : @"cell_class_only",
+                    @"bindingEvidence": cell[@"bindingEvidence"] ?: @""
+                }];
+            }
+            for (NSInteger delta = -1; delta <= 1; delta += 2) {
+                NSInteger j = (NSInteger)i + delta;
+                if (j < 0 || j >= (NSInteger)sorted.count) continue;
+                NSDictionary *other = sorted[(NSUInteger)j];
+                if (![other[@"section"] isEqual:cell[@"section"]]) continue;
+                if ([other[@"cellClassLooksLikeAd"] boolValue] || [other[@"modelLooksLikeAd"] boolValue]) continue;
+                NSString *key = [NSString stringWithFormat:@"%@|%@", list[@"nodeId"] ?: @"", other[@"nodeId"] ?: @""];
+                if ([protectedKeys containsObject:key] || protectedNeighbors.count >= 40) continue;
+                [protectedKeys addObject:key];
+                [protectedNeighbors addObject:@{
+                    @"listNodeId": list[@"nodeId"] ?: @"", @"nodeId": other[@"nodeId"] ?: @"",
+                    @"section": other[@"section"], @"row": other[@"row"],
+                    @"cellClass": other[@"cellClass"] ?: @"", @"modelClass": other[@"modelClass"] ?: @"",
+                    @"adjacentToAdNodeId": cell[@"nodeId"] ?: @"", @"source": @"viewTree"
+                }];
+            }
+        }
+    }
+    // 观察期间的广告行邻居（含已滑出屏幕的行）。
+    NSDictionary *observation = [dataFlow[@"listObservation"] isKindOfClass:NSDictionary.class] ? dataFlow[@"listObservation"] : @{};
+    NSArray *observedLists = [observation[@"lists"] isKindOfClass:NSArray.class] ? observation[@"lists"] : @[];
+    BOOL hasObservation = NO;
+    for (NSDictionary *list in observedLists) {
+        if ([list[@"cellForCalls"] unsignedIntegerValue] + [list[@"willDisplayCalls"] unsignedIntegerValue] > 0) hasObservation = YES;
+        for (NSDictionary *adRow in [list[@"adLikeRows"] isKindOfClass:NSArray.class] ? list[@"adLikeRows"] : @[]) {
+            for (NSDictionary *neighbor in [adRow[@"neighbors"] isKindOfClass:NSArray.class] ? adRow[@"neighbors"] : @[]) {
+                if ([neighbor[@"looksLikeAd"] boolValue] || protectedNeighbors.count >= 40) continue;
+                [protectedNeighbors addObject:@{
+                    @"listPointer": list[@"listPointer"] ?: @"", @"section": neighbor[@"section"] ?: @0,
+                    @"row": neighbor[@"row"] ?: @0, @"cellClass": neighbor[@"cellClass"] ?: @"",
+                    @"modelClass": neighbor[@"modelClass"] ?: @"", @"source": @"listObservation"
+                }];
+            }
+            if (displayLocations.count < 40) {
+                [displayLocations addObject:@{
+                    @"listPointer": list[@"listPointer"] ?: @"", @"listClass": list[@"listClass"] ?: @"",
+                    @"dataSourceClass": list[@"dataSourceClass"] ?: @"",
+                    @"section": adRow[@"section"] ?: @0, @"row": adRow[@"row"] ?: @0,
+                    @"cellClass": adRow[@"cellClass"] ?: @"", @"modelClass": adRow[@"modelClass"] ?: @"",
+                    @"height": adRow[@"height"] ?: [NSNull null], @"evidence": @"runtime_observed_row"
+                }];
+            }
+        }
+    }
+
+    // ── 数据模型候选 ──
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *models = [NSMutableDictionary dictionary];
+    void (^noteModel)(NSString *, NSString *) = ^(NSString *className, NSString *source) {
+        if (![className isKindOfClass:NSString.class] || className.length == 0) return;
+        NSMutableDictionary *row = models[className];
+        if (!row) {
+            if (models.count >= 60) return;
+            row = [@{@"className": className, @"sources": [NSMutableArray array], @"looksLikeAd": @(FLEXingAILooksLikeAdClass(className))} mutableCopy];
+            models[className] = row;
+        }
+        NSMutableArray *sources = row[@"sources"];
+        if (![sources containsObject:source] && sources.count < 6) [sources addObject:source];
+    };
+    NSUInteger confirmedLinks = 0;
+    NSUInteger runtimeLinks = 0;
+    for (NSDictionary *binding in self.modelBindingRows) {
+        NSString *evidence = binding[@"evidence"];
+        if ([evidence isEqualToString:@"dataflow_pointer_match"]) confirmedLinks++;
+        else if ([evidence isEqualToString:@"runtime_strong_property"]) runtimeLinks++;
+        BOOL truthy = FLEXingAIFieldsHaveTruthyAdHint(binding[@"fields"]);
+        if ([binding[@"classLooksLikeAd"] boolValue] || truthy) {
+            noteModel(binding[@"runtimeClass"], truthy ? @"cellBinding.adFieldTruthy" : @"cellBinding.className");
+            if (truthy) models[binding[@"runtimeClass"]][@"adFieldTruthy"] = @YES;
+        }
+    }
+    NSArray *snapshots = [dataFlow[@"arraySnapshots"] isKindOfClass:NSArray.class] ? dataFlow[@"arraySnapshots"] : @[];
+    for (NSDictionary *snapshot in snapshots) {
+        for (NSDictionary *bucket in [snapshot[@"classHistogram"] isKindOfClass:NSArray.class] ? snapshot[@"classHistogram"] : @[]) {
+            if ([bucket[@"looksLikeAd"] boolValue]) noteModel(bucket[@"className"], @"dataOutlet.arraySnapshot");
+        }
+    }
+    for (NSDictionary *list in observedLists) {
+        NSDictionary *histogram = [list[@"modelClassHistogram"] isKindOfClass:NSDictionary.class] ? list[@"modelClassHistogram"] : @{};
+        for (NSString *name in histogram) {
+            if (FLEXingAILooksLikeAdClass(name)) noteModel(name, @"listObservation.modelClass");
+        }
+    }
+
+    // ── 插入点候选（数据出口里第一次出现广告对象的位置）──
+    NSMutableArray *insertionPoints = [NSMutableArray array];
+    NSMutableSet<NSString *> *insertionKeys = [NSMutableSet set];
+    NSUInteger runtimeInsertion = 0;
+    for (NSDictionary *event in [dataFlow[@"events"] isKindOfClass:NSArray.class] ? dataFlow[@"events"] : @[]) {
+        NSArray *adLike = [event[@"adLikeObjects"] isKindOfClass:NSArray.class] ? event[@"adLikeObjects"] : @[];
+        if (adLike.count == 0) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@", event[@"hostClass"] ?: @"", event[@"selector"] ?: @""];
+        if ([insertionKeys containsObject:key] || insertionPoints.count >= 30) continue;
+        [insertionKeys addObject:key];
+        runtimeInsertion++;
+        NSDictionary *first = adLike.firstObject;
+        [insertionPoints addObject:@{
+            @"hostClass": event[@"hostClass"] ?: @"", @"selector": event[@"selector"] ?: @"",
+            @"eventId": event[@"eventId"] ?: @"", @"eventType": event[@"eventType"] ?: @"",
+            @"firstAdClass": first[@"className"] ?: @"", @"firstAdIndex": first[@"index"] ?: @0,
+            @"beforeCount": event[@"beforeCount"] ?: @0, @"afterCount": event[@"afterCount"] ?: @0,
+            @"evidence": @"runtime_observed", @"suggestedAction": @"FilterAdItems(13) 挂在该出口（hostClass + selector）"
+        }];
+    }
+    for (NSDictionary *snapshot in snapshots) {
+        if ([snapshot[@"firstAdIndex"] integerValue] < 0) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@", snapshot[@"hostClass"] ?: @"", snapshot[@"selector"] ?: @""];
+        if ([insertionKeys containsObject:key] || insertionPoints.count >= 30) continue;
+        [insertionKeys addObject:key];
+        runtimeInsertion++;
+        [insertionPoints addObject:@{
+            @"hostClass": snapshot[@"hostClass"] ?: @"", @"selector": snapshot[@"selector"] ?: @"",
+            @"firstAdIndex": snapshot[@"firstAdIndex"] ?: @0, @"lastCount": snapshot[@"lastCount"] ?: @0,
+            @"evidence": @"runtime_observed_snapshot", @"suggestedAction": @"FilterAdItems(13) 挂在该出口（hostClass + selector）"
+        }];
+    }
+    NSMutableSet<NSString *> *displaySides = [NSMutableSet set];
+    for (NSDictionary *location in displayLocations) {
+        NSString *dataSource = location[@"dataSourceClass"];
+        if (dataSource.length == 0 || [displaySides containsObject:dataSource] || insertionPoints.count >= 30) continue;
+        [displaySides addObject:dataSource];
+        [insertionPoints addObject:@{
+            @"hostClass": dataSource, @"selector": @"(列表取值方法)",
+            @"evidence": @"display_side_only",
+            @"note": @"这是展示侧的数据源，不是已证实的插入点；需在其返回数组的方法上做数据流观察（导入数据出口模板或对该类的数组方法建 FilterAdItems 草稿）确认上游。"
+        }];
+    }
+
+    NSArray *visual = adCandidates ?: @[];
+    NSDictionary *configRewrite = [ruleEffects[@"configRewrite"] isKindOfClass:NSDictionary.class] ? ruleEffects[@"configRewrite"] : @{};
+    NSUInteger rewritePaths = [configRewrite[@"paths"] isKindOfClass:NSArray.class] ? [configRewrite[@"paths"] count] : 0;
+    NSArray *cellWarnings = ruleEffects[@"listCellViewLayerWarnings"] ?: @[];
+    NSArray *suspects = ruleEffects[@"collateralSuspects"] ?: @[];
+    BOOL hasLifecycleDiff = [lifecycle[@"diff"] isKindOfClass:NSDictionary.class];
+
+    NSString *completeness = @"complete";
+    if (self.bundle.cancelled) completeness = @"cancelled_partial";
+    else if (self.bundle.truncated) completeness = @"partial";
+    else if (self.listRows.count > 0 && !hasObservation) completeness = @"static_only";
+
+    NSString *next = @"none";
+    NSString *nextReason = @"现有证据已覆盖视图、数据与关系三个层面。";
+    if (visual.count == 0 && displayLocations.count == 0 && models.count == 0 && runtimeInsertion == 0) {
+        next = @"recapture_on_ad_page";
+        nextReason = @"没有任何广告证据：确认广告正在显示时重新采集，或用「选取当前页面 UI」把广告视图设为关注类。";
+    } else if (displayLocations.count > 0 && runtimeInsertion == 0 && !hasObservation) {
+        next = @"list_runtime_observation";
+        nextReason = @"列表里有疑似广告行，但没有运行时证据：先启动「列表运行时观察」并滑动列表，拿到 indexPath → Cell → 模型的真实对应关系。";
+    } else if ((displayLocations.count > 0 || models.count > 0) && runtimeInsertion == 0) {
+        next = @"data_flow";
+        nextReason = @"已知广告显示位置 / 模型，但还没观察到广告进入数据出口：对 insertionPoints 里 display_side_only 的数据源建 FilterAdItems 草稿或导入数据出口模板后刷新列表，再导出。";
+    } else if (!hasLifecycleDiff) {
+        next = @"lifecycle_compare";
+        nextReason = @"还没有前后对比：广告出现前记录基线，出现后再导出，可确认随机插入的时机与对象。";
+    }
+
+    NSMutableArray<NSString *> *modes = [NSMutableArray arrayWithObject:@"static_snapshot"];
+    if (hasLifecycleDiff) [modes addObject:@"lifecycle_compare"];
+    if (hasObservation || snapshots.count > 0) [modes addObject:@"data_flow_trace"];
+
+    NSDictionary *summary = @{
+        @"visualAdCandidates": @(visual.count),
+        @"dataModelCandidates": @(models.count),
+        @"dataInsertionCandidates": @(runtimeInsertion),
+        @"displayLocations": @(displayLocations.count),
+        @"confirmedModelToCellLinks": @(confirmedLinks),
+        @"runtimeModelToCellLinks": @(runtimeLinks),
+        @"unresolvedRelations": @(unresolved),
+        @"visibleListCells": @(cellTotal),
+        @"protectedNeighbors": @(protectedNeighbors.count),
+        @"configCandidates": @(configKeyCount),
+        @"configRewrittenPaths": @(rewritePaths),
+        @"listCellViewLayerWarnings": @(cellWarnings.count),
+        @"collateralSuspects": @(suspects.count),
+        @"captureModes": modes,
+        @"captureCompleteness": completeness,
+        @"recommendedNextCapture": next,
+        @"recommendedNextCaptureReason": nextReason,
+        @"readFirst": @"evidenceSummary → evidenceFusion → listStructures → dataFlow → lifecycle → ruleEffects → runtime.detailedClasses",
+        @"note": @"全部数字由本次采集结果直接计数得出，不是估算；0 只表示「本次没采到」，具体缺口见 coverage 与 capture.truncation。"
+    };
+
+    NSMutableArray *visualAnswers = [NSMutableArray array];
+    for (NSDictionary *row in visual) {
+        if (visualAnswers.count >= 10) break;
+        [visualAnswers addObject:@{@"nodeId": row[@"nodeId"] ?: @"", @"className": row[@"className"] ?: @"",
+                                   @"evidence": @"className / texts / geometry（视图层）"}];
+    }
+    NSMutableArray *modelAnswers = [NSMutableArray array];
+    for (NSString *name in models) {
+        if (modelAnswers.count >= 10) break;
+        [modelAnswers addObject:[models[name] copy]];
+    }
+    NSMutableArray *riskItems = [NSMutableArray array];
+    [riskItems addObjectsFromArray:cellWarnings];
+    [riskItems addObjectsFromArray:suspects.count > 10 ? [suspects subarrayWithRange:NSMakeRange(0, 10)] : suspects];
+
+    NSDictionary *fusion = @{
+        @"principle": @"识别与执行解耦：高分 ≠ 可以安全屏蔽。以下五个问题分别回答，各自只认对应层的证据；"
+                      @"证据可靠度：广告数据进入数组（runtime_observed）> 模型与 Cell 的真实绑定 > 明确的广告标记字段 > SDK 类型 / 方法签名 > 外部情报 > 类名与视觉特征。",
+        @"questions": @[
+            @{@"id": @"isAdObject", @"question": @"哪些视图对象是广告？", @"answers": visualAnswers,
+              @"evidenceLayer": @"viewTree / adCandidates"},
+            @{@"id": @"isAdDataModel", @"question": @"哪些对象是广告数据模型？", @"answers": modelAnswers,
+              @"evidenceLayer": @"dataFlow.modelBindings / arraySnapshots / listObservation"},
+            @{@"id": @"isInsertionPoint", @"question": @"哪个方法是广告数据进入列表的入口？", @"answers": insertionPoints,
+              @"evidenceLayer": @"dataFlow.events / arraySnapshots（display_side_only 只是展示侧，不是已证实入口）"},
+            @{@"id": @"isDisplayLocation", @"question": @"广告最终显示在哪个列表的哪一行？", @"answers": displayLocations,
+              @"evidenceLayer": @"listStructures.cells / listObservation.adLikeRows"},
+            @{@"id": @"actionRisk", @"question": @"屏蔽动作是否会影响正常内容？", @"answers": riskItems,
+              @"protectedNeighbors": protectedNeighbors,
+              @"evidenceLayer": @"ruleEffects / protectedNeighbors"}
+        ],
+        @"candidateCategories": @{
+            @"visual": @{@"count": @(visual.count),
+                         @"confidence": visual.count > 0 ? @"medium" : @"none",
+                         @"basis": @"类名 / SDK 特征 / 广告文字 / 几何（已显示在屏幕上的广告）"},
+            @"data": @{@"count": @(models.count + runtimeInsertion),
+                       @"confidence": (confirmedLinks > 0 || runtimeInsertion > 0) ? @"high" : (models.count > 0 ? @"medium" : @"none"),
+                       @"basis": @"数据出口数组变化 / 模型字段 / 模型与 Cell 绑定（还没显示或与正常内容共用 Cell 的广告）"},
+            @"config": @{@"count": @(configKeyCount), @"rewrittenPaths": @(rewritePaths),
+                         @"confidence": rewritePaths > 0 ? @"medium" : (configKeyCount > 0 ? @"low" : @"none"),
+                         @"basis": @"服务端配置开关（需 A/B 验证改写是否真的影响展示，见 ruleEffects.configRewrite.verification）"}
+        },
+        @"protectedNeighbors": protectedNeighbors,
+        @"guidance": @[
+            @"列表里的广告 Cell 与正常 Cell（如推荐 / 动态 Cell）同属一个 UITableView / UICollectionView 时，不要对广告 Cell 用 Hidden / PersistentHidden；优先在 isInsertionPoint 的出口上 FilterAdItems，其次 SkipAdInsertion。",
+            @"protectedNeighbors 中的行必须在屏蔽后依然存在且位置正确；生成规则时在 note 中写明已核对。",
+            @"不能只把广告行高设为 0 而不处理数据源数量与 indexPath 对应关系，否则列表刷新会异常。",
+            @"不要因为某个对象出现在广告附近就把它判成广告；只认本节各问题对应层的证据。"
+        ]
+    };
+    return @{@"summary": summary, @"fusion": fusion};
+}
+
 - (void)finish {
     if (self.finished) return;
     self.finished = YES;
@@ -2346,21 +3585,110 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         }
     } @catch (NSException *exception) { }
 
+    // ── schemaVersion 3：关系证据汇总。每节独立降级，任何异常都不影响主包导出。──
+    NSDictionary *dataFlowDiagnostics = @{};
+    NSDictionary *dataFlow = @{};
+    NSDictionary *lifecycle = @{};
+    NSDictionary *controlChains = @{};
+    NSDictionary *ruleEffects = @{};
+    NSDictionary *evidenceSummary = @{};
+    NSDictionary *evidenceFusion = @{};
+    @try { dataFlowDiagnostics = FLEXingDataFlowDiagnosticsForBundle(bundleID) ?: @{}; } @catch (NSException *exception) { dataFlowDiagnostics = @{}; }
+    @try {
+        dataFlow = [self dataFlowSectionWithDiagnostics:dataFlowDiagnostics classReferenceCount:classReferences.count] ?: @{};
+    } @catch (NSException *exception) { dataFlow = @{}; }
+    @try { lifecycle = [self lifecycleSection] ?: @{}; } @catch (NSException *exception) { lifecycle = @{}; }
+    @try { controlChains = [self controlChainSection] ?: @{}; } @catch (NSException *exception) { controlChains = @{}; }
+    @try {
+        ruleEffects = [self ruleEffectsSectionWithRules:existingRules diagnostics:dataFlowDiagnostics bundleID:bundleID] ?: @{};
+    } @catch (NSException *exception) { ruleEffects = @{}; }
+    @try {
+        NSUInteger configKeyCount = FLEXingExternalLexiconRawAdConfigKeysForBundle(bundleID).count;
+        NSDictionary *evidence = [self evidenceSectionWithAdCandidates:adCandidates
+                                                              dataFlow:dataFlow
+                                                           ruleEffects:ruleEffects
+                                                             lifecycle:lifecycle
+                                                        configKeyCount:configKeyCount];
+        evidenceSummary = evidence[@"summary"] ?: @{};
+        evidenceFusion = evidence[@"fusion"] ?: @{};
+    } @catch (NSException *exception) { evidenceSummary = @{}; evidenceFusion = @{}; }
+    @try {
+        NSMutableDictionary *mutableCoverage = [coverage mutableCopy] ?: [NSMutableDictionary dictionary];
+        mutableCoverage[@"classQuota"] = self.classQuota ?: @{};
+        mutableCoverage[@"collectionLimits"] = @{
+            @"maxDetailedClasses": @(kFLEXingAIMaxDetailedClasses),
+            @"maxAdChainClasses": @(kFLEXingAIMaxAdChainClasses),
+            @"maxClassReferenceTargets": @(kFLEXingAIMaxRefTargets),
+            @"maxClassReferenceScanClasses": @(kFLEXingAIMaxRefScanClasses),
+            @"maxClassReferenceRows": @(kFLEXingAIMaxRefRows),
+            @"classReferenceTargets": @(self.refTargets.count),
+            @"classReferenceScannedClasses": @(MIN(self.refHead, self.refScanNames.count)),
+            @"classReferenceScanCandidates": @(self.refScanNames.count),
+            @"maxListStructures": @(kFLEXingAIMaxListStructures),
+            @"listStructures": @(self.listRows.count),
+            @"maxCellsPerList": @(kFLEXingAIMaxCellsPerList),
+            @"listCellsRecorded": @(self.listCellTotal),
+            @"maxBindingCells": @(kFLEXingAIMaxBindingCells),
+            @"bindingCellsScanned": @(self.bindingScanCount),
+            @"maxModelBindingRows": @(kFLEXingAIMaxModelBindingRows),
+            @"note": @"每一项上限都是独立的：命中上限只说明「没采集到」，不代表不存在。类引用扫描只覆盖 classReferenceScanCandidates 中的非系统类。"
+        };
+        NSArray *old = [mutableCoverage[@"recommendations"] isKindOfClass:NSArray.class] ? mutableCoverage[@"recommendations"] : @[];
+        NSMutableArray *recs = [NSMutableArray arrayWithArray:old];
+        NSArray *cellWarnings = [ruleEffects[@"listCellViewLayerWarnings"] isKindOfClass:NSArray.class] ? ruleEffects[@"listCellViewLayerWarnings"] : @[];
+        if (cellWarnings.count > 0) {
+            [recs insertObject:[NSString stringWithFormat:
+                @"有 %lu 条规则对列表 Cell 做视图层隐藏 / 坍陷（ruleEffects.listCellViewLayerWarnings）：广告 Cell 与正常 Cell 同属一个列表时，隐藏 Cell 不会删除对应 Row，"
+                @"相邻正常 Cell 可能错位或被波及。请改为数据层 FilterAdItems / SkipAdInsertion，并核对 evidenceFusion.protectedNeighbors。",
+                (unsigned long)cellWarnings.count] atIndex:0];
+        }
+        NSString *next = evidenceSummary[@"recommendedNextCapture"];
+        if ([next isKindOfClass:NSString.class] && ![next isEqualToString:@"none"]) {
+            [recs addObject:[NSString stringWithFormat:@"下一步采集建议（evidenceSummary.recommendedNextCapture = %@）：%@",
+                             next, evidenceSummary[@"recommendedNextCaptureReason"] ?: @""]];
+        }
+        mutableCoverage[@"recommendations"] = recs;
+        coverage = mutableCoverage;
+
+        NSMutableDictionary *mutableTruncation = [truncation mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSMutableArray *observations = [NSMutableArray arrayWithArray:
+            [mutableTruncation[@"observations"] isKindOfClass:NSArray.class] ? mutableTruncation[@"observations"] : @[]];
+        [observations addObject:@{@"key": @"maxClassReferenceScanClasses", @"limit": @(kFLEXingAIMaxRefScanClasses),
+                                  @"observed": @(self.refScanNames.count), @"scope": @"runtime.classReferences",
+                                  @"note": @"类引用扫描的候选类上限"}];
+        [observations addObject:@{@"key": @"maxClassReferenceTargets", @"limit": @(kFLEXingAIMaxRefTargets),
+                                  @"observed": @(self.refTargets.count), @"scope": @"runtime.classReferences"}];
+        [observations addObject:@{@"key": @"maxListStructures", @"limit": @(kFLEXingAIMaxListStructures),
+                                  @"observed": @(self.listRows.count), @"scope": @"listStructures"}];
+        [observations addObject:@{@"key": @"maxBindingCells", @"limit": @(kFLEXingAIMaxBindingCells),
+                                  @"observed": @(self.bindingScanCount), @"scope": @"dataFlow.modelBindings"}];
+        [observations addObject:@{@"key": @"dataFlowEventsDropped", @"limit": @0,
+                                  @"observed": dataFlowDiagnostics[@"eventsDropped"] ?: @0, @"scope": @"dataFlow.events",
+                                  @"note": @"环形缓冲淘汰的旧事件数"}];
+        mutableTruncation[@"observations"] = observations;
+        truncation = mutableTruncation;
+    } @catch (NSException *exception) { }
+
     struct utsname systemInfo;
     uname(&systemInfo);
     NSMutableDictionary *root = [NSMutableDictionary dictionary];
     root[@"format"] = @"FlexPatchAIAnalysisTree";
-    root[@"schemaVersion"] = @2;
+    root[@"schemaVersion"] = @3;
     root[@"generator"] = @{
         @"name": @"FlexPatch",
         @"component": @"FLEXingAIContextBuilder",
-        @"treeSchemaVersion": @2,
+        @"treeSchemaVersion": @3,
         @"ruleSchemaVersion": @1,
+        @"compatibleWithSchemaVersions": @[@2, @3],
         @"capabilities": @[@"focusCoverageDiagnostics", @"candidateSelectors",
                            @"structuredTruncation", @"ruleSummary", @"adCandidateIndex",
                            @"webContentIndex", @"adIdentityGetters", @"adChainClassIndex",
-                           @"fullPageAdSlotIndex", @"classReferenceIndex"],
-        @"hint": @"本包是只读运行时快照；所有结论必须基于 viewTree / runtime / existingRules 中的真实证据。"
+                           @"fullPageAdSlotIndex", @"classReferenceIndex",
+                           @"listStructures", @"cellIndexPath", @"cellModelBindings", @"dataFlowEvents",
+                           @"arraySnapshots", @"listRuntimeObservation", @"objectRelations", @"relationKinds",
+                           @"lifecycleCompare", @"controlChains", @"ruleEffects", @"configRewriteAudit",
+                           @"evidenceSummary", @"evidenceFusion", @"classQuota"],
+        @"hint": @"本包是只读运行时快照；所有结论必须基于 viewTree / runtime / existingRules / listStructures / dataFlow 中的真实证据。先读 evidenceSummary 与 evidenceFusion。"
     };
     root[@"capture"] = @{
         @"captureId": self.bundle.captureId ?: @"",
@@ -2385,6 +3713,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
             @"ivarValueMode": @"declared-only-no-dereference"
         },
         @"truncation": truncation,
+        @"modes": evidenceSummary[@"captureModes"] ?: @[@"static_snapshot"],
         @"notes": self.limitNotes ?: @[]
     };
     root[@"intent"] = exportIntent.dictionaryRepresentation;
@@ -2411,8 +3740,15 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         @"loadedClasses": self.loadedClassIndex ?: @[],
         @"detailedClasses": self.detailedClasses ?: @[],
         @"classReferences": classReferences,
-        @"classReferencesNote": @"广告类被哪些第三方类持有：通道 ivar=实例变量类型，property=属性声明，method=方法签名。引用只是候选证据，不等于该宿主一定参与展示；安装规则前仍需运行时复核。"
+        @"classReferencesNote": @"广告类被哪些第三方类持有：通道 ivar=实例变量类型，property=属性声明，method=方法签名。relationKind=declaredReference：引用只是声明级候选证据，不等于该宿主一定参与展示；运行时真实关联见 dataFlow.objectRelations。"
     };
+    root[@"evidenceSummary"] = evidenceSummary;
+    root[@"evidenceFusion"] = evidenceFusion;
+    root[@"listStructures"] = self.listRows ?: @[];
+    root[@"dataFlow"] = dataFlow;
+    root[@"lifecycle"] = lifecycle;
+    root[@"controlChains"] = controlChains;
+    root[@"ruleEffects"] = ruleEffects;
     root[@"existingRules"] = existingRuleDictionaries;
     root[@"coverage"] = coverage;
     root[@"ruleSummary"] = ruleSummary;
@@ -2482,9 +3818,27 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     [session start];
 }
 
++ (NSDictionary *)recordLifecycleBaselineWithLabel:(NSString *)label {
+    NSAssert([NSThread isMainThread], @"生命周期基线必须在主线程采集");
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *snapshotId = [NSString stringWithFormat:@"base-%@", [formatter stringFromDate:[NSDate date]]];
+    NSDictionary *summary = FLEXingAILifecycleSummary(FLEXingAIAppWindows(), snapshotId,
+                                                      label.length > 0 ? label : @"baseline");
+    FLEXingAILifecycleStore(summary);
+    return FLEXingAILifecycleBrief(summary);
+}
+
 + (NSData *)dataForBundle:(FLEXingAIContextBundle *)bundle {
     if (!bundle.rootObject) return [NSData data];
-    NSData *data = FLEXingAIJSONData(bundle.rootObject);
+    id root = bundle.rootObject;
+    // 来自其它模块的诊断里可能混入 NSSet / NSDate / NaN：整包不合法时先安全化再序列化，
+    // 避免 dataWithJSONObject 直接失败导致导出空文件。
+    BOOL valid = NO;
+    @try { valid = [NSJSONSerialization isValidJSONObject:root]; } @catch (NSException *exception) { valid = NO; }
+    if (!valid) root = FLEXingAIJSONSafe(root, 0);
+    NSData *data = FLEXingAIJSONData(root);
     bundle.analysisData = data;
     bundle.estimatedTokens = (NSUInteger)(data.length / 4);
     return data;

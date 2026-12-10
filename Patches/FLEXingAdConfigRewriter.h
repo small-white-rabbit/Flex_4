@@ -26,4 +26,23 @@ NSArray<NSString *> *FLEXingAdConfigRewriteKeysForBundle(NSString * _Nullable bu
 /// 安装 NSJSONSerialization 钩子（幂等）。必须在 App 发起网络请求前调用。
 void FLEXingAdConfigRewriterStart(void);
 
+#pragma mark - 验证闭环（审计 / 按路径停用）
+
+/// 改写审计：每个被改写的「完整路径」单独记录原始值、改写值、命中次数与匹配方式
+/// （path = 情报声明了路径；flatKey = 只按字段名全局匹配）。同名字段出现在不同路径时
+/// 分开记录，便于逐条验证，不会因为一个字段叫 enableAd 就把所有同名字段混为一谈。
+/// 返回：enabled / configKeyCount / parses / rewrittenParses / changedValues /
+///       paths[] / disabledPaths[] / skippedDisabled / verification。
+NSDictionary<NSString *, id> *FLEXingAdConfigRewriteDiagnosticsForBundle(NSString * _Nullable bundleID);
+
+/// 按完整路径（如 data.items[].showAd）停用 / 恢复改写，用于 A/B 验证某一路径是否真的影响广告展示。
+/// 停用后下一次 JSON 解析即保留该路径的原始值（已解析过的数据不会回滚）。
+void FLEXingAdConfigRewriteSetPathDisabled(NSString * _Nullable bundleID, NSString * _Nullable path, BOOL disabled);
+
+/// 当前停用改写的路径。
+NSArray<NSString *> *FLEXingAdConfigRewriteDisabledPathsForBundle(NSString * _Nullable bundleID);
+
+/// 清空审计记录（不影响开关与停用路径）。
+void FLEXingAdConfigRewriteResetAudit(void);
+
 NS_ASSUME_NONNULL_END
