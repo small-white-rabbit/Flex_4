@@ -197,14 +197,9 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, strong) UIButton *flexDiscloseButton;
 @property (nonatomic, strong) UIButton *flexCompactButton;
 @property (nonatomic, assign) BOOL flexQuickControlHidden;
-/// 规则显示顺序切换条（位于规则列表上方、FLEX 快速控制条之下）。
-@property (nonatomic, strong) UIView *sortOrderBar;
-@property (nonatomic, strong) UISegmentedControl *sortOrderControl;
-@property (nonatomic, strong) UIButton *rememberSortButton;
-/// YES = 9→1（最新添加的规则排最前，方便马上调整）；NO = 1→9（添加顺序）。
+/// 规则显示倒序：YES 时非置顶规则按添加倒序排列（最新加的排最前）。
+/// 入口在分组头「…」菜单的「倒序」项（带勾选态），选择自动记忆，下次沿用。
 @property (nonatomic, assign) BOOL sortDescending;
-/// 勾选后把当前顺序持久化，下次进入测试台按同样顺序显示；取消勾选则回到 1→9。
-@property (nonatomic, assign) BOOL rememberSortOrder;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
@@ -225,11 +220,7 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 
 - (void)setupHeaderView;
-- (void)setupSortOrderBarInHeader:(UIView *)container;
-- (void)refreshRememberSortButton;
-- (void)sortOrderChanged:(UISegmentedControl *)sender;
-- (void)rememberSortTapped:(UIButton *)sender;
-- (void)persistSortPreference;
+- (void)toggleSortDescending;
 - (void)setupFlexQuickControlInHeader:(UIView *)container;
 - (void)updateFlexQuickControl;
 - (void)flexQuickSwitchChanged:(UISwitch *)sender;
@@ -243,9 +234,8 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 
 @end
 
-// 显示顺序偏好（测试台规则列表）
+// 规则显示倒序偏好（测试台分组头「…」菜单）
 static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListSortDescending";
-static NSString * const kFLEXingPatchListRememberSortKey   = @"FLEXingPatchListRememberSort";
 
 @implementation FLEXingPatchListViewController
 
@@ -329,11 +319,9 @@ static NSString * const kFLEXingPatchListRememberSortKey   = @"FLEXingPatchListR
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
 
-    // 显示顺序偏好：只有勾选「记住」才沿用上次的顺序，否则每次进入都从 1→9 开始。
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    self.rememberSortOrder = [defaults boolForKey:kFLEXingPatchListRememberSortKey];
-    self.sortDescending = self.rememberSortOrder &&
-        [defaults boolForKey:kFLEXingPatchListSortDescendingKey];
+    // 显示倒序自动记忆：上次选了倒序，下次进入测试台仍是倒序。
+    self.sortDescending = [NSUserDefaults.standardUserDefaults
+        boolForKey:kFLEXingPatchListSortDescendingKey];
 
     [self setupHeaderView];
     [self reloadRules];
@@ -640,79 +628,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.appWheel.heightAnchor constraintEqualToConstant:100],
     ]];
 
-    // 先建顺序切换条（固定在容器底部），FLEX 快速控制条再锚到它上方，
-    // 视觉顺序为：概况 → App 滚轮 → FLEX 快速控制条 → 顺序切换条 → 规则列表。
-    [self setupSortOrderBarInHeader:container];
     [self setupFlexQuickControlInHeader:container];
     self.tableView.tableHeaderView = container;
 }
 
-/// 规则列表正上方的显示顺序切换条：1→9 / 9→1 分段 + 「记住」勾选。
-- (void)setupSortOrderBarInHeader:(UIView *)container {
-    UIView *bar = [[UIView alloc] init];
-    bar.translatesAutoresizingMaskIntoConstraints = NO;
-    bar.backgroundColor = UIColor.clearColor;
-    [container addSubview:bar];
-    self.sortOrderBar = bar;
-
-    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"1→9", @"9→1"]];
-    seg.selectedSegmentIndex = self.sortDescending ? 1 : 0;
-    seg.translatesAutoresizingMaskIntoConstraints = NO;
-    [seg addTarget:self action:@selector(sortOrderChanged:)
-        forControlEvents:UIControlEventValueChanged];
-    [bar addSubview:seg];
-    self.sortOrderControl = seg;
-
-    UIButton *remember = [UIButton buttonWithType:UIButtonTypeSystem];
-    remember.translatesAutoresizingMaskIntoConstraints = NO;
-    [remember addTarget:self action:@selector(rememberSortTapped:)
-        forControlEvents:UIControlEventTouchUpInside];
-    [bar addSubview:remember];
-    self.rememberSortButton = remember;
-
-    [NSLayoutConstraint activateConstraints:@[
-        [bar.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
-        [bar.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
-        [bar.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-6],
-        [bar.heightAnchor constraintEqualToConstant:34],
-        [seg.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
-        [seg.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
-        [seg.widthAnchor constraintEqualToConstant:132],
-        [remember.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
-        [remember.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
-    ]];
-    [self refreshRememberSortButton];
-}
-
-- (void)refreshRememberSortButton {
-    BOOL on = self.rememberSortOrder;
-    UIImage *icon = [UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle"];
-    [self.rememberSortButton setImage:icon forState:UIControlStateNormal];
-    [self.rememberSortButton setTitle:@"记住" forState:UIControlStateNormal];
-    self.rememberSortButton.tintColor = on
-        ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
-}
-
-- (void)sortOrderChanged:(UISegmentedControl *)sender {
-    self.sortDescending = (sender.selectedSegmentIndex == 1);
-    [self persistSortPreference];
-    // 只重排规则行，不动滚轮 / 概况，也不丢当前展开与选中状态。
+/// 分组头「…」菜单的「倒序」项：切换后立即重排规则行并自动记忆。
+- (void)toggleSortDescending {
+    self.sortDescending = !self.sortDescending;
+    [[NSUserDefaults standardUserDefaults] setBool:self.sortDescending
+                                            forKey:kFLEXingPatchListSortDescendingKey];
     [self rebuildSections];
-}
-
-- (void)rememberSortTapped:(UIButton *)sender {
-    self.rememberSortOrder = !self.rememberSortOrder;
-    [self persistSortPreference];
-    [self refreshRememberSortButton];
-}
-
-/// 勾选「记住」时才写顺序值；取消勾选只清记住标记，下次进入回到 1→9。
-- (void)persistSortPreference {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (self.rememberSortOrder) {
-        [defaults setBool:self.sortDescending forKey:kFLEXingPatchListSortDescendingKey];
-    }
-    [defaults setBool:self.rememberSortOrder forKey:kFLEXingPatchListRememberSortKey];
+    // rebuildSections 会重载分组头，菜单下次打开自然带上新的勾选态。
 }
 
 /// 当前 App 的 FLEX 开关：展开态显示状态文字 + UISwitch，收起态只留一个紧凑入口。
@@ -728,7 +654,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.flexQuickBar.topAnchor constraintEqualToAnchor:self.appWheel.bottomAnchor constant:4],
         [self.flexQuickBar.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
         [self.flexQuickBar.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
-        [self.flexQuickBar.bottomAnchor constraintEqualToAnchor:self.sortOrderBar.topAnchor constant:-6],
+        [self.flexQuickBar.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8],
         self.flexQuickBarHeightConstraint,
     ]];
 
@@ -1523,6 +1449,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [weakSelf toggleCollapseForBundleID:bundleID];
     }];
 
+    // 倒序：非置顶规则按添加倒序显示（最新加的排最前），勾选态即当前开关。
+    UIAction *reverseOrder = [UIAction
+        actionWithTitle:@"倒序"
+                  image:[UIImage systemImageNamed:@"arrow.up.arrow.down"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf toggleSortDescending];
+    }];
+    reverseOrder.state = self.sortDescending
+        ? UIMenuElementStateOn : UIMenuElementStateOff;
+
     UIAction *deleteAll = [UIAction
         actionWithTitle:[NSString stringWithFormat:@"删除该应用全部 %lu 条规则", (unsigned long)ruleCount]
                   image:[UIImage systemImageNamed:@"trash"]
@@ -1532,7 +1469,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
     deleteAll.attributes = UIMenuElementAttributesDestructive;
 
-    header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:@[toggle, deleteAll]];
+    header.flexMenuButton.menu = [UIMenu menuWithTitle:appName
+                                              children:@[toggle, reverseOrder, deleteAll]];
 }
 
 - (void)confirmDeleteAllRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {
