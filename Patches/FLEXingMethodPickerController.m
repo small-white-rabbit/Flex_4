@@ -1044,7 +1044,7 @@ static NSString *FLEXingQCHookType(NSString *token) {
         field.text = self->_draft.value ?: @"";
         field.placeholder = FLEXingRuleValueTypeShortName(self->_draft.valueType);
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextCorrectionBehaviorNo;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
     }];
     [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *a) {
