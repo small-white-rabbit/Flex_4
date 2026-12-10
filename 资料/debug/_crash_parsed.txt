@@ -1,0 +1,26 @@
+bug_type: 309
+exception: {"codes": "0x0000000000000001, 0x0000000000000000", "rawCodes": [1, 0], "type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "subtype": "KERN_INVALID_ADDRESS at 0x0000000000000000"}
+termination: {}
+procName: UCWEB
+osVersion: {"isEmbedded": true, "train": "iPhone OS 15.2", "releaseType": "User", "build": "19C57"}
+faultingThread: 0
+--- faulting thread 0 name=None queue=com.apple.main-thread ---
+  0 FLEXing.dylib                off=781808     
+  1 FLEXing.dylib                off=781796     
+  2 FLEXing.dylib                off=780356     
+  3 FLEXing.dylib                off=779004     
+  4 FLEXing.dylib                off=777136     
+  5 FLEXing.dylib                off=744668     
+  6 libdispatch.dylib            off=18032      _dispatch_client_callout
+  7 libdispatch.dylib            off=31556      _dispatch_continuation_pop
+  8 libdispatch.dylib            off=109640     _dispatch_source_invoke
+  9 libdispatch.dylib            off=76484      _dispatch_main_queue_callback_4CF
+ 10 CoreFoundation               off=335236     __CFRUNLOOP_IS_SERVICING_THE_MAIN_DISPATCH_QUEUE__
+ 11 CoreFoundation               off=48988      __CFRunLoopRun
+ 12 CoreFoundation               off=128104     CFRunLoopRunSpecific
+ 13 GraphicsServices             off=5004       GSEventRunModal
+ 14 UIKitCore                    off=5349512    -[UIApplication _run]
+ 15 UIKitCore                    off=2722136    UIApplicationMain
+ 16 UCWEB                        off=1515796    
+ 17 dyld                         off=105124     start
+--- threads mentioning FLEXing ---

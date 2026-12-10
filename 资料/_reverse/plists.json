@@ -1,0 +1,3578 @@
+{
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::12306.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "12306.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.12306.rails12306"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::360手机卫士.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "360手机卫士.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "net.qihoo.360mobilesafe"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::360摄像机.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "360摄像机.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "net.qihoo.360smartcamera"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::360行车助手.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "360行车助手.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "net.qihoo.cardvr"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::BLBLNoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "BLBLNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "tv.danmaku.bilianime"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::csdn去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "csdn去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "net.csdn.CsdnPlus"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::Fleamarket.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "Fleamarket.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.fleamarket"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::iConverterCrack.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "iConverterCrack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.malong.videoconverter"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::Instagram去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "Instagram去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.burbn.instagram"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::IT之家去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "IT之家去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ruanmei.ithome"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::keep.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "keep.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.gotokeep.keep"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::killads.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "killads.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.linkwifi.wifikey",
+     "com.xiongmai.XMeye.Pro",
+     "com.linkwifi.wifipro",
+     "com.netease.mailmaster",
+     "com.linkwifi.wifimaster",
+     "com.yum.kfc.brand",
+     "com.178.nga",
+     "com.momomobile.butterfly",
+     "com.qinlinkeji.www.QinLinOpenDoor",
+     "com.leisu.sports",
+     "com.autohome",
+     "net.qihoo.360smartcamera",
+     "com.fsmh.fushi",
+     "com.light.bookmark",
+     "com.Qting.QTTour",
+     "com.sf-express.waybillcn",
+     "com.yueyou.cyreader",
+     "com.project.LZMH",
+     "com.cn.EducationalWisdom"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::KSong.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "KSong.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.QQKSong"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::MGTVNoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "MGTVNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.hunantv.imgotv"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::MP3转换器Crack.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "MP3转换器Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ants.videoToMp3"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::NoPublicAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "NoPublicAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.xin"
+    ],
+    "Executables": [
+     "WeChat"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::PPXNoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "PPXNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.bd.iphone.super",
+     "com.bd.iphone.superPropipi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::QQ浏览器去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "QQ浏览器去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.mttlite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::QQ空间去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "QQ空间去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.mqq"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::QQ邮箱.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "QQ邮箱.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.qqmail"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::QQ音乐.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "QQ音乐.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.QQMusic"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::UC浏览器.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "UC浏览器.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ucweb.iphone.lowversion"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::WeiboNoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "WeiboNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sina.weibo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::WRECYNoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "WRECYNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.wuran.hh"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::XHSNoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "XHSNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xingin.discover"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::一言VIP.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "一言VIP.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jasonhan.GongMing"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::七猫小说.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "七猫小说.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yueyou.cyreader"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::中华万年历去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "中华万年历去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.etouch.ecalendar.ipad"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::中国电信去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "中国电信去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "CtClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::中国移动去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "中国移动去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.10086.app"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::中国联通去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "中国联通去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.chinaunicom.mobilebusiness"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::丰巢.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "丰巢.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.fcbox.hiveconsumer"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::京东.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "京东.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.360buy.jdmobile"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::京东养车去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "京东养车去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jdcar.jch"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::人人体育.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "人人体育.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.www.ap.zb.qyzs.rrzb",
+     "com.www.tyzb.app.aak.rrty"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::人人影视去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "人人影视去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.rrds.rrdianshi",
+     "com.rrkj.rrkanju"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::什么值得买去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "什么值得买去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.smzdm.client.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::今日头条去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "今日头条去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ss.iphone.article.News",
+     "com.ss.iphone.article.NewsSocial",
+     "com.ss.iphone.article.lite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::优酷去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "优酷去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.youku.YouKu"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::去哪儿去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "去哪儿去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qunar.iphoneclient8"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::叮咚买菜.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "叮咚买菜.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.mmbang.neighborhood"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::咕咚去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "咕咚去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.codoon.gps"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::咪咕视频.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "咪咕视频.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.wondertek.hecmccmobile"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::喜马拉雅去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "喜马拉雅去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.gemd.iting"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::嘀嗒出行.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "嘀嗒出行.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.didapinche.taxi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::墨迹天气去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "墨迹天气去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.moji.MojiWeather"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::夜猫看书去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "夜猫看书去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.russia.yemaokanshu"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::大师兄.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "大师兄.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.maruti.xoGame",
+     "unique.relationApp.com",
+     "com.wj.myscore",
+     "com.ainuo.weedingManager",
+     "com.travelspeaking.sakurazhu",
+     "com.cn.EducationalWisdom"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::大鱼视频去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "大鱼视频去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.kaimen.kaiVideo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::威锋去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "威锋去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.feng.New.WPForumClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::威锋去广告加强.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "威锋去广告加强.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.feng.New.WPForumClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::存图宝Crack.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "存图宝Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cuntubao.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::小柿子影视NoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "小柿子影视NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.skj.gufeng"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::平安好车主.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "平安好车主.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.pingan.haochezhu"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::得物.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "得物.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.siwuai.duapp"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::微信.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "微信.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.xin"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::快手.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "快手.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jiangjia.gif",
+     "com.kuaishou.nebula"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::快连.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "快连.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "world.letsgo.booster.ios.general"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::快递100.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "快递100.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.youshang.kuaidi100"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::惊喜特价去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "惊喜特价去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jd.jdmobilelite",
+     "com.jd.jdmobilelite1",
+     "com.jd.jdmobilelite.x"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::懂球帝.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "懂球帝.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ballpure.News"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::抖音极速版.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "抖音极速版.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ss.iphone.ugc.aweme.lite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::拍拍贷去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "拍拍贷去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ppdai.loan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::掌上公交去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "掌上公交去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sougu.MyBus"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::掌阅.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "掌阅.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.zhangyue.zyiReader.iReader"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::推特去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "推特去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.atebits.Tweetie2",
+     "com.atebits.Tweetie2.NoAds"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::携程旅行去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "携程旅行去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "ctrip.com"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::支付宝.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "支付宝.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.alipay.iphoneclient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::智学网.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "智学网.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.iflytek.zhixue"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::最右.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "最右.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.xiaochuankeji.tieba"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::最右极速版NoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "最右极速版NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.xiaochuankeji.zyspeed"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::有道翻译去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "有道翻译去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "youdao.trans"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::水印相机去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "水印相机去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.watermarkcamera"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::汽修宝.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "汽修宝.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qp333.carep"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::汽车之家去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "汽车之家去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.autohome"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::淘宝.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "淘宝.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.taobao4iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::淘宝联盟去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "淘宝联盟去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.alimama.moon"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::淘淘小说破解.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "淘淘小说破解.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.zhaohongwei.AIReadBook"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::淘票票.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "淘票票.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.movie.MoviePhoneClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::清风DJ.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "清风DJ.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qingfeng.player"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::滴滴出行.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "滴滴出行.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xiaojukeji.didi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::澎湃新闻NoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "澎湃新闻NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.thepaper.paper"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::爱奇艺.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "爱奇艺.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qiyi.iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::爱阅书香去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "爱阅书香去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "one.icc.iFreeTime"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::番茄动漫去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "番茄动漫去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.fanfan.dongman"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::番茄小说解锁.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "番茄小说解锁.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.dragon.read"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::番茄畅听.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "番茄畅听.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xs.fm"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::百度.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "百度.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.BaiduMobile"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::百度地图.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "百度地图.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.map"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::百度网盘.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "百度网盘.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.netdisk"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::百度贴吧去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "百度贴吧去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.tieba",
+     "com.baidu.tieba1",
+     "com.baidu.tieba.x",
+     "com.baidu.tieba.1"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::直播吧.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "直播吧.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.zhibo8.tenyears"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::知乎去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "知乎去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.zhihu.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::石头阅读去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "石头阅读去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.stoneread.readlite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::笔趣阁去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "笔趣阁去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yingxiong.bense.fqhyxs"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::素材宝Crack.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "素材宝Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sucaibaoapp.iosa"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::网易云去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "网易云去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.netease.cloudmusic"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::网易云音乐去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "网易云音乐去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.netease.mailmaster"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::网易新闻.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "网易新闻.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.netease.news"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::网易有道词典去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "网易有道词典去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "youdaoPro"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::美团Patch.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "美团Patch.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.imeituan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::美团去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "美团去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.itakeaway"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::美团外卖去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "美团外卖去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.itakeaway"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::美图秀秀.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "美图秀秀.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meitu.mtxx"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::美图秀秀去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "美图秀秀去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meitu.mtxx"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::美颜相机破解.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "美颜相机破解.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meitu.myxj"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::腾讯体育去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "腾讯体育去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.sportskbs"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::腾讯手机管家.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "腾讯手机管家.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.mqqsecure"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::腾讯视频.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "腾讯视频.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.live4iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::菜鸟去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "菜鸟去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cainiao.cnwireless"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::虎扑.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "虎扑.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.hupu.games.pro"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::虎牙直播.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "虎牙直播.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yy.kiwi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::蜗牛睡眠.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "蜗牛睡眠.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.seblong.app.IDream"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::西瓜视频去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "西瓜视频去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ss.iphone.article.Video",
+     "com.ss.iphone.article.Video1",
+     "com.ss.iphone.article.Video.x"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::豆瓣.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "豆瓣.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.douban.frodo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::货拉拉.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "货拉拉.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.huolala.user"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::起点读书.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "起点读书.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "m.qidian.QDReaderAppStore"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::车来了.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "车来了.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.chelaile.lite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::遥望NoAds.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "遥望NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jinglan.yaowang"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::酷安去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "酷安去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.coolapk.app"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::酷狗概念版.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "酷狗概念版.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.kugou.kgyouth"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::闲鱼.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "闲鱼.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.fleamarket"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::随手记去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "随手记去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.kingdee.MyMoneyPro",
+     "com.kingdee.MyMoney"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::雷速体育.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "雷速体育.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.leisu.sports"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::韩剧TV.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "韩剧TV.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "tv.topyun.kr"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::香哈菜谱.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "香哈菜谱.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xiangha.pro"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::高德地图去广告.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "高德地图去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.autonavi.amap"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e::高铁管家.plist": {
+  "package": "byg.iosios.net.advertisement.hide_2.3.1_iphoneos-arm64e",
+  "file": "高铁管家.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.openet.gtgj"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::360手机卫士.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "360手机卫士.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::360摄像机.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "360摄像机.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::360摄像机新.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "360摄像机新.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "net.qihoo.360smartcamera"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::360行车助手.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "360行车助手.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::aqyhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "aqyhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qiyi.iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::BaiDuWangPanAdKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "BaiDuWangPanAdKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.netdisk"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::bdhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "bdhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.wenyu.bodian"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::BDTBnoad.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "BDTBnoad.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.tieba"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::BiliNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "BiliNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::blhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "blhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "tv.danmaku.bilianime"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::cadhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "cadhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.gstarcad.xian.ocsclient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::csdn去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "csdn去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::CtClient.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "CtClient.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "CtClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::DDMCNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "DDMCNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::dkkjhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "dkkjhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.citicbank.creditspace"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::dmhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "dmhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.damai.iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::douyutvhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "douyutvhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "tv.douyu.live"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::DPNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "DPNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::elemeNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "elemeNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::Fleamarket.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "Fleamarket.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.fleamarket"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::FuckAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "FuckAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.example.yr"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::GameSkyNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "GameSkyNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::GDDTHookByX.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "GDDTHookByX.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.autonavi.amap"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::huyahook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "huyahook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yy.kiwi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::iConverterCrack.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "iConverterCrack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.malong.videoconverter"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::iConverter格式转换.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "iConverter格式转换.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.malong.videoconverter"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::IT之家去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "IT之家去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ruanmei.ithome"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::jdhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "jdhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "net.jandan.jandan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::keep.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "keep.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::kghook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "kghook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.kugou.kugou1002"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::killads.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "killads.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.linkwifi.wifikey",
+     "com.xiongmai.XMeye.Pro",
+     "com.linkwifi.wifipro",
+     "com.netease.mailmaster",
+     "com.linkwifi.wifimaster",
+     "com.yum.kfc.brand",
+     "com.178.nga",
+     "com.momomobile.butterfly",
+     "com.qinlinkeji.www.QinLinOpenDoor",
+     "com.leisu.sports",
+     "com.autohome",
+     "net.qihoo.360smartcamera",
+     "com.fsmh.fushi",
+     "com.light.bookmark",
+     "com.Qting.QTTour",
+     "com.sf-express.waybillcn",
+     "com.yueyou.cyreader",
+     "com.project.LZMH",
+     "com.cn.EducationalWisdom",
+     "com.qiu.okw.opg.hunche"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::KSong.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "KSong.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::kuanhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "kuanhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.coolapk.app"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::LunaNoAd.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "LunaNoAd.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.soda.music",
+     "com.ss.iphone.ugc.Aweme",
+     "com.ss.iphone.ugc.aweme.lite",
+     "com.ss.iphone.ugc.Live"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::mghook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "mghook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.hunantv.imgotv"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::MiHomeNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "MiHomeNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::MP3转换器Crack.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "MP3转换器Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ants.videoToMp3"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::mthook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "mthook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.itakeaway"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::netdiskNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "netdiskNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.netdisk"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::NoPublicAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "NoPublicAds.plist",
+  "data": {
+   "Filter": {
+    "Executables": [
+     "WeChat"
+    ],
+    "Bundles": [
+     "com.tencent.xin"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::OK闹钟Crack.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "OK闹钟Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "Tiger.GoodClock.GoodAlarm"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::Pikpak.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "Pikpak.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.pikcloud.pikpak.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::PPXNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "PPXNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.bd.iphone.super",
+     "com.bd.iphone.superPropipi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::PureDouBan.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "PureDouBan.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::puretieba.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "puretieba.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::qiehook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "qiehook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.tv.qie"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::QQ浏览器去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "QQ浏览器去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::QQ空间去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "QQ空间去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.mqq"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::QQ邮箱.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "QQ邮箱.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::QQ邮箱去广.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "QQ邮箱去广.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::QQ音乐.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "QQ音乐.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::Talkatone去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "Talkatone去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "im.talkme.talkmeim"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::taobao.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "taobao.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.taobao4iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::taobao2.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "taobao2.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.taobao4iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::TXHook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "TXHook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.live4iphone"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::txtyhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "txtyhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.sportskbs"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::UC浏览器.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "UC浏览器.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::WBAdKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "WBAdKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sina.weibo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::WeiboLiteNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "WeiboLiteNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::WifiMasterKeyAdKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "WifiMasterKeyAdKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.linkwifi.wifimaster"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::WRECYNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "WRECYNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.wuran.hh"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::wyxwhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "wyxwhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.netease.news"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::wyyxdsnoads.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "wyyxdsnoads.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::wyyyyNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "wyyyyNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.netease.cloudmusic"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::xcfhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "xcfhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xiachufang.recipe"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::xchook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "xchook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.realtech.xiaocan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::XHSNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "XHSNoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xingin.discover"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::XianYuAdKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "XianYuAdKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.fleamarket"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::XiaoXiangadkill.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "XiaoXiangadkill.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baobaoaichi.imaicai"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ximalaya.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ximalaya.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.gemd.iting"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::xxhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "xxhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.apple.springboard"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::YKHOOK.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "YKHOOK.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.youku.YouKu"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ykxchook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ykxchook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.youavideo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ysxwhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ysxwhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cntv.cctvcom"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ZGLTAdKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ZGLTAdKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.chinaunicom.mobilebusiness"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ZGYDAdKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ZGYDAdKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.10086.app"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ZhiHuadKiller.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ZhiHuadKiller.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.zhihu.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::ZhihuNoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "ZhihuNoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::zslmhook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "zslmhook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.ied.app.lolbible"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::一言VIP.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "一言VIP.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jasonhan.GongMing"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::七猫小说hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "七猫小说hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yueyou.cyreader"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::中华万年历去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "中华万年历去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::中国广电.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "中国广电.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cbn.app"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::中国电信去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "中国电信去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::中国移动去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "中国移动去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::中国联通去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "中国联通去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::中国银行去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "中国银行去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.boc.BOCMBCI"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::丰云行Hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "丰云行Hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.mycardis.gtmc"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::丰巢.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "丰巢.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::京东.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "京东.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::京东养车去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "京东养车去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::亲邻开门hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "亲邻开门hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qinlinkeji.www.QinLinOpenDoor"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::人人体育.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "人人体育.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::人人影视去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "人人影视去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.rrds.rrdianshi",
+     "com.rrkj.rrkanju"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::什么值得买.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "什么值得买.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.smzdm.client.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::今日头条去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "今日头条去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ss.iphone.article.News",
+     "com.ss.iphone.article.NewsSocial",
+     "com.ss.iphone.article.lite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::作业精灵Hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "作业精灵Hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.1010jiajiao.----"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::倒班.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "倒班.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.SGAI.ShiftAssitantToAppStore"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::儿歌点点Hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "儿歌点点Hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.mampod.ergedd"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::光大银行屏蔽越狱.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "光大银行屏蔽越狱.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cebbank.ebank"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::去哪儿去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "去哪儿去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::口袋记账.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "口袋记账.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.qeeniao.QeeNiao"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::叮咚买菜.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "叮咚买菜.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::咕咚NoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "咕咚NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.codoon.gps"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::咪咕视频.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "咪咕视频.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::喜马拉雅.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "喜马拉雅.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.gemd.iting"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::嘀嗒出行hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "嘀嗒出行hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.didapinche.taxi"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::埋堆堆.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "埋堆堆.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tvbc.maiduidui"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::墨迹天气去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "墨迹天气去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::壁纸Hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "壁纸Hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.chowjoe.wp2free"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::夜猫看书去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "夜猫看书去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.russia.yemaokanshu"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::大众点评.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "大众点评.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.dianping.dpscope"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::大师兄.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "大师兄.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::威锋去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "威锋去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::威锋去广告加强.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "威锋去广告加强.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.feng.New.WPForumClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::存图宝Crack.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "存图宝Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cuntubao.ios"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::宝宝树.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "宝宝树.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.babytree.pregnancy"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::平安好车主.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "平安好车主.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::建行Hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "建行Hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ccb.longjiLife",
+     "com.ccb.ccbDemo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::得物.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "得物.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::微信.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "微信.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::微信广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "微信广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::微博.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "微博.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::微店hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "微店hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.koudai.weidian.buyer"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::心悦俱乐部.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "心悦俱乐部.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.tgclub"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::快手.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "快手.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::快递100.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "快递100.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::懂球帝.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "懂球帝.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::懒人.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "懒人.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yytingting.iting"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::抖音极速版.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "抖音极速版.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::拍拍贷去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "拍拍贷去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ppdai.loan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::掌上公交去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "掌上公交去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sougu.MyBus"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::掌阅.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "掌阅.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::推特去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "推特去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.atebits.Tweetie2",
+     "com.atebits.Tweetie2.NoAds"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::携程旅行 hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "携程旅行 hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "ctrip.com"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::携程旅行去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "携程旅行去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::支付宝.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "支付宝.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::智学网.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "智学网.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::最右.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "最右.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::最右极速版NoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "最右极速版NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.xiaochuankeji.zyspeed"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::有道翻译去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "有道翻译去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::果子威锋.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "果子威锋.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.feng.New.WPForumClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::水印相机去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "水印相机去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.watermarkcamera"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::汽修宝.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "汽修宝.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::淘宝联盟去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "淘宝联盟去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.alimama.moon"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::淘淘小说破解.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "淘淘小说破解.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.zhaohongwei.AIReadBook"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::淘票票.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "淘票票.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.movie.MoviePhoneClient"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::清风DJ.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "清风DJ.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::滴滴出行.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "滴滴出行.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::澎湃新闻.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "澎湃新闻.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.thepaper.paper"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::爱阅书香去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "爱阅书香去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "one.icc.iFreeTime"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::猫眼.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "猫眼.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.imovie"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::瑞幸咖啡.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "瑞幸咖啡.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.bjlc.luckycoffee"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::番茄动漫去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "番茄动漫去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.fanfan.dongman"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::番茄小说.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "番茄小说.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::番茄畅听.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "番茄畅听.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::百度.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "百度.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::百度地图.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "百度地图.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.map"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::百度文库.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "百度文库.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.Wenku"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::百度网盘.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "百度网盘.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::百度贴吧.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "百度贴吧.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::百度贴吧去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "百度贴吧去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.baidu.tieba",
+     "com.baidu.tieba1",
+     "com.baidu.tieba.x",
+     "com.baidu.tieba.1"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::直播吧.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "直播吧.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::知乎hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "知乎hook.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::短剧破解.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "短剧破解.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.dragon.read",
+     "com.phoenix.video",
+     "com.phoenix.read",
+     "com.fq.music",
+     "com.xs.fm"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::石头阅读去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "石头阅读去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.stoneread.readlite"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::移动云盘hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "移动云盘hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.10086.mobileClouds"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::笔趣阁去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "笔趣阁去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.yingxiong.bense.fqhyxs"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::米游社hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "米游社hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.miHoYo.mhybbs"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::粉笔hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "粉笔hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.fenbi.ape.gwy"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::素材宝Crack.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "素材宝Crack.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sucaibaoapp.iosa"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::网易新闻.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "网易新闻.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::网易有道词典去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "网易有道词典去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "youdaoPro"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::美丽修行.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "美丽修行.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "cn.bevol.bevolApp"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::美团Patch.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "美团Patch.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.imeituan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::美团去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "美团去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meituan.itakeaway"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::美图秀秀.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "美图秀秀.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meitu.mtxx"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::美颜相机.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "美颜相机.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.meitu.myxj"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::腾讯地图.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "腾讯地图.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.sosomap"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::腾讯微云.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "腾讯微云.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.weiyun"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::腾讯手机管家.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "腾讯手机管家.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.tencent.mqqsecure"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::腾讯视频.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "腾讯视频.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::航旅纵横hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "航旅纵横hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.travelsky.umetrip"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::菜鸟去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "菜鸟去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.cainiao.cnwireless"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::萤石云视频hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "萤石云视频hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.hikvision.videogo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::虎扑hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "虎扑hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.hupu.games.pro"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::虎牙直播.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "虎牙直播.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::蜗牛睡眠.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "蜗牛睡眠.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::西瓜视频去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "西瓜视频去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.ss.iphone.article.Video",
+     "com.ss.iphone.article.Video1",
+     "com.ss.iphone.article.Video.x"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::豆瓣hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "豆瓣hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.douban.frodo"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::货拉拉.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "货拉拉.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::起点读书.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "起点读书.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::车来了.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "车来了.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::转转.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "转转.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.wuba.zhuanzhuan"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::迅雷.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "迅雷.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::遥望NoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "遥望NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.jinglan.yaowang"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::酷狗概念版.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "酷狗概念版.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::铁路12306NoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "铁路12306NoAds.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::闲鱼.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "闲鱼.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::随手记去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "随手记去广告.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.kingdee.MyMoneyPro",
+     "com.kingdee.MyMoney"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::雪球.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "雪球.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.xueqiu"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::雷速体育hook.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "雷速体育hook.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.leisu.sports"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::韩剧TV.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "韩剧TV.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::顺丰速.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "顺丰速.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.sf-express.waybillcn"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::飞猪旅行NoAds.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "飞猪旅行NoAds.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.taobao.travel"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::香哈菜谱.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "香哈菜谱.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::驴充充.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "驴充充.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.lvcc.charge"
+    ]
+   }
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::高德地图去广告.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "高德地图去广告.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.advertisement_3.0_iphoneos-arm64::高铁管家.plist": {
+  "package": "byg.iosios.net.advertisement_3.0_iphoneos-arm64",
+  "file": "高铁管家.plist",
+  "data": {
+   "_raw_strings": [],
+   "_parse_error": true
+  }
+ },
+ "byg.iosios.net.hongguofn.helper_2.2.6_iphoneos-arm64::hongguofn.plist": {
+  "package": "byg.iosios.net.hongguofn.helper_2.2.6_iphoneos-arm64",
+  "file": "hongguofn.plist",
+  "data": {
+   "Filter": {
+    "Bundles": [
+     "com.phoenix.video"
+    ],
+    "Executables": [
+     "Eggplant",
+     "Kylin"
+    ]
+   }
+  }
+ }
+}

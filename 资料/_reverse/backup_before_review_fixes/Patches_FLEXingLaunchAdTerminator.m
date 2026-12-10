@@ -1,0 +1,791 @@
+//
+//  FLEXingLaunchAdTerminator.m
+//  FlexPatch — 开屏广告「让它结束」，见头文件说明
+//
+
+#import "FLEXingLaunchAdTerminator.h"
+#import "FLEXingAdSDKPresets.h"
+#import "Shared/FLEXingConfig.h"
+#import "Shared/FLEXingExternalAdLexicon.h"
+#import <objc/runtime.h>
+#import <objc/message.h>
+
+static NSString * const kFLEXingLATStateFile = @"com.github.devnoname120.flexing.launchterm.plist";
+static const NSTimeInterval kFLEXingLATStableDelay = 8.0;
+
+#pragma mark - 统计
+
+static NSInteger gLATS0Installed = 0;
+static NSInteger gLATStrongInstalled = 0;
+static NSInteger gLATS0Intercepts = 0;
+static NSInteger gLATFailCallbacks = 0;
+static NSInteger gLATDismissBlocks = 0;
+static NSInteger gLATTimersCaptured = 0;
+static NSInteger gLATTimerFires = 0;
+static NSInteger gLATEndCalls = 0;
+static NSMutableArray<NSString *> *gLATLog;
+static NSString *gLATDowngradeNote;
+static BOOL gLATS0Disabled = NO;
+static BOOL gLATStrongDisabled = NO;
+static NSMapTable<NSTimer *, id> *gLATTimerTargets;   // weak timer → weak target
+static NSLock *gLATTimerLock;
+static BOOL gLATTimerArmed = NO;
+
+static void FLEXingLATNote(NSString *event, NSString *detail) {
+    FLEXingTraceLaunch(event, detail ?: @"");
+    @synchronized ([NSNull null]) {
+        if (!gLATLog) gLATLog = [NSMutableArray array];
+        if (gLATLog.count < 60) [gLATLog addObject:[NSString stringWithFormat:@"%@ %@", event, detail ?: @""]];
+    }
+}
+
+#pragma mark - 类名判定
+
+static BOOL FLEXingLATHasAdWord(const char *name) {
+    if (!name) return NO;
+    size_t n = strlen(name);
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (name[i] != 'A' || (name[i + 1] != 'D' && name[i + 1] != 'd')) continue;
+        char prev = i > 0 ? name[i - 1] : '\0';
+        char next = (i + 2 < n) ? name[i + 2] : '\0';
+        BOOL beforeOK = (prev == '\0' || prev == '.' || prev == '_' ||
+                         (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') ||
+                         ((prev >= 'A' && prev <= 'Z') && name[i + 1] == 'd'));
+        BOOL afterOK = (next == '\0' || next == '.' || next == '_' || next == 's' ||
+                        (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9'));
+        if (beforeOK && afterOK) return YES;
+    }
+    return NO;
+}
+
+BOOL FLEXingLaunchAdTerminatorClassLooksLaunch(NSString *className) {
+    if (className.length == 0) return NO;
+    if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||
+        [className hasPrefix:@"NS"]) return NO;
+    NSString *lower = className.lowercaseString;
+    static NSArray<NSString *> *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"splash", @"launchad", @"launchview", @"launchimage", @"launchscreenad",
+                   @"openscreen", @"startupad", @"startad", @"startview", @"startpage",
+                   @"coldstart", @"advert", @"kaiping", @"flashscreen", @"adstart",
+                   @"launchadvert", @"welcomead", @"spad"];
+    });
+    for (NSString *t in tokens) if ([lower containsString:t]) return YES;
+    if (FLEXingLATHasAdWord(className.UTF8String)) return YES;
+    if ([FLEXingAdSDKPresets sdkNameForClassName:className].length > 0) return YES;
+    return FLEXingExternalLexiconIsKnownAdClass(NSBundle.mainBundle.bundleIdentifier, className);
+}
+
+static BOOL FLEXingLATIsSystemClassName(const char *cn) {
+    if (!cn) return YES;
+    return strncmp(cn, "NS", 2) == 0 || strncmp(cn, "UI", 2) == 0 || strncmp(cn, "_UI", 3) == 0 ||
+           strncmp(cn, "_NS", 3) == 0 || strncmp(cn, "CA", 2) == 0 || strncmp(cn, "WK", 2) == 0;
+}
+
+/// 沿继承链找方法（只用 class_copyMethodList，不触发消息转发）。遇到系统类停止。
+static Method FLEXingLATFindMethod(Class cls, SEL sel) {
+    NSInteger guard = 0;
+    while (cls && guard++ < 8) {
+        if (FLEXingLATIsSystemClassName(class_getName(cls))) return NULL;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        Method found = NULL;
+        for (unsigned int i = 0; i < count; i++) {
+            if (method_getName(methods[i]) == sel) { found = methods[i]; break; }
+        }
+        free(methods);
+        if (found) return found;
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
+#pragma mark - 钩子登记（teardown 统一还原）
+
+@interface FLEXingLATHook : NSObject
+@property (nonatomic, assign) Method method;
+@property (nonatomic, assign) IMP original;
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, assign) BOOL timerHook;
+@end
+@implementation FLEXingLATHook
+@end
+
+static NSMutableArray<FLEXingLATHook *> *FLEXingLATHooks(void) {
+    static NSMutableArray *hooks;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ hooks = [NSMutableArray array]; });
+    return hooks;
+}
+
+static NSMutableSet<NSString *> *FLEXingLATInstalledKeys(void) {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+
+static void FLEXingLATRegister(Method m, IMP original, NSString *label, BOOL timer) {
+    FLEXingLATHook *h = [FLEXingLATHook new];
+    h.method = m; h.original = original; h.label = label; h.timerHook = timer;
+    [FLEXingLATHooks() addObject:h];
+}
+
+#pragma mark - 类型编码
+
+static char FLEXingLATReturnType(Method m) {
+    char rt[16] = {0};
+    method_getReturnType(m, rt, sizeof(rt));
+    // 跳过类型限定符（r n N o O R V）
+    NSUInteger i = 0;
+    while (rt[i] && strchr("rnNoORV", rt[i])) i++;
+    return rt[i];
+}
+
+static char FLEXingLATArgType(Method m, unsigned int index) {
+    char at[32] = {0};
+    method_getArgumentType(m, index, at, sizeof(at));
+    NSUInteger i = 0;
+    while (at[i] && strchr("rnNoORV", at[i])) i++;
+    return at[i];
+}
+
+static BOOL FLEXingLATArgIsBlock(Method m, unsigned int index) {
+    char at[32] = {0};
+    method_getArgumentType(m, index, at, sizeof(at));
+    return strncmp(at, "@?", 2) == 0;
+}
+
+static BOOL FLEXingLATIntegralType(char t) {
+    return t && strchr("cCsSiIlLqQB", t) != NULL;
+}
+
+#pragma mark - block 签名（dismiss / completion 只在签名可确认时调用）
+
+struct FLEXingLATBlockDescriptor {
+    unsigned long reserved;
+    unsigned long size;
+    const void *rest[1];
+};
+struct FLEXingLATBlockLiteral {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, ...);
+    struct FLEXingLATBlockDescriptor *descriptor;
+};
+
+/// 返回 block 的参数类型串（不含返回值与 block 自身），拿不到签名返回 nil。
+static NSString *FLEXingLATBlockParamTypes(id block) {
+    if (!block) return nil;
+    struct FLEXingLATBlockLiteral *lit = (__bridge struct FLEXingLATBlockLiteral *)block;
+    const int kHasCopyDispose = (1 << 25), kHasSignature = (1 << 30);
+    if (!(lit->flags & kHasSignature) || !lit->descriptor) return nil;
+    const void **slot = (const void **)&lit->descriptor->rest[0];
+    if (lit->flags & kHasCopyDispose) slot += 2;
+    const char *sig = (const char *)(*slot);
+    if (!sig) return nil;
+    NSMethodSignature *ms = nil;
+    @try { ms = [NSMethodSignature signatureWithObjCTypes:sig]; } @catch (__unused NSException *e) { return nil; }
+    if (!ms || ms.numberOfArguments < 1) return nil;
+    NSMutableString *types = [NSMutableString string];
+    for (NSUInteger i = 1; i < ms.numberOfArguments; i++) {
+        const char *t = [ms getArgumentTypeAtIndex:i];
+        [types appendFormat:@"%c", t ? t[0] : '?'];
+    }
+    return types;
+}
+
+/// 按签名安全调用：无参 / 单个整型或 BOOL（传 0） / 单个对象（传 nil）。其余不调用。
+static BOOL FLEXingLATInvokeCompletionBlock(id block) {
+    NSString *types = FLEXingLATBlockParamTypes(block);
+    if (!types) return NO;
+    @try {
+        if (types.length == 0) { ((void (^)(void))block)(); return YES; }
+        if (types.length == 1) {
+            char t = [types characterAtIndex:0];
+            if (FLEXingLATIntegralType(t)) { ((void (^)(long))block)(0); return YES; }
+            if (t == '@') { ((void (^)(id))block)(nil); return YES; }
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+#pragma mark - S0：失败回调
+
+static NSHashTable *FLEXingLATNotifiedObjects(void) {
+    static NSHashTable *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+
+static id FLEXingLATDelegateOf(id object) {
+    if (!object) return nil;
+    for (NSString *key in @[@"delegate", @"adDelegate", @"splashDelegate"]) {
+        @try {
+            SEL getter = NSSelectorFromString(key);
+            Method m = FLEXingLATFindMethod(object_getClass(object), getter);
+            if (!m || FLEXingLATReturnType(m) != '@' || method_getNumberOfArguments(m) != 2) continue;
+            id d = ((id (*)(id, SEL))objc_msgSend)(object, getter);
+            if (d) return d;
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+/// 在 delegate 的具体类上找「(splash|ad) + (fail|error)」形态、参数全为对象（1~2 个）的方法。
+static SEL FLEXingLATFailSelectorOnDelegate(id delegate, NSUInteger *outArgc) {
+    Class cls = object_getClass(delegate);
+    SEL best = NULL; NSInteger bestScore = 0; NSUInteger bestArgc = 0;
+    NSInteger guard = 0;
+    while (cls && guard++ < 4 && !FLEXingLATIsSystemClassName(class_getName(cls))) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *name = NSStringFromSelector(method_getName(methods[i]));
+            NSString *lower = name.lowercaseString;
+            if ([lower hasPrefix:@"_"]) continue;
+            BOOL subject = [lower containsString:@"splash"] || [lower containsString:@"launch"] ||
+                           [lower containsString:@"ad"];
+            BOOL failure = [lower containsString:@"fail"] || [lower containsString:@"error"];
+            if (!subject || !failure) continue;
+            if ([lower containsString:@"will"] || [lower containsString:@"should"] ||
+                [lower containsString:@"render"] || [lower containsString:@"click"]) continue;
+            unsigned int argc = method_getNumberOfArguments(methods[i]);
+            if (argc < 3 || argc > 4) continue;
+            BOOL allObjects = YES;
+            for (unsigned int a = 2; a < argc; a++) if (FLEXingLATArgType(methods[i], a) != '@') allObjects = NO;
+            if (!allObjects || FLEXingLATReturnType(methods[i]) != 'v') continue;
+            NSInteger score = ([lower containsString:@"splash"] ? 4 : 0) + ([lower containsString:@"fail"] ? 2 : 0) +
+                              ([lower containsString:@"load"] || [lower containsString:@"present"] ? 1 : 0);
+            if (score > bestScore) { bestScore = score; best = method_getName(methods[i]); bestArgc = argc - 2; }
+        }
+        free(methods);
+        cls = class_getSuperclass(cls);
+    }
+    if (outArgc) *outArgc = bestArgc;
+    return best;
+}
+
+static void FLEXingLATNotifyLoadFailure(id adObject) {
+    if (!adObject) return;
+    NSHashTable *notified = FLEXingLATNotifiedObjects();
+    if ([notified containsObject:adObject]) return;
+    [notified addObject:adObject];
+    id delegate = FLEXingLATDelegateOf(adObject);
+    if (!delegate) {
+        FLEXingLATNote(@"launchterm.s0.nodelegate", NSStringFromClass(object_getClass(adObject)));
+        return;
+    }
+    NSUInteger argc = 0;
+    SEL sel = FLEXingLATFailSelectorOnDelegate(delegate, &argc);
+    if (!sel) {
+        FLEXingLATNote(@"launchterm.s0.nofail", NSStringFromClass(object_getClass(delegate)));
+        return;
+    }
+    NSError *error = [NSError errorWithDomain:@"com.flexpatch.launchad" code:-1
+                                     userInfo:@{NSLocalizedDescriptionKey: @"no ad"}];
+    @try {
+        if (argc == 1) ((void (*)(id, SEL, id))objc_msgSend)(delegate, sel, adObject);
+        else ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, sel, adObject, error);
+        gLATFailCallbacks++;
+        FLEXingLATNote(@"launchterm.s0.failcallback",
+            [NSString stringWithFormat:@"%@ -%@", NSStringFromClass(object_getClass(delegate)), NSStringFromSelector(sel)]);
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - S0：装钩
+
+/// 全部 App 通用的 SDK 开屏入口（按名字精确探测，类不在场就跳过）。
+static NSArray<NSDictionary *> *FLEXingLATBuiltinSplashEntries(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    void (^add)(NSString *, NSString *, NSInteger) = ^(NSString *c, NSString *s, NSInteger k) {
+        [out addObject:@{@"class": c, @"selector": s, @"kind": @(k)}];
+    };
+    for (NSString *s in @[@"loadAd", @"loadAdAndShowInWindow:", @"loadAdAndShowInWindow:withBottomView:",
+                          @"loadAdAndShowInWindow:withBottomView:skipView:", @"loadFullScreenAd",
+                          @"loadFullScreenAdAndShowInWindow:"]) add(@"GDTSplashAd", s, 3);
+    add(@"GDTSplashAd", @"isAdValid", 1);
+    for (NSString *c in @[@"BUSplashAd", @"BUSplashAdView", @"BUNativeExpressSplashView",
+                          @"CSJSplashAd", @"ABUSplashAd", @"KSSplashAdView", @"WindSplashAd",
+                          @"GMSplashAd"]) {
+        add(c, @"loadAdData", 3);
+        add(c, @"isAdValid", 1);
+    }
+    for (NSString *s in @[@"load", @"loadAndDisplayUsingContainerView:", @"loadAndDisplayUsingKeyWindow:"])
+        add(@"BaiduMobAdSplash", s, 3);
+    for (NSString *c in @[@"MSSplashAd", @"MSAdSplash", @"JADSplashView", @"SigmobSplashAd",
+                          @"MTGSplashAD", @"MiAdSplashAd", @"PPSSplashAdLoader", @"BeiZiSplash"]) add(c, @"loadAd", 3);
+    add(@"CSJSplashView", @"isAdValid", 1);
+    return out;
+}
+
+static IMP FLEXingLATMakeIMP(Method m, NSInteger kind, NSString *label) {
+    char rt = FLEXingLATReturnType(m);
+    if (rt == '{' || rt == '(' || rt == '[') return NULL;   // 结构体返回不碰
+    unsigned int argc = method_getNumberOfArguments(m);
+    for (unsigned int a = 2; a < argc; a++) {
+        char t = FLEXingLATArgType(m, a);
+        if (t == '{' || t == '(' || t == '[') return NULL; // 结构体参数会打乱寄存器，放弃
+    }
+    BOOL truthy = (kind == 2);
+    if (kind == 2 && !FLEXingLATIntegralType(rt)) return NULL;
+    // 拦截类（3/4）统一走 x0 返回 0：浮点返回值在 d0，不适用，放弃。
+    if ((kind == 3 || kind == 4) && (rt == 'f' || rt == 'd')) return NULL;
+
+    // kind 4：找 dismiss / completion block 的整型寄存器序号（float 参数走 SIMD 寄存器，不占位）。
+    NSInteger blockSlot = -1;
+    if (kind == 4) {
+        NSInteger intSlot = 0;
+        for (unsigned int a = 2; a < argc; a++) {
+            char t = FLEXingLATArgType(m, a);
+            if (FLEXingLATArgIsBlock(m, a)) { blockSlot = intSlot; }
+            if (t != 'f' && t != 'd') intSlot++;
+        }
+        if (blockSlot > 5) blockSlot = -1;
+    }
+
+    if (kind == 3 || kind == 4) {
+        // void / 对象 / 整型返回都统一返回 0；拦截后异步通知失败 / 调 block。
+        NSInteger slot = blockSlot;
+        BOOL isLoad = (kind == 3);
+        return imp_implementationWithBlock(^long(__unsafe_unretained id self_,
+                                                 __unsafe_unretained id a1, __unsafe_unretained id a2,
+                                                 __unsafe_unretained id a3, __unsafe_unretained id a4,
+                                                 __unsafe_unretained id a5, __unsafe_unretained id a6) {
+            gLATS0Intercepts++;
+            if (isLoad) {
+                __weak id weakSelf = self_;
+                dispatch_async(dispatch_get_main_queue(), ^{ FLEXingLATNotifyLoadFailure(weakSelf); });
+            } else if (slot >= 0) {
+                __unsafe_unretained id raw = slot == 0 ? a1 : slot == 1 ? a2 : slot == 2 ? a3 :
+                                             slot == 3 ? a4 : slot == 4 ? a5 : a6;
+                id copied = raw ? [raw copy] : nil;   // 栈 block 必须同步 copy 才能异步调用
+                if (copied) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (FLEXingLATInvokeCompletionBlock(copied)) gLATDismissBlocks++;
+                    });
+                }
+            }
+            return 0;
+        });
+    }
+    // kind 1 / 2：按返回类型返回常量，不调原实现。
+    switch (rt) {
+        case 'v': return imp_implementationWithBlock(^(__unsafe_unretained id self_) { gLATS0Intercepts++; });
+        case 'f': return imp_implementationWithBlock(^float(__unsafe_unretained id self_) { gLATS0Intercepts++; return 0; });
+        case 'd': return imp_implementationWithBlock(^double(__unsafe_unretained id self_) { gLATS0Intercepts++; return 0; });
+        case 'B': return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self_) { gLATS0Intercepts++; return truthy; });
+        case '@': case '#': case ':': case '*': case '^':
+            return imp_implementationWithBlock(^id(__unsafe_unretained id self_) { gLATS0Intercepts++; return nil; });
+        default:
+            if (FLEXingLATIntegralType(rt))
+                return imp_implementationWithBlock(^long(__unsafe_unretained id self_) { gLATS0Intercepts++; return truthy ? 1 : 0; });
+            return NULL;
+    }
+}
+
+static BOOL FLEXingLATInstallEntry(NSDictionary *entry, NSString *tier) {
+    NSString *className = entry[@"class"];
+    NSString *selName = entry[@"selector"];
+    NSInteger kind = [entry[@"kind"] integerValue];
+    if (className.length == 0 || selName.length == 0 || kind <= 0) return NO;
+    BOOL meta = [className hasPrefix:@"+"];
+    NSString *bare = meta ? [className substringFromIndex:1] : className;
+    NSString *key = [NSString stringWithFormat:@"%@%@ %@", meta ? @"+" : @"-", bare, selName];
+    if ([FLEXingLATInstalledKeys() containsObject:key]) return NO;
+    Class cls = objc_getClass(bare.UTF8String);
+    if (!cls) return NO;
+    if (meta) cls = object_getClass(cls);
+    Method m = FLEXingLATFindMethod(cls, NSSelectorFromString(selName));
+    if (!m) return NO;
+    IMP imp = FLEXingLATMakeIMP(m, kind, key);
+    if (!imp) return NO;
+    IMP orig = method_setImplementation(m, imp);
+    FLEXingLATRegister(m, orig, key, NO);
+    [FLEXingLATInstalledKeys() addObject:key];
+    FLEXingLATNote(@"launchterm.install", [NSString stringWithFormat:@"%@ %@ kind=%ld", tier, key, (long)kind]);
+    return YES;
+}
+
+#pragma mark - 自动降级（崩溃即退档）
+
+static NSString *FLEXingLATStatePath(void) {
+    NSString *library = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    if (library.length == 0) return nil;
+    return [[library stringByAppendingPathComponent:@"Preferences"] stringByAppendingPathComponent:kFLEXingLATStateFile];
+}
+
+static NSMutableDictionary *FLEXingLATLoadState(void) {
+    NSString *path = FLEXingLATStatePath();
+    NSDictionary *d = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+    return [d isKindOfClass:NSDictionary.class] ? [d mutableCopy] : [NSMutableDictionary dictionary];
+}
+
+static void FLEXingLATSaveState(NSDictionary *state) {
+    NSString *path = FLEXingLATStatePath();
+    if (path.length == 0) return;
+    if (![state writeToFile:path atomically:YES]) {
+        FLEXingLATNote(@"launchterm.state.writefail", path);
+    }
+}
+
+/// 上次装了钩子却没活到稳定点 → 停用最高一档（强力档先退，其次 S0）。
+static void FLEXingLATApplyDowngrade(void) {
+    NSMutableDictionary *state = FLEXingLATLoadState();
+    NSArray *pending = state[@"pending"];
+    BOOL lastStable = [state[@"stable"] boolValue];
+    NSMutableArray *disabled = [state[@"disabled"] isKindOfClass:NSArray.class] ? [state[@"disabled"] mutableCopy] : [NSMutableArray array];
+    if ([pending isKindOfClass:NSArray.class] && pending.count > 0 && !lastStable) {
+        NSString *drop = [pending containsObject:@"strong"] && ![disabled containsObject:@"strong"] ? @"strong"
+                       : ([pending containsObject:@"s0"] && ![disabled containsObject:@"s0"] ? @"s0" : nil);
+        if (drop) {
+            [disabled addObject:drop];
+            gLATDowngradeNote = [NSString stringWithFormat:@"上次启动未到稳定点，已自动停用 %@", drop];
+            FLEXingLATNote(@"launchterm.downgrade", drop);
+        }
+    }
+    state[@"disabled"] = disabled;
+    FLEXingLATSaveState(state);
+    gLATStrongDisabled = [disabled containsObject:@"strong"];
+    gLATS0Disabled = [disabled containsObject:@"s0"];
+}
+
+static void FLEXingLATMarkPending(NSArray<NSString *> *tiers) {
+    NSMutableDictionary *state = FLEXingLATLoadState();
+    state[@"pending"] = tiers;
+    state[@"stable"] = @NO;
+    state[@"armedAt"] = @([NSDate date].timeIntervalSince1970);
+    FLEXingLATSaveState(state);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFLEXingLATStableDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSMutableDictionary *s = FLEXingLATLoadState();
+        s[@"stable"] = @YES;
+        s[@"pending"] = @[];
+        FLEXingLATSaveState(s);
+    });
+}
+
+#pragma mark - 安装 / 卸载
+
+void FLEXingLaunchAdTerminatorInstallForBundle(NSString *bundleID) {
+    if (bundleID.length == 0) return;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ FLEXingLaunchAdTerminatorInstallForBundle(bundleID); });
+        return;
+    }
+    static BOOL downgradeChecked = NO;
+    if (!downgradeChecked) { downgradeChecked = YES; FLEXingLATApplyDowngrade(); }
+
+    NSMutableArray<NSString *> *armed = [NSMutableArray array];
+    if (!gLATS0Disabled) {
+        NSMutableArray *entries = [NSMutableArray arrayWithArray:FLEXingLATBuiltinSplashEntries()];
+        [entries addObjectsFromArray:FLEXingExternalLexiconSplashEntriesForBundle(bundleID)];
+        NSInteger n = 0;
+        for (NSDictionary *e in entries) if (FLEXingLATInstallEntry(e, @"S0")) n++;
+        gLATS0Installed += n;
+        if (gLATS0Installed > 0) [armed addObject:@"s0"];
+    }
+    if (!gLATStrongDisabled) {
+        NSInteger n = 0;
+        for (NSDictionary *e in FLEXingExternalLexiconStrongEntriesForBundle(bundleID)) {
+            if (FLEXingLATInstallEntry(e, @"strong")) n++;
+        }
+        gLATStrongInstalled += n;
+        if (gLATStrongInstalled > 0) [armed addObject:@"strong"];
+    }
+    if (armed.count > 0) {
+        static BOOL pendingMarked = NO;
+        if (!pendingMarked) { pendingMarked = YES; FLEXingLATMarkPending(armed); }
+    }
+    FLEXingLATNote(@"launchterm.ready",
+        [NSString stringWithFormat:@"%@ s0=%ld strong=%ld s0Disabled=%d strongDisabled=%d", bundleID,
+         (long)gLATS0Installed, (long)gLATStrongInstalled, gLATS0Disabled, gLATStrongDisabled]);
+}
+
+static void FLEXingLATRestore(BOOL timersOnly) {
+    NSMutableArray *keep = [NSMutableArray array];
+    for (FLEXingLATHook *h in FLEXingLATHooks()) {
+        if (timersOnly && !h.timerHook) { [keep addObject:h]; continue; }
+        if (h.method && h.original) method_setImplementation(h.method, h.original);
+        if (!h.timerHook) {
+            [FLEXingLATInstalledKeys() removeObject:h.label];
+        }
+    }
+    [FLEXingLATHooks() setArray:keep];
+}
+
+void FLEXingLaunchAdTerminatorTeardown(void) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ FLEXingLaunchAdTerminatorTeardown(); });
+        return;
+    }
+    FLEXingLATRestore(NO);
+    gLATTimerArmed = NO;
+    gLATS0Installed = 0;
+    gLATStrongInstalled = 0;
+}
+
+#pragma mark - S2：定时器记录
+
+
+static void FLEXingLATRecordTimer(NSTimer *timer, id target, NSTimeInterval interval, BOOL repeats) {
+    if (!timer || !gLATTimerArmed || !repeats || interval <= 0 || interval > 1.1 || !target) return;
+    [gLATTimerLock lock];
+    if (gLATTimerTargets.count < 64) {
+        [gLATTimerTargets setObject:target forKey:timer];
+        gLATTimersCaptured++;
+    }
+    [gLATTimerLock unlock];
+}
+
+static void FLEXingLATHookTimerFactory(SEL sel, BOOL scheduled) {
+    Class meta = object_getClass(NSTimer.class);
+    Method m = class_getClassMethod(NSTimer.class, sel);   // 已确定的具体类，主线程，安全
+    if (!m) return;
+    typedef NSTimer *(*Factory)(id, SEL, NSTimeInterval, id, SEL, id, BOOL);
+    __block Factory orig = NULL;
+    IMP imp = imp_implementationWithBlock(^NSTimer *(__unsafe_unretained id self_, NSTimeInterval ti,
+                                                     __unsafe_unretained id target, SEL action,
+                                                     __unsafe_unretained id userInfo, BOOL repeats) {
+        NSTimer *timer = orig ? orig(self_, sel, ti, target, action, userInfo, repeats) : nil;
+        FLEXingLATRecordTimer(timer, target, ti, repeats);
+        return timer;
+    });
+    orig = (Factory)method_setImplementation(m, imp);
+    (void)meta; (void)scheduled;
+    FLEXingLATRegister(m, (IMP)orig, NSStringFromSelector(sel), YES);
+}
+
+void FLEXingLaunchAdTerminatorArmTimerCapture(void) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ FLEXingLaunchAdTerminatorArmTimerCapture(); });
+        return;
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gLATTimerLock = [NSLock new];
+        gLATTimerTargets = [NSMapTable weakToWeakObjectsMapTable];
+    });
+    if (gLATTimerArmed) return;
+    gLATTimerArmed = YES;
+    FLEXingLATHookTimerFactory(@selector(scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:), YES);
+    FLEXingLATHookTimerFactory(@selector(timerWithTimeInterval:target:selector:userInfo:repeats:), NO);
+    FLEXingLATNote(@"launchterm.timer.arm", @"");
+}
+
+void FLEXingLaunchAdTerminatorDisarmTimerCapture(void) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ FLEXingLaunchAdTerminatorDisarmTimerCapture(); });
+        return;
+    }
+    if (!gLATTimerArmed) return;
+    gLATTimerArmed = NO;
+    FLEXingLATRestore(YES);
+    FLEXingLATNote(@"launchterm.timer.disarm",
+        [NSString stringWithFormat:@"captured=%ld", (long)gLATTimersCaptured]);
+}
+
+/// 对开屏相关定时器连续 fire，直到它自己 invalidate（App 的倒计时走到 0 会自己收尾）。
+static NSInteger FLEXingLATFireSplashTimers(NSOrderedSet *owners) {
+    if (!gLATTimerTargets) return 0;
+    NSMutableArray<NSTimer *> *timers = [NSMutableArray array];
+    [gLATTimerLock lock];
+    for (NSTimer *t in gLATTimerTargets.keyEnumerator) {
+        id target = [gLATTimerTargets objectForKey:t];
+        if (!t.isValid || !target) continue;
+        BOOL related = [owners containsObject:target] ||
+                       FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(object_getClass(target)));
+        if (related) [timers addObject:t];
+    }
+    [gLATTimerLock unlock];
+    NSInteger fired = 0;
+    for (NSTimer *t in timers) {
+        for (NSInteger k = 0; k < 15 && t.isValid; k++) {
+            @try { [t fire]; fired++; } @catch (__unused NSException *e) { break; }
+        }
+    }
+    if (fired > 0) {
+        gLATTimerFires += fired;
+        FLEXingLATNote(@"launchterm.s2.fire", [NSString stringWithFormat:@"timers=%lu fires=%ld",
+                                               (unsigned long)timers.count, (long)fired]);
+    }
+    return fired;
+}
+
+#pragma mark - S1：拥有者链 + 结束方法
+
+static NSOrderedSet *FLEXingLATOwnersForAnchor(UIView *anchor, NSMapTable *delegateOf) {
+    NSMutableOrderedSet *owners = [NSMutableOrderedSet orderedSet];
+    NSMutableArray *adObjects = [NSMutableArray array];
+    UIResponder *r = anchor;
+    NSInteger depth = 0;
+    while (r && depth++ < 30) {
+        NSString *cn = NSStringFromClass(object_getClass(r));
+        if ([r isKindOfClass:UIViewController.class]) {
+            [owners addObject:r];
+            UIViewController *vc = (UIViewController *)r;
+            if (vc.presentingViewController) [owners addObject:vc.presentingViewController];
+            if (vc.parentViewController) [owners addObject:vc.parentViewController];
+            if (FLEXingLaunchAdTerminatorClassLooksLaunch(cn)) [adObjects addObject:r];
+        } else if (FLEXingLaunchAdTerminatorClassLooksLaunch(cn)) {
+            [owners addObject:r];
+            [adObjects addObject:r];
+        }
+        r = r.nextResponder;
+    }
+    UIWindow *window = anchor.window;
+    if (window) {
+        if (FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(window.class))) {
+            [owners addObject:window]; [adObjects addObject:window];
+        }
+        if (window.rootViewController) [owners addObject:window.rootViewController];
+    }
+    // 广告对象 / 广告 VC 的 delegate：SDK 结束回调的接收方
+    for (id obj in [adObjects copy]) {
+        id d = FLEXingLATDelegateOf(obj);
+        if (d && ![d isKindOfClass:UIView.class]) {
+            [owners addObject:d];
+            if (delegateOf && ![delegateOf objectForKey:d]) [delegateOf setObject:obj forKey:d];
+        }
+    }
+    id appDelegate = UIApplication.sharedApplication.delegate;
+    if (appDelegate) [owners addObject:appDelegate];
+    return owners;
+}
+
+static NSInteger FLEXingLATScoreEndSelector(NSString *name, BOOL isDelegate, BOOL isAppDelegate) {
+    NSString *lower = name.lowercaseString;
+    if ([lower hasPrefix:@"_"] || [lower hasPrefix:@"."] || [lower hasPrefix:@"add"]) return 0;
+    for (NSString *bad in @[@"will", @"should", @"can", @"layout", @"dealloc", @"load", @"request",
+                            @"present", @"appear", @"observer", @"animat", @"click", @"tap", @"touch",
+                            @"gesture", @"scroll", @"setup", @"init", @"fail", @"error", @"show",
+                            @"track", @"report", @"log", @"stat", @"cancelprevious"]) {
+        if ([lower containsString:bad]) return 0;
+    }
+    BOOL subject = [lower containsString:@"splash"] || [lower containsString:@"launch"] ||
+                   [lower containsString:@"advert"] || [lower containsString:@"startad"] ||
+                   [lower containsString:@"spad"] || FLEXingLATHasAdWord(name.UTF8String) ||
+                   [lower hasPrefix:@"ad"];
+    BOOL endWord = [lower containsString:@"close"] || [lower containsString:@"dismiss"] ||
+                   [lower containsString:@"finish"] || [lower containsString:@"skip"] ||
+                   [lower containsString:@"didend"] || [lower hasSuffix:@"end"] ||
+                   [lower containsString:@"timeover"] || [lower containsString:@"timeout"] ||
+                   [lower containsString:@"remove"] || [lower containsString:@"hide"];
+    BOOL enterMain = ([lower hasPrefix:@"enter"] || [lower hasPrefix:@"goto"] || [lower hasPrefix:@"jump"] ||
+                      [lower hasPrefix:@"go"] || [lower hasPrefix:@"show"]) &&
+                     ([lower containsString:@"main"] || [lower containsString:@"home"] ||
+                      [lower containsString:@"rootvc"] || [lower containsString:@"tabbar"]);
+    if (subject && endWord) return isDelegate ? 10 : 8;
+    if (enterMain && (isAppDelegate || isDelegate)) return 6;
+    return 0;
+}
+
+static NSHashTable *FLEXingLATEndFiredObjects(void) {
+    static NSHashTable *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+
+static NSInteger FLEXingLATInvokeEndMethods(NSOrderedSet *owners, NSMapTable *delegateOf) {
+    id appDelegate = UIApplication.sharedApplication.delegate;
+    NSInteger invoked = 0;
+    for (id owner in owners) {
+        if (invoked >= 2) break;
+        if ([FLEXingLATEndFiredObjects() containsObject:owner]) continue;
+        BOOL isDelegate = [delegateOf objectForKey:owner] != nil;
+        BOOL isAppDelegate = (owner == appDelegate);
+        id adObject = [delegateOf objectForKey:owner];
+        Class cls = object_getClass(owner);
+        SEL best = NULL; NSInteger bestScore = 0; unsigned int bestArgc = 0;
+        NSInteger guard = 0;
+        while (cls && guard++ < 4 && !FLEXingLATIsSystemClassName(class_getName(cls))) {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            for (unsigned int i = 0; i < count; i++) {
+                unsigned int argc = method_getNumberOfArguments(methods[i]);
+                if (argc > 4) continue;
+                BOOL ok = FLEXingLATReturnType(methods[i]) == 'v';
+                for (unsigned int a = 2; a < argc && ok; a++) if (FLEXingLATArgType(methods[i], a) != '@') ok = NO;
+                if (!ok) continue;
+                NSString *name = NSStringFromSelector(method_getName(methods[i]));
+                // AppDelegate 只认带开屏/广告主语或进主页语义的方法，2 参回调只给 delegate。
+                if (argc == 4 && !isDelegate && !isAppDelegate) continue;
+                NSInteger score = FLEXingLATScoreEndSelector(name, isDelegate, isAppDelegate);
+                if (score > bestScore) { bestScore = score; best = method_getName(methods[i]); bestArgc = argc - 2; }
+            }
+            free(methods);
+            cls = class_getSuperclass(cls);
+        }
+        if (!best) continue;
+        [FLEXingLATEndFiredObjects() addObject:owner];
+        @try {
+            if (bestArgc == 0) ((void (*)(id, SEL))objc_msgSend)(owner, best);
+            else if (bestArgc == 1) ((void (*)(id, SEL, id))objc_msgSend)(owner, best, adObject);
+            else ((void (*)(id, SEL, id, id))objc_msgSend)(owner, best, adObject, nil);
+            invoked++;
+            gLATEndCalls++;
+            FLEXingLATNote(@"launchterm.s1.end", [NSString stringWithFormat:@"%@ -%@",
+                           NSStringFromClass(object_getClass(owner)), NSStringFromSelector(best)]);
+        } @catch (__unused NSException *e) {}
+    }
+    return invoked;
+}
+
+BOOL FLEXingLaunchAdTerminatorFinishSplash(UIView *anchor, NSString **outLayer) {
+    if (!NSThread.isMainThread) return NO;
+    NSMapTable *delegateOf = [NSMapTable weakToWeakObjectsMapTable];
+    NSOrderedSet *owners = anchor ? FLEXingLATOwnersForAnchor(anchor, delegateOf)
+                                  : [NSOrderedSet orderedSetWithObject:((id)UIApplication.sharedApplication.delegate ?: (id)[NSNull null])];
+    NSInteger fired = FLEXingLATFireSplashTimers(owners);
+    NSInteger ended = 0;
+    if (fired == 0) ended = FLEXingLATInvokeEndMethods(owners, delegateOf);
+    if (outLayer) *outLayer = fired > 0 ? @"S2" : (ended > 0 ? @"S1" : nil);
+    return fired > 0 || ended > 0;
+}
+
+#pragma mark - 规则隐藏标记
+
+static const void *kFLEXingLATHiddenByRuleKey = &kFLEXingLATHiddenByRuleKey;
+
+void FLEXingLaunchAdTerminatorMarkViewHiddenByRule(UIView *view) {
+    if (!view) return;
+    objc_setAssociatedObject(view, kFLEXingLATHiddenByRuleKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+BOOL FLEXingLaunchAdTerminatorViewHiddenByRule(UIView *view) {
+    UIView *cursor = view;
+    NSInteger depth = 0;
+    while (cursor && depth++ < 10) {
+        if ([objc_getAssociatedObject(cursor, kFLEXingLATHiddenByRuleKey) boolValue]) return YES;
+        cursor = cursor.superview;
+    }
+    return NO;
+}
+
+#pragma mark - 诊断
+
+NSDictionary<NSString *, id> *FLEXingLaunchAdTerminatorDiagnostics(void) {
+    NSArray *log;
+    @synchronized ([NSNull null]) { log = [gLATLog copy] ?: @[]; }
+    NSMutableArray *hooks = [NSMutableArray array];
+    for (FLEXingLATHook *h in FLEXingLATHooks()) if (hooks.count < 80) [hooks addObject:h.label ?: @""];
+    return @{
+        @"s0Installed": @(gLATS0Installed),
+        @"strongInstalled": @(gLATStrongInstalled),
+        @"s0Disabled": @(gLATS0Disabled),
+        @"strongDisabled": @(gLATStrongDisabled),
+        @"downgrade": gLATDowngradeNote ?: @"",
+        @"s0Intercepts": @(gLATS0Intercepts),
+        @"failCallbacks": @(gLATFailCallbacks),
+        @"dismissBlocks": @(gLATDismissBlocks),
+        @"timersCaptured": @(gLATTimersCaptured),
+        @"timerFires": @(gLATTimerFires),
+        @"endCalls": @(gLATEndCalls),
+        @"hooks": hooks,
+        @"log": log,
+    };
+}

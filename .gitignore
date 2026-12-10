@@ -13,3 +13,6 @@ __pycache__/
 # 本地工具 / 记忆目录，不入库
 .trae/
 .workbuddy/
+.vscode/
+# 资料迁移：第三方 App 解包产物（dylib/plist）与崩溃附件不入库
+资料/_reverse/extracted/
