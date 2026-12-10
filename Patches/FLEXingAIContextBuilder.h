@@ -18,6 +18,8 @@ typedef NS_ENUM(NSUInteger, FLEXingAICapturePhase) {
     FLEXingAICapturePhaseObjectGraph,
     FLEXingAICapturePhaseClassIndex,
     FLEXingAICapturePhaseClassDetails,
+    /// 可选阶段：类引用图（ivar / property / 方法签名）。phase 仅在进程内用于进度显示，不持久化。
+    FLEXingAICapturePhaseClassReferences,
     FLEXingAICapturePhaseFinalizing,
 };
 

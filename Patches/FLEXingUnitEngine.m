@@ -223,6 +223,14 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
         rule.installStatus = [NSString stringWithFormat:@"不支持：%@", unsupported];
         return FLEXingUnitInstallResultUnsupportedSignature;
     }
+    // Class/CGRect 是新增的 ABI 敏感类型：条件拦截包装器只覆盖 void/id/BOOL/整型，
+    // 明确拒绝而不是静默生成一个装不上的规则。
+    if ((rule.valueType == FLEXingRuleValueTypeClass ||
+         rule.valueType == FLEXingRuleValueTypeCGRect) &&
+        rule.conditionKeyPath.length > 0) {
+        rule.installStatus = @"不支持：Class/CGRect 规则不支持条件拦截";
+        return FLEXingUnitInstallResultUnsupportedSignature;
+    }
 
     NSString *iKey = idempotentKey(rule.className, rule.selector, rule.isClassMethod);
 
@@ -404,6 +412,34 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
             imp = imp_implementationWithBlock(^id(__unsafe_unretained id self, ...) {
                 FLEXingTickHit(holder);
                 return retVal;
+            });
+        }
+    }
+
+    // ── Class 返回（#）───────────────────────────────────────────────────────
+    // 只对 valueType=FLEXingRuleValueTypeClass 且 abiValidated 的规则生效；
+    // 旧规则即使签名是 # 也继续走原来的拒绝路径，不会被悄悄改写语义。
+    else if (retType[0] == '#') {
+        if (rule.abiValidated && rule.valueType == FLEXingRuleValueTypeClass &&
+            (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue)) {
+            Class classVal = FLEXingRuleClassFromLiteral(valStr);
+            imp = imp_implementationWithBlock(^Class(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
+                return classVal;
+            });
+        }
+    }
+
+    // ── CGRect 返回 ───────────────────────────────────────────────────────────
+    // 精确匹配 @encode(CGRect) 才放行；其他结构体一律不生成 IMP。
+    else if (retType[0] == '{' &&
+             strncmp(retType, @encode(CGRect), strlen(@encode(CGRect))) == 0) {
+        if (rule.abiValidated && rule.valueType == FLEXingRuleValueTypeCGRect &&
+            (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue)) {
+            CGRect rectVal = FLEXingRuleCGRectFromLiteral(valStr);
+            imp = imp_implementationWithBlock(^CGRect(__unsafe_unretained id self, ...) {
+                FLEXingTickHit(holder);
+                return rectVal;
             });
         }
     }

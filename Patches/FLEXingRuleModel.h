@@ -57,9 +57,12 @@ typedef NS_ENUM(NSInteger, FLEXingRuleValueType) {
     FLEXingRuleValueTypeObject,     // id / nil
     FLEXingRuleValueTypeBoolean,    // BOOL
     FLEXingRuleValueTypeInteger,    // int / NSInteger
-    FLEXingRuleValueTypeFloating,   // float / double（阶段1拒绝结构体）
+    FLEXingRuleValueTypeFloating,   // float / double
     FLEXingRuleValueTypeString,     // NSString 字面量
     FLEXingRuleValueTypeNull,       // nil / NULL
+    // 追加值，绝不改动 0~6 的数值：旧规则 / 订阅 / AI 规则全部保持原样。
+    FLEXingRuleValueTypeClass,      // Class（#）：value 为类名字符串，解析失败返回 Nil
+    FLEXingRuleValueTypeCGRect,     // CGRect：value 为 "{x,y,w,h}" 或 NSStringFromCGRect
 };
 
 // 规则来源
@@ -153,6 +156,15 @@ NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type);
 NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type);
 /// 可枚举取值（BOOL → YES/NO，Null → nil）；其他类型返回空数组，表示需要文本输入。
 NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType type);
+
+/// 新增 ABI 敏感类型的字面量解析（引擎和编辑器共用同一份口径）。
+/// Class：类名字符串 → NSClassFromString，找不到返回 Nil；"nil" 也返回 Nil。
+Class FLEXingRuleClassFromLiteral(NSString * _Nullable literal);
+/// CGRect：接受 "{x,y,w,h}" 与 NSStringFromCGRect 的 "{{x,y},{w,h}}"，失败返回 CGRectZero。
+/// 仅当 typeEncoding 精确匹配 @encode(CGRect) 时才允许安装，其他结构体一律拒绝。
+CGRect FLEXingRuleCGRectFromLiteral(NSString * _Nullable literal);
+/// 该 typeEncoding 是否为受支持的 CGRect 返回值（含紧随其后的偏移数字）。
+BOOL FLEXingRuleTypeEncodingIsCGRect(NSString * _Nullable encoding);
 
 
 // ─── L3 回收目标记录 ────────────────────────────────────────────────────────

@@ -23,6 +23,8 @@
 #import <dlfcn.h>
 #import <math.h>
 #import <sys/utsname.h>
+#import <ctype.h>
+#import <string.h>
 
 #pragma mark - 采集预算（集中定义，便于按机型调整）
 
@@ -49,6 +51,14 @@ static const NSUInteger kFLEXingAIClassBatchSize        = 20;
 /// 单个「广告模块」最多补多少个类：自营广告 SDK 的模块体量通常 300~600 个类
 /// （虎扑 HCADManager 是 459 个），留这个上限只防极端 App 把整个模块塞进来。
 static const NSUInteger kFLEXingAIMaxAdChainClasses     = 600;
+
+// 可选阶段：类引用图。只扫非系统类，硬预算 + 每批 10 类让出主线程；
+// 目标是补「持有广告 SDK 对象但类名不像广告」的宿主类，不是全类表穷举。
+static const NSUInteger kFLEXingAIMaxRefTargets         = 24;
+static const NSUInteger kFLEXingAIMaxRefScanClasses     = 800;
+static const NSUInteger kFLEXingAIRefBatchSize          = 10;
+static const NSUInteger kFLEXingAIMaxRefRows            = 120;
+static const NSUInteger kFLEXingAIMaxRefTypeRows        = 30;
 
 /// 定义在文件后部（自诊断一节），这里先声明，供类索引阶段挑选广告链路类使用。
 static BOOL FLEXingAILooksLikeAdClass(NSString *name);
@@ -269,6 +279,24 @@ static NSData *FLEXingAIScreenshot(NSArray<UIWindow *> *windows) {
     }
 }
 
+/// 类型编码里是否精确提到某个类名（前后必须是非标识符字符）。
+/// 直接用 containsString 会把 AD 命中 Adapter/Address，污染整个引用图。
+static BOOL FLEXingAIEncodingMentionsClass(const char *encoding, NSString *className) {
+    if (encoding == NULL || className.length == 0) return NO;
+    const char *needle = className.UTF8String;
+    size_t length = strlen(needle);
+    const char *cursor = encoding;
+    while ((cursor = strstr(cursor, needle)) != NULL) {
+        char before = (cursor > encoding) ? cursor[-1] : '\0';
+        char after = cursor[length];
+        BOOL leftOK = !(isalnum((unsigned char)before) || before == '_');
+        BOOL rightOK = !(isalnum((unsigned char)after) || after == '_');
+        if (leftOK && rightOK) return YES;
+        cursor += length;
+    }
+    return NO;
+}
+
 static NSString *FLEXingAIDeclaredClassFromEncoding(NSString *encoding) {
     if (encoding.length < 2 || ![encoding hasPrefix:@"@"]) return @"";
     NSString *inner = [encoding substringFromIndex:1];
@@ -388,6 +416,12 @@ static NSMutableSet *gFLEXingAIActiveSessions;
 @property (nonatomic) NSUInteger detailedHead;
 @property (nonatomic) NSUInteger methodCount;
 
+// 可选阶段：类引用图
+@property (nonatomic, copy) NSArray<NSString *> *refTargets;
+@property (nonatomic, copy) NSArray<NSString *> *refScanNames;
+@property (nonatomic) NSUInteger refHead;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *refByTarget;
+
 @property (nonatomic, strong) NSDateFormatter *dateFormatter;
 @property (nonatomic, strong) NSDateFormatter *isoFormatter;
 
@@ -429,6 +463,9 @@ static NSMutableSet *gFLEXingAIActiveSessions;
         _detailedNames = @[];
         _adChainNames = @[];
         _systemEvidenceNames = @[];
+        _refTargets = @[];
+        _refScanNames = @[];
+        _refByTarget = [NSMutableDictionary dictionary];
 
         _dateFormatter = [[NSDateFormatter alloc] init];
         _dateFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -491,6 +528,9 @@ static NSMutableSet *gFLEXingAIActiveSessions;
             break;
         case FLEXingAICapturePhaseClassDetails:
             [self collectClassDetailsBatch];
+            break;
+        case FLEXingAICapturePhaseClassReferences:
+            [self collectClassReferencesBatch];
             break;
         case FLEXingAICapturePhaseFinalizing:
             [self finish];
@@ -1286,11 +1326,181 @@ static NSArray<NSString *> *FLEXingAIAdChainClassNames(NSArray<NSDictionary *> *
     [self reportDone:self.detailedHead total:MAX(totalNames, 1)
              message:[NSString stringWithFormat:@"类元数据：%lu / %lu", (unsigned long)self.detailedHead, (unsigned long)totalNames]];
     if (self.detailedHead >= totalNames) {
+        // 可选阶段：类引用图。prepare 内部会在无目标 / 已超预算时直接转 Finalizing。
+        [self prepareClassReferences];
+    }
+}
+
+#pragma mark - 可选阶段：类引用图（谁持有广告类对象）
+
+/// 只从已证实在场的广告类里挑目标；扫描范围限定非系统类，避免把 UIKit 全量扫一遍。
+- (void)prepareClassReferences {
+    if (!self.intent.includeClassReferences) {
+        self.phase = FLEXingAICapturePhaseFinalizing;
+        return;
+    }
+
+    NSMutableOrderedSet<NSString *> *targets = [NSMutableOrderedSet orderedSet];
+    // 目标必须是「非系统类且当前在场」。若把 UIView 之类放进目标，全 App 类都会命中，
+    // 120 条行预算会被无意义结果占满，真正的广告宿主类反而看不到。
+    BOOL (^isPresentAppClass)(NSString *) = ^BOOL(NSString *name) {
+        if (name.length == 0 || !self.classObjects[name]) return NO;
+        Class cls = NSClassFromString(name);
+        return cls && !FLEXingAIIsSystemImage(FLEXingAIClassImagePath(cls));
+    };
+    for (NSString *name in self.adChainNames) {
+        if (targets.count >= kFLEXingAIMaxRefTargets) break;
+        if (isPresentAppClass(name)) [targets addObject:name];
+    }
+    for (NSString *name in self.intent.focusClassNames) {
+        if (targets.count >= kFLEXingAIMaxRefTargets) break;
+        if (isPresentAppClass(name) &&
+            (FLEXingAILooksLikeAdClass(name) || [self.adChainNames containsObject:name])) {
+            [targets addObject:name];
+        }
+    }
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    for (NSString *name in FLEXingExternalLexiconAdClassesForBundle(bundleID)) {
+        if (targets.count >= kFLEXingAIMaxRefTargets) break;
+        NSString *bare = [name hasPrefix:@"+"] ? [name substringFromIndex:1] : name;
+        if (isPresentAppClass(bare)) [targets addObject:bare];
+    }
+    self.refTargets = targets.array;
+
+    // loadedClassIndex 已按类名排序；只扫第三方类（isSystemImage=NO）。
+    NSMutableArray<NSString *> *scan = [NSMutableArray arrayWithCapacity:kFLEXingAIMaxRefScanClasses];
+    for (NSDictionary *entry in self.loadedClassIndex) {
+        if (scan.count >= kFLEXingAIMaxRefScanClasses) break;
+        if ([entry[@"isSystemImage"] boolValue]) continue;
+        NSString *name = entry[@"className"];
+        if (name.length > 0) [scan addObject:name];
+    }
+    if (scan.count > kFLEXingAIMaxRefScanClasses) {
+        [self markTruncated:[NSString stringWithFormat:@"类引用扫描上限 %lu 个第三方类",
+                             (unsigned long)kFLEXingAIMaxRefScanClasses]];
+    }
+    self.refScanNames = scan.copy;
+    self.refHead = 0;
+    self.refByTarget = [NSMutableDictionary dictionary];
+
+    if (self.refTargets.count == 0 || self.refScanNames.count == 0) {
+        self.phase = FLEXingAICapturePhaseFinalizing;
+        return;
+    }
+    self.phase = FLEXingAICapturePhaseClassReferences;
+}
+
+/// 记录一条引用：按目标类名聚合来源类与通道（ivar / property / method）。
+- (void)noteClassReferenceFrom:(NSString *)sourceClass
+                      encoding:(const char *)encoding
+                       channel:(NSString *)channel {
+    for (NSString *target in self.refTargets) {
+        if (!FLEXingAIEncodingMentionsClass(encoding, target)) continue;
+        NSMutableArray<NSString *> *channels = self.refByTarget[target];
+        if (!channels) {
+            channels = [NSMutableArray array];
+            self.refByTarget[target] = channels;
+        }
+        // 同一来源类只记一次，但允许多个通道。
+        NSString *entry = [NSString stringWithFormat:@"%@|%@", sourceClass, channel];
+        if (![channels containsObject:entry]) [channels addObject:entry];
+        if (channels.count >= kFLEXingAIMaxRefRows) break;
+    }
+}
+
+/// 每批 10 个类，主线程执行；step 顶部的 cancelCheck 在每批之间生效。
+/// class_copyIvarList / class_copyPropertyList / class_copyMethodList 不会触发
+/// resolveInstanceMethod: / +initialize，符合后台扫描的安全替代口径。
+- (void)collectClassReferencesBatch {
+    NSUInteger processed = 0;
+    while (processed < kFLEXingAIRefBatchSize && self.refHead < self.refScanNames.count) {
+        @autoreleasepool {
+            NSString *name = self.refScanNames[self.refHead++];
+            processed++;
+            NSValue *value = self.classObjects[name];
+            Class cls = value ? (__bridge Class)[value pointerValue] : NSClassFromString(name);
+            if (!cls || cls == NSObject.class) continue;
+
+            unsigned int ivarCount = 0;
+            Ivar *ivars = class_copyIvarList(cls, &ivarCount);
+            for (unsigned int i = 0; i < ivarCount && i < kFLEXingAIMaxRefTypeRows; i++) {
+                [self noteClassReferenceFrom:name
+                                    encoding:ivar_getTypeEncoding(ivars[i])
+                                     channel:@"ivar"];
+            }
+            free(ivars);
+
+            unsigned int propertyCount = 0;
+            objc_property_t *properties = class_copyPropertyList(cls, &propertyCount);
+            for (unsigned int i = 0; i < propertyCount && i < kFLEXingAIMaxRefTypeRows; i++) {
+                [self noteClassReferenceFrom:name
+                                    encoding:property_getAttributes(properties[i])
+                                     channel:@"property"];
+            }
+            free(properties);
+
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(cls, &methodCount);
+            for (unsigned int i = 0; i < methodCount && i < kFLEXingAIMaxRefTypeRows; i++) {
+                [self noteClassReferenceFrom:name
+                                    encoding:method_getTypeEncoding(methods[i])
+                                     channel:@"method"];
+            }
+            free(methods);
+        }
+    }
+    [self reportDone:self.refHead total:MAX(self.refScanNames.count, 1)
+             message:[NSString stringWithFormat:@"类引用图：%lu / %lu",
+                      (unsigned long)self.refHead, (unsigned long)self.refScanNames.count]];
+
+    BOOL hitRowLimit = NO;
+    for (NSArray *channels in self.refByTarget.allValues) {
+        if (channels.count >= kFLEXingAIMaxRefRows) { hitRowLimit = YES; break; }
+    }
+    if (hitRowLimit) {
+        [self markTruncated:[NSString stringWithFormat:@"类引用图每目标上限 %lu 条，已提前停止",
+                             (unsigned long)kFLEXingAIMaxRefRows]];
+        self.refHead = self.refScanNames.count;
+    }
+    if (self.refHead >= self.refScanNames.count) {
         self.phase = FLEXingAICapturePhaseFinalizing;
     }
 }
 
 #pragma mark - 完成组装
+
+/// 把内存聚合结果转成可导出的 referencedBy 数组；纯内存归纳，不访问运行时对象。
+static NSArray<NSDictionary *> *FLEXingAIClassReferenceRows(NSDictionary<NSString *, NSArray<NSString *> *> *byTarget) {
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    for (NSString *target in byTarget) {
+        NSArray<NSString *> *entries = byTarget[target];
+        if (entries.count == 0) continue;
+        NSMutableArray<NSDictionary *> *sources = [NSMutableArray arrayWithCapacity:entries.count];
+        for (NSString *entry in entries) {
+            NSRange sep = [entry rangeOfString:@"|" options:NSBackwardsSearch];
+            if (sep.location == NSNotFound) continue;
+            NSString *source = [entry substringToIndex:sep.location];
+            NSString *channel = [entry substringFromIndex:sep.location + 1];
+            [sources addObject:@{@"className": source, @"channel": channel}];
+        }
+        if (sources.count == 0) continue;
+        [rows addObject:@{
+            @"className": target,
+            @"referencedByCount": @(sources.count),
+            @"referencedBy": sources.copy
+        }];
+    }
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSInteger left = [a[@"referencedByCount"] integerValue];
+        NSInteger right = [b[@"referencedByCount"] integerValue];
+        if (left != right) return left > right ? NSOrderedAscending : NSOrderedDescending;
+        return [a[@"className"] compare:b[@"className"]];
+    }];
+    if (rows.count > kFLEXingAIMaxRefRows) {
+        return [rows subarrayWithRange:NSMakeRange(0, kFLEXingAIMaxRefRows)];
+    }
+    return rows.copy;
+}
 
 // ─── 导出包自诊断（批次 4）──────────────────────────────────────────────
 // 全部基于「已经采集到内存里的数据」做纯计算：不访问运行时对象、不解引用 ivar、
@@ -2065,6 +2275,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
     NSArray *candidateSelectors = @[];
     NSArray *adCandidates = @[];
     NSArray *fullPageAdSlots = @[];
+    NSArray *classReferences = @[];
     NSDictionary *truncation = @{};
     @try {
         NSArray *focusNames = self.intent.focusClassNames ?: @[];
@@ -2084,6 +2295,9 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
                                                            existingRuleDictionaries, 200) ?: @[];
         adCandidates = FLEXingAIAdCandidateRows(self.windowNodes ?: @[], 120) ?: @[];
         fullPageAdSlots = FLEXingAIFullPageAdSlotRows(self.windowNodes ?: @[], 24) ?: @[];
+        if (self.intent.includeClassReferences) {
+            classReferences = FLEXingAIClassReferenceRows(self.refByTarget ?: @{}) ?: @[];
+        }
         truncation = FLEXingAITruncationInfo(self.bundle.truncated, self.limitNotes ?: @[],
                                             self.loadedClassIndex.count, self.detailedClasses.count,
                                             self.nodeCounter, self.objectRows.count, self.methodCount) ?: @{};
@@ -2117,6 +2331,19 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
             mutableCoverage[@"recommendations"] = recs;
             coverage = mutableCoverage;
         }
+        // 类引用图补的是「类名不像广告、但持有广告对象」的宿主类：
+        // 这些类通常才是插入点 / 数据源，单看类名和视图树会漏掉。
+        if (classReferences.count > 0) {
+            NSMutableDictionary *mutableCoverage = [coverage mutableCopy];
+            NSArray *old = [mutableCoverage[@"recommendations"] isKindOfClass:NSArray.class]
+                ? mutableCoverage[@"recommendations"] : @[];
+            NSMutableArray *recs = [NSMutableArray arrayWithArray:old];
+            [recs addObject:[NSString stringWithFormat:
+                @"runtime.classReferences 给出 %lu 个广告类被哪些第三方类持有（ivar / property / 方法签名）。优先核对 referencedByCount 高的宿主类：它们往往才是广告插入点或数据源，类名本身不带广告语义，单看 detailedClasses 会漏。引用只是候选证据，安装前仍需按现有规则校验 typeEncoding 与 ABI。",
+                (unsigned long)classReferences.count]];
+            mutableCoverage[@"recommendations"] = recs;
+            coverage = mutableCoverage;
+        }
     } @catch (NSException *exception) { }
 
     struct utsname systemInfo;
@@ -2132,7 +2359,7 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         @"capabilities": @[@"focusCoverageDiagnostics", @"candidateSelectors",
                            @"structuredTruncation", @"ruleSummary", @"adCandidateIndex",
                            @"webContentIndex", @"adIdentityGetters", @"adChainClassIndex",
-                           @"fullPageAdSlotIndex"],
+                           @"fullPageAdSlotIndex", @"classReferenceIndex"],
         @"hint": @"本包是只读运行时快照；所有结论必须基于 viewTree / runtime / existingRules 中的真实证据。"
     };
     root[@"capture"] = @{
@@ -2152,6 +2379,9 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
             @"maxViewDepth": @(kFLEXingAIMaxViewDepth),
             @"maxIvarRows": @(kFLEXingAIMaxIvarRows),
             @"maxDetailedClasses": @(kFLEXingAIMaxDetailedClasses),
+            @"maxClassReferenceTargets": @(kFLEXingAIMaxRefTargets),
+            @"maxClassReferenceScanClasses": @(kFLEXingAIMaxRefScanClasses),
+            @"classReferencesEnabled": @(self.intent.includeClassReferences),
             @"ivarValueMode": @"declared-only-no-dereference"
         },
         @"truncation": truncation,
@@ -2179,7 +2409,9 @@ static NSDictionary *FLEXingAITruncationInfo(BOOL truncated, NSArray *notes,
         @"detailedClassCount": @(self.detailedClasses.count),
         @"methodCount": @(self.methodCount),
         @"loadedClasses": self.loadedClassIndex ?: @[],
-        @"detailedClasses": self.detailedClasses ?: @[]
+        @"detailedClasses": self.detailedClasses ?: @[],
+        @"classReferences": classReferences,
+        @"classReferencesNote": @"广告类被哪些第三方类持有：通道 ivar=实例变量类型，property=属性声明，method=方法签名。引用只是候选证据，不等于该宿主一定参与展示；安装规则前仍需运行时复核。"
     };
     root[@"existingRules"] = existingRuleDictionaries;
     root[@"coverage"] = coverage;

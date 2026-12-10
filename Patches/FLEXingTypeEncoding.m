@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingTypeEncoding.h"
+#import "FLEXingRuleModel.h"
 
 // 阶段1支持的签名白名单
 // 返回类型：v(void) @(id) B(BOOL) i(int) l(long) q(long long) I(uint) L(ulong) Q(ulonglong) c(char) s(short) f(float) d(double)
@@ -12,7 +13,7 @@
 static BOOL isSupportedReturnType(char c) {
     // 允许: void, id, BOOL, 整型族, char, short, float/double
     // CGFloat 在 64 位上编码为 'd'，是去占位空间最常用的返回值类型。
-    return (c == 'v' || c == '@' || c == 'B' ||
+    return (c == 'v' || c == '@' || c == 'B' || c == '#' ||
             c == 'i' || c == 'l' || c == 'q' ||
             c == 'I' || c == 'L' || c == 'Q' ||
             c == 'c' || c == 's' ||
@@ -27,6 +28,26 @@ static BOOL isSupportedArgType(char c) {
             c == ':');  // SEL 也允许
 }
 
+/// 返回类型编码占用长度：结构体需要整段跳过，否则 {CGRect=...} 里的 '{' '=' 会被
+/// 误当成参数类型，把刚放行的 CGRect 又判成「结构体参数」。
+static NSUInteger FLEXingAIReturnTypeLength(const char *enc) {
+    NSUInteger i = 0;
+    while (enc[i] != '\0') {
+        if (enc[i] == '{' || enc[i] == '(') {
+            int depth = 0;
+            while (enc[i] != '\0') {
+                if (enc[i] == '{' || enc[i] == '(') depth++;
+                if (enc[i] == '}' || enc[i] == ')') depth--;
+                i++;
+                if (depth == 0) break;
+            }
+            break;
+        }
+        i++;
+    }
+    return i;
+}
+
 @implementation FLEXingTypeEncoding
 
 + (nullable NSString *)unsupportedReasonForTypeEncoding:(NSString *)encoding {
@@ -34,7 +55,11 @@ static BOOL isSupportedArgType(char c) {
     const char *enc = encoding.UTF8String;
     char retType = enc[0];
 
-    if (retType == '{') return @"不支持结构体返回值（阶段2实现）";
+    // 只对精确 CGRect 开口子：任意 struct 返回仍拒绝，避免 ABI 猜错。
+    if (retType == '{') {
+        if (FLEXingRuleTypeEncodingIsCGRect(encoding)) return nil;
+        return @"不支持结构体返回值（仅精确 CGRect 可用）";
+    }
     if (retType == '(') return @"不支持联合体返回值";
     if (retType == 'b') return @"不支持位域返回值";
     if (retType == '^') return @"不支持指针返回值（阶段2实现）";
@@ -44,7 +69,7 @@ static BOOL isSupportedArgType(char c) {
     // 格式：return_type [offset] self_type(_cmd_type) [arg_type [offset]]*
     NSInteger argCount = 0;
     BOOL parsingOffset = NO;
-    for (NSInteger i = 1; enc[i] != '\0'; i++) {
+    for (NSInteger i = (NSInteger)FLEXingAIReturnTypeLength(enc); enc[i] != '\0'; i++) {
         char c = enc[i];
         if (c >= '0' && c <= '9') { parsingOffset = YES; continue; }
         parsingOffset = NO;
@@ -71,7 +96,9 @@ static BOOL isSupportedArgType(char c) {
         @"f": @"float", @"d": @"double",
     };
     char ret = encoding.UTF8String[0];
-    NSString *retStr = map[[NSString stringWithFormat:@"%c", ret]] ?: [NSString stringWithFormat:@"'%c'", ret];
+    NSString *retStr = nil;
+    if (ret == '{' && FLEXingRuleTypeEncodingIsCGRect(encoding)) retStr = @"CGRect";
+    if (!retStr) retStr = map[[NSString stringWithFormat:@"%c", ret]] ?: [NSString stringWithFormat:@"'%c'", ret];
     return [NSString stringWithFormat:@"(%@)方法", retStr];
 }
 

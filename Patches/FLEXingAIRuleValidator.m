@@ -262,8 +262,11 @@ static NSDictionary *FLEXingAIMatchingView(NSArray<NSDictionary *> *nodes,
                 [rejected addObject:@{@"index": @(index + 1), @"clientRuleId": clientID, @"reason": @"action 与 layer 不匹配；PersistentHidden 属于 L2"}];
                 continue;
             }
+            // 7=Class / 8=CGRect 只允许实机手选方法并确认 ABI 后由 UI 生成，
+            // AI 导入路径不接受：生成端拿不到真实 typeEncoding，猜错会直接崩宿主。
             if (valueType < FLEXingRuleValueTypeVoid || valueType > FLEXingRuleValueTypeNull) {
-                [rejected addObject:@{@"index": @(index + 1), @"clientRuleId": clientID, @"reason": @"valueType 不在 0~6 范围内"}];
+                [rejected addObject:@{@"index": @(index + 1), @"clientRuleId": clientID,
+                                      @"reason": @"valueType 不在 0~6；Class/CGRect 仅支持手选方法后由 UI 生成"}];
                 continue;
             }
             if (adTypeNumber.integerValue < FLEXingAdTypeNone || adTypeNumber.integerValue > FLEXingAdTypeEmbedded ||

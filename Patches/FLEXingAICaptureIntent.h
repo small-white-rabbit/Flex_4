@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 文本脱敏（手机号 / 邮箱 / 证件号）。
 @property (nonatomic) BOOL privacyRedact;
 
+/// 可选阶段：扫描「哪些类持有广告类对象」（ivar / property / 方法签名三通道）。
+/// 默认开启；严格预算且可随时取消，关闭后不产生 runtime.classReferences。
+@property (nonatomic) BOOL includeClassReferences;
+
 - (NSDictionary *)dictionaryRepresentation;
 
 /// 始终允许导出：描述与关注类都允许为空（留空即导出完整当前页面）。

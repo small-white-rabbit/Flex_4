@@ -13,6 +13,7 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingTypeEncoding.h"
 #import <objc/runtime.h>
+#import <string.h>
 
 // ─── 前向声明（方法列表页在本文件后段定义）────────────────────────────────────
 @interface FLEXingMethodListController : UITableViewController
@@ -724,10 +725,86 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 // ─── FLEXingRuleQuickConfirmController（快速确认页）──────────────────────────
 
 typedef NS_ENUM(NSInteger, _QCSection) {
-    _QCSectionMethod  = 0,   // 只读：类名 / selector / typeEncoding
-    _QCSectionAction  = 1,   // action 选择 + abiValidated 开关
+    _QCSectionMethod  = 0,   // 只读：类名 / selector / typeEncoding / Hook 模板
+    _QCSectionAction  = 1,   // action + 值类型 + 字面量 + abiValidated
     _QCSectionSave    = 2,   // 保存按钮
 };
+
+/// 按方法实际返回类型给出允许的值类型；不列出与 ABI 不符的选项。
+static NSArray<NSNumber *> *FLEXingQCAllowedValueTypes(NSString *encoding) {
+    char ret = encoding.UTF8String[0];
+    if (ret == '#') {
+        return @[@(FLEXingRuleValueTypeClass), @(FLEXingRuleValueTypeNull)];
+    }
+    if (FLEXingRuleTypeEncodingIsCGRect(encoding)) {
+        return @[@(FLEXingRuleValueTypeCGRect)];
+    }
+    if (ret == '@') {
+        return @[@(FLEXingRuleValueTypeObject), @(FLEXingRuleValueTypeString), @(FLEXingRuleValueTypeNull)];
+    }
+    if (ret == 'B' || ret == 'c' || ret == 'C') {
+        return @[@(FLEXingRuleValueTypeBoolean), @(FLEXingRuleValueTypeInteger)];
+    }
+    if (ret == 'f' || ret == 'd') {
+        return @[@(FLEXingRuleValueTypeFloating)];
+    }
+    if (ret == 'i' || ret == 'I' || ret == 's' || ret == 'S' ||
+        ret == 'l' || ret == 'L' || ret == 'q' || ret == 'Q') {
+        return @[@(FLEXingRuleValueTypeInteger), @(FLEXingRuleValueTypeBoolean)];
+    }
+    return @[@(FLEXingRuleValueTypeVoid)];
+}
+
+/// 把 Objective-C typeEncoding 切成类型 token（跳过数字偏移，结构体/带引号类名整段保留）。
+static NSArray<NSString *> *FLEXingQCTypeTokens(NSString *encoding) {
+    const char *s = encoding.UTF8String;
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    for (const char *p = s; *p != '\0'; ) {
+        if (*p >= '0' && *p <= '9') { p++; continue; }
+        char c = *p;
+        NSUInteger len = 1;
+        if (c == '{' || c == '(') {
+            char open = c, close = (c == '{') ? '}' : ')';
+            int depth = 0;
+            const char *cursor = p;
+            while (*cursor != '\0') {
+                if (*cursor == open) depth++;
+                if (*cursor == close) depth--;
+                cursor++;
+                if (depth == 0) break;
+            }
+            if (depth == 0) len = (NSUInteger)(cursor - p);
+        } else if (c == '@' && p[1] == '"') {
+            const char *end = strchr(p + 2, '"');
+            if (end) len = (NSUInteger)(end - p + 2);
+        }
+        char buffer[256];
+        NSUInteger copyLen = MIN(len, sizeof(buffer) - 1);
+        memcpy(buffer, p, copyLen);
+        buffer[copyLen] = '\0';
+        [tokens addObject:[NSString stringWithUTF8String:buffer]];
+        p += len;
+    }
+    return tokens;
+}
+
+/// 类型编码 → Logos 声明类型。未识别的类型退回 id，并 deliberately 不生成 %orig 返回值。
+static NSString *FLEXingQCHookType(NSString *token) {
+    char c = token.UTF8String[0];
+    switch (c) {
+        case 'v': return @"void";
+        case '#': return @"Class";
+        case 'B': case 'c': case 'C': return @"BOOL";
+        case 'i': case 'I': case 's': case 'S': return @"int";
+        case 'l': case 'L': return @"long";
+        case 'q': case 'Q': return @"long long";
+        case 'f': return @"float";
+        case 'd': return @"double";
+        case ':': return @"SEL";
+        case '{': return FLEXingRuleTypeEncodingIsCGRect(token) ? @"CGRect" : @"id";
+        default:  return @"id";
+    }
+}
 
 @interface FLEXingRuleQuickConfirmController ()
 @property (nonatomic, strong) _FLEXingMethodEntry *entry;
@@ -776,15 +853,19 @@ typedef NS_ENUM(NSInteger, _QCSection) {
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     if (s == _QCSectionAction) {
-        return @"ABI已验证：表示你已在实机确认此方法签名与 typeEncoding 一致，安装时才允许激活规则。";
+        return @"ABI已验证：表示你已在实机确认此方法签名与 typeEncoding 一致，安装时才允许激活规则。Class/CGRect 只在 ABI 已验证且返回类型精确匹配时才会安装。";
     }
     return nil;
 }
 
+- (BOOL)_showsValueRows {
+    return _draft.action == FLEXingRuleActionReturnValue;
+}
+
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     switch (s) {
-        case _QCSectionMethod: return 3; // className, selector, typeEncoding
-        case _QCSectionAction: return 2; // action, abiValidated
+        case _QCSectionMethod: return 4; // className, selector, typeEncoding, Hook 模板
+        case _QCSectionAction: return [self _showsValueRows] ? 4 : 2; // action, [valueType, value,] abiValidated
         case _QCSectionSave:   return 1; // 保存
         default: return 0;
     }
@@ -803,6 +884,14 @@ typedef NS_ENUM(NSInteger, _QCSection) {
             } else if (ip.row == 1) {
                 cell.textLabel.text = _draft.isClassMethod ? @"方法（+）" : @"方法（-）";
                 cell.detailTextLabel.text = _draft.selector;
+            } else if (ip.row == 3) {
+                cell.textLabel.text = @"复制 Hook 模板";
+                cell.detailTextLabel.text = @"Logos /  %orig 按返回类型生成";
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                cell.textLabel.textColor = UIColor.labelColor;
+                cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+                break;
             } else {
                 cell.textLabel.text = @"typeEncoding";
                 cell.detailTextLabel.text = _draft.typeEncoding;
@@ -821,6 +910,15 @@ typedef NS_ENUM(NSInteger, _QCSection) {
                 cell.textLabel.text = @"动作";
                 cell.detailTextLabel.text = [self _actionShortName:_draft.action];
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else if ([self _showsValueRows] && ip.row == 1) {
+                cell.textLabel.text = @"返回值类型";
+                cell.detailTextLabel.text = FLEXingRuleValueTypeShortName(_draft.valueType);
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            } else if ([self _showsValueRows] && ip.row == 2) {
+                cell.textLabel.text = @"返回值";
+                cell.detailTextLabel.text = _draft.value.length > 0 ? _draft.value : @"(未设置)";
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
                 // abiValidated 开关
@@ -848,8 +946,20 @@ typedef NS_ENUM(NSInteger, _QCSection) {
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
 
+    if (ip.section == _QCSectionMethod && ip.row == 3) {
+        [self _copyHookTemplate];
+        return;
+    }
     if (ip.section == _QCSectionAction && ip.row == 0) {
         [self _pickAction];
+        return;
+    }
+    if (ip.section == _QCSectionAction && [self _showsValueRows] && ip.row == 1) {
+        [self _pickValueType];
+        return;
+    }
+    if (ip.section == _QCSectionAction && [self _showsValueRows] && ip.row == 2) {
+        [self _editValue];
         return;
     }
     if (ip.section == _QCSectionSave) {
@@ -902,9 +1012,117 @@ typedef NS_ENUM(NSInteger, _QCSection) {
     _draft.abiValidated = sw.on;
 }
 
+/// 只列出与 methods 返回类型兼容的 valueType，避免手滑选到 ABI 不符的类型。
+- (void)_pickValueType {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"返回值类型"
+        message:@"按方法的实际返回类型筛选；Class/CGRect 需 ABI 已验证才会安装"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber *item in FLEXingQCAllowedValueTypes(_draft.typeEncoding)) {
+        FLEXingRuleValueType type = (FLEXingRuleValueType)item.integerValue;
+        NSString *title = type == _draft.valueType
+            ? [NSString stringWithFormat:@"✓ %@", FLEXingRuleValueTypeShortName(type)]
+            : FLEXingRuleValueTypeShortName(type);
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                if (type != self->_draft.valueType) {
+                    self->_draft.valueType = type;
+                    self->_draft.value = FLEXingRuleDefaultValueForValueType(type);
+                }
+                [self.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)_editValue {
+    NSString *hint = _draft.valueType == FLEXingRuleValueTypeCGRect
+        ? @"{x,y,w,h} 或 {{x, y}, {w, h}}" : @"";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"返回值"
+        message:hint preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = self->_draft.value ?: @"";
+        field.placeholder = FLEXingRuleValueTypeShortName(self->_draft.valueType);
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextCorrectionBehaviorNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            self->_draft.value = alert.textFields.firstObject.text ?: @"";
+            [self.tableView reloadData];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+/// 生成类型正确的 Logos 模板：%orig 的赋值类型必须跟返回类型一致。
+/// ReveFlex 式 `id result = %orig` 对 BOOL/CGRect 是 ABI 错误，这里按编码分派。
+- (void)_copyHookTemplate {
+    NSArray<NSString *> *tokens = FLEXingQCTypeTokens(_draft.typeEncoding ?: @"");
+    NSString *returnType = tokens.count > 0 ? FLEXingQCHookType(tokens[0]) : @"id";
+    NSArray<NSString *> *selectorParts = [_draft.selector componentsSeparatedByString:@":"];
+    NSMutableString *signature = [NSMutableString stringWithFormat:@"%@ (%@)",
+        _draft.isClassMethod ? @"+" : @"-", returnType];
+
+    if (tokens.count > 3) {
+        NSUInteger argIndex = 0;
+        for (NSUInteger i = 3; i < tokens.count; i++) {
+            NSString *name = argIndex < selectorParts.count - 1 ? selectorParts[argIndex] : @"";
+            [signature appendFormat:@"%@:(%@)arg%lu ", name, FLEXingQCHookType(tokens[i]), (unsigned long)argIndex];
+            argIndex++;
+        }
+    } else {
+        // 无用户参数：selector 本身不带冒号，整体作为方法名。
+        [signature appendString:_draft.selector ?: @""];
+    }
+
+    BOOL isVoid = [returnType isEqualToString:@"void"];
+    NSMutableString *code = [NSMutableString string];
+    [code appendFormat:@"%%hook %@\n", _draft.className ?: @"目标类"];
+    [code appendFormat:@"%@ {\n", [signature stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]];
+    if (isVoid) {
+        [code appendString:@"    %orig;  // 保留原实现；跳过时删除本行\n"];
+    } else {
+        [code appendFormat:@"    %@ result = %%orig;  // 按返回类型接收，不要统一写成 id\n", returnType];
+        [code appendString:@"    return result;  // 覆盖返回值时改为 return 字面量\n"];
+    }
+    [code appendString:@"}\n%end\n"];
+
+    [UIPasteboard generalPasteboard].string = code;
+    UIAlertController *preview = [UIAlertController alertControllerWithTitle:@"Hook 模板已复制"
+        message:code preferredStyle:UIAlertControllerStyleAlert];
+    [preview addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:preview animated:YES completion:nil];
+}
+
 // ─── 保存 ─────────────────────────────────────────────────────────────────────
 
+- (void)_showSaveError:(NSString *)message {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"保存失败" message:message
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)_save {
+    // 新增 ABI 敏感类型：字面量非法或未验证时直接拦下，不产生「保存成功但装不上」的规则。
+    if (_draft.valueType == FLEXingRuleValueTypeCGRect &&
+        !FLEXingRuleTypeEncodingIsCGRect(_draft.typeEncoding)) {
+        [self _showSaveError:@"CGRect 规则要求方法的返回类型精确为 CGRect"];
+        return;
+    }
+    if (_draft.valueType == FLEXingRuleValueTypeClass &&
+        _draft.typeEncoding.UTF8String[0] != '#') {
+        [self _showSaveError:@"Class 规则要求方法的返回类型为 #"];
+        return;
+    }
+    if ((_draft.valueType == FLEXingRuleValueTypeCGRect ||
+         _draft.valueType == FLEXingRuleValueTypeClass) && !_draft.abiValidated) {
+        [self _showSaveError:@"Class/CGRect 规则必须先确认 ABI 已验证"];
+        return;
+    }
+
     // 给规则一个默认名称（如未命名则用 className.selector）
     if (_draft.name.length == 0) {
         _draft.name = [NSString stringWithFormat:@"%@.%@",
@@ -914,12 +1132,7 @@ typedef NS_ENUM(NSInteger, _QCSection) {
     NSError *err = nil;
     [[FLEXingRuleStore sharedStore] saveLocalRule:_draft error:&err];
     if (err) {
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"保存失败"
-            message:err.localizedDescription
-            preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        [self _showSaveError:err.localizedDescription ?: @"未知错误"];
         return;
     }
 

@@ -255,6 +255,7 @@
     // ── 开关 ──────────────────────────────────────────────────
     [stack addArrangedSubview:[self switchRowWithTitle:@"在 JSON 中嵌入当前窗口截图（额外耗时）" value:self.intent.screenshot action:@selector(screenshotChanged:)]];
     [stack addArrangedSubview:[self switchRowWithTitle:@"文本脱敏（手机号/邮箱/证件号）" value:self.intent.privacyRedact action:@selector(privacyChanged:)]];
+    [stack addArrangedSubview:[self switchRowWithTitle:@"扫描类引用关系（额外耗时，可取消）" value:self.intent.includeClassReferences action:@selector(classReferencesChanged:)]];
 
     // ── 进度区 ────────────────────────────────────────────────
     self.progressContainer = [[UIStackView alloc] init];
@@ -455,6 +456,7 @@
 
 - (void)screenshotChanged:(UISwitch *)sender { self.intent.screenshot = sender.isOn; }
 - (void)privacyChanged:(UISwitch *)sender { self.intent.privacyRedact = sender.isOn; }
+- (void)classReferencesChanged:(UISwitch *)sender { self.intent.includeClassReferences = sender.isOn; }
 
 #pragma mark - 导出
 
@@ -528,6 +530,7 @@
         case FLEXingAICapturePhaseClassIndex: return @"建立运行时类索引";
         case FLEXingAICapturePhaseClassDetails: return @"导出类方法元数据";
         case FLEXingAICapturePhaseFinalizing: return @"组装分析树";
+        case FLEXingAICapturePhaseClassReferences: return @"扫描类引用关系";
     }
     return @"采集";
 }
@@ -536,7 +539,7 @@
     double ratio = total > 0 ? (double)done / (double)total : 1.0;
     if (ratio < 0) ratio = 0;
     if (ratio > 1) ratio = 1;
-    double fraction = ((double)phase + ratio) / 6.0;
+    double fraction = ((double)phase + ratio) / 7.0;
     if (fraction > 0.97) fraction = 0.97;
     self.progressView.progress = (float)fraction;
     NSString *detail = message.length > 0 ? message : [self phaseName:phase];

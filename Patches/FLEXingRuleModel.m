@@ -332,17 +332,28 @@ static NSString * const kCaseID                = @"caseID";
         if (self.selector.length == 0)   return @"L1 规则缺少 selector";
         if (self.typeEncoding.length == 0) return @"L1 规则缺少 typeEncoding，请重新从方法列表选取";
 
-        // 阶段 1：结构体返回值、浮点、变参拒绝
+        // 结构体返回值只对精确 CGRect 开口子；其他结构体 / 变参 / 位域继续拒绝。
         if (self.typeEncoding.length > 0) {
             char retType = self.typeEncoding.UTF8String[0];
-            // 结构体 {, 变参 ..., 位域 b
-            if (retType == '{' || retType == '(' || retType == 'b') {
-                return @"不支持结构体返回值（阶段 2 实现），请选其他方法";
+            if (retType == '{' && !FLEXingRuleTypeEncodingIsCGRect(self.typeEncoding)) {
+                return @"不支持结构体返回值（仅精确 CGRect 可用），请选其他方法";
+            }
+            if (retType == '(' || retType == 'b') {
+                return @"不支持联合体 / 位域返回值，请选其他方法";
             }
             // 变参方法（含 "..." 类型编码时 method_getNumberOfArguments 不可信，保守拒绝）
         }
 
         if (!self.abiValidated) return @"该签名族尚未在实机验证（abiValidated=NO），安装前请确认";
+        // 新增的 ABI 敏感类型只允许手选方法且 value 合法；解析失败宁可不装。
+        if (self.valueType == FLEXingRuleValueTypeCGRect &&
+            !FLEXingRuleTypeEncodingIsCGRect(self.typeEncoding)) {
+            return @"CGRect 规则要求 typeEncoding 精确匹配 CGRect 返回值";
+        }
+        if (self.valueType == FLEXingRuleValueTypeClass &&
+            self.typeEncoding.UTF8String[0] != '#') {
+            return @"Class 规则要求 typeEncoding 返回类型为 #";
+        }
     }
 
     if (self.layer == FLEXingRuleLayerL2 && self.className.length == 0) {
@@ -501,9 +512,50 @@ FLEXingRuleValueType FLEXingRuleValueTypeForTypeEncoding(NSString *encoding) {
         case 'l': case 'L': case 'q': case 'Q': return FLEXingRuleValueTypeInteger;
         case 'f': case 'd': return FLEXingRuleValueTypeFloating;
         case '@': return FLEXingRuleValueTypeObject;
-        case '*': case '#': case ':': return FLEXingRuleValueTypeString;
-        default:  return FLEXingRuleValueTypeVoid;
+        case '#': return FLEXingRuleValueTypeClass;
+        case '*': case ':': return FLEXingRuleValueTypeString;
+        default: {
+            // 只对 CGRect 开口子：其他结构体（CGPoint/CGSize/自定义 struct）继续保持
+            // 阶段1拒绝，避免为单个规则引入任意 ABI 分支。
+            if (FLEXingRuleTypeEncodingIsCGRect(encoding)) return FLEXingRuleValueTypeCGRect;
+            return FLEXingRuleValueTypeVoid;
+        }
     }
+}
+
+BOOL FLEXingRuleTypeEncodingIsCGRect(NSString *encoding) {
+    if (encoding.length == 0) return NO;
+    const char *enc = encoding.UTF8String;
+    if (enc[0] == 'T' && enc[1] != '\0') enc++; // 属性编码 T{CGRect=...}
+    if (enc[0] != '{') return NO;
+    const char *cgrect = @encode(CGRect);
+    size_t length = strlen(cgrect);
+    // method_getTypeEncoding 会在返回类型后紧跟堆栈偏移数字，做前缀比较即可。
+    return strncmp(enc, cgrect, length) == 0;
+}
+
+Class FLEXingRuleClassFromLiteral(NSString *literal) {
+    NSString *name = literal ?: @"";
+    if (name.length == 0 ||
+        [name isEqualToString:@"nil"] ||
+        [name isEqualToString:@"Nil"] ||
+        [name isEqualToString:@"(FLNULL)"]) return Nil;
+    return NSClassFromString(name);
+}
+
+CGRect FLEXingRuleCGRectFromLiteral(NSString *literal) {
+    if (literal.length == 0) return CGRectZero;
+    const char *str = literal.UTF8String;
+    double x = 0, y = 0, w = 0, h = 0;
+    // NSStringFromCGRect: {{x, y}, {w, h}}
+    if (sscanf(str, "{{ %lf , %lf } , { %lf , %lf }}", &x, &y, &w, &h) == 4) {
+        return CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
+    }
+    // 手工简写：{x,y,w,h}
+    if (sscanf(str, "{ %lf , %lf , %lf , %lf }", &x, &y, &w, &h) == 4) {
+        return CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
+    }
+    return CGRectZero;
 }
 
 NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type) {
@@ -515,6 +567,8 @@ NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type) {
         case FLEXingRuleValueTypeFloating: return @"double";
         case FLEXingRuleValueTypeString:   return @"NSString";
         case FLEXingRuleValueTypeNull:     return @"nil";
+        case FLEXingRuleValueTypeClass:    return @"Class";
+        case FLEXingRuleValueTypeCGRect:   return @"CGRect";
         default:                           return @"void";
     }
 }
@@ -528,6 +582,8 @@ NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type) {
         case FLEXingRuleValueTypeFloating: return @"0";
         case FLEXingRuleValueTypeString:   return @"";
         case FLEXingRuleValueTypeNull:     return @"nil";
+        case FLEXingRuleValueTypeClass:    return @"nil";
+        case FLEXingRuleValueTypeCGRect:   return @"{0,0,0,0}";
         default:                           return @"";
     }
 }
@@ -536,6 +592,7 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
     switch (type) {
         case FLEXingRuleValueTypeBoolean: return @[@"YES", @"NO"];
         case FLEXingRuleValueTypeNull:    return @[@"nil"];
+        case FLEXingRuleValueTypeCGRect:  return @[@"{0,0,0,0}"];
         default:                          return @[];
     }
 }

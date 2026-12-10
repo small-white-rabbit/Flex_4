@@ -14,6 +14,7 @@
         _focusClassNames = @[];
         _screenshot = NO;
         _privacyRedact = YES;
+        _includeClassReferences = YES;
     }
     return self;
 }
@@ -24,6 +25,7 @@
     result[@"focusClassNames"] = self.focusClassNames ?: @[];
     result[@"screenshot"] = @(self.screenshot);
     result[@"privacyRedact"] = @(self.privacyRedact);
+    result[@"includeClassReferences"] = @(self.includeClassReferences);
     return result;
 }
 
@@ -37,6 +39,7 @@
     copy.focusClassNames = [self.focusClassNames copy] ?: @[];
     copy.screenshot = self.screenshot;
     copy.privacyRedact = self.privacyRedact;
+    copy.includeClassReferences = self.includeClassReferences;
     return copy;
 }
 
