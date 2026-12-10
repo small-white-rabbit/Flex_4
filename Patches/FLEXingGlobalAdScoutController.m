@@ -2987,7 +2987,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 
 #pragma mark - Controller 私有状态
 
-@interface FLEXingGlobalAdScoutController () <UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
+@interface FLEXingGlobalAdScoutController () <UIDocumentPickerDelegate>
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *groups;
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdMethodGroup *> *methodGroups;
 @property (nonatomic, copy) NSArray<FLEXingGlobalAdGroup *> *staticGroups;
@@ -2997,9 +2997,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger scannedClassCount;
 @property (nonatomic) BOOL allSelected;
 @property (nonatomic) BOOL didShowEmptyAlert;
-/// 两指拖动批量选择：与 MethodPicker 一致，两指边拖边按行区间补齐，
-/// 单指滚动 / 单点勾选不受影响，解决长清单逐行勾选效率过低的问题。
-@property (nonatomic, strong) UIPanGestureRecognizer *selectionPanRecognizer;
+/// 相册式拖动批量选择：单指长按后按住拖动，经过的行按起点的反向状态统一勾选/取消。
+/// 单指快速滑动仍交给列表滚动，轻点仍是逐行单选，三种操作互不冲突。
+@property (nonatomic, strong) UILongPressGestureRecognizer *selectionDragRecognizer;
+/// 拖到列表上下边缘时自动滚动，手指仍按住，便于跨屏连续批量选择。
+@property (nonatomic, strong, nullable) NSTimer *dragAutoScrollTimer;
+@property (nonatomic) CGFloat dragAutoScrollSpeed;
 @property (nonatomic, strong, nullable) NSIndexPath *lastDragIndexPath;
 @property (nonatomic) BOOL dragSelectState;
 /// 拖选期间逐行 select/deselect 会触发代理回调，这里抑制逐行刷新按钮，结束后统一刷新一次。
@@ -3094,7 +3097,10 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (BOOL)_adSkipFallbackEnabled;
 - (BOOL)_hasExistingViewRuleForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
 - (BOOL)_isStaticSection:(NSInteger)section;
-- (void)_handleSelectionPan:(UIPanGestureRecognizer *)gesture;
+- (void)_handleSelectionDrag:(UILongPressGestureRecognizer *)gesture;
+- (void)_updateDragAutoScrollForPoint:(CGPoint)point;
+- (void)_dragAutoScrollTick;
+- (void)_stopDragAutoScroll;
 - (void)_applySelectionState:(BOOL)selected
                fromIndexPath:(NSIndexPath *)fromIndexPath
                  toIndexPath:(NSIndexPath *)toIndexPath;
@@ -3476,8 +3482,10 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         NSMutableDictionary *m = [e mutableCopy]; m[@"strong"] = @YES; [entries addObject:m];
     }
     NSMutableArray<FLEXingRule *> *drafts = [NSMutableArray array];
-    NSSet *existing = [NSSet setWithArray:[[[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID]
-                                            valueForKey:@"deduplicationKey"] ?: @[]];
+    FLEXingRuleSnapshot *existingSnapshot =
+        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
+    NSSet *existing = [NSSet setWithArray:
+        [existingSnapshot.rules valueForKey:@"deduplicationKey"] ?: @[]];
     for (NSDictionary *e in entries) {
         NSString *cls = e[@"class"], *selName = e[@"selector"];
         BOOL meta = [cls hasPrefix:@"+"];
@@ -4335,9 +4343,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 #pragma mark - 规则联动 / 默认勾选
 
 - (void)_refreshAppliedState {
-    NSArray<FLEXingRule *> *rules =
+    FLEXingRuleSnapshot *snapshot =
         [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:self.bundleID ?: @""];
-    [self _applyRulesSnapshot:rules];
+    [self _applyRulesSnapshot:snapshot.rules ?: @[]];
 }
 
 /// 规则变更通知：规则页 / 方法选择器 / 独立管理 App 的增删启停都会走到这里。
@@ -4513,6 +4521,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 #pragma mark - 生命周期
 
 - (void)dealloc {
+    [_dragAutoScrollTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -4524,15 +4533,17 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self.tableView setEditing:YES animated:NO];
 
-    // 两指拖动批量选择：系统多选只支持逐行点击，长清单勾选效率太低。
-    // 两指手势与单指滚动、单点勾选互不冲突；快速拖动时按行区间补齐不漏选。
-    self.selectionPanRecognizer = [[UIPanGestureRecognizer alloc]
-        initWithTarget:self action:@selector(_handleSelectionPan:)];
-    self.selectionPanRecognizer.minimumNumberOfTouches = 2;
-    self.selectionPanRecognizer.maximumNumberOfTouches = 2;
-    self.selectionPanRecognizer.cancelsTouchesInView = NO;
-    self.selectionPanRecognizer.delegate = self;
-    [self.tableView addGestureRecognizer:self.selectionPanRecognizer];
+    // 相册式拖动批量选择：单指长按 0.2s 后按住拖动，经过的行连续勾选/取消。
+    // 之前的「两指 Pan」会被 UITableView 自己的滚动手势抢走识别权（系统默认
+    // 不允许与列表 pan 同时识别），实际根本收不到手势；长按则天然与滚动互斥：
+    // 快速滑动时列表滚动、长按后拖动才进入连续选择，轻点仍是逐行单选。
+    // 拖到列表上下边缘时自动滚动，手指不用离开屏幕即可跨屏连续选择。
+    self.selectionDragRecognizer = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_handleSelectionDrag:)];
+    self.selectionDragRecognizer.minimumPressDuration = 0.2;
+    self.selectionDragRecognizer.allowableMovement = 12.0;
+    self.selectionDragRecognizer.cancelsTouchesInView = YES;
+    [self.tableView addGestureRecognizer:self.selectionDragRecognizer];
 
     // 规则页 / 方法选择器 / 独立管理 App 添加、删除、启停规则后都会触发规则热重载。
     // 本页缓存了「已添加」标记与已添加方法数，必须跟随热重载同步刷新。
@@ -4608,7 +4619,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
-    self.selectionPanRecognizer.enabled = NO;
+    self.selectionDragRecognizer.enabled = NO;
+    [self _stopDragAutoScroll];
     self.lastDragIndexPath = nil;
     self.suppressSelectionUpdate = NO;
     // 手势下滑关闭 formSheet 时不经过 _closeTapped，这里同样要掐掉排队中的扫描，
@@ -4627,7 +4639,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     [self.navigationController setToolbarHidden:NO animated:animated];
     [self _refreshAdSkipFallbackItem];
     // 页面重新出现时恢复拖选手势（离开页面时在 viewDidDisappear 关闭）。
-    self.selectionPanRecognizer.enabled = YES;
+    self.selectionDragRecognizer.enabled = YES;
     // 从规则编辑器 / 独立管理 App 返回时兜底同步一次，避免通知因页面重建或跨进程丢失。
     if (self.groups.count > 0 || self.methodGroups.count > 0 || self.staticGroups.count > 0) {
         [self _rulesDidChange];
@@ -4879,18 +4891,22 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     return cell;
 }
 
-#pragma mark - 两指拖动批量选择
+#pragma mark - 相册式拖动批量选择
 
-/// 两指拖动：起点行的反向状态决定整段「选中」还是「取消选中」，
+/// 单指长按后拖动：起点行的反向状态决定整段「选中」还是「取消选中」，
 /// 快速划动时按行区间补齐，保证经过的行都被处理，避免漏选。
-- (void)_handleSelectionPan:(UIPanGestureRecognizer *)gesture {
+- (void)_handleSelectionDrag:(UILongPressGestureRecognizer *)gesture {
     // 扫描中清单会整体重建并重置勾选，此时拖选没有意义。
-    if (self.scanning) return;
+    if (self.scanning) {
+        [self _stopDragAutoScroll];
+        return;
+    }
 
     UIGestureRecognizerState state = gesture.state;
     if (state == UIGestureRecognizerStateEnded ||
         state == UIGestureRecognizerStateCancelled ||
         state == UIGestureRecognizerStateFailed) {
+        [self _stopDragAutoScroll];
         self.lastDragIndexPath = nil;
         if (self.suppressSelectionUpdate) {
             self.suppressSelectionUpdate = NO;
@@ -4901,10 +4917,10 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
     CGPoint point = [gesture locationInView:self.tableView];
     NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:point];
-    // 落在表头 / 空白带：保留上一次锚点，滑回列表后继续补齐区间。
-    if (!indexPath) return;
 
     if (state == UIGestureRecognizerStateBegan || !self.lastDragIndexPath) {
+        // 长按落在表头 / 空白带时没有锚点，等手指移入行内再开始。
+        if (!indexPath) return;
         NSSet<NSIndexPath *> *selected = [NSSet setWithArray:
             self.tableView.indexPathsForSelectedRows ?: @[]];
         self.dragSelectState = ![selected containsObject:indexPath];
@@ -4913,13 +4929,79 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         [self _applySelectionState:self.dragSelectState
                      fromIndexPath:indexPath
                        toIndexPath:indexPath];
-    } else if (state == UIGestureRecognizerStateChanged) {
+    } else if (state == UIGestureRecognizerStateChanged && indexPath) {
         [self _applySelectionState:self.dragSelectState
                      fromIndexPath:self.lastDragIndexPath
                        toIndexPath:indexPath];
         self.lastDragIndexPath = indexPath;
     }
+    // 落在行与行之间 / 边缘空白带时保留锚点，同时按手指位置决定是否自动滚动。
+    [self _updateDragAutoScrollForPoint:point];
     [self _updateCleanButton];
+}
+
+#pragma mark - 拖选边缘自动滚动
+
+- (void)_updateDragAutoScrollForPoint:(CGPoint)point {
+    CGFloat height = CGRectGetHeight(self.tableView.bounds);
+    if (height <= 0 || !self.lastDragIndexPath) {
+        [self _stopDragAutoScroll];
+        return;
+    }
+    CGFloat edge = 56.0;
+    CGFloat speed = 0;
+    if (point.y < edge) speed = -1;
+    else if (point.y > height - edge) speed = 1;
+    if (speed == 0) {
+        [self _stopDragAutoScroll];
+        return;
+    }
+    self.dragAutoScrollSpeed = speed;
+    if (self.dragAutoScrollTimer) return;
+    __weak typeof(self) weakSelf = self;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
+                                            repeats:YES
+                                              block:^(NSTimer *t) {
+        [weakSelf _dragAutoScrollTick];
+    }];
+    self.dragAutoScrollTimer = timer;
+    // common modes 才能在手势跟踪期间持续触发。
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)_dragAutoScrollTick {
+    if (!self.lastDragIndexPath) {
+        [self _stopDragAutoScroll];
+        return;
+    }
+    UIScrollView *scrollView = self.tableView;
+    CGFloat visibleHeight = CGRectGetHeight(scrollView.bounds);
+    CGFloat minOffset = -scrollView.adjustedContentInset.top;
+    CGFloat maxOffset = MAX(minOffset, scrollView.contentSize.height -
+                            visibleHeight + scrollView.adjustedContentInset.bottom);
+    CGFloat next = scrollView.contentOffset.y + self.dragAutoScrollSpeed * 8.0;
+    next = MAX(minOffset, MIN(next, maxOffset));
+    if (fabs(next - scrollView.contentOffset.y) >= 0.5) {
+        scrollView.contentOffset = CGPointMake(scrollView.contentOffset.x, next);
+    }
+
+    // 用边缘探针继续补齐：滚动后手指位置不变，命中行随之变化。
+    // 即使已经滚到顶 / 底（offset 不再变化），也要补上最后一屏经过的行。
+    CGFloat probeY = self.dragAutoScrollSpeed < 0 ? 24.0 : visibleHeight - 24.0;
+    CGPoint probe = CGPointMake(CGRectGetMidX(scrollView.bounds), probeY);
+    NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:probe];
+    if (!indexPath || [indexPath isEqual:self.lastDragIndexPath]) return;
+    [self _applySelectionState:self.dragSelectState
+                 fromIndexPath:self.lastDragIndexPath
+                   toIndexPath:indexPath];
+    self.lastDragIndexPath = indexPath;
+    [self _updateCleanButton];
+}
+
+- (void)_stopDragAutoScroll {
+    [self.dragAutoScrollTimer invalidate];
+    self.dragAutoScrollTimer = nil;
+    self.dragAutoScrollSpeed = 0;
 }
 
 /// 按 section / row 顺序把 start→end 之间（含两端）的行统一设为选中或取消选中。
@@ -4955,12 +5037,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     }
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    // 只放开拖选手势与列表滚动 / 单元格点击的共存，其它手势保持系统默认仲裁。
-    return gestureRecognizer == self.selectionPanRecognizer ||
-           otherGestureRecognizer == self.selectionPanRecognizer;
-}
+// 拖选手势刻意不与列表滚动同时识别：长按要求先成立，滚动随后被取消，
+// 避免「边滚边选」导致选中区间乱跳。
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.suppressSelectionUpdate) return;
@@ -5238,8 +5316,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     NSString *bundleID = self.bundleID ?: @"";
     // 每轮清扫重新允许对所有广告对象尝试一次关闭方法。
     FLEXingScoutResetCloseFired();
-    NSArray<FLEXingRule *> *existingRules =
+    FLEXingRuleSnapshot *existingSnapshot =
         [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
+    NSArray<FLEXingRule *> *existingRules = existingSnapshot.rules ?: @[];
 
     NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];

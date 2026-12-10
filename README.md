@@ -3,14 +3,16 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-1.8.6-green)](control)
+[![Version](https://img.shields.io/badge/version-1.8.7-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
 项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
 
-当前版本 **1.8.6**（版本号以 [control](control) 为单一来源）。
+当前版本 **1.8.7**（版本号以 [control](control) 为单一来源）。
+
+**1.8.7 广告扫描闪退修复与相册式拖选**：修复全局广告探索在扫描结束时把 `FLEXingRuleSnapshot` 当成 `NSArray` 直接快速枚举导致的 SIGSEGV（UCWEB 等有广告结果的 App 必现）——`_refreshAppliedState`、外部情报草稿、清扫落盘三处统一改为读取 `snapshot.rules`；ads 页清单的批量选择手势由「两指 Pan」（会被 UITableView 滚动手势抢走识别权，实际收不到）改为相册式单指长按 0.2s 后拖动：快速滑动仍是滚动、轻点仍是单选、长按拖动连续勾选/取消，拖到列表上下边缘自动滚动，可跨屏连续选择。
 
 **1.8.6 配置改写条件化与数据出口观察**：广告配置键支持结构化条目（JSON 路径 + 预期类型 + 替换值），扁平键只改布尔/数字/开关字符串，避免同名字段误伤；`adFilterKeys` 新增 `ALL:` 组合条件语法（全部字段命中才判广告）；新增只读 `FLEXingDataFlowAnalyzer`，记录列表数据出口 selector → 条目类 → 反射字段名，ads 页外部情报菜单可查看，用于定位广告数据从哪个方法、哪个模型进入页面。
 
