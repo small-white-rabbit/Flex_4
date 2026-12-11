@@ -258,11 +258,11 @@ static inline NSNumber *FLEXingHealerRowKey(NSIndexPath *indexPath) {
 
 /// 只在主线程访问：身份指纹首次挡下误收时打一条日志，便于真机确认。
 static BOOL gHealerIdentityRejectLogged = NO;
-/// 上次表格空更新（beginUpdates/endUpdates）发起的时刻。indexPath 只会在
-/// 这个重排窗口里与 cell 短暂脱钩，所以身份指纹也只在这个窗口启用 ——
-/// 平时完全保持旧行为，宿主 delegate 动态改行高时不会被误判成「换了行」。
+/// 1.9.8：身份指纹总共挡下多少次「高度对不上」的坍陷（诊断用，只增不减）。
+static NSUInteger gHealerIdentityRejects = 0;
+/// 上次表格空更新（beginUpdates/endUpdates）发起的时刻。1.9.8 起身份指纹不再依赖它
+/// （改为永远生效），保留只是为了诊断与后续排查「重排窗口」相关现象。
 static CFAbsoluteTime gHealerLastTableInvalidateAt = 0;
-static const CFAbsoluteTime kHealerIdentityWindow = 0.5;
 
 /// 尺寸钩子里的查询：这个 indexPath 是否已被扫描确认为空白行。
 /// 注意：**绝不在持锁期间调用 UIKit**（numberOfSections / numberOfItemsInSection 会回调
@@ -300,16 +300,17 @@ static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *i
     // 第四道闸（身份）：高度明显对不上 ⇒ 这个 indexPath 现在挂的不是当初那一行。
     // 已经收成 0.01 的行不参与比对（否则会被判成「换了行」而弹回）；
     // 记录没有有效高度（老记录 / 自动行高）时也不参与，保持向后兼容。
-    // 1.9.5：窗口从「只有我们自己重排后的 0.5s」扩大到「这一格已经出现类名不符」——
-    // 坍陷行在探针里一旦发现换了类（suspectCount > 0），下一帧问高度就该按身份指纹
-    // 放行原始高度，不必等连续两轮确认再撤销。这样推荐卡被误收的时间从 1.2s 降到
-    // 一帧，叠加窗口也随之消失（另一层保险是收行前给 contentView 打的裁剪）。
+    //
+    // 1.9.8：**取消时间窗，改成永远生效**。1.9.5 只在「自家重排后 0.5s」或
+    // 「已出现类名不符」时比对，留下一个自锁漏洞：宿主先用 115pt 的高度渲染了一行
+    // （自动行高缓存里的旧值），我们把这行记成「115pt 空白」，之后它按真实内容变成
+    // 102pt —— 类名还是同一个类，suspectCount 永远 0，身份指纹永不启用，记录里的
+    // 0.01 就一直压着这一行。肉眼就是「这一行只露一小条，下面还糊着别的内容」
+    // （雪球 SNBRecommendMarketCell）。比对只需要记录表里的数字，尺寸回调里依旧
+    // 零 UIKit 调用，所以没有理由再限窗口。
     BOOL identityRejected = NO;
     CGFloat expectedHeight = 0, actualHeight = 0;
-    BOOL identityWindow = (CFAbsoluteTimeGetCurrent() - gHealerLastTableInvalidateAt
-                           <= kHealerIdentityWindow);
-    if (!identityWindow && row != nil) identityWindow = (row.suspectCount > 0);
-    if (blank && observedHeight > 0.5 && row.height > 0.5 && identityWindow) {
+    if (blank && observedHeight > 0.5 && row.height > 0.5) {
         CGFloat delta = observedHeight - row.height;
         if (delta < 0) delta = -delta;
         CGFloat tolerance = row.height * 0.05;
@@ -319,6 +320,7 @@ static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *i
             identityRejected = YES;
             expectedHeight = row.height;
             actualHeight = observedHeight;
+            gHealerIdentityRejects++;
         }
     }
     [gStateLock unlock];
@@ -1453,6 +1455,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 糊到状态卡）。改行高挡住的是「占位」，挡不住「越界绘制」，所以收行时把
 /// contentView 裁一下，撤销记录时立刻还原。不改 hidden / alpha / 交互，复用安全。
 @property (nonatomic, assign) NSUInteger clipApplied;
+/// 1.9.8：裁剪被重新落到「复用后的新 cell」上的次数。
+/// 1.9.5 只裁一次，cell 换实例后新实例没被裁 → 0.01 行照样把内容画到下一行。
+/// 这个数 > 0 说明旧实例确实被换走过（也就是「错乱叠加」的成因确实存在）。
+@property (nonatomic, assign) NSUInteger clipReapplied;
 /// 1.9.5：漂移撤销后短时间内不再重建该格的记录（防「收 → 展 → 收」振荡）
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *driftCooldowns;
 @property (nonatomic, assign) NSUInteger driftCooldownSkips;
@@ -2053,6 +2059,30 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     return YES;
 }
 
+/// 1.9.8：坍陷行的裁剪必须落在**当前这个 cell** 上。
+/// 1.9.5 只在第一次收行时裁一次，裁的是当时的 cell 的 contentView；
+/// 记录却是按 (容器, indexPath) 粘着的，cell 被复用成另一个实例之后
+/// `row.clippedView` 还指着旧实例 —— 新实例没裁剪，0.01 的行照旧把 102pt 的内容
+/// 画到下一行上（错乱、重叠）。这里每轮扫描都核对一次：对象不是当前 cell 的
+/// contentView 就先还原旧的、再裁当前的。只改 clipsToBounds，不动 hidden/alpha。
+- (void)_ensureClipForRow:(FLEXingHealerBlankRow *)row cell:(id)cell {
+    if (!row || ![cell isKindOfClass:[UIView class]]) return;
+    UIView *view = (UIView *)cell;
+    UIView *target = [view respondsToSelector:@selector(contentView)]
+                   ? [(id)view contentView] : view;
+    if (!target) return;
+    if (row.clippedView == target) return;
+    // 换了实例：先还旧（可能是 nil，说明旧 cell 已经销毁），再裁当前。
+    [self _restoreClipForRow:row];
+    row.clippedView = target;
+    row.clippedOriginalValue = target.clipsToBounds;
+    if (!target.clipsToBounds) {
+        target.clipsToBounds = YES;
+        self.clipApplied++;
+    }
+    self.clipReapplied++;
+}
+
 /// 1.8.16：坍陷行的「类名复核」。
 /// 坍陷记录是按 (容器, indexPath) 存的，而 indexPath 只是**位置**：宿主在上面插入 /
 /// 删除模块、或者换了一种 section 布局之后，同一个 indexPath 可能已经换成了另一种 cell。
@@ -2090,6 +2120,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     NSNumber *key = FLEXingHealerRowKey(indexPath);
     NSString *recordClass = nil;
     FLEXingHealerBlankRow *dropped = nil;
+    FLEXingHealerBlankRow *matched = nil;
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
     FLEXingHealerBlankRow *row = state.rows[key];
@@ -2097,6 +2128,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         if ([row.cellClassName isEqualToString:className]) {
             // 类名一致：这一格还是当初那一行，之前的「疑似漂移」是假象，清掉计数。
             row.suspectCount = 0;
+            matched = row;      // 1.9.8：顺便核对裁剪是否落在当前 cell 上
         } else {
             // 1.9.5：单帧不符不撤销。重排窗口、插入动画、cell 复用都会让同一个
             // indexPath 在相邻两帧里指向不同 cell；一帧就撤销 → 行高弹回 →
@@ -2118,6 +2150,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
     }
     [gStateLock unlock];
+
+    // 1.9.8：类名一致 ⇒ 这一格确实还是被收掉的那一行。核对裁剪对象是不是当前
+    // 这个 cell 的 contentView（cell 复用换过实例的话，旧裁剪管不到新实例）。
+    if (matched) [self _ensureClipForRow:matched cell:cell];
 
     if (recordClass.length == 0) return;
     self.driftedRecordResets++;
@@ -2927,10 +2963,11 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         if (hiddenAdSignal) {
             row.confirms = kHealerConfirmTicks;
         } else if ([gPersistedBlankClasses containsObject:className]) {
-            // 1.9.7 记忆命中：这个类上次启动就被确认过空白，而且**本次判空成立**
-            // （走到这里说明子树确实不可见），所以直接到阈值 —— 冷启动第一轮就收，
-            // 不再等 3 次确认。记忆只省重复确认，不会无条件收行。
-            row.confirms = kHealerConfirmTicks;
+            // 1.9.7 记忆命中：这个类上次启动就被确认过空白，本次判空也成立。
+            // 1.9.8：同样改为「阈值 − 1」—— 记忆省的是重复确认，不是取消观察。
+            // 首帧的 cell 常常还没装入内容（高度也还是上一行的缓存值），
+            // 零观察坍陷会把刚渲染的内容一起裁掉。
+            row.confirms = MAX(1, kHealerConfirmTicks - 1);
         } else {
             // 已知空白类（本次运行内确认过）：2 次就够，减少「数据刷新后空白重现」的空窗。
             row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
@@ -3244,9 +3281,15 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             return;
         }
         row = [FLEXingHealerBlankRow new];
-        // 1.9.7：记忆命中与「广告子视图被藏」同级 —— 都直接到阈值（本次判空成立即可收）。
+        // 1.9.7 记忆命中：这个类上次启动被确认过空白，本次判空也成立。
+        // 1.9.8：不再「零观察直接收」——首帧的 cell 常常还没把内容装进去
+        // （自动行高缓存里是上一行的旧高度），0 次观察就坍陷会把刚开始渲染的
+        // 真实内容一起裁掉（雪球推荐卡只露一条就是这么来的）。记忆现在只把
+        // 确认次数压到「阈值 − 1」，也就是**再观察一轮**才收；冷启动最多多花
+        // 一个 tick（快扫阶段 0.15~0.2s），但不会再冤枉首帧的空壳。
         if (hiddenAdSignal || [gPersistedBlankClasses containsObject:className]) {
-            row.confirms = kHealerConfirmTicks;
+            row.confirms = hiddenAdSignal ? kHealerConfirmTicks
+                                          : MAX(1, kHealerConfirmTicks - 1);
         } else {
             row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
         }
@@ -3747,6 +3790,10 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"driftCooldownSeconds": @(kHealerDriftCooldown),
         @"driftCooldownSkips": @(self.driftCooldownSkips),
         @"clipApplied": @(self.clipApplied),
+        // 1.9.8：裁剪被重新落到复用后新实例上的次数（>0 说明旧裁剪确实落空了）。
+        @"clipReapplied": @(self.clipReapplied),
+        // 1.9.8：身份指纹挡下的「高度对不上」次数（>0 = 确实存在错位记录自锁）。
+        @"identityRejects": @(gHealerIdentityRejects),
         @"collapseCycles": [cycles copy],
     };
     if (self.headerSpaceNotes.count > 0) {
@@ -3814,10 +3861,16 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             FLEXingHealerBlankRow *row = state.rows[key];
             if (row.confirms < kHealerConfirmTicks) continue;
             NSUInteger raw = key.unsignedIntegerValue;
-            [rows addObject:[NSString stringWithFormat:@"%@#%lu-%lu=%.1f@%ld",
-                             NSStringFromClass([container class]),
+            // 1.9.8：把**被收掉那一行的 cell 类名**和容器地址一起写出来。
+            // 之前只有容器类名（TableView/CollectionView 全都一样），两条记录
+            // 分不清是同一张表还是两张表、也看不出收的到底是不是广告类 ——
+            // 排查「正常行被收」全靠猜。现在形如：
+            //   UITableView@0x14b318200#0-0=115.0@3|SNBPublicTimelineADBannerCell
+            [rows addObject:[NSString stringWithFormat:@"%@@%p#%lu-%lu=%.1f@%ld|%@",
+                             NSStringFromClass([container class]), (void *)container,
                              (unsigned long)(raw >> 20), (unsigned long)(raw & 0xFFFFF),
-                             row.height, (long)row.confirms]];
+                             row.height, (long)row.confirms,
+                             row.cellClassName ?: @"?"]];
         }
     }
     [gStateLock unlock];
