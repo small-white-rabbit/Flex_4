@@ -877,19 +877,6 @@ static BOOL FLEXingHealerMemoryNoteAmbiguousClass(NSString *bundleID, NSString *
     return YES;
 }
 
-/// 1.9.11：记住「这个类的表头容器要压平」，并立刻给它的类装 frame 约束。
-static void FLEXingHealerMemoryNoteFlatHeaderClass(NSString *bundleID, Class cls,
-                                                   NSString *className) {
-    if (!gFlatHeaderClasses) gFlatHeaderClasses = [NSMutableSet set];
-    if (!gFlatHeaderHosts) gFlatHeaderHosts = [NSHashTable weakObjectsHashTable];
-    if (!gHeaderFrameRecords) gHeaderFrameRecords = [NSMutableDictionary dictionary];
-    if (cls) FLEXingHealerInstallFrameGuard(cls);
-    if (className.length == 0 || [gFlatHeaderClasses containsObject:className]) return;
-    if (gFlatHeaderClasses.count >= kHealerMemoryMaxClasses) return;
-    [gFlatHeaderClasses addObject:className];
-    if (bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
-}
-
 static void FLEXingHealerMemoryReset(void) {
     gPersistedMemoryLoaded = NO;
     gPersistedBlankClasses = [NSMutableSet set];
@@ -973,6 +960,21 @@ static void FLEXingHealerRevertFrameGuards(void) {
     // 不动 gFlatHeaderHosts：它是弱引用表，宿主销毁后自动出表；
     // stop 可能在后台队列执行，主线程上的 setFrame: 钩子还在读它，清空会构成竞态。
     // IMP 已经还原，钩子不会再被调用，留着这份白名单没有副作用。
+}
+
+/// 1.9.11：记住「这个类的表头容器要压平」，并立刻给它的类装 frame 约束。
+/// 放在 frame 约束那一段之后：它依赖 gFlatHeaderHosts / gHeaderFrameRecords /
+/// FLEXingHealerInstallFrameGuard，C 函数不能隐式前向声明。
+static void FLEXingHealerMemoryNoteFlatHeaderClass(NSString *bundleID, Class cls,
+                                                   NSString *className) {
+    if (!gFlatHeaderClasses) gFlatHeaderClasses = [NSMutableSet set];
+    if (!gFlatHeaderHosts) gFlatHeaderHosts = [NSHashTable weakObjectsHashTable];
+    if (!gHeaderFrameRecords) gHeaderFrameRecords = [NSMutableDictionary dictionary];
+    if (cls) FLEXingHealerInstallFrameGuard(cls);
+    if (className.length == 0 || [gFlatHeaderClasses containsObject:className]) return;
+    if (gFlatHeaderClasses.count >= kHealerMemoryMaxClasses) return;
+    [gFlatHeaderClasses addObject:className];
+    if (bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
 }
 
 #pragma mark - 空白判定
