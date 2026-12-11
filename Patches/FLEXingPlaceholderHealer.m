@@ -65,6 +65,9 @@ static const CGFloat   kHealerMinHeight         = 24.0;  // 低于这个高度�
 // 低于这个高度一律不碰 —— 那可能是分隔线、滚动条、角标，压掉就是画错。
 static const CGFloat   kHealerMinFloatingHostHeight = 22.0;
 static const NSInteger kHealerConfirmTicks      = 3;     // 连续几次判空才锁定
+/// 1.9.10：坍陷后连续几轮看到可见内容就放开。2 轮 ≈ 1.2s（快扫阶段 0.4s），
+/// 足够避开「首帧还在渲染」的抖动，又不会让「一条缝」留到用户翻页。
+static const NSInteger kHealerRegrowTicksToRelease = 2;
 static const NSTimeInterval kHealerTickInterval = 0.6;   // 扫描周期
 // 启动后的快速扫描：目标是「打开页面那一瞬间的空白」不要被看见。
 // 前 6 轮 × 0.2s ≈ 1.2s 内加速（1.7.7 的消闪效果），之后回到 0.6s。
@@ -217,6 +220,10 @@ static NSLock *gStateLock;                  // 保护 size/height 来源表与 g
 /// 轮播圆点，也绝不能因为「内容复现」就撤销（否则广告会重新露出来）。
 /// 没有这个信号的是「首帧空壳」（内容还没装载），内容一旦长出来就该撤销。
 @property (nonatomic, assign) BOOL adSignal;
+/// 1.9.10：坍陷之后「连续看到可见内容」的轮数。
+/// 1.9.9 一帧就撤销，遇到「首帧渲染中」的 cell 会来回抖；两轮足够稳，
+/// 而坍陷行本来就该尽快放开 —— 这是「只露一条缝」的直接解药。
+@property (nonatomic, assign) NSInteger regrowTicks;
 @end
 
 @implementation FLEXingHealerBlankRow
@@ -255,6 +262,26 @@ static NSMutableSet<NSString *> *gKnownBlankClasses;   // 已确认过空白的 
 /// **绝不记 indexPath** —— 数据刷新/排序后下标会变，按位置恢复等于把正常行收成 0 高。
 static NSMutableSet<NSString *> *gPersistedBlankClasses;
 static BOOL gPersistedMemoryLoaded;
+
+/// 1.9.10：**误收黑名单**（本次运行 + 跨启动）。
+///
+/// 这是对「收了又放、放了又收」这类反复的最终回答：一个类只要被撤销过一次
+/// （内容复现 / 类名漂移），就说明「这个类的行无法用可见性区分空白与正常」，
+/// 本次运行内不再对它做任何坍陷，并把结论写进记忆文件，下次启动直接不碰。
+///
+/// 为什么必须做到类级：雪球推荐模块里几十行都是同一个 SNBRecommendMarketCell，
+/// 类名复核对它们永远「一致」，高度也一样（都是自动行高的 102pt），
+/// 于是「记录漂到同类同高正常行上」这件事在**行级无法识别**，只能类级止损。
+static NSMutableSet<NSString *> *gAmbiguousClasses;
+/// 1.9.10：被上述黑名单挡下的行数（诊断用）。
+static NSUInteger gHealerAmbiguousSkips = 0;
+/// 1.9.10：因误收被拉黑的类数（诊断用）。
+static NSUInteger gHealerAmbiguousPardons = 0;
+
+static inline BOOL FLEXingHealerClassIsAmbiguous(NSString *className) {
+    if (className.length == 0 || gAmbiguousClasses == nil) return NO;
+    return [gAmbiguousClasses containsObject:className];
+}
 
 static inline NSNumber *FLEXingHealerRowKey(NSIndexPath *indexPath) {
     // section << 20 | item：列表场景下 item 不会到百万级，足够且零字符串开销。
@@ -748,25 +775,66 @@ static void FLEXingHealerMemoryLoad(NSString *bundleID) {
     }
 }
 
+/// 1.9.10：黑名单**不受规则指纹约束**。
+/// 「这个类的行无法用可见性区分空白与正常」是宿主布局的性质，换规则不会让它变好；
+/// 而黑名单只会让 F6**少收**，所以永远生效才是安全方向（宁可留一行空白，
+/// 也绝不把正常推荐行收成一条缝）。
+static void FLEXingHealerMemoryLoadAmbiguous(NSString *bundleID) {
+    if (gAmbiguousClasses) return;
+    gAmbiguousClasses = [NSMutableSet set];
+    NSString *path = FLEXingHealerMemoryPath(bundleID);
+    NSDictionary *stored = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+    if (![stored isKindOfClass:[NSDictionary class]]) return;
+    NSArray *classes = stored[@"ambiguousClasses"];
+    if (![classes isKindOfClass:[NSArray class]]) return;
+    for (id item in classes) {
+        if (![item isKindOfClass:[NSString class]]) continue;
+        if ([(NSString *)item length] == 0) continue;
+        if (gAmbiguousClasses.count >= kHealerMemoryMaxClasses) break;
+        [gAmbiguousClasses addObject:item];
+    }
+}
+
 /// 写盘只在后台队列做，且**只吃主线程拍好的快照**：
 /// gPersistedBlankClasses 是 NSMutableSet（非线程安全），后台读它会在
 /// 「主线程正在 add」时崩（__NSSetM 的并行遍历/写入竞态）。
 static void FLEXingHealerMemoryWriteSnapshot(NSString *bundleID,
                                              NSArray<NSString *> *classes,
+                                             NSArray<NSString *> *ambiguous,
                                              NSString *fingerprint) {
     if (bundleID.length == 0) return;
     NSString *path = FLEXingHealerMemoryPath(bundleID);
     if (path.length == 0) return;
     NSDictionary *payload = @{
-        @"version": @1,
+        @"version": @2,
         @"bundle": bundleID,
         @"rulesFingerprint": fingerprint ?: @"none",
         @"blankClasses": classes ?: @[],
+        @"ambiguousClasses": ambiguous ?: @[],
         @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
     };
     if (![payload writeToFile:path atomically:YES]) {
         NSLog(@"[FlexPatch] 占位自愈：空白记忆写入失败（%@）", path);
     }
+}
+
+/// 主线程拍快照（两个集合都不是线程安全的，后台绝不直接读）。
+static void FLEXingHealerMemoryPersist(NSString *bundleID) {
+    if (bundleID.length == 0) return;
+    NSArray<NSString *> *classes = [[gPersistedBlankClasses allObjects]
+                                    sortedArrayUsingSelector:@selector(compare)];
+    if (classes.count > kHealerMemoryMaxClasses) {
+        classes = [classes subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
+    }
+    NSArray<NSString *> *ambiguous = [[gAmbiguousClasses allObjects]
+                                      sortedArrayUsingSelector:@selector(compare)];
+    if (ambiguous.count > kHealerMemoryMaxClasses) {
+        ambiguous = [ambiguous subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
+    }
+    NSString *fingerprint = [FLEXingHealerRulesFingerprint(bundleID) copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        FLEXingHealerMemoryWriteSnapshot(bundleID, classes, ambiguous, fingerprint);
+    });
 }
 
 /// 记一个类名。调用点在「确认满阈值」那一刻，每个类只会进来一次。
@@ -777,21 +845,24 @@ static void FLEXingHealerMemoryNoteBlankClass(NSString *bundleID, NSString *clas
     if ([gPersistedBlankClasses containsObject:className]) return;
     if (gPersistedBlankClasses.count >= kHealerMemoryMaxClasses) return;
     [gPersistedBlankClasses addObject:className];
+    FLEXingHealerMemoryPersist(bundleID);
+}
 
-    NSArray<NSString *> *classes = [[gPersistedBlankClasses allObjects]
-                                    sortedArrayUsingSelector:@selector(compare:)];
-    if (classes.count > kHealerMemoryMaxClasses) {
-        classes = [classes subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
-    }
-    NSString *fingerprint = [FLEXingHealerRulesFingerprint(bundleID) copy];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        FLEXingHealerMemoryWriteSnapshot(bundleID, classes, fingerprint);
-    });
+/// 1.9.10：把一个类拉进黑名单并落盘。返回是否是**新**拉黑（调用方据此决定是否清记录）。
+static BOOL FLEXingHealerMemoryNoteAmbiguousClass(NSString *bundleID, NSString *className) {
+    if (className.length == 0) return NO;
+    if (!gAmbiguousClasses) gAmbiguousClasses = [NSMutableSet set];
+    if ([gAmbiguousClasses containsObject:className]) return NO;
+    [gAmbiguousClasses addObject:className];
+    gHealerAmbiguousPardons++;
+    if (bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
+    return YES;
 }
 
 static void FLEXingHealerMemoryReset(void) {
     gPersistedMemoryLoaded = NO;
     gPersistedBlankClasses = [NSMutableSet set];
+    gAmbiguousClasses = [NSMutableSet set];
 }
 
 #pragma mark - 空白判定
@@ -824,6 +895,27 @@ static BOOL FLEXingHealerViewIsInertSeparator(UIView *view) {
 }
 
 #pragma mark 1.9.6：表头专用判空（深度 8 + 容忍空壳容器 / 刷新条）
+
+/// 1.9.10：**推荐位不是广告位**（名字闸）。
+///
+/// 雪球 SNBRecommendMarketCell / SNBRecommendCardsCell 这类「推荐卡片」在 F6 眼里
+/// 与「广告被藏后的空壳」长得一模一样（首帧轮播还没装载、高度却已按内容算好），
+/// 于是反复被收成 0.01：肉眼就是「这条推荐只露一条缝 / 整屏只剩一部分推荐」，
+/// 而它根本不是广告 —— 它是用户要看的核心内容。
+///
+/// 只在**行通道**生效：表头通道里的 SNBPortfolioRecommendBannerView 是 Banner（View），
+/// 名字不含 Cell，仍按 1.9.6 的宽口径正常回收，不受这条影响。
+static BOOL FLEXingHealerClassNameIsRecommendCell(NSString *name) {
+    if (name.length == 0) return NO;
+    if ([name rangeOfString:@"Recommend" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+        return NO;
+    }
+    // 只认真正的 cell 类名；View / ViewController / Banner 一律不在此列。
+    if ([name rangeOfString:@"Cell" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+        return NO;
+    }
+    return YES;
+}
 
 /// 名字里带 Banner 的视图：表头里「本来要显示广告/推荐」的那类。
 static BOOL FLEXingHealerNameLooksLikeBanner(NSString *name) {
@@ -1468,6 +1560,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// > 0 说明确实存在「首帧判空 → 记账 → 内容随后到达」这种误收，
 /// 也就是「这一行只露一条缝」的真身（类名与高度都没变，类名复核和身份指纹都拦不住）。
 @property (nonatomic, assign) NSUInteger regrownReleases;
+/// 1.9.10：被「误收黑名单」挡下的行数（本来会去判空 / 记账，现在直接跳过）。
+@property (nonatomic, assign) NSUInteger ambiguousSkips;
+/// 1.9.10：因拉黑而清掉的残留坍陷记录条数。
+@property (nonatomic, assign) NSUInteger ambiguousPurgedRows;
 /// 1.9.5：漂移撤销后短时间内不再重建该格的记录（防「收 → 展 → 收」振荡）
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *driftCooldowns;
 @property (nonatomic, assign) NSUInteger driftCooldownSkips;
@@ -1525,6 +1621,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (BOOL)_bundleHasEnabledRules;
 - (BOOL)_probeCell:(id)cell;
 - (void)_recheckCollapsedCell:(id)cell;
+- (void)_pardonClass:(NSString *)className reason:(NSString *)reason;
 - (void)_applyClipForRow:(FLEXingHealerBlankRow *)row cell:(id)cell;
 - (void)_restoreClipForRow:(FLEXingHealerBlankRow *)row;
 - (BOOL)_rowInDriftCooldown:(NSNumber *)key container:(UIScrollView *)container;
@@ -1648,6 +1745,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 放在规则闸之后：没有启用规则就不会启动自愈，记忆也就没有意义。
 - (void)_loadBlankMemoryIfNeeded {
     FLEXingHealerMemoryLoad(self.bundleIdentifier ?: @"");
+    // 1.9.10：黑名单独立加载（不受规则指纹约束）—— 它的作用是「别再收这些类」。
+    FLEXingHealerMemoryLoadAmbiguous(self.bundleIdentifier ?: @"");
 }
 
 - (void)_armTimerIfNeeded {
@@ -1988,6 +2087,16 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     if (![cell isKindOfClass:[UIView class]]) return NO;
     NSString *className = NSStringFromClass([(UIView *)cell class]);
     if (className.length == 0) return NO;
+    // 1.9.10 第一道闸：推荐位不是广告位 + 误收黑名单。
+    // 这两类一律不判空、不记账、不装钩子 —— 「什么都不做」是这里唯一正确的动作。
+    if (FLEXingHealerClassNameIsRecommendCell(className) ||
+        FLEXingHealerClassIsAmbiguous(className)) {
+        self.ambiguousSkips++;
+        [self.probeCounts removeObjectForKey:className];
+        objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return NO;
+    }
 
     CGFloat height = ((UIView *)cell).bounds.size.height;
     // 已经被收掉（高度接近 0）：保持现状，绝不动确认标记 —— 否则会形成
@@ -2171,12 +2280,21 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 0.01。雪球 SNBRecommendMarketCell（iCarousel 轮播）就是这么被压住的：首帧轮播
     // 还没装载 → 判空记账 → 内容随后长出来 → 类名没变（类名复核不触发）、高度也没变
     // （记录 102 / 宿主 102，身份指纹拦不住）→ 整行只剩一条缝。
-    // 判据沿用「已收行口径」（FLEXingHealerCellContentInvisible 对高度归零的 cell
-    // 只认 hidden/alpha，尺寸归零是坍陷结果，不能当空）：被规则藏掉的广告子视图仍是
-    // hidden ⇒ 不撤销；真内容回来了 ⇒ 撤销。
-    if (matched && !matched.adSignal &&
-        !FLEXingHealerCellContentInvisible(cell) &&
+    //
+    // 1.9.10：**去掉 adSignal 否决**，改为「连续两轮看到可见内容就放开」。
+    // 1.9.9 用 adSignal 防「广告内部还留着推广标签」被放开，副作用是：记录一旦
+    // 漂到同类同高的正常行上（推荐模块几十行都是同一个 Cell 类），adSignal 永远是
+    // YES → 永远不放开 → 那一行永久只露一条缝。而判空本来就不允许「有可见内容」，
+    // 所以「坍陷后内容可见」只有一个解释：我们收错了。收错了就必须放开。
+    // 放开的同时把这个类比拉黑（_pardonClass:）：同类行在行级无法区分，
+    // 只能类级止损 —— 这正是用户说的「别再把我正常的那几条推荐收掉」。
+    if (matched && !FLEXingHealerCellContentInvisible(cell) &&
         !FLEXingHealerCellLooksLoading(cell)) {
+        matched.regrowTicks += 1;
+    } else if (matched) {
+        matched.regrowTicks = 0;
+    }
+    if (matched && matched.regrowTicks >= kHealerRegrowTicksToRelease) {
         FLEXingHealerBlankRow *live = nil;
         [gStateLock lock];
         FLEXingHealerContainerState *st = [gContainerStates objectForKey:container];
@@ -2188,12 +2306,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
             [self _markDriftCooldown:key container:container];
             self.regrownReleases++;
             NSLog(@"[FlexPatch] 占位自愈：%@@[%ld-%ld] 坍陷后内容又长回来了"
-                   "（记录 %.1fpt），撤销记录并放行宿主原始行高",
+                   "（记录 %.1fpt），撤销记录并放行宿主原始行高；同类行拉黑不再收",
                   NSStringFromClass([container class]),
                   (long)indexPath.section, (long)indexPath.item, matched.height);
             objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [self.probeCounts removeObjectForKey:className];
+            // 先拉黑再重排：清掉别的容器里同类残留记录，避免下一次同样收错。
+            [self _pardonClass:className reason:@"regrown"];
             [self _requestInvalidate:container minInterval:0.2];
             return;
         }
@@ -2208,7 +2328,53 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
           NSStringFromClass([container class]), (long)indexPath.section,
           (long)indexPath.item, recordClass, className,
           (long)kHealerDriftSuspectTicks);
+    // 1.9.10：漂移同样意味着「这个类的行不能被位置记录安全地管」→ 拉黑止损。
+    [self _pardonClass:recordClass reason:@"drift"];
     [self _requestInvalidate:container minInterval:0.2];
+}
+
+/// 1.9.10：把一个类拉进「绝不坍陷」黑名单，并清掉它残留在所有容器里的记录。
+///
+/// 为什么必须清残留：记录是按 (容器, indexPath) 粘的，拉黑只是「以后不再新建」，
+/// 已经压着 0.01 的那些行不会自己长回来 —— 用户看到的就是「新版还是只显示一部分」。
+- (void)_pardonClass:(NSString *)className reason:(NSString *)reason {
+    if (className.length == 0) return;
+    BOOL first = FLEXingHealerMemoryNoteAmbiguousClass(self.bundleIdentifier, className);
+    if (first) {
+        NSLog(@"[FlexPatch] 占位自愈：%@ 被判为「行级无法区分空白与正常」（%@），"
+               @"本次运行与后续启动都不再对它坍陷",
+              className, reason ?: @"?");
+    }
+    // 即便已经在黑名单里也要清残留：启动时从记忆读进来的类可能还挂着上次留下的记录，
+    // 只拦「新建记录」不清「旧记录」，那一行就永远只露一条缝。
+    NSMutableArray<FLEXingHealerBlankRow *> *victims = [NSMutableArray array];
+    NSMutableArray<UIScrollView *> *touched = [NSMutableArray array];
+    [gStateLock lock];
+    for (UIScrollView *container in gContainerStates.keyEnumerator.allObjects) {
+        FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
+        if (!state || state.rows.count == 0) continue;
+        NSMutableArray<NSNumber *> *deadKeys = nil;
+        for (NSNumber *rowKey in state.rows.keyEnumerator.allObjects) {
+            FLEXingHealerBlankRow *candidate = state.rows[rowKey];
+            if (![candidate.cellClassName isEqualToString:className]) continue;
+            if (!deadKeys) deadKeys = [NSMutableArray array];
+            [deadKeys addObject:rowKey];
+            [victims addObject:candidate];
+        }
+        if (deadKeys.count > 0) {
+            [state.rows removeObjectsForKeys:deadKeys];
+            [touched addObject:container];
+        }
+    }
+    [gStateLock unlock];
+
+    for (FLEXingHealerBlankRow *row in victims) {
+        [self _restoreClipForRow:row];
+    }
+    self.ambiguousPurgedRows += victims.count;
+    for (UIScrollView *container in touched) {
+        [self _requestInvalidate:container minInterval:0.2];
+    }
 }
 
 #pragma mark 1.9.5：漂移冷却 / 坍陷裁剪
@@ -2887,6 +3053,16 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     NSIndexPath *indexPath = [collectionView indexPathForCell:cell];
     if (!indexPath) return;
 
+    // 1.9.10：推荐位 / 黑名单类不记账（连规则隐藏也不会让这一行被收）。
+    // 「Recommend ≠ 广告」是硬约定：这一类里被规则藏掉的往往只是卡片里的一小块，
+    // 整行收掉就是用户看到的「推荐只显示一部分」。
+    NSString *trackedClass = NSStringFromClass([cell class]);
+    if (FLEXingHealerClassNameIsRecommendCell(trackedClass) ||
+        FLEXingHealerClassIsAmbiguous(trackedClass)) {
+        self.ambiguousSkips++;
+        return;
+    }
+
     UIView *view = (UIView *)cell;
     CGFloat height = view.bounds.size.height;
     NSNumber *key = FLEXingHealerRowKey(indexPath);
@@ -3223,6 +3399,14 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
 
     NSIndexPath *indexPath = [tableView indexPathForCell:(UITableViewCell *)cell];
     if (!indexPath) return;
+
+    // 1.9.10：与 collection 侧同一道闸（推荐位 / 黑名单类不记账）。
+    NSString *trackedClass = NSStringFromClass([(UIView *)cell class]);
+    if (FLEXingHealerClassNameIsRecommendCell(trackedClass) ||
+        FLEXingHealerClassIsAmbiguous(trackedClass)) {
+        self.ambiguousSkips++;
+        return;
+    }
 
     UIView *view = (UIView *)cell;
     CGFloat height = view.bounds.size.height;
@@ -3846,6 +4030,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // 1.9.9：坍陷后内容复现、主动撤销的次数。
         // >0 = 确实发生过「首帧误收 → 内容到达」；这一行本来只露一条缝，现已恢复。
         @"regrownReleases": @(self.regrownReleases),
+        // 1.9.10：被判「行级无法区分空白与正常」而拉黑的类（跨启动生效）。
+        // 这些类的行从此一律不坍陷 —— 「只显示一部分」的自锁就断在这里。
+        @"ambiguousClasses": [[gAmbiguousClasses allObjects]
+                              sortedArrayUsingSelector:@selector(compare)] ?: @[],
+        @"ambiguousSkips": @(self.ambiguousSkips),
+        @"ambiguousPurgedRows": @(self.ambiguousPurgedRows),
         @"collapseCycles": [cycles copy],
     };
     if (self.headerSpaceNotes.count > 0) {
