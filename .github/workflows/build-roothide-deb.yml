@@ -226,21 +226,28 @@ jobs:
           else
             # 设置面板已移除，不再需要 arm64e 版本化 ABI 的 Preferences 构建；
             # 仍保留 macOS runner，避免切换工具链导致其他产物回归。仅 ldid 不在 stock 镜像中。
-            # 逐个显式 if —— 不用 `cmd || var=...`：这种写法在部分 bash 版本配合
-            # `set -e` 时会被当成「命令列表最后一条失败」而直接退出（实测 macOS runner
-            # 的 bash 就在这一行原地退出，连 xtrace 都没打出来）。
+            # brew 只是可选补装。这里整段用 set +e 包住：macOS runner 的 bash 3.2
+            # 在「-e + command -v 查不到命令」的组合下会原地 exit 1（实测：xtrace 停在
+            # 探针那一行，没有任何错误输出）。工具缺失不该拖垮整个步骤 —— 后面构建
+            # 真缺东西会自己报错。
+            set +e
+            echo "[tools] checking ldid / dpkg-deb / xz"
             need_brew=0
-            if ! command -v ldid >/dev/null 2>&1; then need_brew=1; fi
-            if ! command -v dpkg-deb >/dev/null 2>&1; then need_brew=1; fi
-            if ! command -v xz >/dev/null 2>&1; then need_brew=1; fi
-            echo "brew needed: ${need_brew}"
+            command -v ldid
+            if [ $? -ne 0 ]; then need_brew=1; fi
+            command -v dpkg-deb
+            if [ $? -ne 0 ]; then need_brew=1; fi
+            command -v xz
+            if [ $? -ne 0 ]; then need_brew=1; fi
+            echo "[tools] need_brew=${need_brew}"
             if [ "${need_brew}" -eq 1 ]; then
               echo "==> brew install ldid xz dpkg"
-              retry "brew install ldid xz dpkg" 480 brew install ldid xz dpkg || true
-              echo "brew install attempt finished (tools may still be missing; build will say so)"
+              retry "brew install ldid xz dpkg" 480 brew install ldid xz dpkg
+              echo "[tools] brew attempt rc=$?"
             else
               echo "ldid / dpkg-deb / xz already available (image preinstalled); skipping brew"
             fi
+            set -e
             clang --version || true
           fi
 
