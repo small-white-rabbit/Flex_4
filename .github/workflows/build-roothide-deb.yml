@@ -116,6 +116,7 @@ jobs:
           export GCM_INTERACTIVE=never
 
           test -n "${THEOS:-}" || { echo "::error::THEOS is not set"; exit 1; }
+          echo "shell: $(bash --version | head -1)"
 
           # macOS runner 默认没有 GNU timeout：优先 timeout / gtimeout，兜底 perl alarm。
           to() {
@@ -225,16 +226,20 @@ jobs:
           else
             # 设置面板已移除，不再需要 arm64e 版本化 ABI 的 Preferences 构建；
             # 仍保留 macOS runner，避免切换工具链导致其他产物回归。仅 ldid 不在 stock 镜像中。
-            missing=""
-            for tool in ldid dpkg-deb xz; do
-              command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-            done
-            if [ -z "$missing" ]; then
-              echo "ldid / dpkg-deb / xz already available (image preinstalled); skipping brew"
+            # 逐个显式 if —— 不用 `cmd || var=...`：这种写法在部分 bash 版本配合
+            # `set -e` 时会被当成「命令列表最后一条失败」而直接退出（实测 macOS runner
+            # 的 bash 就在这一行原地退出，连 xtrace 都没打出来）。
+            need_brew=0
+            if ! command -v ldid >/dev/null 2>&1; then need_brew=1; fi
+            if ! command -v dpkg-deb >/dev/null 2>&1; then need_brew=1; fi
+            if ! command -v xz >/dev/null 2>&1; then need_brew=1; fi
+            echo "brew needed: ${need_brew}"
+            if [ "${need_brew}" -eq 1 ]; then
+              echo "==> brew install ldid xz dpkg"
+              retry "brew install ldid xz dpkg" 480 brew install ldid xz dpkg || true
+              echo "brew install attempt finished (tools may still be missing; build will say so)"
             else
-              echo "missing tools:${missing} -> brew install ldid xz dpkg"
-              retry "brew install ldid xz dpkg" 480 brew install ldid xz dpkg \
-                || echo "::warning::brew install failed; continuing with preinstalled tools"
+              echo "ldid / dpkg-deb / xz already available (image preinstalled); skipping brew"
             fi
             clang --version || true
           fi
