@@ -255,8 +255,11 @@ jobs:
           # 这正是这一步历史上「一直卡在这里」的直接原因。这里改成自己下载：
           #   api.github.com 查列表（90s 上限，带 token）+ tarball（540s 上限，curl 自带重试），
           # 两条都不通时才退回 install-sdk（同样套 360s 硬超时）。
-          if [ -d "$THEOS/sdks" ] && [ -n "$(ls -A "$THEOS/sdks" 2>/dev/null || true)" ]; then
-            echo "SDK already present (cache hit): $(ls "$THEOS/sdks")"
+          # 只认真正的 *.sdk 目录：$THEOS/sdks 里永远有仓库自带的 .keep，
+          # 用 `ls -A 非空` 判会误判成「已有 SDK」而跳过下载（实测踩过）。
+          sdk_dirs="$(find "$THEOS/sdks" -maxdepth 1 -type d -name '*.sdk' 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "${sdk_dirs:-0}" -gt 0 ]; then
+            echo "SDK already present: $(ls "$THEOS/sdks")"
           else
             mkdir -p "$THEOS/sdks"
             sdk_url=""
