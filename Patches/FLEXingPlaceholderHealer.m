@@ -245,7 +245,11 @@ static NSLock *gStateLock;                  // 保护 size/height 来源表与 g
 /// 弱键强值：容器销毁后状态自动出表，不泄漏、也不会把指针复用当成同一个列表。
 static NSMapTable<UIScrollView *, FLEXingHealerContainerState *> *gContainerStates;
 
-static NSMutableSet<NSString *> *gKnownBlankClasses;   // 已确认过空白的 cell 类名
+static NSMutableSet<NSString *> *gKnownBlankClasses;   // 已确认过空白的 cell 类名（进程内）
+/// 1.9.7：空白记忆（跨启动）。只记「哪些 cell 类的行被判定过空白」，
+/// **绝不记 indexPath** —— 数据刷新/排序后下标会变，按位置恢复等于把正常行收成 0 高。
+static NSMutableSet<NSString *> *gPersistedBlankClasses;
+static BOOL gPersistedMemoryLoaded;
 
 static inline NSNumber *FLEXingHealerRowKey(NSIndexPath *indexPath) {
     // section << 20 | item：列表场景下 item 不会到百万级，足够且零字符串开销。
@@ -666,6 +670,121 @@ static void FLEXingHealerRevertHeightSourceHooks(void) {
     [gStateLock lock];
     [gHeightSourceRecords removeAllObjects];
     [gStateLock unlock];
+}
+
+#pragma mark 1.9.7：空白记忆（跨启动，只记类名不记位置）
+
+static NSString *const kHealerMemoryFileSuffix = @"flexing.healermemory.plist";
+static const NSUInteger kHealerMemoryMaxClasses = 80;
+
+static NSString *FLEXingHealerMemoryPath(NSString *bundleID) {
+    if (bundleID.length == 0) return nil;
+    NSString *library = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
+                                                           NSUserDomainMask, YES).firstObject;
+    if (library.length == 0) return nil;
+    NSString *name = [NSString stringWithFormat:@"%@.%@", bundleID, kHealerMemoryFileSuffix];
+    return [[library stringByAppendingPathComponent:@"Preferences"]
+            stringByAppendingPathComponent:name];
+}
+
+/// 启用规则集的指纹：规则一改（增删 / 换动作 / 换层），之前学到的
+/// 「哪一类是空白」就不一定还成立，结论必须作废重新学。
+/// 只用来比对「是不是同一套规则」，用 FNV-1a 就够了。
+static NSString *FLEXingHealerRulesFingerprint(NSString *bundleID) {
+    if (bundleID.length == 0) return @"none";
+    NSArray<FLEXingRule *> *rules = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (FLEXingRule *rule in rules) {
+        if (!rule.enabled) continue;
+        if (rule.className.length == 0) continue;
+        [parts addObject:[NSString stringWithFormat:@"%@|%ld|%ld",
+                          rule.className, (long)rule.action, (long)rule.layer]];
+    }
+    if (parts.count == 0) return @"none";
+    [parts sortUsingSelector:@selector(compare:)];
+    NSString *joined = [parts componentsJoinedByString:@","];
+    uint64_t hash = 1469598103934665603ULL;
+    const char *bytes = joined.UTF8String;
+    if (bytes) {
+        for (const char *p = bytes; *p; p++) {
+            hash ^= (uint64_t)(unsigned char)*p;
+            hash *= 1099511628211ULL;
+        }
+    }
+    return [NSString stringWithFormat:@"%llu", (unsigned long long)hash];
+}
+
+static void FLEXingHealerMemoryLoad(NSString *bundleID) {
+    static NSString *loadedBundle = nil;
+    if (gPersistedMemoryLoaded && [loadedBundle isEqualToString:bundleID ?: @""]) return;
+    gPersistedMemoryLoaded = YES;
+    loadedBundle = [bundleID copy] ?: @"";
+    gPersistedBlankClasses = [NSMutableSet set];   // 换 bundle 一律重新读，绝不串味
+    NSString *path = FLEXingHealerMemoryPath(bundleID);
+    NSDictionary *stored = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+    if (![stored isKindOfClass:[NSDictionary class]]) return;
+
+    NSString *storedFingerprint = stored[@"rulesFingerprint"];
+    NSString *currentFingerprint = FLEXingHealerRulesFingerprint(bundleID);
+    if (![storedFingerprint isKindOfClass:[NSString class]] ||
+        ![storedFingerprint isEqualToString:currentFingerprint ?: @"none"]) {
+        // 规则变过：旧结论作废（文件留给下一次写入覆盖），一切重新学。
+        return;
+    }
+    NSArray *classes = stored[@"blankClasses"];
+    if (![classes isKindOfClass:[NSArray class]]) return;
+    for (id item in classes) {
+        if (![item isKindOfClass:[NSString class]]) continue;
+        if ([(NSString *)item length] == 0) continue;
+        if (gPersistedBlankClasses.count >= kHealerMemoryMaxClasses) break;
+        [gPersistedBlankClasses addObject:item];
+    }
+}
+
+/// 写盘只在后台队列做，且**只吃主线程拍好的快照**：
+/// gPersistedBlankClasses 是 NSMutableSet（非线程安全），后台读它会在
+/// 「主线程正在 add」时崩（__NSSetM 的并行遍历/写入竞态）。
+static void FLEXingHealerMemoryWriteSnapshot(NSString *bundleID,
+                                             NSArray<NSString *> *classes,
+                                             NSString *fingerprint) {
+    if (bundleID.length == 0) return;
+    NSString *path = FLEXingHealerMemoryPath(bundleID);
+    if (path.length == 0) return;
+    NSDictionary *payload = @{
+        @"version": @1,
+        @"bundle": bundleID,
+        @"rulesFingerprint": fingerprint ?: @"none",
+        @"blankClasses": classes ?: @[],
+        @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
+    };
+    if (![payload writeToFile:path atomically:YES]) {
+        NSLog(@"[FlexPatch] 占位自愈：空白记忆写入失败（%@）", path);
+    }
+}
+
+/// 记一个类名。调用点在「确认满阈值」那一刻，每个类只会进来一次。
+/// 快照与指纹都在调用线程（主线程）算好，后台只负责落盘。
+static void FLEXingHealerMemoryNoteBlankClass(NSString *bundleID, NSString *className) {
+    if (bundleID.length == 0 || className.length == 0) return;
+    if (!gPersistedBlankClasses) gPersistedBlankClasses = [NSMutableSet set];
+    if ([gPersistedBlankClasses containsObject:className]) return;
+    if (gPersistedBlankClasses.count >= kHealerMemoryMaxClasses) return;
+    [gPersistedBlankClasses addObject:className];
+
+    NSArray<NSString *> *classes = [[gPersistedBlankClasses allObjects]
+                                    sortedArrayUsingSelector:@selector(compare:)];
+    if (classes.count > kHealerMemoryMaxClasses) {
+        classes = [classes subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
+    }
+    NSString *fingerprint = [FLEXingHealerRulesFingerprint(bundleID) copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        FLEXingHealerMemoryWriteSnapshot(bundleID, classes, fingerprint);
+    });
+}
+
+static void FLEXingHealerMemoryReset(void) {
+    gPersistedMemoryLoaded = NO;
+    gPersistedBlankClasses = [NSMutableSet set];
 }
 
 #pragma mark - 空白判定
@@ -1350,6 +1469,18 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 只有这一类才允许「宿主重新可见 → 自动还原」：可见但子树空的表头压平后
 /// 每轮都判「宿主可见」就会还原 → 再压 0，肉眼就是每秒抖一下。
 @property (nonatomic, strong) NSHashTable<UIView *> *headerHiddenHosts;
+/// 1.9.6：为表头预留的 contentInset.top 被一并扣掉的次数。
+/// 有些页面不是用 tableHeaderView 撑高度，而是把 banner 高度写进
+/// `tableView.contentInset.top`。表头压平了、inset 还留着，视觉上就是
+/// 顶上一条几十 pt 的空白，要等下拉刷新重算 inset 才消失 —— 用户描述的
+/// 「留大约 30px，刷新才没了」正是这一种。
+@property (nonatomic, assign) NSUInteger headerInsetFixes;
+/// 1.9.6：每个宿主被我们扣掉的 inset 数值（还原时加回去）。
+@property (nonatomic, strong) NSMapTable<UIView *, NSNumber *> *headerInsetTrims;
+/// 1.9.6：压平那一刻表的 inset 实况（只读快照，最多 4 条）。
+/// 用途：区分「空白是表头 frame 占的」还是「表头收了、但 App 用 contentInset.top
+/// 又给这块留了空间」。下次导包先看这里，不要猜。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *headerInsetProbes;
 /// 1.9.5：表头压平前它的 clipsToBounds 原值。
 /// 表头 frame 压到 0 之后，里面的子视图（例如下拉刷新条 SNBRefreshView，约 30pt）
 /// 仍按老布局绘制 —— clipsToBounds 默认 NO，于是「表头没了，顶上还露着 30pt」，
@@ -1384,6 +1515,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (BOOL)_rowInDriftCooldown:(NSNumber *)key container:(UIScrollView *)container;
 - (void)_markDriftCooldown:(NSNumber *)key container:(UIScrollView *)container;
 - (void)_pruneExpiredRows;
+- (void)_loadBlankMemoryIfNeeded;
 - (BOOL)_installHooksForClass:(Class)cls className:(NSString *)className;
 - (BOOL)_installSizeSourceHookForCollectionView:(UICollectionView *)collectionView;
 - (BOOL)_sizeSourceCoversCollectionView:(UICollectionView *)collectionView;
@@ -1444,6 +1576,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         _collapseCycles = [NSMutableDictionary dictionary];
         _headerClipOriginals = [NSMapTable weakToStrongObjectsMapTable];
         _headerHiddenHosts = [NSHashTable weakObjectsHashTable];
+        _headerInsetTrims = [NSMapTable weakToStrongObjectsMapTable];
+        _headerInsetProbes = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -1487,9 +1621,18 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
         return;
     }
+    // 1.9.7：规则闸通过后再读记忆 —— 第一轮扫描就能用上「上次已经确认过空白」的类，
+    // 不必再等 3 次确认（用户看到的冷启动空白窗口约 0.6~1s 就在这里）。
+    [self _loadBlankMemoryIfNeeded];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self _armTimerIfNeeded];
     });
+}
+
+/// 1.9.7：加载跨启动的空白记忆（按 bundle 隔离，规则指纹不符就作废）。
+/// 放在规则闸之后：没有启用规则就不会启动自愈，记忆也就没有意义。
+- (void)_loadBlankMemoryIfNeeded {
+    FLEXingHealerMemoryLoad(self.bundleIdentifier ?: @"");
 }
 
 - (void)_armTimerIfNeeded {
@@ -2338,11 +2481,22 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         return NO;
     }
 
+    // 1.9.7：行 / 分组头不是表头空间通道的活。UITableView 的 cell（以及
+    // iOS 14+ 的分组头 reusable view）本身就是表的子视图，巡检会碰到它们；
+    // 越过这道闸去压 cell 的 frame，等于绕过 F6 的行高契约直接改布局。
+    if ([host isKindOfClass:[UITableViewCell class]] ||
+        [host isKindOfClass:[UICollectionReusableView class]] ||
+        [host isKindOfClass:[UITableViewHeaderFooterView class]]) {
+        return NO;
+    }
+    NSString *hostClass = NSStringFromClass([host class]);
+    // 私有视图（_UITableView* 分隔线 / 包裹层 / 滚动指示器）一律不碰。
+    if ([hostClass hasPrefix:@"_"]) return NO;
+
     BOOL isHeader = (table.tableHeaderView == host);
     BOOL isFooter = (!isHeader && table.tableFooterView == host);
     BOOL slot = (isHeader || isFooter);
     BOOL selfInvisible = FLEXingHealerViewInvisible(host);
-    NSString *hostClass = NSStringFromClass([host class]);
     NSString *noteKey = [NSString stringWithFormat:@"%@#%@",
                          NSStringFromClass([table class]), hostClass];
 
@@ -2441,6 +2595,19 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
           isHeader ? @"tableHeaderView"
                    : (isFooter ? @"tableFooterView" : @"表直接子视图(非槽位)"), current);
 
+    // 1.9.6：留一条 inset 实况（只读）。表头 frame 已经是 0，若这块空白还在，
+    // 下一个要怀疑的就是这里 —— App 把 banner 高度写成了 contentInset.top。
+    // 只做记录，不改动；修剪逻辑见下面的 dispatch 块（条件很窄，只在明显是
+    // 为表头预留时才扣）。
+    NSString *probeKey = [NSString stringWithFormat:@"%@#%@",
+                          NSStringFromClass([table class]), hostClass];
+    if (self.headerInsetProbes[probeKey] == nil && self.headerInsetProbes.count < 4) {
+        self.headerInsetProbes[probeKey] =
+            [NSString stringWithFormat:@"insetTop=%.1f adjusted=%.1f offset=%.1f headerH=%.1f",
+             table.contentInset.top, table.adjustedContentInset.top,
+             table.contentOffset.y, current];
+    }
+
     // 1.9.5：表头是我们删掉的，内容必须贴回顶部。
     // 表只在「赋值那一刻」重算 contentSize，contentOffset 往往还停在这段被删掉的
     // 高度里 —— 表现就是「表头没了，顶上还留着几十 pt 空白，要下拉刷新重新布局才对齐」。
@@ -2448,13 +2615,42 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     NSNumber *originalNumber = [self.headerHosts objectForKey:host];
     CGFloat originalHeight = originalNumber ? originalNumber.doubleValue : current;
     __weak typeof(self) weakSelf = self;
+    __weak UIView *weakHost = host;
     __weak UITableView *weakTable = table;
     dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
+        UIView *strongHost = weakHost;
         UITableView *strongTable = weakTable;
         if (!strongSelf || !strongTable || strongTable.window == nil) return;
         if (strongTable.isTracking || strongTable.isDragging || strongTable.isDecelerating) return;
         if (strongTable.refreshControl.isRefreshing) return;
+
+        // 1.9.6：有些页面不是用 tableHeaderView 撑高度，而是把 banner 高度直接写进
+        // `contentInset.top`。表头压平了、inset 还留着 —— 视觉上就是顶上一条几十 pt
+        // 的空白，要等下拉刷新重算 inset 才消失（用户说的「留约 30px，刷新才没了」）。
+        // 只扣「明显就是为这块表头留的」那部分：数值与原表头高度相差 ≤12pt；
+        // 导航栏 / 安全区等其它 inset 一概不动。
+        UIEdgeInsets insets = strongTable.contentInset;
+        if (strongHost &&
+            insets.top > 20.0 &&
+            fabs(insets.top - originalHeight) <= 12.0 &&
+            [strongSelf.headerInsetTrims objectForKey:strongHost] == nil) {
+            CGFloat trim = insets.top;
+            insets.top = 0;
+            strongTable.contentInset = insets;
+            // offset 的符号：滚动到顶时 offset = -inset.top。扣掉 inset 后顶部应回到 0，
+            // 所以 offset 要**加**回 trim（写反了内容会被往下推，看起来像没扣）。
+            CGPoint trimmedOffset = strongTable.contentOffset;
+            trimmedOffset.y += trim;
+            strongTable.contentOffset = trimmedOffset;
+            [strongSelf.headerInsetTrims setObject:@(trim) forKey:strongHost];
+            strongSelf.headerInsetFixes++;
+            if (strongSelf.headerInsetFixes <= 3) {
+                NSLog(@"[FlexPatch] 占位自愈：表头压平后扣掉预留的 contentInset.top %.1f"
+                       "（表头原高 %.1f）", trim, originalHeight);
+            }
+        }
+
         CGFloat top = -strongTable.adjustedContentInset.top;
         CGFloat offset = strongTable.contentOffset.y;
         // 只在 [顶部, 旧表头底部] 这一段里补正；中段/底部完全不碰。
@@ -2532,6 +2728,7 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     }
     [self.headerHosts removeAllObjects];
     [self.headerHiddenHosts removeAllObjects];
+    [self.headerInsetTrims removeAllObjects];
 }
 
 /// 1.9.6：把「被我们压平过」的单个宿主还原成压平前的高度。
@@ -2555,7 +2752,22 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         host.clipsToBounds = clipOriginal.boolValue;
         [self.headerClipOriginals removeObjectForKey:host];
     }
-    if (fabs(host.frame.size.height - height) <= 0.5) return;
+    // 1.9.6：扣掉过的 contentInset.top 一并加回去，并把 offset 还原同样的量。
+    NSNumber *insetTrim = [self.headerInsetTrims objectForKey:host];
+    if (insetTrim && table) {
+        UIEdgeInsets insets = table.contentInset;
+        insets.top += insetTrim.doubleValue;
+        table.contentInset = insets;
+        CGPoint restored = table.contentOffset;
+        restored.y -= insetTrim.doubleValue;    // 与扣掉时相反（见 _collapseHeaderHost:）
+        table.contentOffset = restored;
+    }
+    [self.headerInsetTrims removeObjectForKey:host];
+
+    if (fabs(host.frame.size.height - height) <= 0.5) {
+        if (table) [table setNeedsLayout];
+        return;
+    }
     CGRect frame = host.frame;
     frame.size.height = height;
     host.frame = frame;
@@ -2714,8 +2926,13 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // 否则（内容还没加载、骨架屏、纯空壳）仍按确认次数走，避免误收真实内容。
         if (hiddenAdSignal) {
             row.confirms = kHealerConfirmTicks;
+        } else if ([gPersistedBlankClasses containsObject:className]) {
+            // 1.9.7 记忆命中：这个类上次启动就被确认过空白，而且**本次判空成立**
+            // （走到这里说明子树确实不可见），所以直接到阈值 —— 冷启动第一轮就收，
+            // 不再等 3 次确认。记忆只省重复确认，不会无条件收行。
+            row.confirms = kHealerConfirmTicks;
         } else {
-            // 已知空白类：上次已经确认过，这次 2 次就够，减少「数据刷新后空白重现」的空窗。
+            // 已知空白类（本次运行内确认过）：2 次就够，减少「数据刷新后空白重现」的空窗。
             row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
         }
         state.rows[key] = row;
@@ -2750,6 +2967,8 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
 
     if (reachedThreshold) {
         [gKnownBlankClasses addObject:className];
+        // 1.9.7：写进跨启动记忆（后台队列写盘，热路径不碰 I/O）。
+        FLEXingHealerMemoryNoteBlankClass(self.bundleIdentifier, className);
     }
     if (needsHook && !announce &&
         [self _sizeSourceCoversCollectionView:collectionView]) {
@@ -3025,8 +3244,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             return;
         }
         row = [FLEXingHealerBlankRow new];
-        row.confirms = hiddenAdSignal ? kHealerConfirmTicks
-                                      : (knownClass ? kHealerKnownClassConfirmTicks : 1);
+        // 1.9.7：记忆命中与「广告子视图被藏」同级 —— 都直接到阈值（本次判空成立即可收）。
+        if (hiddenAdSignal || [gPersistedBlankClasses containsObject:className]) {
+            row.confirms = kHealerConfirmTicks;
+        } else {
+            row.confirms = knownClass ? kHealerKnownClassConfirmTicks : 1;
+        }
         state.rows[key] = row;
     } else {
         row.confirms += 1;
@@ -3050,7 +3273,10 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 未裁剪的内容会画到下一行上（雪球推荐卡糊在状态卡上就是这个）。
     if (needClip) [self _applyClipForRow:row cell:cell];
 
-    if (announce) [gKnownBlankClasses addObject:className];
+    if (announce) {
+        [gKnownBlankClasses addObject:className];
+        FLEXingHealerMemoryNoteBlankClass(self.bundleIdentifier, className);
+    }
     if (needsHook && !announce && [self _heightSourceCoversTableView:tableView]) {
         needsHook = NO;
     }
@@ -3494,6 +3720,15 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // 1.9.6：巡检命中的轮次。>0 说明确实存在「没人通知 F6、表头自己留白」的情况
         // （FeedAdHider 只写 hidden），不必再等下拉刷新。
         @"sweepHits": @(self.headerSweepHits),
+        // 1.9.6：为表头预留的 contentInset.top 被一并扣掉的次数（见 _collapseHeaderHost:）。
+        @"insetFixes": @(self.headerInsetFixes),
+    };
+    // 1.9.7：跨启动空白记忆。persistedClasses 越多，冷启动第一轮就能收的类越多；
+    // 规则一改指纹不同，这份记忆会在加载时自动作废（回到重新学）。
+    info[@"memory"] = @{
+        @"loaded": @(gPersistedMemoryLoaded),
+        @"persistedClasses": @((unsigned long)gPersistedBlankClasses.count),
+        @"maxClasses": @(kHealerMemoryMaxClasses),
     };
     // 1.9.5 稳定性：这几项专门解释「为什么空白又弹回来 / 为什么收放好几轮」。
     //   driftCooldownSkips ⇒ 撤销后主动压住了重建（冷却），不是失效；
@@ -3516,6 +3751,11 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     };
     if (self.headerSpaceNotes.count > 0) {
         info[@"headerSpaceNotes"] = [self.headerSpaceNotes copy];
+    }
+    // 1.9.6：压平那一刻的 inset 实况。表头 frame 已是 0 却仍留白时，
+    // 这里就是判据：insetTop 是否还等于表头高度（App 用 inset 撑的空白）。
+    if (self.headerInsetProbes.count > 0) {
+        info[@"headerInsetProbes"] = [self.headerInsetProbes copy];
     }
     // 统一准入闸门放行的原因分布：下次「该收没收」先读这里，
     // 一眼分清是判据主动放行（怕误收）还是尺寸通道根本没被调用。
