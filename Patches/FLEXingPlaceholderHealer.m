@@ -212,6 +212,11 @@ static NSLock *gStateLock;                  // 保护 size/height 来源表与 g
 /// 记录里存弱引用：cell 被复用/销毁后指针自动变 nil，不持有宿主视图。
 @property (nonatomic, weak)   UIView *clippedView;
 @property (nonatomic, assign) BOOL clippedOriginalValue;
+/// 1.9.9：记账时是否确实看到了「广告类子视图被藏」这种确定性信号。
+/// 有这个信号的格子是**真广告位**：哪怕它内部还留着一两个可见的「推广」标签、
+/// 轮播圆点，也绝不能因为「内容复现」就撤销（否则广告会重新露出来）。
+/// 没有这个信号的是「首帧空壳」（内容还没装载），内容一旦长出来就该撤销。
+@property (nonatomic, assign) BOOL adSignal;
 @end
 
 @implementation FLEXingHealerBlankRow
@@ -1459,6 +1464,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 1.9.5 只裁一次，cell 换实例后新实例没被裁 → 0.01 行照样把内容画到下一行。
 /// 这个数 > 0 说明旧实例确实被换走过（也就是「错乱叠加」的成因确实存在）。
 @property (nonatomic, assign) NSUInteger clipReapplied;
+/// 1.9.9：坍陷之后内容又长回来、被主动撤销的次数。
+/// > 0 说明确实存在「首帧判空 → 记账 → 内容随后到达」这种误收，
+/// 也就是「这一行只露一条缝」的真身（类名与高度都没变，类名复核和身份指纹都拦不住）。
+@property (nonatomic, assign) NSUInteger regrownReleases;
 /// 1.9.5：漂移撤销后短时间内不再重建该格的记录（防「收 → 展 → 收」振荡）
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *driftCooldowns;
 @property (nonatomic, assign) NSUInteger driftCooldownSkips;
@@ -2154,6 +2163,41 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 1.9.8：类名一致 ⇒ 这一格确实还是被收掉的那一行。核对裁剪对象是不是当前
     // 这个 cell 的 contentView（cell 复用换过实例的话，旧裁剪管不到新实例）。
     if (matched) [self _ensureClipForRow:matched cell:cell];
+
+    // 1.9.9：内容复现 → 撤销坍陷。
+    // 这是「只露一条缝、内容糊到下一行」的病根。坍陷后 cell 高度 < 0.5（或被压到
+    // 24 以下），_probeCell: 在这两个分支里直接 return，只做类名复核 —— 于是当同一个
+    // cell 类在同一个 indexPath 上把内容长出来之后，没有任何路径能撤销记录，行高永久
+    // 0.01。雪球 SNBRecommendMarketCell（iCarousel 轮播）就是这么被压住的：首帧轮播
+    // 还没装载 → 判空记账 → 内容随后长出来 → 类名没变（类名复核不触发）、高度也没变
+    // （记录 102 / 宿主 102，身份指纹拦不住）→ 整行只剩一条缝。
+    // 判据沿用「已收行口径」（FLEXingHealerCellContentInvisible 对高度归零的 cell
+    // 只认 hidden/alpha，尺寸归零是坍陷结果，不能当空）：被规则藏掉的广告子视图仍是
+    // hidden ⇒ 不撤销；真内容回来了 ⇒ 撤销。
+    if (matched && !matched.adSignal &&
+        !FLEXingHealerCellContentInvisible(cell) &&
+        !FLEXingHealerCellLooksLoading(cell)) {
+        FLEXingHealerBlankRow *live = nil;
+        [gStateLock lock];
+        FLEXingHealerContainerState *st = [gContainerStates objectForKey:container];
+        live = st.rows[key];
+        if (live == matched) [st.rows removeObjectForKey:key];
+        [gStateLock unlock];
+        if (live == matched) {
+            [self _restoreClipForRow:matched];
+            [self _markDriftCooldown:key container:container];
+            self.regrownReleases++;
+            NSLog(@"[FlexPatch] 占位自愈：%@@[%ld-%ld] 坍陷后内容又长回来了"
+                   "（记录 %.1fpt），撤销记录并放行宿主原始行高",
+                  NSStringFromClass([container class]),
+                  (long)indexPath.section, (long)indexPath.item, matched.height);
+            objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [self.probeCounts removeObjectForKey:className];
+            [self _requestInvalidate:container minInterval:0.2];
+            return;
+        }
+    }
 
     if (recordClass.length == 0) return;
     self.driftedRecordResets++;
@@ -2958,6 +3002,9 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             return;
         }
         row = [FLEXingHealerBlankRow new];
+        // 1.9.9：把「记账时看到过被藏的广告子视图」随记录存下来。
+        // 有它 = 真广告位，内容复现也不撤销（内部残留的「推广」标签不该让广告复活）。
+        row.adSignal = hiddenAdSignal;
         // 藏掉的是广告类子视图：确定性信号，直接到阈值，第一轮就收掉这一行。
         // 否则（内容还没加载、骨架屏、纯空壳）仍按确认次数走，避免误收真实内容。
         if (hiddenAdSignal) {
@@ -3281,6 +3328,8 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             return;
         }
         row = [FLEXingHealerBlankRow new];
+        // 1.9.9：同上（collection 侧），把广告信号随记录存下来。
+        row.adSignal = hiddenAdSignal;
         // 1.9.7 记忆命中：这个类上次启动被确认过空白，本次判空也成立。
         // 1.9.8：不再「零观察直接收」——首帧的 cell 常常还没把内容装进去
         // （自动行高缓存里是上一行的旧高度），0 次观察就坍陷会把刚开始渲染的
@@ -3794,6 +3843,9 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"clipReapplied": @(self.clipReapplied),
         // 1.9.8：身份指纹挡下的「高度对不上」次数（>0 = 确实存在错位记录自锁）。
         @"identityRejects": @(gHealerIdentityRejects),
+        // 1.9.9：坍陷后内容复现、主动撤销的次数。
+        // >0 = 确实发生过「首帧误收 → 内容到达」；这一行本来只露一条缝，现已恢复。
+        @"regrownReleases": @(self.regrownReleases),
         @"collapseCycles": [cycles copy],
     };
     if (self.headerSpaceNotes.count > 0) {
