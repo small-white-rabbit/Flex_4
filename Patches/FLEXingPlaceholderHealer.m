@@ -32,6 +32,7 @@
 #import <objc/runtime.h>
 #import <stdint.h>
 #import <string.h>
+#import <math.h>
 #import "FLEXingAppConfig.h"
 #import "FLEXingAdControlHeuristics.h"
 #import "FLEXingRuleStore.h"
@@ -1191,6 +1192,22 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *uncollapsibleRows;
 /// 1.9.3：规则藏掉子视图后「同行仍有可见内容」→ 只做一次重排（自适应行会自己缩）
 @property (nonatomic, assign) NSUInteger partialRemeasures;
+/// 1.9.4：表头 / 表尾容器（tableView.tableHeaderView / tableFooterView）的空间回收。
+/// 为什么单独一条通道：这类视图**不是行**，高度既不走 heightForRowAtIndexPath:，
+/// 也不走 F6 的任何尺寸钩子 —— 它们的高度一直躺在自己的 frame 里（由 VC 在
+/// viewDidLayoutSubviews 里按 banner 比例算出来再赋给 tableHeaderView）。
+/// 所以「隐藏了视图、空白还在几百 pt」在结构上就不归行高逻辑管，必须直接把宿主的
+/// frame 高度压掉并重新赋给表，表才会重算 contentSize 与第一个 section 的起点。
+/// key = 宿主视图（弱引用，销毁自动出表），value = 原始高度（停机/关开关时还原）。
+@property (nonatomic, strong) NSMapTable<UIView *, NSNumber *> *headerHosts;
+/// 1.9.4：压平次数 / 宿主又把高度写回来后重压的次数 / 还原次数
+@property (nonatomic, assign) NSUInteger headerSpaceCollapsed;
+@property (nonatomic, assign) NSUInteger headerSpaceReapplied;
+@property (nonatomic, assign) NSUInteger headerSpaceRestored;
+/// 1.9.4：没能压平的表头证据。key = 「表类名#位置」，value = 原因 / 高度 / 可见子视图。
+/// 「分组头（viewForHeaderInSection:）」这类高度由 delegate 决定，压 frame 无效，
+/// 只能靠这里的记录分辨，别再拿 F6 的 blankRows 去解释表头。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *headerSpaceNotes;
 
 // 私有方法原型：ObjC 对「先调用后定义」的实例方法会假定返回 id，
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
@@ -1200,6 +1217,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_armFastBurst;
 - (void)_noteHiddenContentInView:(UIView *)view trusted:(BOOL)trusted;
 - (void)_noteUncollapsibleRow:(id)cell hiddenView:(UIView *)hidden reason:(NSString *)reason;
+- (BOOL)_reclaimHeaderSpaceForHiddenView:(UIView *)view;
+- (BOOL)_collapseHeaderHost:(UIView *)host;
+- (void)_reapplyHeaderCollapses;
+- (void)_restoreHeaderCollapses;
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView
      forceCollapse:(BOOL)forceCollapse trusted:(BOOL)trusted;
 - (void)_trackTableCell:(id)cell inTableView:(UITableView *)tableView
@@ -1263,6 +1284,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         _skippedClasses = [NSMutableDictionary dictionary];
         _sizeSourceClasses = [NSMutableSet set];
         _uncollapsibleRows = [NSMutableDictionary dictionary];
+        _headerHosts = [NSMapTable weakToStrongObjectsMapTable];
+        _headerSpaceNotes = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -1452,6 +1475,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         [self stop];
         return;
     }
+
+    // 1.9.4：表头每次重新布局都会把高度写回来，这里每轮便宜地复核一次
+    // （只有真的压平过表头才会有宿主，绝大多数列表零开销）。
+    [self _reapplyHeaderCollapses];
 
     self.tickCount++;
     // 1.9.3：加速爆发结束 → 回到常规频率。初始快速阶段（前 6 轮 0.2s）不能被它拉长，
@@ -1859,6 +1886,11 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         if (trusted && view.window != nil) {
             [self _noteUncollapsibleRow:view hiddenView:view reason:@"no-list-row"];
         }
+        // 1.9.4：表头 / 表尾不是行，但它们**确实占着高**，而且高度只在自己的 frame 里。
+        // 这里补一条「表头空间回收」通道：压 frame + 重新赋给表（等价于把这段空白删掉）。
+        // 分组头（viewForHeaderInSection:）高度由 delegate 决定，压 frame 无效，
+        // 只记证据 —— 那种情况只能落「heightForHeaderInSection: 返回 0」的规则。
+        [self _reclaimHeaderSpaceForHiddenView:view];
         return;
     }
     if (!FLEXingHealerChainVisible(container, YES)) {
@@ -1948,6 +1980,163 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
            "同一行仍有可见内容 / 不在列表行里时，视图层收不掉这块空白，需要数据层剔除条目"
            "（或对整个 cell 做隐藏让整行坍陷）。",
           cellClass, hiddenClass.length > 0 ? hiddenClass : @"?", entry);
+}
+
+#pragma mark 通道 5：表头 / 表尾空间回收（1.9.4）
+
+/// 沿父链找「隐藏视图所在的那个表的直接子视图」。
+/// 结果可能是表头 / 表尾 / 分组头 / cell —— 调用方再按类型分流。
+/// 纯父链遍历，不做任何 UIKit 查询，可以在隐藏通知里随便调。
+static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outTable) {
+    if (outTable) *outTable = nil;
+    UIView *cursor = view;
+    NSInteger guard = 0;
+    while (cursor && guard++ < 32) {
+        UIView *parent = cursor.superview;
+        if ([parent isKindOfClass:[UITableView class]]) {
+            if (outTable) *outTable = (UITableView *)parent;
+            return cursor;
+        }
+        cursor = parent;
+    }
+    return nil;
+}
+
+/// 隐藏的视图属于「表头 / 表尾」时，把它们占的高度真正去掉。
+/// 为什么必须单独一条通道：tableView.tableHeaderView / tableFooterView 不是行，
+/// 高度既不走 heightForRowAtIndexPath:，也不走 F6 的任何尺寸钩子 ——
+/// 它就躺在自己的 frame 里（VC 在 viewDidLayoutSubviews 按 banner 比例算出来再赋给表）。
+/// 所以「藏了 banner、上面还留一百多 pt 空白」在结构上不归行高逻辑管：
+/// 压 frame + 重新赋给表，表才会重算 contentSize 与第一个 section 的起点。
+- (BOOL)_reclaimHeaderSpaceForHiddenView:(UIView *)view {
+    if (!view || view.window == nil) return NO;
+    if (![NSThread isMainThread]) return NO;
+
+    UITableView *table = nil;
+    UIView *host = FLEXingHealerOutermostUnderTable(view, &table);
+    if (!host || !table) return NO;
+    // 行 / cell 归通道 3、4 管，这里只碰「表的直接子视图里的非 cell 容器」。
+    if ([host isKindOfClass:[UITableViewCell class]] ||
+        [host isKindOfClass:[UICollectionReusableView class]]) return NO;
+
+    // 隐藏通知常常正好发生在宿主的 didMoveToSuperview / layoutSubviews 里
+    // （FeedAdHider 就装在 didMoveToSuperview 上），此时重新赋值 tableHeaderView
+    // 会重入表的布局。挪到下一轮 runloop 再动 UIKit，判定仍在 _collapseHeaderHost:
+    // 里现查现判 —— 这里只负责把「谁该收尾」传下去。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self _collapseHeaderHost:host];
+    });
+    return YES;
+}
+
+- (BOOL)_collapseHeaderHost:(UIView *)host {
+    if (!host || host.window == nil) return NO;
+    UIView *superview = host.superview;
+    if (![superview isKindOfClass:[UITableView class]]) return NO;
+    UITableView *table = (UITableView *)superview;
+
+    BOOL isHeader = (table.tableHeaderView == host);
+    BOOL isFooter = (!isHeader && table.tableFooterView == host);
+    NSString *hostClass = NSStringFromClass([host class]);
+    NSString *noteKey = [NSString stringWithFormat:@"%@#%@",
+                         NSStringFromClass([table class]), hostClass];
+
+    CGFloat current = host.frame.size.height;
+    if (current <= 0.5) return NO;   // 已经是 0：没有可回收的空间
+
+    // 不是表的 tableHeaderView / tableFooterView：
+    //   * 分组头/脚 —— 高度来自 delegate 的 heightForHeaderInSection:，改 frame 会被盖回去；
+    //   * 或者这中间还隔着一层包装视图（不能隔着包装改 frame，会把它当成表头压）。
+    // 两种情况都只能记证据，交给规则层 / 下一版按类型处理。
+    if (!isHeader && !isFooter) {
+        if (self.headerSpaceNotes[noteKey] == nil && self.headerSpaceNotes.count < 8) {
+            self.headerSpaceNotes[noteKey] =
+                [NSString stringWithFormat:@"reason=not-header-slot h=%.1f "
+                                           @"(分组头高度归 delegate；或中间有包装视图)", current];
+            NSLog(@"[FlexPatch] 占位自愈：%@ 挂在 %@ 下但既不是表头也不是表尾（h=%.1f）—— "
+                   "高度不归 frame 管，需要 heightForHeaderInSection: 侧规则或数据层。",
+                  hostClass, NSStringFromClass([table class]), current);
+        }
+        return NO;
+    }
+
+    // 只有「这个表头里已经没有任何可见内容」才压。否则是按内容自适应出来的表头
+    // （标题 / 按钮 / 说明），压掉会把正常内容一起删掉。
+    BOOL empty = FLEXingHealerViewInvisible(host);
+    if (!empty) {
+        NSInteger visited = 0;
+        empty = FLEXingHealerSubtreeAllInvisible(host, 0, &visited, NO);
+    }
+    if (!empty) {
+        if (self.headerSpaceNotes[noteKey] == nil && self.headerSpaceNotes.count < 8) {
+            self.headerSpaceNotes[noteKey] =
+                [NSString stringWithFormat:@"reason=header-has-visible-content h=%.1f", current];
+        }
+        return NO;
+    }
+
+    if ([self.headerHosts objectForKey:host] == nil) {
+        [self.headerHosts setObject:@(current) forKey:host];
+        self.headerSpaceCollapsed++;
+    } else {
+        // 宿主又把高度写回来了（VC 每次布局都会重算 banner 高度）→ 再压一次。
+        self.headerSpaceReapplied++;
+    }
+
+    CGRect frame = host.frame;
+    frame.size.height = 0;
+    host.frame = frame;
+    // 光改 frame 表不会重算：tableHeaderView 的高度是在「赋值」那一刻被表记住的。
+    // 重新赋一次同一个视图，表才会重算 contentSize 与第一个 section 的起点。
+    if (isHeader) {
+        table.tableHeaderView = host;
+    } else {
+        table.tableFooterView = host;
+    }
+    [table setNeedsLayout];
+    NSLog(@"[FlexPatch] 占位自愈：%@ 已无可见内容，%@ 高度 %.1f → 0",
+          hostClass, isHeader ? @"tableHeaderView" : @"tableFooterView", current);
+    return YES;
+}
+
+/// 每轮扫描便宜地复核一次：宿主重新布局后会把高度写回来（VC 每次都按 banner
+/// 比例重算），这时再压一次，避免「压一下、过两秒又冒出空白」的循环。
+- (void)_reapplyHeaderCollapses {
+    if (self.headerHosts.count == 0) return;
+    NSArray<UIView *> *hosts = self.headerHosts.keyEnumerator.allObjects;
+    for (UIView *host in hosts) {
+        if (!host || host.window == nil) continue;
+        if (host.frame.size.height <= 0.5) continue;
+        [self _collapseHeaderHost:host];
+    }
+}
+
+/// 停机 / 关开关时把表头高度还回去：改过宿主状态就必须有人收尾。
+- (void)_restoreHeaderCollapses {
+    if (self.headerHosts.count == 0) return;
+    NSArray<UIView *> *hosts = self.headerHosts.keyEnumerator.allObjects;
+    for (UIView *host in hosts) {
+        NSNumber *original = [self.headerHosts objectForKey:host];
+        if (!host || original == nil) continue;
+        UIView *superview = host.superview;
+        UITableView *table = [superview isKindOfClass:[UITableView class]]
+                           ? (UITableView *)superview : nil;
+        CGFloat height = original.doubleValue;
+        if (fabs(host.frame.size.height - height) <= 0.5) continue;
+        CGRect frame = host.frame;
+        frame.size.height = height;
+        host.frame = frame;
+        if (table) {
+            if (table.tableHeaderView == host) {
+                table.tableHeaderView = host;
+            } else if (table.tableFooterView == host) {
+                table.tableFooterView = host;
+            }
+            [table setNeedsLayout];
+        }
+        self.headerSpaceRestored++;
+    }
+    [self.headerHosts removeAllObjects];
 }
 
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView {
@@ -2714,6 +2903,11 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
 
     [self.sizeSourceClasses removeAllObjects];
+
+    // 1.9.4：表头 / 表尾是被我们改写过的宿主状态，收尾统一放在这里
+    // （_revertAllHooks 的两个调用点都在主线程），避免「钩子还原了、
+    // 表头却永久停在被压扁的高度」这种半还原状态。
+    [self _restoreHeaderCollapses];
 }
 
 #pragma mark 诊断
@@ -2754,6 +2948,19 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 这是「隐藏了但空白还在」唯一可信的判据，先看它再决定改 F6 还是改数据层。
     if (self.uncollapsibleRows.count > 0) {
         info[@"uncollapsibleRows"] = [self.uncollapsibleRows copy];
+    }
+    // 1.9.4：表头 / 表尾通道。
+    //   collapsed > 0  ⇒ 空白是表头占的，已经压平（这类视图不在任何行里，F6 永远收不到）；
+    //   reapplied > 0  ⇒ 宿主每次布局都会把高度写回来，我们在反复压（说明该走数据层）；
+    //   notes          ⇒ 压不掉的原因：分组头高度归 delegate / 表头还有正常内容。
+    info[@"headerSpace"] = @{
+        @"collapsed": @(self.headerSpaceCollapsed),
+        @"reapplied": @(self.headerSpaceReapplied),
+        @"restored": @(self.headerSpaceRestored),
+        @"liveHosts": @(self.headerHosts.count),
+    };
+    if (self.headerSpaceNotes.count > 0) {
+        info[@"headerSpaceNotes"] = [self.headerSpaceNotes copy];
     }
     // 统一准入闸门放行的原因分布：下次「该收没收」先读这里，
     // 一眼分清是判据主动放行（怕误收）还是尺寸通道根本没被调用。
