@@ -771,7 +771,9 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                 // 行高只认 delegate 的 sizeForItem。刚藏掉的这一行如果还没滚进视野，
                 // 自愈扫描看不到它，用户滚过去就会先看到一块空白 —— 这里直接把
                 // 「这一行是空的」登记进去，下一帧布局就收掉。
-                [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
+                // 1.9.3：用户规则亲自隐藏属于确定性信号，走 noteRuleHidden… 直通确认，
+                // 省掉 2 轮观察（稳态下那是 1.2s 的可见空白）。
+                [[FLEXingPlaceholderHealer sharedHealer] noteRuleHiddenContentInView:view];
                 // 被用户/规则当成广告藏掉、类名却不在广告词表里 → 词表缺口的最强线索。
                 // 记进识别诊断（按类去重），下次不用再靠分析包找这几个类。
                 NSString *hiddenName = NSStringFromClass(view.class);
@@ -1146,7 +1148,8 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         view.hidden = YES;
         FLEXingCollapseSpaceForViewDepth(view, 0);
         // 同 Hidden：固定尺寸布局里行高只认 sizeForItem，必须让自愈立刻记账。
-        [[FLEXingPlaceholderHealer sharedHealer] noteHiddenContentInCellContainingView:view];
+        // 1.9.3：走「规则亲自隐藏」入口，直通确认（省 2 轮观察）。
+        [[FLEXingPlaceholderHealer sharedHealer] noteRuleHiddenContentInView:view];
         NSString *hiddenName = NSStringFromClass(view.class);
         if (hiddenName.length > 0 &&
             ![FLEXingAdControlHeuristics classNameLooksLikeAdRelated:hiddenName]) {

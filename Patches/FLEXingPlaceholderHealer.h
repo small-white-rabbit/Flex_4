@@ -53,6 +53,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// 直接返回，表格行高由 cell 的 self-sizing 钩子处理。
 - (void)noteHiddenContentInCellContainingView:(UIView *)view;
 
+/// 1.9.3：**规则亲自隐藏**（隐藏 / 持久隐藏）时调用，语义比上面那条更强。
+///
+/// 上面那条为了避开「可复用 Cell + 即时空更新」造成的 indexPath 漂移（1.8.15），
+/// 把这类行降级成「常规扫描 + 连续 3 次确认」——代价是稳态扫描 0.6s/轮时，
+/// 从藏掉内容到行高收走要 1.2s 以上，加上重排延后用户会看到约 2s 的空白。
+/// 这条入口把「这一行为什么空」当成确定性结论，一次把确认写满，再由 0.2s 延后的
+/// 重排队落地；判定口径（3 次确认、受保护行、加载中豁免）一概不变。
+///
+/// 整行仍有可见内容时不会收行（那会把正常内容一起删），只会：
+///   ① 在诊断里留下 uncollapsibleRows 证据（隐藏类 / 行高 / 仍可见的子视图类）；
+///   ② 对自适应高度行做一次重排，让它按新约束自己缩短（不猜高度）。
+- (void)noteRuleHiddenContentInView:(UIView *)view;
+
 /// 诊断快照：接管了多少类、跳过了多少系统类、最近一次判定结果等。
 - (NSDictionary<NSString *, id> *)diagnostics;
 

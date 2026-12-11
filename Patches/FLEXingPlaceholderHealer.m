@@ -63,6 +63,13 @@ static const NSTimeInterval kHealerTickInterval = 0.6;   // 扫描周期
 // 轮数从 12 降到 6：0.2s 一轮要把整棵树走一遍，跑太久会在信息流上掉帧。
 static const NSTimeInterval kHealerFastTickInterval = 0.2;
 static const NSUInteger   kHealerFastTickCount    = 6;
+// 待确认行的加速扫描（1.9.3）：只要还有「已登记、未确认」的行，就把扫描临时切到
+// 0.15s 一轮，直到它确认（或撤销）为止。
+// 起因：确认需要 3 次，稳态周期 0.6s ⇒ 从「内容被藏掉」到「行高收走」最少 1.2s，
+// 加上重排的 0.35s 延后，实测用户看到约 2s 的空白。判定口径一概不动（仍然 3 次），
+// 只是把观察间隔压短，所以不会多收一行，也不会缩短「不够稳定」的判断。
+static const NSTimeInterval kHealerBurstTickInterval = 0.15;
+static const NSUInteger   kHealerBurstTickCount    = 4;
 // 确认标记有效期必须**大于最长扫描间隔**（降频后是 3 × 0.6 = 1.8s），
 // 否则标记会在两次扫描之间过期，表现为「收掉 → 还原 → 再收掉」的周期闪烁。
 static const NSTimeInterval kHealerConfirmTTL   = 3.0;
@@ -1172,12 +1179,31 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 @property (nonatomic, assign) NSUInteger loadingSkips;     // 因「正在加载」放行的行数
 @property (nonatomic, assign) NSUInteger rowLimitHits;     // 因单容器上限停手的次数
 @property (nonatomic, assign) NSUInteger ruleGateStops;    // 因规则闸关闭而停机的次数
+/// 1.9.3：待确认行触发的加速扫描（剩余轮数 / 累计次数）
+@property (nonatomic, assign) NSUInteger fastBurstTicks;
+@property (nonatomic, assign) NSUInteger fastBursts;
+@property (nonatomic, assign) CFAbsoluteTime lastBurstAt;   // 爆发冷却用
+/// 1.9.3：规则亲手藏掉内容后「直通确认」的行数（省掉 2 轮确认的那部分）
+@property (nonatomic, assign) NSUInteger trustedRuleConfirms;
+/// 1.9.3：规则藏掉了子视图、但整行仍有可见内容 → F6 按设计不接手。
+/// key = cell 类名，value = 一行证据（隐藏类 / 行高 / 仍可见的子视图类）。
+/// 这是「藏了却收不掉行高」唯一可信的判据来源，别再靠猜。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *uncollapsibleRows;
+/// 1.9.3：规则藏掉子视图后「同行仍有可见内容」→ 只做一次重排（自适应行会自己缩）
+@property (nonatomic, assign) NSUInteger partialRemeasures;
 
 // 私有方法原型：ObjC 对「先调用后定义」的实例方法会假定返回 id，
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
 // 指针 ABI 取返回值，在 arm64 上读到脏高位。必须显式声明。
 - (void)_armTimerIfNeeded;
 - (void)_restartTimerWithInterval:(NSTimeInterval)interval;
+- (void)_armFastBurst;
+- (void)_noteHiddenContentInView:(UIView *)view trusted:(BOOL)trusted;
+- (void)_noteUncollapsibleRow:(id)cell hiddenView:(UIView *)hidden reason:(NSString *)reason;
+- (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView
+     forceCollapse:(BOOL)forceCollapse trusted:(BOOL)trusted;
+- (void)_trackTableCell:(id)cell inTableView:(UITableView *)tableView
+          forceCollapse:(BOOL)forceCollapse trusted:(BOOL)trusted;
 - (void)_tick:(NSTimer *)timer;
 - (void)_tickBody:(NSTimer *)timer;
 - (BOOL)_bundleHasEnabledRules;
@@ -1236,6 +1262,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         _lockedClasses = [NSMutableDictionary dictionary];
         _skippedClasses = [NSMutableDictionary dictionary];
         _sizeSourceClasses = [NSMutableSet set];
+        _uncollapsibleRows = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -1309,6 +1336,27 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // commonModes：列表滚动（tracking mode）期间也要继续扫，否则滚动时空白不会被发现。
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
     self.timer = timer;
+}
+
+/// 1.9.3：把扫描临时切到 0.15s 一轮，直到「已登记未确认」的行出结果。
+/// 只改「多久看一次」，不改「几次才算确认」—— 判定口径与 1.9.2 完全一致，
+/// 因此不会多收一行；省的纯粹是「内容已藏掉、却在等下一次观察」的那段空窗。
+/// 冷却：两次爆发之间至少隔 1s，避免「某行反复在空/不空之间跳」把扫描
+/// 长期钉在 0.15s（那是 4 倍的主线程扫描频率）。
+- (void)_armFastBurst {
+    if (!self.timer || !self.started) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.fastBurstTicks > 0) {
+        self.fastBurstTicks = kHealerBurstTickCount;   // 续期，不重复计数
+        return;
+    }
+    if (self.lastBurstAt > 0 && now - self.lastBurstAt < 1.0) return;
+    self.lastBurstAt = now;
+    self.fastBursts++;
+    self.fastBurstTicks = kHealerBurstTickCount;
+    if (self.timer.timeInterval > kHealerBurstTickInterval + 0.001) {
+        [self _restartTimerWithInterval:kHealerBurstTickInterval];
+    }
 }
 
 - (void)stop {
@@ -1406,8 +1454,19 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
 
     self.tickCount++;
+    // 1.9.3：加速爆发结束 → 回到常规频率。初始快速阶段（前 6 轮 0.2s）不能被它拉长，
+    // 所以按当前处于哪个阶段选回退间隔。
+    if (self.fastBurstTicks > 0) {
+        self.fastBurstTicks--;
+        if (self.fastBurstTicks == 0) {
+            [self _restartTimerWithInterval:(self.tickCount < kHealerFastTickCount
+                                                ? kHealerFastTickInterval
+                                                : kHealerTickInterval)];
+        }
+    }
     // 快速扫描阶段结束，回到常规频率：避免长时间停留时持续占用主线程。
-    if (self.tickCount == kHealerFastTickCount) {
+    // 正在爆发时不要把间隔改写回 0.6s。
+    if (self.tickCount == kHealerFastTickCount && self.fastBurstTicks == 0) {
         [self _restartTimerWithInterval:kHealerTickInterval];
     }
     // 前 60 次（约 36 秒）每轮全扫，之后降到每 3 轮一次：冷启动/进新页面能立刻发现，
@@ -1617,6 +1676,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         count = kHealerConfirmTicks;
     }
     self.probeCounts[className] = @(count);
+    // 1.9.3：还没到阈值 → 下一轮早点再看（0.15s）。自带 1s 冷却，
+    // 不会因为某行在空/不空之间跳而长期把扫描钉在快档。
+    if (count < kHealerConfirmTicks) [self _armFastBurst];
 
     // 实例级确认标记：钩子只在标记新鲜且当前仍判空时坍陷。
     objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey,
@@ -1743,6 +1805,22 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 }
 
 - (void)noteHiddenContentInCellContainingView:(UIView *)view {
+    [self _noteHiddenContentInView:view trusted:NO];
+}
+
+/// 1.9.3：规则（隐藏 / 持久隐藏）亲手藏掉内容时走这里。
+/// 与兜底隐藏的唯一区别是「这一行为什么空」已经是我们造成的确定性结论，
+/// 不必再等 2 轮观察 —— 确认次数仍然写满 3 次，只是把已知结论一次写足。
+///
+/// 为什么不直接恢复 1.8.15 的 forceCollapse：那条路径在隐藏的**同一帧**就发
+/// beginUpdates/endUpdates，重排窗口正好压着宿主的插入事务，雪球推荐行被一起
+/// 收走就是那么来的。这里确认后仍然走 0.2s 延后的重排，并同时受行高身份指纹
+/// 与坍陷行类名复核保护，不再制造那个窗口。
+- (void)noteRuleHiddenContentInView:(UIView *)view {
+    [self _noteHiddenContentInView:view trusted:YES];
+}
+
+- (void)_noteHiddenContentInView:(UIView *)view trusted:(BOOL)trusted {
     // 没启动 / 没开开关时什么都不做（timer 只在真正启动后才存在）。
     if (!view || !self.timer) return;
     if (![NSThread isMainThread]) return;
@@ -1773,25 +1851,94 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
         cursor = cursor.superview;
     }
-    if (!cell || !container) return;
-    if (!FLEXingHealerChainVisible(container, YES)) return;
+    if (!cell || !container) {
+        // 视图不在任何列表行里（悬浮广告 / 页面级 banner / 表头表脚）：
+        // 行高本来就不归它管，收不掉是结构问题，不是 F6 失效。
+        if (trusted) {
+            [self _noteUncollapsibleRow:view hiddenView:view reason:@"no-list-row"];
+        }
+        return;
+    }
+    if (!FLEXingHealerChainVisible(container, YES)) {
+        if (trusted) {
+            [self _noteUncollapsibleRow:cell hiddenView:view reason:@"list-offscreen"];
+        }
+        return;
+    }
 
     // 首次隐藏时字典里往往还没这个列表的快照；RowIsBlank 需要它校验下标，
     // 缺了就当成「不空」，这一行要白等一轮扫描 —— 所以先补上。
     [self _prepareContainerSnapshot:container];
-    // 1.8.15：可复用 Cell 一律不走 forceCollapse。
-    // forceCollapse 会把 confirms 直接顶到 3，跳过 3 轮观察并立刻发一次
-    // beginUpdates/endUpdates 空更新；重排窗口里 indexPath 与 cell 的对应关系短暂
-    // 漂移，相邻正常行就可能被收成 0.01（contentView 不裁剪 → 叠加到下一行）。
-    // 更根本的是：调用方刚写进 Cell 的 hidden 会跟着复用池跑，所谓「确定性信号」
-    // 对可复用 Cell 并不成立。交给常规扫描 + 身份指纹自己确认，最多多留几秒空白，
-    // 换来的是不再制造这个错位窗口。普通 UIView（非 Cell）的隐藏即收不受影响。
+    // 1.8.15 的教训保留：可复用 Cell 不走「即时空更新」。
+    // 1.9.3 补回的是「确认时机」：规则隐藏是确定性信号，直接把确认写满，
+    // 再由 _trackXxx 用 0.2s 延后的重排落地（见 forceCollapse:trusted: 注释）。
+    if (!FLEXingHealerCellContentInvisible(cell)) {
+        // 整行仍有可见内容：F6 按设计不接手 —— 收掉整行会把同行的正常内容一起删掉。
+        // 「藏了广告却还占着几十 pt」这类现象不是 F6 能解的，先把原因记下来：
+        //   * 自适应高度行（高度由 contentView 约束决定）→ 一次重排就会按新约束缩短，
+        //     这里顺手试一次，不猜高度、不改宿主状态；
+        //   * 行高由 delegate 固定返回 → 重排不会变，只能走数据层剔条目。
+        [self _noteUncollapsibleRow:cell hiddenView:view reason:@"row-has-visible-content"];
+        if (trusted) {
+            self.partialRemeasures++;
+            [self _requestInvalidate:container minInterval:0.25];
+        }
+        return;
+    }
+
     if (isTableCell) {
         // 表格行高来自 delegate，隐藏即收必须走通道 4，不能只装 cell 的 self-sizing 钩子。
-        [self _trackTableCell:cell inTableView:(UITableView *)container forceCollapse:NO];
+        [self _trackTableCell:cell inTableView:(UITableView *)container
+                forceCollapse:NO trusted:trusted];
     } else {
-        [self _trackCell:cell inCollectionView:(UICollectionView *)container forceCollapse:NO];
+        [self _trackCell:cell inCollectionView:(UICollectionView *)container
+            forceCollapse:NO trusted:trusted];
     }
+}
+
+/// 1.9.3：「规则藏了内容、行却没有被收掉」的证据采集。
+/// 只在规则隐藏那一刻跑一次（不在扫描热路径里），最多留 8 条、每条最多 3 个可见子视图类。
+/// 目的：下次遇到「隐藏了但空白还在」时，先看诊断就能分清
+///   ① 同一行还有正常内容（F6 不该收） ② 根本不在列表行里 ③ 容器已离屏。
+- (void)_noteUncollapsibleRow:(id)cell hiddenView:(UIView *)hidden reason:(NSString *)reason {
+    if (!self.uncollapsibleRows) return;
+    UIView *cellView = [cell isKindOfClass:[UIView class]] ? (UIView *)cell : nil;
+    NSString *cellClass = cellView ? NSStringFromClass(cellView.class) : @"(no-cell)";
+    if (cellClass.length == 0) cellClass = @"(unknown)";
+    // 每个 cell 类只留第一条证据：持久隐藏的 layoutSubviews 钩子会反复触发，
+    // 每次都重走子树只会白白耗主线程；第一条已经足够定性。
+    if (self.uncollapsibleRows[cellClass] != nil) return;
+    if (self.uncollapsibleRows.count >= 8) return;
+
+    NSMutableArray<NSString *> *visible = [NSMutableArray array];
+    UIView *root = nil;
+    if (cellView) {
+        root = [cellView respondsToSelector:@selector(contentView)]
+             ? [(id)cellView contentView] : cellView;
+    }
+    if (root) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+        NSInteger visited = 0;
+        while (stack.count > 0 && visited < 24 && visible.count < 3) {
+            UIView *node = stack.lastObject;
+            [stack removeLastObject];
+            visited++;
+            for (UIView *sub in node.subviews) {
+                if (sub.hidden || sub.alpha <= 0.01) continue;
+                if (visible.count < 3) {
+                    NSString *name = NSStringFromClass(sub.class);
+                    if (name.length > 0) [visible addObject:name];
+                }
+                if (stack.count < 32) [stack addObject:sub];
+            }
+        }
+    }
+    NSString *hiddenClass = hidden ? NSStringFromClass(hidden.class) : nil;
+    CGFloat height = cellView ? cellView.bounds.size.height : 0;
+    self.uncollapsibleRows[cellClass] =
+        [NSString stringWithFormat:@"reason=%@ hidden=%@ h=%.1f visible=%@",
+         reason, hiddenClass.length > 0 ? hiddenClass : @"?", height,
+         visible.count > 0 ? [visible componentsJoinedByString:@","] : @"(none)"];
 }
 
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView {
@@ -1801,6 +1948,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_trackCell:(id)cell
     inCollectionView:(UICollectionView *)collectionView
       forceCollapse:(BOOL)forceCollapse {
+    [self _trackCell:cell inCollectionView:collectionView
+       forceCollapse:forceCollapse trusted:forceCollapse];
+}
+
+- (void)_trackCell:(id)cell
+    inCollectionView:(UICollectionView *)collectionView
+      forceCollapse:(BOOL)forceCollapse
+            trusted:(BOOL)trusted {
     if (![cell isKindOfClass:[UICollectionViewCell class]]) return;
     // cell 自己在自家规则里被 hidden 也算空白（那一行照样占位）；
     // 但藏在隐藏子树（例如轮播里自隐藏的横向列表）里的 cell 不算，否则会把
@@ -1862,12 +2017,15 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 在锁外读：判据要遍历子树，可能触发 App 的懒加载/布局；持锁期间绝不碰 UIKit。
     // forceCollapse：调用方（规则 / 兜底隐藏）刚刚亲手把这一行的内容藏掉，属于确定性
     // 信号，不必再等 3 轮扫描确认，否则滚动到这块空白时用户会先看到 1.8s 的空档。
-    BOOL hiddenAdSignal = forceCollapse || FLEXingHealerCellHasHiddenAdSignal(cell);
+    // trusted（1.9.3）：同一件事，但来自「规则亲自隐藏」这条入口，语义更硬。
+    BOOL hiddenAdSignal = forceCollapse || trusted || FLEXingHealerCellHasHiddenAdSignal(cell);
 
     BOOL reachedThreshold = NO;
     BOOL needsHook = NO;
     BOOL announce = NO;
     BOOL needsInvalidate = NO;
+    BOOL needsBurst = NO;      // 1.9.3：还有未确认的行 → 临时切 0.15s 快扫
+    BOOL trustedHit = NO;      // 1.9.3：规则隐藏直通确认（诊断）
 
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
@@ -1931,7 +2089,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         (announce || self.tickCount % 10 == 0)) {
         needsHook = YES;
     }
+    if (row.confirms < kHealerConfirmTicks) needsBurst = YES;
+    if (trusted && row.confirms >= kHealerConfirmTicks) trustedHit = YES;
     [gStateLock unlock];
+
+    if (needsBurst) [self _armFastBurst];
+    if (trustedHit) self.trustedRuleConfirms++;
 
     if (reachedThreshold) {
         [gKnownBlankClasses addObject:className];
@@ -1955,7 +2118,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
     }
     if (needsInvalidate) {
-        [self _requestInvalidate:collectionView minInterval:0.35];
+        // 1.9.3：0.35 → 0.2。重排窗口仍然受行高身份指纹（0.5s）与坍陷行类名复核保护，
+        // 缩短的只是「确认之后到真正重排」的那一段，用户少看 0.15s 空白。
+        [self _requestInvalidate:collectionView minInterval:0.2];
     }
 }
 
@@ -2079,6 +2244,14 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_trackTableCell:(id)cell
             inTableView:(UITableView *)tableView
           forceCollapse:(BOOL)forceCollapse {
+    [self _trackTableCell:cell inTableView:tableView
+            forceCollapse:forceCollapse trusted:forceCollapse];
+}
+
+- (void)_trackTableCell:(id)cell
+            inTableView:(UITableView *)tableView
+          forceCollapse:(BOOL)forceCollapse
+                trusted:(BOOL)trusted {
     if (!tableView || ![cell isKindOfClass:[UITableViewCell class]]) return;
     if (!FLEXingHealerChainVisible(tableView, YES)) return;
     if (!FLEXingHealerChainVisible((UIView *)cell, NO)) return;
@@ -2130,10 +2303,13 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
     NSString *className = NSStringFromClass([view class]);
     BOOL knownClass = [gKnownBlankClasses containsObject:className];
-    BOOL hiddenAdSignal = forceCollapse || FLEXingHealerCellHasHiddenAdSignal(cell);
+    // trusted（1.9.3）：规则亲自隐藏 → honest 的确定性信号，不必等 2 轮观察。
+    BOOL hiddenAdSignal = forceCollapse || trusted || FLEXingHealerCellHasHiddenAdSignal(cell);
     BOOL announce = NO;
     BOOL needsHook = NO;
     BOOL needsInvalidate = NO;
+    BOOL needsBurst = NO;      // 1.9.3：还有未确认的行 → 临时切 0.15s 快扫
+    BOOL trustedHit = NO;
 
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:tableView];
@@ -2177,7 +2353,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     if (row.confirms >= kHealerConfirmTicks && (announce || self.tickCount % 10 == 0)) {
         needsHook = YES;
     }
+    if (row.confirms < kHealerConfirmTicks) needsBurst = YES;
+    if (trusted && row.confirms >= kHealerConfirmTicks) trustedHit = YES;
     [gStateLock unlock];
+
+    if (needsBurst) [self _armFastBurst];
+    if (trustedHit) self.trustedRuleConfirms++;
 
     if (announce) [gKnownBlankClasses addObject:className];
     if (needsHook && !announce && [self _heightSourceCoversTableView:tableView]) {
@@ -2198,7 +2379,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
                   NSStringFromSelector(kFLEXingHealerHeightForRowSEL));
         }
     }
-    if (needsInvalidate) [self _requestInvalidate:tableView minInterval:0.35];
+    if (needsInvalidate) [self _requestInvalidate:tableView minInterval:0.2];
 }
 
 /// 刷新一条「已确认空白」记录的存活时间，返回它是否已确认。
@@ -2550,6 +2731,21 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 1.8.16：错位记录被撤销的次数。>0 说明这个 App 的列表在换行 / 插模块，
     // 曾经有一条坍陷记录落到了别的 cell 上（雪球推荐行就是这个案子），现在会自愈。
     info[@"driftedRecordResets"] = @(self.driftedRecordResets);
+    // 1.9.3 时效性：「确认要不要等」与「多久看一次」分开计。
+    //   trustedRuleConfirms > 0 ⇒ 规则隐藏走了直通，没再等 2 轮；
+    //   fastBursts 是「有未确认行时临时切 0.15s 快扫」的次数，只影响观察频率。
+    info[@"timeliness"] = @{
+        @"trustedRuleConfirms": @(self.trustedRuleConfirms),
+        @"fastBursts": @(self.fastBursts),
+        @"fastBurstTicksRemaining": @(self.fastBurstTicks),
+        @"burstInterval": @(kHealerBurstTickInterval),
+        @"partialRemeasures": @(self.partialRemeasures),
+    };
+    // 1.9.3：规则藏了内容、这一行却没收掉的原因（最多 8 条）。
+    // 这是「隐藏了但空白还在」唯一可信的判据，先看它再决定改 F6 还是改数据层。
+    if (self.uncollapsibleRows.count > 0) {
+        info[@"uncollapsibleRows"] = [self.uncollapsibleRows copy];
+    }
     // 统一准入闸门放行的原因分布：下次「该收没收」先读这里，
     // 一眼分清是判据主动放行（怕误收）还是尺寸通道根本没被调用。
     NSMutableDictionary<NSString *, NSNumber *> *protections = [NSMutableDictionary dictionary];
