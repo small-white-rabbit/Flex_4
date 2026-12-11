@@ -1935,10 +1935,17 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
     NSString *hiddenClass = hidden ? NSStringFromClass(hidden.class) : nil;
     CGFloat height = cellView ? cellView.bounds.size.height : 0;
-    self.uncollapsibleRows[cellClass] =
+    NSString *entry =
         [NSString stringWithFormat:@"reason=%@ hidden=%@ h=%.1f visible=%@",
          reason, hiddenClass.length > 0 ? hiddenClass : @"?", height,
          visible.count > 0 ? [visible componentsJoinedByString:@","] : @"(none)"];
+    self.uncollapsibleRows[cellClass] = entry;
+    // 首次见到就上一条日志：设备上不接分析包也能立刻看出「这个类是结构问题，
+    // 不是 F6 没生效」。按 cell 类去重，不会刷屏。
+    NSLog(@"[FlexPatch] 占位自愈：%@ 藏掉了 %@，但这一行没收 —— %@。"
+           "同一行仍有可见内容 / 不在列表行里时，视图层收不掉这块空白，需要数据层剔除条目"
+           "（或对整个 cell 做隐藏让整行坍陷）。",
+          cellClass, hiddenClass.length > 0 ? hiddenClass : @"?", entry);
 }
 
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView {
