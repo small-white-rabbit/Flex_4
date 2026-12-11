@@ -1162,6 +1162,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 @property (nonatomic, assign) NSUInteger scrollSkips;
 @property (nonatomic, assign) NSUInteger skipRounds;
 @property (nonatomic, assign) NSUInteger tickExceptions;
+/// 1.8.16：坍陷记录因 indexPath 漂移（同一位置上换了另一种 cell 类）被撤销的次数。
+@property (nonatomic, assign) NSUInteger driftedRecordResets;
 /// 规则闸状态：本 App 是否确实有启用规则。没有规则的 App 里「整行空白」只可能
 /// 是它自己的骨架屏/懒加载，收掉必误伤 —— 所以这里不是优化，是硬门禁。
 @property (nonatomic, assign) BOOL ruleGatePassed;
@@ -1180,6 +1182,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_tickBody:(NSTimer *)timer;
 - (BOOL)_bundleHasEnabledRules;
 - (BOOL)_probeCell:(id)cell;
+- (void)_recheckCollapsedCell:(id)cell;
 - (BOOL)_installHooksForClass:(Class)cls className:(NSString *)className;
 - (BOOL)_installSizeSourceHookForCollectionView:(UICollectionView *)collectionView;
 - (BOOL)_sizeSourceCoversCollectionView:(UICollectionView *)collectionView;
@@ -1566,9 +1569,22 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     CGFloat height = ((UIView *)cell).bounds.size.height;
     // 已经被收掉（高度接近 0）：保持现状，绝不动确认标记 —— 否则会形成
     // 「坍陷 → 高度变小 → 判不空 → 清标记 → 还原 → 再坍陷」的每帧抖动。
-    if (height < 0.5) return NO;
+    // 1.8.16：但必须补一次「这个 indexPath 上还是不是当初那个 cell 类」的复核，
+    // 否则错位记录会自锁。雪球 SNBRecommendMarketCell 被一起收走就是这么来的：
+    // banner 行先被判空（记录里存着 115pt），之后推荐模块插到它上面，
+    // 记录按 (tableView, indexPath) 粘在推荐行上，行高钩子从此对推荐行返回 0.01；
+    // 而坍陷后高度 < 0.5 在这里直接 return，永远走不到 _trackTableCell 的类名复核，
+    // 于是这条错位记录再也不会被撤销。复核放在探针里（主线程、不在尺寸回调中），
+    // 不违反「尺寸回调内绝不查 UIKit」那条铁律。
+    if (height < 0.5) {
+        [self _recheckCollapsedCell:cell];
+        return NO;
+    }
     // 矮行（分隔条 / 说明行）不处理；也不清标记，避免影响已锁定的判定。
-    if (height < kHealerMinHeight) return NO;
+    if (height < kHealerMinHeight) {
+        [self _recheckCollapsedCell:cell];
+        return NO;
+    }
     // 唯一准入闸门：整屏单页 / 满屏翻页器 / 可缩放图片 / 隐藏子树，一律不收。
     if (FLEXingHealerRowIsProtected(FLEXingHealerOwningScrollView((UIView *)cell),
                                     height, cell)) {
@@ -1624,6 +1640,61 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
               (long)count, className);
     }
     return YES;
+}
+
+/// 1.8.16：坍陷行的「类名复核」。
+/// 坍陷记录是按 (容器, indexPath) 存的，而 indexPath 只是**位置**：宿主在上面插入 /
+/// 删除模块、或者换了一种 section 布局之后，同一个 indexPath 可能已经换成了另一种 cell。
+/// 这时行高钩子继续对「新搬来的那行」返回 0.01，正常内容就被收掉、contentView 又不裁剪，
+/// 于是内容糊到下一行上（雪球推荐行情卡）。
+///
+/// 为什么必须放在这里：坍陷后 cell 高度 < 0.5，_probeCell: 原本在这一行就 return 了，
+/// 永远走不到 _trackTableCell: 里那段类名复核，错位记录就自锁。
+/// 为什么安全：这里在主线程的扫描循环里，可以用 indexPathForCell:；尺寸回调
+/// （heightForRowAtIndexPath:）里仍然只查表，绝不碰 UIKit。
+- (void)_recheckCollapsedCell:(id)cell {
+    if (![cell isKindOfClass:[UIView class]]) return;
+    UIView *view = (UIView *)cell;
+    UIScrollView *container = FLEXingHealerOwningScrollView(view);
+    if (!container || container.window == nil) return;
+
+    // 绝大多数列表一条记录都没有：先看一眼，避免对每一个矮行都去问 indexPathForCell:。
+    [gStateLock lock];
+    FLEXingHealerContainerState *quick = [gContainerStates objectForKey:container];
+    BOOL hasRows = (quick != nil && quick.rows.count > 0);
+    [gStateLock unlock];
+    if (!hasRows) return;
+
+    NSIndexPath *indexPath = nil;
+    if ([container isKindOfClass:[UITableView class]]) {
+        indexPath = [(UITableView *)container indexPathForCell:(UITableViewCell *)cell];
+    } else if ([container isKindOfClass:[UICollectionView class]]) {
+        indexPath = [(UICollectionView *)container indexPathForCell:(UICollectionViewCell *)cell];
+    }
+    if (!indexPath) return;
+
+    NSString *className = NSStringFromClass([view class]);
+    if (className.length == 0) return;
+
+    NSNumber *key = FLEXingHealerRowKey(indexPath);
+    NSString *recordClass = nil;
+    [gStateLock lock];
+    FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
+    FLEXingHealerBlankRow *row = state.rows[key];
+    if (row && row.cellClassName.length > 0 &&
+        ![row.cellClassName isEqualToString:className]) {
+        recordClass = row.cellClassName;
+        [state.rows removeObjectForKey:key];
+    }
+    [gStateLock unlock];
+
+    if (recordClass.length == 0) return;
+    self.driftedRecordResets++;
+    NSLog(@"[FlexPatch] 占位自愈：%@@[%ld-%ld] 的坍陷记录属于 %@，当前是 %@"
+           "（indexPath 已漂移），撤销记录并放行宿主原始行高",
+          NSStringFromClass([container class]), (long)indexPath.section,
+          (long)indexPath.item, recordClass, className);
+    [self _requestInvalidate:container minInterval:0.2];
 }
 
 #pragma mark 通道 3：行记录维护
@@ -2476,6 +2547,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     }
     info[@"heightSourceClasses"] = [heightSources copy];
     info[@"knownBlankClasses"] = [[gKnownBlankClasses allObjects] copy];
+    // 1.8.16：错位记录被撤销的次数。>0 说明这个 App 的列表在换行 / 插模块，
+    // 曾经有一条坍陷记录落到了别的 cell 上（雪球推荐行就是这个案子），现在会自愈。
+    info[@"driftedRecordResets"] = @(self.driftedRecordResets);
     // 统一准入闸门放行的原因分布：下次「该收没收」先读这里，
     // 一眼分清是判据主动放行（怕误收）还是尺寸通道根本没被调用。
     NSMutableDictionary<NSString *, NSNumber *> *protections = [NSMutableDictionary dictionary];
