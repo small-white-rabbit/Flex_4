@@ -279,6 +279,14 @@ static NSMutableSet<NSString *> *gAmbiguousClasses;
 /// 让巡检在 banner 一挂上表时就认出它、立刻装对象级 frame 约束 ——
 /// 用户要的「切页面 / 重启 App 也不再出现被收回的占位」就落在这里。
 static NSMutableSet<NSString *> *gFlatHeaderClasses;
+/// 1.9.13：表头容器类的原始高度（class → 高度）。
+/// 重启后表头对象是新建的，巡检看到它时 frame 已被 setFrame: 钩子压成 0，
+/// 没有原始高度就无法还原，也无法判断 contentInset.top 是不是为它预留的。
+static NSMutableDictionary<NSString *, NSNumber *> *gFlatHeaderHeights;
+/// 1.9.13：记忆文件结构版本。黑名单是「针对某一版判据」的结论，换版本必须作废：
+/// 旧版本（1.9.9~1.9.12）曾把 SNBPublicTimelineADBannerCell 这类广告位拉黑，
+/// 升级后若继续沿用，广告空白就永远收不掉。
+static const NSInteger kHealerMemorySchemaVersion = 4;
 /// 1.9.10：被上述黑名单挡下的行数（诊断用）。
 static NSUInteger gHealerAmbiguousSkips = 0;
 /// 1.9.10：因误收被拉黑的类数（诊断用）。
@@ -447,6 +455,7 @@ static FLEXingHealerHookRecord *FLEXingHealerRecordForClass(Class cls) {
 // 前置声明：这几个判定定义在「空白判定」段，尺寸钩子要先用到（C 函数没有隐式声明）。
 static BOOL FLEXingHealerRowIsSinglePageMedia(UIView *container, CGFloat rowHeight);
 static UIScrollView *FLEXingHealerOwningScrollView(UIView *view);
+static BOOL FLEXingHealerViewInvisible(UIView *view);
 /// 唯一准入闸门：任何「把某行收成 0.01」的出口都必须先过它。
 /// 判据只在这个函数里增删，杜绝「新增一条通道忘了加保护」这类反复出现的事故。
 static BOOL FLEXingHealerRowIsProtected(UIScrollView *container, CGFloat proposedHeight, id cell);
@@ -717,6 +726,14 @@ static void FLEXingHealerRevertHeightSourceHooks(void) {
 static NSString *const kHealerMemoryFileSuffix = @"flexing.healermemory.plist";
 static const NSUInteger kHealerMemoryMaxClasses = 80;
 
+/// 1.9.13：刷新控件 / 刷新条永远不是「广告表头容器」。
+/// 1.9.11/1.9.12 的巡检曾把 SNBRefreshView 写进 flatHeaderClasses（跨启动记忆），
+/// 升级后如果继续沿用，会一启动就压刷新条 + 扣它的 inset —— 首行被顶出可视区。
+static inline BOOL FLEXingHealerClassNameLooksLikeRefresh(NSString *name) {
+    if (name.length == 0) return NO;
+    return [name rangeOfString:@"Refresh" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 static NSString *FLEXingHealerMemoryPath(NSString *bundleID) {
     if (bundleID.length == 0) return nil;
     NSString *library = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
@@ -764,6 +781,11 @@ static void FLEXingHealerMemoryLoad(NSString *bundleID) {
     NSDictionary *stored = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
     if (![stored isKindOfClass:[NSDictionary class]]) return;
 
+    // 1.9.13：记忆结构版本不符一律作废。旧版本（尤其反复崩溃的 1.9.9~1.9.12）
+    // 可能把广告位写成「空白类」，继续沿用会让误收缩水永久化。
+    NSInteger storedSchema = [stored[@"schemaVersion"] integerValue];
+    if (storedSchema != kHealerMemorySchemaVersion) return;
+
     NSString *storedFingerprint = stored[@"rulesFingerprint"];
     NSString *currentFingerprint = FLEXingHealerRulesFingerprint(bundleID);
     if (![storedFingerprint isKindOfClass:[NSString class]] ||
@@ -785,24 +807,57 @@ static void FLEXingHealerMemoryLoad(NSString *bundleID) {
 /// 「这个类的行无法用可见性区分空白与正常」是宿主布局的性质，换规则不会让它变好；
 /// 而黑名单只会让 F6**少收**，所以永远生效才是安全方向（宁可留一行空白，
 /// 也绝不把正常推荐行收成一条缝）。
+///
+/// 1.9.13：但「永远」只应针对**产生这条结论的那一版判据**。旧版本曾把
+/// SNBPublicTimelineADBannerCell 这类广告位拉黑（广告素材刷新被当成「内容回来了」），
+/// 用户升级后空白就再也收不掉。所以黑名单按 schemaVersion 失效；
+/// 表头几何结论（哪个类要压平 / 原始高度）与判据无关，跨版本保留。
 static void FLEXingHealerMemoryLoadAmbiguous(NSString *bundleID) {
     if (gAmbiguousClasses) return;
     gAmbiguousClasses = [NSMutableSet set];
     gFlatHeaderClasses = [NSMutableSet set];
+    gFlatHeaderHeights = [NSMutableDictionary dictionary];
     NSString *path = FLEXingHealerMemoryPath(bundleID);
     NSDictionary *stored = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
     if (![stored isKindOfClass:[NSDictionary class]]) return;
-    for (NSString *field in @[@"ambiguousClasses", @"flatHeaderClasses"]) {
-        NSArray *classes = stored[field];
-        if (![classes isKindOfClass:[NSArray class]]) continue;
-        NSMutableSet<NSString *> *target =
-            [field isEqualToString:@"ambiguousClasses"] ? gAmbiguousClasses : gFlatHeaderClasses;
-        for (id item in classes) {
+
+    NSInteger storedSchema = [stored[@"schemaVersion"] integerValue];
+    BOOL schemaMatches = (storedSchema == kHealerMemorySchemaVersion);
+    // 1.9.13：旧版本的记忆一律作废（包括表头类与黑名单）。1.9.11/1.9.12 曾把
+    // SNBRefreshView 这类刷新条、误判的包裹层写成「要压平的表头类」，也曾把广告位
+    // 拉黑；沿用会把错误带到新版本。作废后第一屏由巡检重新学一次（约 0.2s），
+    // 从下一次启动起记忆才真正生效。
+    if (!schemaMatches) return;
+
+    NSArray *flatHeaders = stored[@"flatHeaderClasses"];
+    if ([flatHeaders isKindOfClass:[NSArray class]]) {
+        for (id item in flatHeaders) {
             if (![item isKindOfClass:[NSString class]]) continue;
             if ([(NSString *)item length] == 0) continue;
-            if (target.count >= kHealerMemoryMaxClasses) break;
-            [target addObject:item];
+            if (FLEXingHealerClassNameLooksLikeRefresh((NSString *)item)) continue;  // 旧版误记
+            if (gFlatHeaderClasses.count >= kHealerMemoryMaxClasses) break;
+            [gFlatHeaderClasses addObject:item];
         }
+    }
+    NSDictionary *flatHeights = stored[@"flatHeaderHeights"];
+    if ([flatHeights isKindOfClass:[NSDictionary class]]) {
+        for (id key in flatHeights) {
+            id value = flatHeights[key];
+            if (![key isKindOfClass:[NSString class]]) continue;
+            if (FLEXingHealerClassNameLooksLikeRefresh((NSString *)key)) continue;
+            if (![value isKindOfClass:[NSNumber class]]) continue;
+            gFlatHeaderHeights[key] = @([(NSNumber *)value doubleValue]);
+        }
+    }
+
+    NSArray *classes = stored[@"ambiguousClasses"];
+    if (![classes isKindOfClass:[NSArray class]]) return;
+    for (id item in classes) {
+        if (![item isKindOfClass:[NSString class]]) continue;
+        if ([(NSString *)item length] == 0) continue;
+        if (FLEXingHealerClassNameLooksLikeRefresh((NSString *)item)) continue;
+        if (gAmbiguousClasses.count >= kHealerMemoryMaxClasses) break;
+        [gAmbiguousClasses addObject:item];
     }
 }
 
@@ -813,17 +868,20 @@ static void FLEXingHealerMemoryWriteSnapshot(NSString *bundleID,
                                              NSArray<NSString *> *classes,
                                              NSArray<NSString *> *ambiguous,
                                              NSArray<NSString *> *flatHeaders,
+                                             NSDictionary<NSString *, NSNumber *> *flatHeights,
                                              NSString *fingerprint) {
     if (bundleID.length == 0) return;
     NSString *path = FLEXingHealerMemoryPath(bundleID);
     if (path.length == 0) return;
     NSDictionary *payload = @{
-        @"version": @3,
+        @"version": @4,
+        @"schemaVersion": @(kHealerMemorySchemaVersion),
         @"bundle": bundleID,
         @"rulesFingerprint": fingerprint ?: @"none",
         @"blankClasses": classes ?: @[],
         @"ambiguousClasses": ambiguous ?: @[],
         @"flatHeaderClasses": flatHeaders ?: @[],
+        @"flatHeaderHeights": flatHeights ?: @{},
         @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
     };
     if (![payload writeToFile:path atomically:YES]) {
@@ -873,9 +931,12 @@ static void FLEXingHealerMemoryPersist(NSString *bundleID) {
     if (flatHeaders.count > kHealerMemoryMaxClasses) {
         flatHeaders = [flatHeaders subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
     }
+    NSDictionary<NSString *, NSNumber *> *flatHeights =
+        gFlatHeaderHeights ? [gFlatHeaderHeights copy] : @{};
     NSString *fingerprint = [FLEXingHealerRulesFingerprint(bundleID) copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        FLEXingHealerMemoryWriteSnapshot(bundleID, classes, ambiguous, flatHeaders, fingerprint);
+        FLEXingHealerMemoryWriteSnapshot(bundleID, classes, ambiguous, flatHeaders,
+                                         flatHeights, fingerprint);
     });
 }
 
@@ -906,6 +967,7 @@ static void FLEXingHealerMemoryReset(void) {
     gPersistedBlankClasses = [NSMutableSet set];
     gAmbiguousClasses = [NSMutableSet set];
     gFlatHeaderClasses = [NSMutableSet set];
+    gFlatHeaderHeights = [NSMutableDictionary dictionary];
 }
 
 #pragma mark 1.9.11：表头「入口压实」——对象级 frame 约束
@@ -924,6 +986,19 @@ static inline BOOL FLEXingHealerHostShouldStayFlat(UIView *host) {
            [gFlatHeaderHosts containsObject:host];
 }
 
+/// 1.9.13：这个类是不是「上次已经确认要压平」的表头容器。
+/// 只在宿主重新创建、写回自身高度时用来抢先认出它；真正压平还要求对象当前不可见
+/// （见 setFrame: 钩子），所以不会把同类里正在正常显示的实例一起压掉。
+static inline BOOL FLEXingHealerRememberedFlatHeaderClass(NSString *className) {
+    return className.length > 0 && gFlatHeaderClasses != nil &&
+           [gFlatHeaderClasses containsObject:className];
+}
+
+@interface FLEXingPlaceholderHealer (FlatHeaderAdoption)
+/// setFrame: 钩子认出「重建的表头宿主」后回主队列登记（帧约束 → headerHosts/inset 修剪）。
+- (void)adoptFlatHeaderHost:(UIView *)host;
+@end
+
 /// 查这个对象所属类（含 KVO 动态子类）的 setFrame: 原实现。
 static IMP FLEXingHealerFrameOriginal(id obj) {
     if (!obj || gHeaderFrameRecords == nil) return NULL;
@@ -941,12 +1016,37 @@ static IMP FLEXingHealerFrameOriginal(id obj) {
 /// 宿主每次写回 banner 高度时立刻归零 —— 而不是等 0.6s 后的巡检再压。
 /// 这是「从别的窗口切过来又会出现全部空白后再收回」的根治点：
 /// 表从**来没有**为这段表头分配过空间，就不存在「空白出现再收回」的窗口。
+///
+/// 1.9.13：如果这个类在跨启动记忆里（上次已经确认是广告表头容器），
+/// 新建的宿主第一次布局时也抢先压平 —— 用户要的「重启 App 也不出现空白」。
+/// 仍然只压「当前不可见」的实例，避免把同类里正在正常显示的 banner 压掉。
 static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
     IMP original = FLEXingHealerFrameOriginal(self);
-    if (original && FLEXingHealerHostShouldStayFlat(self) &&
-        frame.size.height > 0.5) {
-        frame.size.height = 0;
-        gHealerFrameGuardHits++;
+    if (original) {
+        UIView *view = (UIView *)self;
+        if (FLEXingHealerHostShouldStayFlat(view)) {
+            if (frame.size.height > 0.5) {
+                frame.size.height = 0;
+                gHealerFrameGuardHits++;
+            }
+        } else if ([NSThread isMainThread] &&
+                   frame.size.height > kHealerMinFloatingHostHeight &&
+                   FLEXingHealerRememberedFlatHeaderClass(NSStringFromClass([view class])) &&
+                   view.hidden &&
+                   [view.superview isKindOfClass:[UITableView class]] &&
+                   frame.size.width >= CGRectGetWidth(UIScreen.mainScreen.bounds) * 0.5) {
+            if (!gFlatHeaderHosts) gFlatHeaderHosts = [NSHashTable weakObjectsHashTable];
+            [gFlatHeaderHosts addObject:view];
+            frame.size.height = 0;
+            gHealerFrameGuardHits++;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    [[FLEXingPlaceholderHealer sharedHealer] adoptFlatHeaderHost:view];
+                } @catch (__unused NSException *exception) {
+                    // 纯登记链路，异常只放弃本次收尾，绝不拖 App 一起 abort。
+                }
+            });
+        }
     }
     if (original) {
         ((void (*)(id, SEL, CGRect))original)(self, _cmd, frame);
@@ -989,16 +1089,30 @@ static void FLEXingHealerRevertFrameGuards(void) {
 /// 1.9.11：记住「这个类的表头容器要压平」，并立刻给它的类装 frame 约束。
 /// 放在 frame 约束那一段之后：它依赖 gFlatHeaderHosts / gHeaderFrameRecords /
 /// FLEXingHealerInstallFrameGuard，C 函数不能隐式前向声明。
+/// 1.9.13：同时记住原始高度，供重启后重建的宿主还原与 inset 判定。
 static void FLEXingHealerMemoryNoteFlatHeaderClass(NSString *bundleID, Class cls,
-                                                   NSString *className) {
+                                                   NSString *className, CGFloat height) {
     if (!gFlatHeaderClasses) gFlatHeaderClasses = [NSMutableSet set];
+    if (!gFlatHeaderHeights) gFlatHeaderHeights = [NSMutableDictionary dictionary];
     if (!gFlatHeaderHosts) gFlatHeaderHosts = [NSHashTable weakObjectsHashTable];
     if (!gHeaderFrameRecords) gHeaderFrameRecords = [NSMutableDictionary dictionary];
+    if (FLEXingHealerClassNameLooksLikeRefresh(className)) return;   // 刷新条永不记忆
     if (cls) FLEXingHealerInstallFrameGuard(cls);
-    if (className.length == 0 || [gFlatHeaderClasses containsObject:className]) return;
-    if (gFlatHeaderClasses.count >= kHealerMemoryMaxClasses) return;
-    [gFlatHeaderClasses addObject:className];
-    if (bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
+    BOOL changed = NO;
+    if (className.length > 0 && height > kHealerMinFloatingHostHeight) {
+        NSNumber *old = gFlatHeaderHeights[className];
+        // 8pt 容差：布局动画期间高度会抖，不能每一帧都去算规则指纹 + 写盘。
+        if (!old || fabs(old.doubleValue - height) > 8.0) {
+            gFlatHeaderHeights[className] = @(height);
+            changed = YES;
+        }
+    }
+    if (className.length > 0 && ![gFlatHeaderClasses containsObject:className] &&
+        gFlatHeaderClasses.count < kHealerMemoryMaxClasses) {
+        [gFlatHeaderClasses addObject:className];
+        changed = YES;
+    }
+    if (changed && bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
 }
 
 #pragma mark - 空白判定
@@ -1067,6 +1181,20 @@ static BOOL FLEXingHealerViewIsRefreshStrip(UIView *view) {
     if (view.subviews.count > 0) return NO;
     CGFloat height = view.bounds.size.height;
     if (height <= 0.5 || height > 44.0) return NO;
+    NSString *name = NSStringFromClass(view.class);
+    if (name.length == 0) return NO;
+    return [name rangeOfString:@"Refresh" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+/// 1.9.13：**刷新控件 / 刷新条不是广告表头**。
+/// 雪球的 SNBRefreshView（55pt，带 Lottie + 文字，挂在表顶 y=-inset.top）以前会被
+/// 表头巡检当成「不可见的非槽位 banner 宿主」：压掉它 + 扣掉 55pt 的
+/// contentInset.top，整张表的内容会顶位（首行被切掉一截）；下一次 App 显示刷新条
+/// 又把 inset 写回来 —— 用户同时看到「留 30~55pt 空白、刷新后才恢复」和
+/// 「推荐卡只显示 2/3」。这里直接按类名一票否决，且不参与 inset 修剪。
+static BOOL FLEXingHealerViewIsRefreshHost(UIView *view) {
+    if (!view) return NO;
+    if ([view isKindOfClass:[UIRefreshControl class]]) return YES;
     NSString *name = NSStringFromClass(view.class);
     if (name.length == 0) return NO;
     return [name rangeOfString:@"Refresh" options:NSCaseInsensitiveSearch].location != NSNotFound;
@@ -1738,6 +1866,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 用途：区分「空白是表头 frame 占的」还是「表头收了、但 App 用 contentInset.top
 /// 又给这块留了空间」。下次导包先看这里，不要猜。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *headerInsetProbes;
+/// 1.9.13：刷新控件 / 刷新条被表头通道挡下的次数。
+/// >0 说明确实存在「隐藏的刷新条被误当成非槽位 banner 宿主」的历史现场。
+@property (nonatomic, assign) NSUInteger headerRefreshSkips;
+/// 1.9.13：本该拉黑的类因为「名字本身就是广告 / 推荐位」被放过的次数。
+/// 广告位重新露出素材不等于「正常内容回来了」；拉黑它只会让这块空白永远收不掉。
+@property (nonatomic, assign) NSUInteger ambiguousPardonsSkipped;
 /// 1.9.5：表头压平前它的 clipsToBounds 原值。
 /// 表头 frame 压到 0 之后，里面的子视图（例如下拉刷新条 SNBRefreshView，约 30pt）
 /// 仍按老布局绘制 —— clipsToBounds 默认 NO，于是「表头没了，顶上还露着 30pt」，
@@ -1754,6 +1888,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_noteUncollapsibleRow:(id)cell hiddenView:(UIView *)hidden reason:(NSString *)reason;
 - (BOOL)_reclaimHeaderSpaceForHiddenView:(UIView *)view;
 - (BOOL)_collapseHeaderHost:(UIView *)host;
+- (void)adoptFlatHeaderHost:(UIView *)host;
+- (void)_installRememberedFrameGuards;
 - (NSUInteger)_sweepTableHeaderHostsInContainers:(NSArray<UIScrollView *> *)containers;
 - (void)_reapplyHeaderCollapses;
 - (void)_applyHeaderInsetTrimForHost:(UIView *)host
@@ -1816,6 +1952,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     gFlatHeaderHosts = [NSHashTable weakObjectsHashTable];
     gHeaderFrameRecords = [NSMutableDictionary dictionary];
     gFlatHeaderClasses = [NSMutableSet set];
+    gFlatHeaderHeights = [NSMutableDictionary dictionary];
 }
 
 + (instancetype)sharedHealer {
@@ -1890,8 +2027,32 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 不必再等 3 次确认（用户看到的冷启动空白窗口约 0.6~1s 就在这里）。
     [self _loadBlankMemoryIfNeeded];
     dispatch_async(dispatch_get_main_queue(), ^{
+        // 1.9.13：把记忆里的表头类先装上 setFrame: 钩子。
+        // 只读记忆不装钩子，等于「记住了但永远不用」—— 重启后第一屏照样先露出
+        // 111.5pt 空白再收回。装钩后宿主一被创建、一写回高度就被压平。
+        [self _installRememberedFrameGuards];
         [self _armTimerIfNeeded];
     });
+}
+
+/// 1.9.13：跨启动加载完记忆后，给「上次确认过要压平」的类补装 frame 约束。
+/// NSClassFromString 可能因为类还没加载返回 nil —— 巡检里每 5 轮会重试一次，
+/// 真正的第一次 _collapseHeaderHost: 也会再调 NoteFlatHeaderClass 补装，保证不丢。
+- (void)_installRememberedFrameGuards {
+    if (gFlatHeaderClasses.count == 0) return;
+    NSArray<NSString *> *names = nil;
+    @try {
+        names = [gFlatHeaderClasses allObjects];
+    } @catch (__unused NSException *e) {
+        return;
+    }
+    for (NSString *name in names) {
+        if (name.length == 0) continue;
+        if (FLEXingHealerClassNameLooksLikeRefresh(name)) continue;   // 旧记忆里的刷新条
+        Class cls = NSClassFromString(name);
+        if (!cls) continue;
+        FLEXingHealerInstallFrameGuard(cls);
+    }
 }
 
 /// 1.9.7：加载跨启动的空白记忆（按 bundle 隔离，规则指纹不符就作废）。
@@ -2047,6 +2208,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 1.9.4：表头每次重新布局都会把高度写回来，这里每轮便宜地复核一次
     // （只有真的压平过表头才会有宿主，绝大多数列表零开销）。
     [self _reapplyHeaderCollapses];
+    // 1.9.13：启动时类可能还没加载（NSClassFromString 返回 nil），低频补装记忆里的
+    // frame 约束。已有钩子的类会直接跳过，成本只是几次哈希查找。
+    if (self.tickCount % 5 == 0) [self _installRememberedFrameGuards];
     // 1.9.5：顺手（每 20 轮一次，约 12s）扫掉过期行记录并还原它们的裁剪。
     if (self.tickCount % 20 == 0) [self _pruneExpiredRows];
 
@@ -2456,7 +2620,16 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 只能类级止损 —— 这正是用户说的「别再把我正常的那几条推荐收掉」。
     if (matched && !FLEXingHealerCellContentInvisible(cell) &&
         !FLEXingHealerCellLooksLoading(cell)) {
-        matched.regrowTicks += 1;
+        // 1.9.13：重新露出来的**只是广告本身**（素材刷新 / 宿主把规则藏掉的广告
+        // 又显示出来）不算「正常内容回来了」。这类可见如果参与 regrow，
+        // 会把 SNBPublicTimelineADBannerCell 这类广告位拉黑 —— 之后这块空白永远
+        // 收不掉（用户反馈的「广告行空白不再自动收回」就是这么来的）。
+        if (FLEXingHealerCellHasVisibleAdSignal(cell)) {
+            matched.regrowTicks = 0;
+            matched.lastSeen = CFAbsoluteTimeGetCurrent();
+        } else {
+            matched.regrowTicks += 1;
+        }
     } else if (matched) {
         matched.regrowTicks = 0;
     }
@@ -2472,7 +2645,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
             [self _markDriftCooldown:key container:container];
             self.regrownReleases++;
             NSLog(@"[FlexPatch] 占位自愈：%@@[%ld-%ld] 坍陷后内容又长回来了"
-                   "（记录 %.1fpt），撤销记录并放行宿主原始行高；同类行拉黑不再收",
+                   "（记录 %.1fpt），撤销记录并放行宿主原始行高；同类行按需止损"
+                   "（广告/推荐位不拉黑，避免永久留白）",
                   NSStringFromClass([container class]),
                   (long)indexPath.section, (long)indexPath.item, matched.height);
             objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
@@ -2505,11 +2679,24 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 已经压着 0.01 的那些行不会自己长回来 —— 用户看到的就是「新版还是只显示一部分」。
 - (void)_pardonClass:(NSString *)className reason:(NSString *)reason {
     if (className.length == 0) return;
-    BOOL first = FLEXingHealerMemoryNoteAmbiguousClass(self.bundleIdentifier, className);
-    if (first) {
-        NSLog(@"[FlexPatch] 占位自愈：%@ 被判为「行级无法区分空白与正常」（%@），"
-               @"本次运行与后续启动都不再对它坍陷",
+    // 1.9.13：广告位 / Banner 的类名本身就是「这块空间不该显示」的证据。
+    // 把它拉黑 = 以后再也不收它的空白，和用户目标完全相反；只清残留记录，
+    // 不写黑名单，下一次广告被藏掉时仍然正常坍陷。
+    Class cls = NSClassFromString(className);
+    BOOL looksLikeAdSlot = FLEXingHealerNameLooksLikeBanner(className) ||
+                           (cls && FLEXingHealerViewClassLooksLikeAd(cls));
+    if (looksLikeAdSlot) {
+        self.ambiguousPardonsSkipped++;
+        NSLog(@"[FlexPatch] 占位自愈：%@ 是广告/推荐位（%@），不拉黑；"
+               @"只清残留记录，广告再被藏掉时仍会收掉空白",
               className, reason ?: @"?");
+    } else {
+        BOOL first = FLEXingHealerMemoryNoteAmbiguousClass(self.bundleIdentifier, className);
+        if (first) {
+            NSLog(@"[FlexPatch] 占位自愈：%@ 被判为「行级无法区分空白与正常」（%@），"
+                   @"本次运行与后续启动都不再对它坍陷",
+                  className, reason ?: @"?");
+        }
     }
     // 即便已经在黑名单里也要清残留：启动时从记忆读进来的类可能还挂着上次留下的记录，
     // 只拦「新建记录」不清「旧记录」，那一行就永远只露一条缝。
@@ -2894,6 +3081,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 例外：曾经被我们压平、现在宿主又被 App 显示出来了（高度还没写回）——
     // 立刻还原，否则 clipsToBounds 会把它永久裁成空白。
     if (current <= 0.5) {
+        // 1.9.13：setFrame: 钩子可能已经先把它压成 0，但对象还没登记进 headerHosts
+        // （重启后新建的宿主）。补登记后 inset 修剪与持续约束才会接手。
+        if ([self.headerHosts objectForKey:host] == nil &&
+            FLEXingHealerHostShouldStayFlat(host)) {
+            [self adoptFlatHeaderHost:host];
+        }
         if ([self.headerHosts objectForKey:host] != nil &&
             [self.headerHiddenHosts containsObject:host] &&
             !FLEXingHealerViewInvisible(host)) {
@@ -2913,6 +3106,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     NSString *hostClass = NSStringFromClass([host class]);
     // 私有视图（_UITableView* 分隔线 / 包裹层 / 滚动指示器）一律不碰。
     if ([hostClass hasPrefix:@"_"]) return NO;
+    // 1.9.13：刷新控件 / 刷新条不是广告表头（见 FLEXingHealerViewIsRefreshHost）。
+    // 误压它还会连带扣掉刷新用的 contentInset.top，把首行内容顶出可视区。
+    if (FLEXingHealerViewIsRefreshHost(host)) {
+        self.headerRefreshSkips++;
+        return NO;
+    }
 
     BOOL isHeader = (table.tableHeaderView == host);
     BOOL isFooter = (!isHeader && table.tableFooterView == host);
@@ -2932,15 +3131,22 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // 只认「通栏 + 够高 + 自身已不可见」：滚动条（窄条）/ 角标 / 小按钮一律不碰。
         BOOL wide = (current > kHealerMinFloatingHostHeight &&
                      host.frame.size.width >= table.bounds.size.width * 0.5);
-        if (!selfInvisible || !wide) {
+        // 1.9.13：只有「本来就叫 Banner」或「子树里确实躺着一个被藏掉的 Banner」
+        // 的容器才配当非槽位表头压平。以前只凭「不可见 + 够大」，会把刷新条、
+        // 背景壳、VC 的私有包裹层一起压掉（用户看到的就是表头/首行内容被收走）。
+        NSInteger bannerProbe = 0;
+        BOOL bannerLike = FLEXingHealerNameLooksLikeBanner(hostClass) ||
+                          FLEXingHealerHeaderHasHiddenBanner(host, 0, &bannerProbe);
+        if (!selfInvisible || !wide || !bannerLike) {
             if (!selfInvisible &&
                 self.headerSpaceNotes[noteKey] == nil && self.headerSpaceNotes.count < 8) {
                 self.headerSpaceNotes[noteKey] =
-                    [NSString stringWithFormat:@"reason=not-header-slot h=%.1f "
-                                               @"(分组头高度归 delegate；或中间有包装视图)", current];
-                NSLog(@"[FlexPatch] 占位自愈：%@ 挂在 %@ 下但既不是表头也不是表尾（h=%.1f）—— "
+                    [NSString stringWithFormat:@"reason=not-header-slot h=%.1f bannerLike=%d "
+                                               @"(分组头高度归 delegate；或中间有包装视图)", current,
+                                               bannerLike ? 1 : 0];
+                NSLog(@"[FlexPatch] 占位自愈：%@ 挂在 %@ 下但既不是表头也不是表尾（h=%.1f, bannerLike=%d）—— "
                        "高度不归 frame 管，需要 heightForHeaderInSection: 侧规则或数据层。",
-                      hostClass, NSStringFromClass([table class]), current);
+                      hostClass, NSStringFromClass([table class]), current, bannerLike ? 1 : 0);
             }
             return NO;
         }
@@ -2997,7 +3203,7 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 先记类名（跨启动，下次启动 banner 一挂上表就被认出）+ 给确定的具体类装
     // setFrame: 钩子，再把当前对象加进对象白名单。顺序不能反：加白名单后
     // 下面这句 host.frame = frame 会过钩子，高度本来就是 0，不会出问题。
-    FLEXingHealerMemoryNoteFlatHeaderClass(self.bundleIdentifier, [host class], hostClass);
+    FLEXingHealerMemoryNoteFlatHeaderClass(self.bundleIdentifier, [host class], hostClass, current);
     [gFlatHeaderHosts addObject:host];
 
     CGRect frame = host.frame;
@@ -3051,6 +3257,8 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         UIView *strongHost = weakHost;
         UITableView *strongTable = weakTable;
         if (!strongSelf || !strongTable || strongTable.window == nil) return;
+        // 1.9.13：宿主可能已被还原（App 重新显示 banner），别再动表的位置。
+        if ([strongSelf.headerHosts objectForKey:strongHost] == nil) return;
         if (strongTable.isTracking || strongTable.isDragging || strongTable.isDecelerating) return;
         if (strongTable.refreshControl.isRefreshing) return;
 
@@ -3093,31 +3301,49 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
 /// 现在放宽为 (8, 原高+12]，但必须同时满足「这块宿主本来就是被藏掉的」
 /// （headerHiddenHosts 或子树里有 hidden Banner），导航栏 / 安全区 / 刷新控件的
 /// inset 一概不碰。App 每次写回 inset 都会在下一轮被重新扣掉。
+///
+/// 1.9.13 修三件事：
+///   ① 刷新条宿主直接排除（误扣它的 55pt 会把首行顶位，见 FLEXingHealerViewIsRefreshHost）；
+///   ② 去掉「last == top 就跳过」的自锁 —— App 把 inset 写回同一个值时必须继续扣，
+///      这正是「留 30px、刷新后才消失」的直接原因；
+///   ③ 只在用户停在顶部时扣。中段扣 inset 会让 contentOffset 被补偿成 +top，
+///      内容瞬移；而中段本来也看不到这块空白。
 - (void)_applyHeaderInsetTrimForHost:(UIView *)host
                                table:(UITableView *)table
                      originalHeight:(CGFloat)originalHeight {
     if (!host || !table || originalHeight <= 0.5) return;
     if (table.window == nil) return;
+    // 1.9.13：只处理仍在我们控制下的宿主。adopt 的异步收尾可能在
+    // _restoreHeaderHost: 之后才跑到，若此时宿主已还原，扣 inset 会把
+    // 正常显示的 banner 顶掉。
+    if ([self.headerHosts objectForKey:host] == nil) return;
+    if (FLEXingHealerViewIsRefreshHost(host)) return;
     if (table.isTracking || table.isDragging || table.isDecelerating) return;
     if (table.refreshControl.isRefreshing) return;
     UIEdgeInsets insets = table.contentInset;
     CGFloat top = insets.top;
-    if (top <= 8.0 || top > originalHeight + 12.0) return;
+    if (top <= 0.5) return;   // 已经贴顶（1.9.11 之前这里记的是 last，会自锁）
+    if (top < 6.0 || top > originalHeight + 16.0) return;
     NSInteger probe = 0;
     BOOL justified = [self.headerHiddenHosts containsObject:host] ||
+                     FLEXingHealerNameLooksLikeBanner(NSStringFromClass([host class])) ||
                      FLEXingHealerHeaderHasHiddenBanner(host, 0, &probe);
     if (!justified) return;
-    NSNumber *last = [self.headerInsetTrims objectForKey:host];
-    if (last && fabs(last.doubleValue - top) <= 0.5) return;   // 已经扣过这一个值
+    // 用户已经滚进内容中段：这块空白看不见，扣 inset 反而会瞬移内容。
+    if (table.contentOffset.y > originalHeight + 1.0) return;
 
     insets.top = 0;
     table.contentInset = insets;
     // offset 的符号：滚动到顶时 offset = -inset.top。扣掉 inset 后顶部应回到 0，
-    // 所以 offset 要**加**回 trim（写反了内容会被往下推，看起来像没扣）。
-    CGPoint trimmedOffset = table.contentOffset;
-    trimmedOffset.y += top;
-    table.contentOffset = trimmedOffset;
-    [self.headerInsetTrims setObject:@(top) forKey:host];
+    // 所以只在「本来就在顶部」时把 offset 归零；中段完全不动。
+    if (table.contentOffset.y <= 0.5) {
+        CGPoint trimmedOffset = table.contentOffset;
+        trimmedOffset.y = 0;
+        table.contentOffset = trimmedOffset;
+    }
+    NSNumber *previousTrim = [self.headerInsetTrims objectForKey:host];
+    CGFloat restoreTop = previousTrim ? MAX(previousTrim.doubleValue, top) : top;
+    [self.headerInsetTrims setObject:@(restoreTop) forKey:host];
     self.headerInsetFixes++;
     if (self.headerInsetFixes <= 3) {
         NSLog(@"[FlexPatch] 占位自愈：表头压平后扣掉预留的 contentInset.top %.1f"
@@ -3139,6 +3365,58 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             [self _applyHeaderInsetTrimForHost:host table:(UITableView *)superview
                               originalHeight:original ? original.doubleValue : 0];
         }
+    }
+}
+
+/// 1.9.13：把「记忆里的表头类」在重启 / 切页后新建的宿主补登记进来。
+/// setFrame: 钩子只负责把高度压成 0；如果没有这一层，巡检看到 0 高会跳过，
+/// headerHosts 里没有对象 → 持续约束和 contentInset.top 修剪都不会跑，
+/// 用户看到的还是「先有一块空白，过一会儿才收掉」。
+- (void)adoptFlatHeaderHost:(UIView *)host {
+    if (!host || ![NSThread isMainThread]) return;
+    if ([self.headerHosts objectForKey:host] != nil) return;
+    UIView *superview = host.superview;
+    if (![superview isKindOfClass:[UITableView class]]) return;
+
+    NSString *hostClass = NSStringFromClass([host class]);
+    CGFloat remembered = 0;
+    NSNumber *storedHeight = gFlatHeaderHeights[hostClass];
+    if (storedHeight) remembered = storedHeight.doubleValue;
+    if (remembered <= 0.5) {
+        // 没记住原高时，App 为这块表头预留的 contentInset.top 就是最好的原高线索；
+        // 否则 adopt 会把它当成 22pt，随后 30~111pt 的 inset 会因为「超出原高」不敢扣。
+        UITableView *owner = (UITableView *)superview;
+        remembered = MAX(MAX(host.frame.size.height, owner.contentInset.top),
+                         kHealerMinFloatingHostHeight);
+    }
+
+    [self.headerHosts setObject:@(remembered) forKey:host];
+    self.headerSpaceCollapsed++;
+    [self.headerHiddenHosts addObject:host];
+    if (!gFlatHeaderHosts) gFlatHeaderHosts = [NSHashTable weakObjectsHashTable];
+    [gFlatHeaderHosts addObject:host];
+    NSNumber *clipOriginal = [self.headerClipOriginals objectForKey:host];
+    if (clipOriginal == nil) {
+        [self.headerClipOriginals setObject:@(host.clipsToBounds) forKey:host];
+        if (!host.clipsToBounds) host.clipsToBounds = YES;
+    }
+    CGRect frame = host.frame;
+    if (frame.size.height > 0.5) {
+        frame.size.height = 0;
+        host.frame = frame;
+        gHealerFrameGuardHits++;
+    }
+    UITableView *table = (UITableView *)superview;
+    [table setNeedsLayout];
+    NSLog(@"[FlexPatch] 占位自愈：%@ 是记忆里的表头容器（原高 %.1f），重启/切页后立即压实",
+          hostClass, remembered);
+
+    // adopt 已经在主队列的下一轮执行（不在 layout 事务里），这里可以同步扣 inset：
+    // 少等一个 runloop，切页 / 重启时那块 30~111pt 的空白就更不容易被看到。
+    @try {
+        [self _applyHeaderInsetTrimForHost:host table:table originalHeight:remembered];
+    } @catch (__unused NSException *exception) {
+        // 纯收尾链路，异常只放弃本轮。
     }
 }
 
@@ -3175,7 +3453,17 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         for (NSUInteger i = 0; i < limit; i++) {
             UIView *child = children[i];
             if (child == header || child == footer) continue;
+            // 1.9.13：重启后 setFrame: 钩子已经把「记忆里的表头类」压成 0，
+            // 巡检看到 0 高会直接跳过，导致 headerHosts / inset 修剪没人接手。
+            // 这里把对象补登记进来，让持续约束与 inset 修剪继续生效。
+            if (child.frame.size.height <= 0.5) {
+                if (FLEXingHealerHostShouldStayFlat(child)) {
+                    [self _collapseHeaderHost:child];
+                }
+                continue;
+            }
             if (child.frame.size.height <= kHealerMinFloatingHostHeight) continue;
+            if (FLEXingHealerViewIsRefreshHost(child)) continue;
             if (!FLEXingHealerViewInvisible(child)) continue;
             if ([self _collapseHeaderHost:child]) touched++;
         }
@@ -4238,15 +4526,21 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // >0 = 「切窗口回来又全部空白」这条窗口确实被入口压实堵住了。
         @"frameGuardHits": @(gHealerFrameGuardHits),
         @"frameGuardClasses": @(gHeaderFrameRecords.count),
+        // 1.9.13：刷新条被表头通道挡下的次数。>0 = 旧版确实误压过刷新控件
+        // （会连带扣掉它的 inset，把首行顶出可视区）。
+        @"refreshHostSkips": @(self.headerRefreshSkips),
     };
     // 1.9.7：跨启动空白记忆。persistedClasses 越多，冷启动第一轮就能收的类越多；
     // 规则一改指纹不同，这份记忆会在加载时自动作废（回到重新学）。
     info[@"memory"] = @{
         @"loaded": @(gPersistedMemoryLoaded),
+        @"schemaVersion": @(kHealerMemorySchemaVersion),
         @"persistedClasses": @((unsigned long)gPersistedBlankClasses.count),
         @"maxClasses": @(kHealerMemoryMaxClasses),
         // 1.9.11：跨启动记住的表头容器类名（下次启动一挂上表就被认出并压实）。
         @"flatHeaderClasses": FLEXingHealerSortedNames(gFlatHeaderClasses) ?: @[],
+        // 1.9.13：原始高度（重启后新建宿主还原 + inset 判定都用它）。
+        @"flatHeaderHeights": gFlatHeaderHeights ? [gFlatHeaderHeights copy] : @{},
     };
     // 1.9.5 稳定性：这几项专门解释「为什么空白又弹回来 / 为什么收放好几轮」。
     //   driftCooldownSkips ⇒ 撤销后主动压住了重建（冷却），不是失效；
@@ -4277,6 +4571,8 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"ambiguousClasses": FLEXingHealerSortedNames(gAmbiguousClasses) ?: @[],
         @"ambiguousSkips": @(self.ambiguousSkips),
         @"ambiguousPurgedRows": @(self.ambiguousPurgedRows),
+        // 1.9.13：广告/推荐位因「拉黑等于永久留白」被放过、不写黑名单的次数。
+        @"ambiguousPardonsSkipped": @(self.ambiguousPardonsSkipped),
         // 1.9.11：因「没有确定性广告信号」被拦下（只观察、不收）的次数。
         @"signalOnlySkips": @(self.signalOnlySkips),
         @"collapseCycles": [cycles copy],
