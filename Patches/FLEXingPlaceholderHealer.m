@@ -56,7 +56,14 @@ static const NSInteger kHealerMaxTreeDepth      = 30;
 static const NSInteger kHealerMaxCellsPerTick   = 120;   // 每次最多考察多少个可见 cell
 static const NSInteger kHealerSubtreeDepth      = 3;     // contentView 子树最多下钻几层
 static const NSInteger kHealerSubtreeBudget     = 32;    // 单个 cell 最多访问多少个节点
+// 1.9.6：表头子树比 cell 深得多（banner 组件常是 宿主>iCarousel>包装>页 4 层），
+// 用 cell 的 3 层预算会在「还没走到 banner」的地方就判「预算不足 ⇒ 非空」。
+static const NSInteger kHealerHeaderSubtreeDepth  = 8;
+static const NSInteger kHealerHeaderSubtreeBudget = 160;
 static const CGFloat   kHealerMinHeight         = 24.0;  // 低于这个高度不值得动（分隔行）
+// 1.9.6：表里「非槽位」的浮动 banner 容器（App 直接 addSubview 到表上的那种）
+// 低于这个高度一律不碰 —— 那可能是分隔线、滚动条、角标，压掉就是画错。
+static const CGFloat   kHealerMinFloatingHostHeight = 22.0;
 static const NSInteger kHealerConfirmTicks      = 3;     // 连续几次判空才锁定
 static const NSTimeInterval kHealerTickInterval = 0.6;   // 扫描周期
 // 启动后的快速扫描：目标是「打开页面那一瞬间的空白」不要被看见。
@@ -690,6 +697,94 @@ static BOOL FLEXingHealerViewIsInertSeparator(UIView *view) {
     return YES;
 }
 
+#pragma mark 1.9.6：表头专用判空（深度 8 + 容忍空壳容器 / 刷新条）
+
+/// 名字里带 Banner 的视图：表头里「本来要显示广告/推荐」的那类。
+static BOOL FLEXingHealerNameLooksLikeBanner(NSString *name) {
+    if (name.length == 0) return NO;
+    return [name rangeOfString:@"Banner" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+/// 下拉刷新条：无子视图、≤44pt、类名含 Refresh。
+/// 雪球的 SNBRefreshView 就压在表头底部，高度约 30pt —— 表头被压平后
+/// 它仍按老布局露在顶上，是「先留 30px、刷新后才全消」里那 30px 的来源之一。
+static BOOL FLEXingHealerViewIsRefreshStrip(UIView *view) {
+    if (!view) return NO;
+    if (view.subviews.count > 0) return NO;
+    CGFloat height = view.bounds.size.height;
+    if (height <= 0.5 || height > 44.0) return NO;
+    NSString *name = NSStringFromClass(view.class);
+    if (name.length == 0) return NO;
+    return [name rangeOfString:@"Refresh" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+/// 视图自身有没有「看得见的东西」（不含子视图）。
+/// 只认显式信号：手势 / 不透明背景 / layer 内容 / 文字 / 图片 / 控件。
+/// 自绘（drawRect / 渐变层）也算 —— 拿不准就返回 YES（宁可留白，绝不误收）。
+static BOOL FLEXingHealerViewDrawsSomething(UIView *view) {
+    if (!view) return NO;
+    if (view.gestureRecognizers.count > 0) return YES;
+    UIColor *background = view.backgroundColor;
+    if (background && CGColorGetAlpha(background.CGColor) > 0.01) return YES;
+    if (view.layer.contents) return YES;
+    NSArray<CALayer *> *sublayers = view.layer.sublayers;
+    for (CALayer *layer in sublayers) {
+        if (layer.contents) return YES;
+        NSString *layerName = NSStringFromClass(layer.class);
+        if ([layerName rangeOfString:@"Gradient" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [layerName rangeOfString:@"Shape" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    if ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length > 0) return YES;
+    if ([view isKindOfClass:[UIImageView class]] && [(UIImageView *)view image]) return YES;
+    if ([view isKindOfClass:[UITextView class]] && [(UITextView *)view text].length > 0) return YES;
+    if ([view isKindOfClass:[UITextField class]]) return YES;
+    if ([view isKindOfClass:[UIControl class]]) return YES;
+    return NO;
+}
+
+/// 表头子树里有没有「被藏掉的 banner」。这是宽口径的唯一前提：
+/// 只有表头本来装着 banner、而 banner 已经被藏了，才允许把剩下的空壳当空白收掉。
+static BOOL FLEXingHealerHeaderHasHiddenBanner(UIView *view, NSInteger depth, NSInteger *visited) {
+    if (!view) return NO;
+    if (depth > kHealerHeaderSubtreeDepth || *visited >= kHealerHeaderSubtreeBudget) return NO;
+    (*visited)++;
+    if (depth > 0 && FLEXingHealerViewInvisible(view) &&
+        FLEXingHealerNameLooksLikeBanner(NSStringFromClass(view.class))) return YES;
+    for (UIView *sub in view.subviews) {
+        if (FLEXingHealerHeaderHasHiddenBanner(sub, depth + 1, visited)) return YES;
+    }
+    return NO;
+}
+
+/// 表头子树是否「已经没有内容」。比行口径宽的两处：
+///   ① 深度 8 / 预算 160（banner 组件嵌套深，行口径的 3 层根本走不到）；
+///   ② 叶子只要「不画东西」就算空 —— iCarousel 的空页壳、刷新条、分隔线都在此列。
+static BOOL FLEXingHealerHeaderSubtreeEmpty(UIView *view, NSInteger depth, NSInteger *visited) {
+    if (!view) return YES;
+    if (depth > kHealerHeaderSubtreeDepth || *visited >= kHealerHeaderSubtreeBudget) return NO;
+    (*visited)++;
+    if (depth > 0 && FLEXingHealerViewInvisible(view)) return YES;
+
+    NSArray<UIView *> *subviews = view.subviews;
+    BOOL anyVisibleChild = NO;
+    for (UIView *sub in subviews) {
+        if (FLEXingHealerViewInvisible(sub)) continue;
+        anyVisibleChild = YES;
+        break;
+    }
+    if (!anyVisibleChild) {
+        if (FLEXingHealerViewIsInertSeparator(view)) return YES;
+        if (FLEXingHealerViewIsRefreshStrip(view)) return YES;
+        return !FLEXingHealerViewDrawsSomething(view);
+    }
+    for (UIView *sub in subviews) {
+        if (!FLEXingHealerHeaderSubtreeEmpty(sub, depth + 1, visited)) return NO;
+    }
+    return YES;
+}
+
 /// 「整行几乎占满屏幕」：照片浏览器 / 全屏翻页 / 全屏大图帖子。
 /// 这类行刚出现时往往还没拿到图片（内部 scrollView 尺寸为 0、imageView 还是空的），
 /// 在 F6 眼里与「空白占位」长得一模一样；一旦收成 0.01 高，图片加载完也没有机会
@@ -1246,6 +1341,15 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *collapseCycles;
 /// 1.9.5：表头压平后补正 contentOffset 的次数（表头被删掉后内容要贴顶）
 @property (nonatomic, assign) NSUInteger headerOffsetFixes;
+/// 1.9.6：表头「巡检」命中次数。
+/// 1.9.4 的通道只挂在「规则隐藏通知」上，而这块 banner 最常见的隐藏来源是
+/// FLEXingFeedAdHider（它只写 hidden，不通知 F6）—— 于是表头被藏了、111.5pt 的
+/// 空间却留在表顶，直到下拉刷新重建表才「自己消失」。巡检不依赖通知来源。
+@property (nonatomic, assign) NSUInteger headerSweepHits;
+/// 1.9.6：被压平的表头里，哪些是「因为宿主自己被藏了」才压的。
+/// 只有这一类才允许「宿主重新可见 → 自动还原」：可见但子树空的表头压平后
+/// 每轮都判「宿主可见」就会还原 → 再压 0，肉眼就是每秒抖一下。
+@property (nonatomic, strong) NSHashTable<UIView *> *headerHiddenHosts;
 /// 1.9.5：表头压平前它的 clipsToBounds 原值。
 /// 表头 frame 压到 0 之后，里面的子视图（例如下拉刷新条 SNBRefreshView，约 30pt）
 /// 仍按老布局绘制 —— clipsToBounds 默认 NO，于是「表头没了，顶上还露着 30pt」，
@@ -1262,8 +1366,10 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (void)_noteUncollapsibleRow:(id)cell hiddenView:(UIView *)hidden reason:(NSString *)reason;
 - (BOOL)_reclaimHeaderSpaceForHiddenView:(UIView *)view;
 - (BOOL)_collapseHeaderHost:(UIView *)host;
+- (NSUInteger)_sweepTableHeaderHostsInContainers:(NSArray<UIScrollView *> *)containers;
 - (void)_reapplyHeaderCollapses;
 - (void)_restoreHeaderCollapses;
+- (void)_restoreHeaderHost:(UIView *)host;
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView
      forceCollapse:(BOOL)forceCollapse trusted:(BOOL)trusted;
 - (void)_trackTableCell:(id)cell inTableView:(UITableView *)tableView
@@ -1337,6 +1443,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         _driftCooldowns = [NSMutableDictionary dictionary];
         _collapseCycles = [NSMutableDictionary dictionary];
         _headerClipOriginals = [NSMapTable weakToStrongObjectsMapTable];
+        _headerHiddenHosts = [NSHashTable weakObjectsHashTable];
     }
     return self;
 }
@@ -1593,6 +1700,13 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         containers = found;
     }
     if (containers.count == 0) return;
+
+    // 1.9.6：先巡检表头 / 表尾（不依赖隐藏通知来源）。
+    // 放在行扫描之前：表头是「表顶那块空白」，先把它收掉，同一轮的行判定与
+    // contentOffset 判断都在收缩后的坐标里做，不会出现「按旧表头高度算出来的错位」。
+    if ([self _sweepTableHeaderHostsInContainers:containers] > 0) {
+        self.headerSweepHits++;
+    }
 
     NSInteger checked = 0;
     NSUInteger emptyCount = 0;
@@ -2211,39 +2325,78 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     if (![superview isKindOfClass:[UITableView class]]) return NO;
     UITableView *table = (UITableView *)superview;
 
-    BOOL isHeader = (table.tableHeaderView == host);
-    BOOL isFooter = (!isHeader && table.tableFooterView == host);
-    NSString *hostClass = NSStringFromClass([host class]);
-    NSString *noteKey = [NSString stringWithFormat:@"%@#%@",
-                         NSStringFromClass([table class]), hostClass];
-
     CGFloat current = host.frame.size.height;
-    if (current <= 0.5) return NO;   // 已经是 0：没有可回收的空间
-
-    // 不是表的 tableHeaderView / tableFooterView：
-    //   * 分组头/脚 —— 高度来自 delegate 的 heightForHeaderInSection:，改 frame 会被盖回去；
-    //   * 或者这中间还隔着一层包装视图（不能隔着包装改 frame，会把它当成表头压）。
-    // 两种情况都只能记证据，交给规则层 / 下一版按类型处理。
-    if (!isHeader && !isFooter) {
-        if (self.headerSpaceNotes[noteKey] == nil && self.headerSpaceNotes.count < 8) {
-            self.headerSpaceNotes[noteKey] =
-                [NSString stringWithFormat:@"reason=not-header-slot h=%.1f "
-                                           @"(分组头高度归 delegate；或中间有包装视图)", current];
-            NSLog(@"[FlexPatch] 占位自愈：%@ 挂在 %@ 下但既不是表头也不是表尾（h=%.1f）—— "
-                   "高度不归 frame 管，需要 heightForHeaderInSection: 侧规则或数据层。",
-                  hostClass, NSStringFromClass([table class]), current);
+    // 已经是 0 / 巡检每轮都会走到这里：先按最便宜的条件早退，不要为它拼字符串。
+    // 例外：曾经被我们压平、现在宿主又被 App 显示出来了（高度还没写回）——
+    // 立刻还原，否则 clipsToBounds 会把它永久裁成空白。
+    if (current <= 0.5) {
+        if ([self.headerHosts objectForKey:host] != nil &&
+            [self.headerHiddenHosts containsObject:host] &&
+            !FLEXingHealerViewInvisible(host)) {
+            [self _restoreHeaderHost:host];
         }
         return NO;
     }
 
-    // 只有「这个表头里已经没有任何可见内容」才压。否则是按内容自适应出来的表头
-    // （标题 / 按钮 / 说明），压掉会把正常内容一起删掉。
-    BOOL empty = FLEXingHealerViewInvisible(host);
+    BOOL isHeader = (table.tableHeaderView == host);
+    BOOL isFooter = (!isHeader && table.tableFooterView == host);
+    BOOL slot = (isHeader || isFooter);
+    BOOL selfInvisible = FLEXingHealerViewInvisible(host);
+    NSString *hostClass = NSStringFromClass([host class]);
+    NSString *noteKey = [NSString stringWithFormat:@"%@#%@",
+                         NSStringFromClass([table class]), hostClass];
+
+    // 不是表的 tableHeaderView / tableFooterView：
+    //   * 分组头/脚 —— 高度来自 delegate 的 heightForHeaderInSection:，改 frame 会被盖回去；
+    //   * 或者这中间还隔着一层包装视图（不能隔着包装改 frame，会把它当成表头压）；
+    //   * 或者 App 把 banner 直接 addSubview 到表上（雪球 SNBRecommendBannerView 就是这种）。
+    // 1.9.6：最后一类可以收 —— 表里同时躺着滚动条、角标、私有容器，所以只认
+    // 「它自己已经不可见 + 块头够大」：不可见 ⇒ 压掉不改变任何可见效果，只把空间还回去。
+    // 可见的非槽位子视图一律不碰（可能是正常悬浮控件），仍然只留证据。
+    if (!slot) {
+        // 只认「通栏 + 够高 + 自身已不可见」：滚动条（窄条）/ 角标 / 小按钮一律不碰。
+        BOOL wide = (current > kHealerMinFloatingHostHeight &&
+                     host.frame.size.width >= table.bounds.size.width * 0.5);
+        if (!selfInvisible || !wide) {
+            if (!selfInvisible &&
+                self.headerSpaceNotes[noteKey] == nil && self.headerSpaceNotes.count < 8) {
+                self.headerSpaceNotes[noteKey] =
+                    [NSString stringWithFormat:@"reason=not-header-slot h=%.1f "
+                                               @"(分组头高度归 delegate；或中间有包装视图)", current];
+                NSLog(@"[FlexPatch] 占位自愈：%@ 挂在 %@ 下但既不是表头也不是表尾（h=%.1f）—— "
+                       "高度不归 frame 管，需要 heightForHeaderInSection: 侧规则或数据层。",
+                      hostClass, NSStringFromClass([table class]), current);
+            }
+            return NO;
+        }
+    }
+
+    // 槽位：只有「这个表头里已经没有任何可见内容」才压。否则是按内容自适应出来的
+    // 表头（标题 / 按钮 / 说明），压掉会把正常内容一起删掉。
+    // 非槽位已在上面保证 selfInvisible，不做子树遍历（省一轮全树走查）。
+    BOOL empty = selfInvisible;
     if (!empty) {
         NSInteger visited = 0;
         empty = FLEXingHealerSubtreeAllInvisible(host, 0, &visited, NO);
     }
     if (!empty) {
+        // 1.9.6：严格口径判「还有内容」，但表头里确实躺着一个被藏掉的 banner 时
+        // 换宽口径再判一次。雪球这一块是 SNBRecommendBannerView(111.5pt) >
+        // iCarousel > 包装 > SNBPortfolioRecommendBannerView(103pt)：藏掉 banner 后
+        // 表头里只剩 iCarousel 的空页壳和 30pt 的刷新条，特殊口径会判空，表头才收得掉。
+        // 没有 hidden banner 的表头一律走上面那条老口径 —— 正常内容不受影响。
+        NSInteger probe = 0;
+        if (FLEXingHealerHeaderHasHiddenBanner(host, 0, &probe)) {
+            NSInteger wide = 0;
+            empty = FLEXingHealerHeaderSubtreeEmpty(host, 0, &wide);
+        }
+    }
+    if (!empty) {
+        // 1.9.6：这一块曾经被我们压平过，现在又长回了可见内容（App 重新显示 banner /
+        // 换成了正常内容）→ 立刻还高度，别让 clipsToBounds 继续把新内容裁掉。
+        if ([self.headerHosts objectForKey:host] != nil) {
+            [self _restoreHeaderHost:host];
+        }
         if (self.headerSpaceNotes[noteKey] == nil && self.headerSpaceNotes.count < 8) {
             self.headerSpaceNotes[noteKey] =
                 [NSString stringWithFormat:@"reason=header-has-visible-content h=%.1f", current];
@@ -2258,6 +2411,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // 宿主又把高度写回来了（VC 每次布局都会重算 banner 高度）→ 再压一次。
         self.headerSpaceReapplied++;
     }
+    // 记下「是因为宿主自己被藏了才压的」：只有这类允许宿主重新可见时自动还原。
+    if (selfInvisible) {
+        [self.headerHiddenHosts addObject:host];
+    } else {
+        [self.headerHiddenHosts removeObject:host];
+    }
 
     CGRect frame = host.frame;
     frame.size.height = 0;
@@ -2270,14 +2429,17 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     if (!host.clipsToBounds) host.clipsToBounds = YES;
     // 光改 frame 表不会重算：tableHeaderView 的高度是在「赋值」那一刻被表记住的。
     // 重新赋一次同一个视图，表才会重算 contentSize 与第一个 section 的起点。
+    // 非槽位子视图不能重赋值（表里没有它的槽位），只让表重新布局。
     if (isHeader) {
         table.tableHeaderView = host;
-    } else {
+    } else if (isFooter) {
         table.tableFooterView = host;
     }
     [table setNeedsLayout];
     NSLog(@"[FlexPatch] 占位自愈：%@ 已无可见内容，%@ 高度 %.1f → 0",
-          hostClass, isHeader ? @"tableHeaderView" : @"tableFooterView", current);
+          hostClass,
+          isHeader ? @"tableHeaderView"
+                   : (isFooter ? @"tableFooterView" : @"表直接子视图(非槽位)"), current);
 
     // 1.9.5：表头是我们删掉的，内容必须贴回顶部。
     // 表只在「赋值那一刻」重算 contentSize，contentOffset 往往还停在这段被删掉的
@@ -2320,38 +2482,92 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     }
 }
 
+/// 1.9.6：表头 / 表尾「巡检」——不依赖隐藏通知来源。
+///
+/// 1.9.4 的通道只挂在 noteHiddenContent…/noteRuleHiddenContent… 这两条通知上。
+/// 但实测这块 banner（雪球 SNBRecommendBannerView，111.5pt，表顶）最常见的隐藏来源
+/// 是 FLEXingFeedAdHider：它只写 hidden，不通知 F6。于是「视图藏了、表头高度还在」
+/// 这一状态没有任何人收尾 —— 用户看到的就是顶上留一百多 pt（压过一半时约 30pt）
+/// 的空白，直到下拉刷新重建表才「自己消失」。
+///
+/// 所以这里在已收集的列表上补一次巡检：
+///   * 槽位（tableHeaderView / tableFooterView）→ 走 _collapseHeaderHost:（重新赋值让表重算）；
+///   * 表直接子视图里的非槽位大块容器（App 直接 addSubview 的 banner）→ 同一个函数，
+///     但只在它自己已经不可见时才压（见 _collapseHeaderHost: 里的门槛）。
+/// 每轮成本 = 每个可见表 ≤ 2 次槽位检查 + ≤24 个子视图的 hidden 判定，不做子树走查。
+- (NSUInteger)_sweepTableHeaderHostsInContainers:(NSArray<UIScrollView *> *)containers {
+    if (containers.count == 0) return 0;
+    NSUInteger touched = 0;
+    for (UIScrollView *container in containers) {
+        if (![container isKindOfClass:[UITableView class]]) continue;
+        if (container.window == nil) continue;
+        UITableView *table = (UITableView *)container;
+
+        UIView *header = table.tableHeaderView;
+        if (header && [self _collapseHeaderHost:header]) touched++;
+        UIView *footer = table.tableFooterView;
+        if (footer && footer != header && [self _collapseHeaderHost:footer]) touched++;
+
+        // 非槽位：先按「够大 + 已不可见」筛，再交给 _collapseHeaderHost: 复核一次
+        // （那里会再确认 superview 是表、高度还没归零）。
+        NSArray<UIView *> *children = table.subviews;
+        NSUInteger limit = MIN(children.count, (NSUInteger)24);
+        for (NSUInteger i = 0; i < limit; i++) {
+            UIView *child = children[i];
+            if (child == header || child == footer) continue;
+            if (child.frame.size.height <= kHealerMinFloatingHostHeight) continue;
+            if (!FLEXingHealerViewInvisible(child)) continue;
+            if ([self _collapseHeaderHost:child]) touched++;
+        }
+    }
+    return touched;
+}
+
 /// 停机 / 关开关时把表头高度还回去：改过宿主状态就必须有人收尾。
 - (void)_restoreHeaderCollapses {
     if (self.headerHosts.count == 0) return;
     NSArray<UIView *> *hosts = self.headerHosts.keyEnumerator.allObjects;
     for (UIView *host in hosts) {
-        NSNumber *original = [self.headerHosts objectForKey:host];
-        if (!host || original == nil) continue;
-        UIView *superview = host.superview;
-        UITableView *table = [superview isKindOfClass:[UITableView class]]
-                           ? (UITableView *)superview : nil;
-        CGFloat height = original.doubleValue;
-        // 1.9.5：先把裁切还回去，再还高度（顺序反了会闪一帧被裁的内容）。
-        NSNumber *clipOriginal = [self.headerClipOriginals objectForKey:host];
-        if (clipOriginal) {
-            host.clipsToBounds = clipOriginal.boolValue;
-            [self.headerClipOriginals removeObjectForKey:host];
-        }
-        if (fabs(host.frame.size.height - height) <= 0.5) continue;
-        CGRect frame = host.frame;
-        frame.size.height = height;
-        host.frame = frame;
-        if (table) {
-            if (table.tableHeaderView == host) {
-                table.tableHeaderView = host;
-            } else if (table.tableFooterView == host) {
-                table.tableFooterView = host;
-            }
-            [table setNeedsLayout];
-        }
-        self.headerSpaceRestored++;
+        [self _restoreHeaderHost:host];
     }
     [self.headerHosts removeAllObjects];
+    [self.headerHiddenHosts removeAllObjects];
+}
+
+/// 1.9.6：把「被我们压平过」的单个宿主还原成压平前的高度。
+/// 两处会用到：
+///   * 停机 / 关开关（_restoreHeaderCollapses）；
+///   * 压平之后宿主又长回了可见内容（App 重新显示 banner）—— 不还回去的话
+///     clipsToBounds 会一直把新内容裁掉，表现为「这块区域永久空白」。
+- (void)_restoreHeaderHost:(UIView *)host {
+    if (!host) return;
+    NSNumber *original = [self.headerHosts objectForKey:host];
+    if (original == nil) return;
+    [self.headerHosts removeObjectForKey:host];
+    [self.headerHiddenHosts removeObject:host];
+    UIView *superview = host.superview;
+    UITableView *table = [superview isKindOfClass:[UITableView class]]
+                       ? (UITableView *)superview : nil;
+    CGFloat height = original.doubleValue;
+    // 1.9.5：先把裁切还回去，再还高度（顺序反了会闪一帧被裁的内容）。
+    NSNumber *clipOriginal = [self.headerClipOriginals objectForKey:host];
+    if (clipOriginal) {
+        host.clipsToBounds = clipOriginal.boolValue;
+        [self.headerClipOriginals removeObjectForKey:host];
+    }
+    if (fabs(host.frame.size.height - height) <= 0.5) return;
+    CGRect frame = host.frame;
+    frame.size.height = height;
+    host.frame = frame;
+    if (table) {
+        if (table.tableHeaderView == host) {
+            table.tableHeaderView = host;
+        } else if (table.tableFooterView == host) {
+            table.tableFooterView = host;
+        }
+        [table setNeedsLayout];
+    }
+    self.headerSpaceRestored++;
 }
 
 - (void)_trackCell:(id)cell inCollectionView:(UICollectionView *)collectionView {
@@ -3275,6 +3491,9 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         // 1.9.5：表头删掉之后补正 contentOffset 的次数。>0 说明之前那种
         // 「表头没了、顶上还留几十 pt，要刷新才对齐」确实存在，现已收尾。
         @"offsetFixes": @(self.headerOffsetFixes),
+        // 1.9.6：巡检命中的轮次。>0 说明确实存在「没人通知 F6、表头自己留白」的情况
+        // （FeedAdHider 只写 hidden），不必再等下拉刷新。
+        @"sweepHits": @(self.headerSweepHits),
     };
     // 1.9.5 稳定性：这几项专门解释「为什么空白又弹回来 / 为什么收放好几轮」。
     //   driftCooldownSkips ⇒ 撤销后主动压住了重建（冷却），不是失效；
