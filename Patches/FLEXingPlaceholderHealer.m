@@ -82,6 +82,16 @@ static const NSInteger kHealerKnownClassConfirmTicks = 2;
 // 等下次某个 indexPath 复用时把完全无关的正常内容收成 0 高。
 // 每轮扫描都会刷新仍在观察的行的 lastSeen，超过这个时长没再见过就作废。
 static const NSTimeInterval kHealerRowTTL      = 45.0;
+// ─── 1.9.5：稳定性（不再「收 → 展 → 收」多轮反复） ───────────────────────────
+// 雪球实测：banner 行的空白会「收起、展开、再收起」来回好几轮，最后才稳住；
+// 而且最后一轮里推荐卡会糊到下一行上。两个来源都必须堵：
+//   ① 单帧的「这一格换了 cell 类」被当成真漂移 → 撤销记录 → 行高弹回 → 下一轮
+//      又判空重记。重排窗口 / 插入动画 / 复用都会产生这种一帧假象，所以要求
+//      连续两轮不符才撤销；
+//   ② 撤销之后 0.2s 重排一落地就允许重建记录，等于自己给自己制造循环。
+//      撤销后给该格一个短冷却，等宿主结构先定下来。
+static const NSInteger kHealerDriftSuspectTicks = 2;
+static const NSTimeInterval kHealerDriftCooldown = 3.0;
 // 主线程护栏：单轮扫描超过这个耗时就主动跳轮。1.7.7~1.7.10 的卡顿教训是
 // 「热路径没有上限，靠人肉发现」；这里给 F6 一个可观测、会自动退让的硬预算。
 // 4ms 约为 60fps 一帧的 1/4，正常轮次（缓存命中、≤120 cell）远低于它。
@@ -186,6 +196,15 @@ static NSLock *gStateLock;                  // 保护 size/height 来源表与 g
 /// 记账那一刻统一准入闸门的结果。按 indexPath 查询的尺寸钩子拿不到 cell，
 /// 只能读这个标志，所以「整屏单页 / 可缩放图片」这类保护必须随记录一起存下来。
 @property (nonatomic, assign) BOOL protectedRow;
+/// 1.9.5：连续「这一格上的 cell 类与记录不符」的次数。
+/// 单帧不符太常见了（重排窗口 / cell 复用 / 宿主插入动画），
+/// 一帧不符就撤销记录 → 行高弹回 → 下一轮再判空重记 —— 这就是
+/// 「空白收回、展开、再收回」多轮反复的来源。连续两轮才算真漂移。
+@property (nonatomic, assign) NSInteger suspectCount;
+/// 1.9.5：坍陷期间给 cell 内容视图打的 clipsToBounds，撤销时必须还回去。
+/// 记录里存弱引用：cell 被复用/销毁后指针自动变 nil，不持有宿主视图。
+@property (nonatomic, weak)   UIView *clippedView;
+@property (nonatomic, assign) BOOL clippedOriginalValue;
 @end
 
 @implementation FLEXingHealerBlankRow
@@ -270,10 +289,16 @@ static BOOL FLEXingHealerRowIsBlank(UIScrollView *collectionView, NSIndexPath *i
     // 第四道闸（身份）：高度明显对不上 ⇒ 这个 indexPath 现在挂的不是当初那一行。
     // 已经收成 0.01 的行不参与比对（否则会被判成「换了行」而弹回）；
     // 记录没有有效高度（老记录 / 自动行高）时也不参与，保持向后兼容。
+    // 1.9.5：窗口从「只有我们自己重排后的 0.5s」扩大到「这一格已经出现类名不符」——
+    // 坍陷行在探针里一旦发现换了类（suspectCount > 0），下一帧问高度就该按身份指纹
+    // 放行原始高度，不必等连续两轮确认再撤销。这样推荐卡被误收的时间从 1.2s 降到
+    // 一帧，叠加窗口也随之消失（另一层保险是收行前给 contentView 打的裁剪）。
     BOOL identityRejected = NO;
     CGFloat expectedHeight = 0, actualHeight = 0;
-    if (blank && observedHeight > 0.5 && row.height > 0.5 &&
-        CFAbsoluteTimeGetCurrent() - gHealerLastTableInvalidateAt <= kHealerIdentityWindow) {
+    BOOL identityWindow = (CFAbsoluteTimeGetCurrent() - gHealerLastTableInvalidateAt
+                           <= kHealerIdentityWindow);
+    if (!identityWindow && row != nil) identityWindow = (row.suspectCount > 0);
+    if (blank && observedHeight > 0.5 && row.height > 0.5 && identityWindow) {
         CGFloat delta = observedHeight - row.height;
         if (delta < 0) delta = -delta;
         CGFloat tolerance = row.height * 0.05;
@@ -1208,6 +1233,24 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 /// 「分组头（viewForHeaderInSection:）」这类高度由 delegate 决定，压 frame 无效，
 /// 只能靠这里的记录分辨，别再拿 F6 的 blankRows 去解释表头。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *headerSpaceNotes;
+/// 1.9.5：坍陷行「内容越界渲染」的兜底裁剪。
+/// 坍陷行高度只有 0.01，而 cell 的 contentView 里仍是坍陷前的布局（102pt 内容、
+/// clipsToBounds 默认 NO）—— 只要行高被收掉，内容就会画到下一行上（雪球推荐卡
+/// 糊到状态卡）。改行高挡住的是「占位」，挡不住「越界绘制」，所以收行时把
+/// contentView 裁一下，撤销记录时立刻还原。不改 hidden / alpha / 交互，复用安全。
+@property (nonatomic, assign) NSUInteger clipApplied;
+/// 1.9.5：漂移撤销后短时间内不再重建该格的记录（防「收 → 展 → 收」振荡）
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *driftCooldowns;
+@property (nonatomic, assign) NSUInteger driftCooldownSkips;
+/// 1.9.5：同一格在短时间内「撤销 → 重建」的轮次（诊断：>2 说明该行结构不稳定）
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *collapseCycles;
+/// 1.9.5：表头压平后补正 contentOffset 的次数（表头被删掉后内容要贴顶）
+@property (nonatomic, assign) NSUInteger headerOffsetFixes;
+/// 1.9.5：表头压平前它的 clipsToBounds 原值。
+/// 表头 frame 压到 0 之后，里面的子视图（例如下拉刷新条 SNBRefreshView，约 30pt）
+/// 仍按老布局绘制 —— clipsToBounds 默认 NO，于是「表头没了，顶上还露着 30pt」，
+/// 要等宿主重新布局 / 下拉刷新才彻底消失。压平必须连裁切一起做，还原时还回去。
+@property (nonatomic, strong) NSMapTable<UIView *, NSNumber *> *headerClipOriginals;
 
 // 私有方法原型：ObjC 对「先调用后定义」的实例方法会假定返回 id，
 // 而 _probeCell: / _installHooksForClass:className: 返回 BOOL —— 不声明会按
@@ -1230,6 +1273,11 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 - (BOOL)_bundleHasEnabledRules;
 - (BOOL)_probeCell:(id)cell;
 - (void)_recheckCollapsedCell:(id)cell;
+- (void)_applyClipForRow:(FLEXingHealerBlankRow *)row cell:(id)cell;
+- (void)_restoreClipForRow:(FLEXingHealerBlankRow *)row;
+- (BOOL)_rowInDriftCooldown:(NSNumber *)key container:(UIScrollView *)container;
+- (void)_markDriftCooldown:(NSNumber *)key container:(UIScrollView *)container;
+- (void)_pruneExpiredRows;
 - (BOOL)_installHooksForClass:(Class)cls className:(NSString *)className;
 - (BOOL)_installSizeSourceHookForCollectionView:(UICollectionView *)collectionView;
 - (BOOL)_sizeSourceCoversCollectionView:(UICollectionView *)collectionView;
@@ -1286,6 +1334,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         _uncollapsibleRows = [NSMutableDictionary dictionary];
         _headerHosts = [NSMapTable weakToStrongObjectsMapTable];
         _headerSpaceNotes = [NSMutableDictionary dictionary];
+        _driftCooldowns = [NSMutableDictionary dictionary];
+        _collapseCycles = [NSMutableDictionary dictionary];
+        _headerClipOriginals = [NSMapTable weakToStrongObjectsMapTable];
     }
     return self;
 }
@@ -1479,6 +1530,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 1.9.4：表头每次重新布局都会把高度写回来，这里每轮便宜地复核一次
     // （只有真的压平过表头才会有宿主，绝大多数列表零开销）。
     [self _reapplyHeaderCollapses];
+    // 1.9.5：顺手（每 20 轮一次，约 12s）扫掉过期行记录并还原它们的裁剪。
+    if (self.tickCount % 20 == 0) [self _pruneExpiredRows];
 
     self.tickCount++;
     // 1.9.3：加速爆发结束 → 回到常规频率。初始快速阶段（前 6 轮 0.2s）不能被它拉长，
@@ -1600,10 +1653,22 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
                             }
                         }
                         dropped = deadKeys.count;
+                        // 1.9.5：被作废的记录里如果有坍陷期间打的裁剪，锁外一并还原。
+                        NSMutableArray<FLEXingHealerBlankRow *> *deadRows =
+                            [NSMutableArray arrayWithCapacity:deadKeys.count];
+                        for (NSNumber *deadKey in deadKeys) {
+                            FLEXingHealerBlankRow *deadRow = state.rows[deadKey];
+                            if (deadRow) [deadRows addObject:deadRow];
+                        }
                         [state.rows removeObjectsForKeys:deadKeys];
                         state.sections = sections;
                         state.itemCounts = counts;
                         state.lastValidated = CFAbsoluteTimeGetCurrent();
+                        [gStateLock unlock];
+                        for (FLEXingHealerBlankRow *deadRow in deadRows) {
+                            [self _restoreClipForRow:deadRow];
+                        }
+                        [gStateLock lock];
                     } else {
                         state.sections = sections;
                         state.itemCounts = counts;
@@ -1767,23 +1832,134 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
     NSNumber *key = FLEXingHealerRowKey(indexPath);
     NSString *recordClass = nil;
+    FLEXingHealerBlankRow *dropped = nil;
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
     FLEXingHealerBlankRow *row = state.rows[key];
-    if (row && row.cellClassName.length > 0 &&
-        ![row.cellClassName isEqualToString:className]) {
-        recordClass = row.cellClassName;
-        [state.rows removeObjectForKey:key];
+    if (row && row.cellClassName.length > 0) {
+        if ([row.cellClassName isEqualToString:className]) {
+            // 类名一致：这一格还是当初那一行，之前的「疑似漂移」是假象，清掉计数。
+            row.suspectCount = 0;
+        } else {
+            // 1.9.5：单帧不符不撤销。重排窗口、插入动画、cell 复用都会让同一个
+            // indexPath 在相邻两帧里指向不同 cell；一帧就撤销 → 行高弹回 →
+            // 下一轮再判空重记，用户看到的就是「收起、展开、再收起」反复。
+            row.suspectCount += 1;
+            if (row.suspectCount >= kHealerDriftSuspectTicks) {
+                recordClass = row.cellClassName;
+                dropped = row;
+                [state.rows removeObjectForKey:key];
+            } else {
+                row.lastSeen = CFAbsoluteTimeGetCurrent();
+                // 疑似漂移：让表重问一次高度。这一轮身份指纹已经因为这个 suspect
+                // 标记而启用，会把「记录 115 / 当前 102」挡下来，行高立刻回正，
+                // 不必等到第二次确认再撤销（这 0.3s 就是原先「卡消失」那段）。
+                [gStateLock unlock];
+                [self _requestInvalidate:container minInterval:0.2];
+                [gStateLock lock];
+            }
+        }
     }
     [gStateLock unlock];
 
     if (recordClass.length == 0) return;
     self.driftedRecordResets++;
+    [self _restoreClipForRow:dropped];
+    [self _markDriftCooldown:key container:container];
     NSLog(@"[FlexPatch] 占位自愈：%@@[%ld-%ld] 的坍陷记录属于 %@，当前是 %@"
-           "（indexPath 已漂移），撤销记录并放行宿主原始行高",
+           "（连续 %ld 轮不符，判定 indexPath 已漂移），撤销记录并放行宿主原始行高",
           NSStringFromClass([container class]), (long)indexPath.section,
-          (long)indexPath.item, recordClass, className);
+          (long)indexPath.item, recordClass, className,
+          (long)kHealerDriftSuspectTicks);
     [self _requestInvalidate:container minInterval:0.2];
+}
+
+#pragma mark 1.9.5：漂移冷却 / 坍陷裁剪
+
+/// 刚撤销过记录的格子，短时间内不再重建记录。
+/// 撤销 → 行高弹回 → 宿主重排（我们自己发的那次空更新）→ 这一格上的 cell
+/// 往往要过一两帧才稳定。如果这期间又判空、又记账，就会形成
+/// 「收 0.01 → 撤销 → 115 → 再收 0.01」的循环，肉眼看到的正是那几轮反复。
+- (BOOL)_rowInDriftCooldown:(NSNumber *)key container:(UIScrollView *)container {
+    if (!key || !container || self.driftCooldowns.count == 0) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSNumber *expiry = self.driftCooldowns[key];
+    if (!expiry) return NO;
+    if (now >= expiry.doubleValue) {
+        [self.driftCooldowns removeObjectForKey:key];
+        // 冷却结束后把「反复次数」折半：这一行如果就此稳定下来，
+        // 下次再遇到同类漂移不必一上来就退避很久。
+        NSUInteger cycles = [self.collapseCycles[key] unsignedIntegerValue];
+        if (cycles > 1) {
+            [self.collapseCycles setObject:@(cycles / 2) forKey:key];
+        } else {
+            [self.collapseCycles removeObjectForKey:key];
+        }
+        return NO;
+    }
+    return YES;
+}
+
+- (void)_markDriftCooldown:(NSNumber *)key container:(UIScrollView *)container {
+    if (!key) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!self.driftCooldowns) self.driftCooldowns = [NSMutableDictionary dictionary];
+    if (!self.collapseCycles) self.collapseCycles = [NSMutableDictionary dictionary];
+    // 只留最近几十条：键是 indexPath，翻页多了会累积，但都是小对象。
+    if (self.driftCooldowns.count > 64) [self.driftCooldowns removeAllObjects];
+    if (self.collapseCycles.count > 64) [self.collapseCycles removeAllObjects];
+
+    // 指数退避：同一格反复「撤销 → 重建」说明它的结构在连着变，
+    // 每轮都追着收就是用户看到的「收一下、展开、再收一下」。
+    // 第一次等 3s，之后 6s / 9s / 12s —— 让宿主先把自己的 section 定下来。
+    NSUInteger cycles = [self.collapseCycles[key] unsignedIntegerValue] + 1;
+    [self.collapseCycles setObject:@(cycles) forKey:key];
+    NSUInteger factor = MIN((NSUInteger)4, cycles);
+    NSTimeInterval cooldown = kHealerDriftCooldown * (NSTimeInterval)MAX((NSUInteger)1, factor);
+    self.driftCooldowns[key] = @(now + cooldown);
+
+    if (cycles >= 3) {
+        NSLog(@"[FlexPatch] 占位自愈：%@@[%ld-%ld] 在反复「撤销 → 重建」%lu 轮"
+               "（这一行的结构在变），退避 %.1fs 再试",
+              NSStringFromClass([container class]),
+              (long)(key.unsignedIntegerValue >> 20),
+              (long)(key.unsignedIntegerValue & 0xFFFFF),
+              (unsigned long)cycles, cooldown);
+    }
+}
+
+/// 坍陷行必须裁住内容视图：行高只有 0.01，但 contentView 里还是坍陷前的
+/// 102pt 布局，clipsToBounds 默认 NO → 内容会画到下一行上（「叠加」）。
+/// 只在真的要把这一行收掉的那一刻打一次；不改 hidden / alpha / 交互，
+/// cell 复用回普通行时撤销记录会立刻还原。
+- (void)_applyClipForRow:(FLEXingHealerBlankRow *)row cell:(id)cell {
+    if (!row || ![cell isKindOfClass:[UIView class]]) return;
+    if (row.clippedView) return;   // 已经裁过
+    UIView *view = (UIView *)cell;
+    UIView *target = [view respondsToSelector:@selector(contentView)]
+                   ? [(id)view contentView] : view;
+    if (!target) return;
+    // 宿主自己已经裁着（YES）就只登记，撤销时还原成 YES，不改变它的语义。
+    row.clippedView = target;
+    row.clippedOriginalValue = target.clipsToBounds;
+    if (!target.clipsToBounds) {
+        target.clipsToBounds = YES;
+        self.clipApplied++;
+    }
+}
+
+- (void)_restoreClipForRow:(FLEXingHealerBlankRow *)row {
+    UIView *target = row.clippedView;
+    if (!target) return;
+    row.clippedView = nil;
+    // 兜底：改 clipsToBounds 属于改宿主状态，必须在主线程（停机路径可能在后台队列）。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            target.clipsToBounds = row.clippedOriginalValue;
+        });
+        return;
+    }
+    target.clipsToBounds = row.clippedOriginalValue;
 }
 
 #pragma mark 通道 3：行记录维护
@@ -2086,6 +2262,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     CGRect frame = host.frame;
     frame.size.height = 0;
     host.frame = frame;
+    // 1.9.5：高度归零后里面的子视图（下拉刷新条等）还会按老布局画出来，
+    // 默认 clipsToBounds=NO 就会在顶上留一条几十 pt 的「幽灵空白」。
+    if ([self.headerClipOriginals objectForKey:host] == nil) {
+        [self.headerClipOriginals setObject:@(host.clipsToBounds) forKey:host];
+    }
+    if (!host.clipsToBounds) host.clipsToBounds = YES;
     // 光改 frame 表不会重算：tableHeaderView 的高度是在「赋值」那一刻被表记住的。
     // 重新赋一次同一个视图，表才会重算 contentSize 与第一个 section 的起点。
     if (isHeader) {
@@ -2096,6 +2278,33 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     [table setNeedsLayout];
     NSLog(@"[FlexPatch] 占位自愈：%@ 已无可见内容，%@ 高度 %.1f → 0",
           hostClass, isHeader ? @"tableHeaderView" : @"tableFooterView", current);
+
+    // 1.9.5：表头是我们删掉的，内容必须贴回顶部。
+    // 表只在「赋值那一刻」重算 contentSize，contentOffset 往往还停在这段被删掉的
+    // 高度里 —— 表现就是「表头没了，顶上还留着几十 pt 空白，要下拉刷新重新布局才对齐」。
+    // 只补偿「用户还停在表头区间」这一种情况；已经滚到中段的一律不动（那是跳页，不是收尾）。
+    NSNumber *originalNumber = [self.headerHosts objectForKey:host];
+    CGFloat originalHeight = originalNumber ? originalNumber.doubleValue : current;
+    __weak typeof(self) weakSelf = self;
+    __weak UITableView *weakTable = table;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        UITableView *strongTable = weakTable;
+        if (!strongSelf || !strongTable || strongTable.window == nil) return;
+        if (strongTable.isTracking || strongTable.isDragging || strongTable.isDecelerating) return;
+        if (strongTable.refreshControl.isRefreshing) return;
+        CGFloat top = -strongTable.adjustedContentInset.top;
+        CGFloat offset = strongTable.contentOffset.y;
+        // 只在 [顶部, 旧表头底部] 这一段里补正；中段/底部完全不碰。
+        if (offset <= top + 0.5 || offset > originalHeight + 1.0) return;
+        [strongTable setContentOffset:CGPointMake(strongTable.contentOffset.x, top) animated:NO];
+        strongSelf.headerOffsetFixes++;
+        if (strongSelf.headerOffsetFixes <= 3) {
+            NSLog(@"[FlexPatch] 占位自愈：表头压平后 contentOffset %.1f → %.1f"
+                   "（原表头 %.1f，inset.top %.1f）",
+                  offset, top, originalHeight, -top);
+        }
+    });
     return YES;
 }
 
@@ -2122,6 +2331,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         UITableView *table = [superview isKindOfClass:[UITableView class]]
                            ? (UITableView *)superview : nil;
         CGFloat height = original.doubleValue;
+        // 1.9.5：先把裁切还回去，再还高度（顺序反了会闪一帧被裁的内容）。
+        NSNumber *clipOriginal = [self.headerClipOriginals objectForKey:host];
+        if (clipOriginal) {
+            host.clipsToBounds = clipOriginal.boolValue;
+            [self.headerClipOriginals removeObjectForKey:host];
+        }
         if (fabs(host.frame.size.height - height) <= 0.5) continue;
         CGRect frame = host.frame;
         frame.size.height = height;
@@ -2224,6 +2439,13 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     BOOL needsInvalidate = NO;
     BOOL needsBurst = NO;      // 1.9.3：还有未确认的行 → 临时切 0.15s 快扫
     BOOL trustedHit = NO;      // 1.9.3：规则隐藏直通确认（诊断）
+    BOOL needClip = NO;        // 1.9.5：确认要收 → 裁住 contentView，防越界叠加
+
+    // 1.9.5：这一格刚从漂移里撤销过 → 等宿主结构定下来再谈重建（见 kHealerDriftCooldown）。
+    if ([self _rowInDriftCooldown:key container:collectionView]) {
+        self.driftCooldownSkips++;
+        return;
+    }
 
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
@@ -2234,15 +2456,28 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         [gContainerStates setObject:state forKey:collectionView];
     }
     FLEXingHealerBlankRow *row = state.rows[key];
-    if (row && row.cellClassName.length > 0 &&
-        ![row.cellClassName isEqualToString:className]) {
-        // 这个 indexPath 现在显示的是另一种 cell（顶部插入 / 下拉刷新 / 数据源重建）。
-        // 按 indexPath 粘住的记录已经错位，继续用它返回 0.01 会把正常内容收掉。
-        // 立刻撤销，本轮不重新登记 —— 下一轮用新 cell 走完整确认流程。
-        [state.rows removeObjectForKey:key];
-        [gStateLock unlock];
-        [self _requestInvalidate:collectionView minInterval:0.2];
-        return;
+    if (row && row.cellClassName.length > 0) {
+        if ([row.cellClassName isEqualToString:className]) {
+            row.suspectCount = 0;
+        } else {
+            // 1.9.5：与表格侧对称 —— 一帧不符只是重排窗口里的假象，
+            // 连续两轮不符才撤销，否则会形成「收 → 展 → 收」的多轮反复。
+            row.suspectCount += 1;
+            if (row.suspectCount < kHealerDriftSuspectTicks) {
+                row.lastSeen = CFAbsoluteTimeGetCurrent();
+                [gStateLock unlock];
+                return;
+            }
+            row.suspectCount = 0;
+            FLEXingHealerBlankRow *droppedRow = row;
+            [state.rows removeObjectForKey:key];
+            [gStateLock unlock];
+            [self _restoreClipForRow:droppedRow];
+            [self _markDriftCooldown:key container:collectionView];
+            self.driftedRecordResets++;
+            [self _requestInvalidate:collectionView minInterval:0.2];
+            return;
+        }
     }
     if (!row) {
         // 1.7.30 单容器坍陷上限：广告位再多也不会在同一个列表里连着收十几行。
@@ -2289,10 +2524,13 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     }
     if (row.confirms < kHealerConfirmTicks) needsBurst = YES;
     if (trusted && row.confirms >= kHealerConfirmTicks) trustedHit = YES;
+    if (row.confirms >= kHealerConfirmTicks && row.clippedView == nil) needClip = YES;
     [gStateLock unlock];
 
     if (needsBurst) [self _armFastBurst];
     if (trustedHit) self.trustedRuleConfirms++;
+    // 1.9.5：收行前裁住 contentView，避免 0.01 高度下内容画到相邻行（叠加）。
+    if (needClip) [self _applyClipForRow:row cell:cell];
 
     if (reachedThreshold) {
         [gKnownBlankClasses addObject:className];
@@ -2347,6 +2585,7 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     }
 
     NSUInteger dropped = 0;
+    NSMutableArray<FLEXingHealerBlankRow *> *deadRows = [NSMutableArray array];
     [gStateLock lock];
     state = [gContainerStates objectForKey:tableView];
     if (!state) {
@@ -2374,6 +2613,11 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             if (row < 0 || row >= newCount) [deadKeys addObject:key];
         }
         dropped = deadKeys.count;
+        // 1.9.5：作废记录前把它的裁剪还回去（否则那条 cell 会一直被裁着）。
+        for (NSNumber *deadKey in deadKeys) {
+            FLEXingHealerBlankRow *deadRow = state.rows[deadKey];
+            if (deadRow) [deadRows addObject:deadRow];
+        }
         [state.rows removeObjectsForKeys:deadKeys];
         state.sections = sections;
         state.itemCounts = counts;
@@ -2384,6 +2628,10 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         state.lastValidated = CFAbsoluteTimeGetCurrent();
     }
     [gStateLock unlock];
+    // 1.9.5：锁外还裁剪（UIKit 操作一律在锁外）。
+    for (FLEXingHealerBlankRow *deadRow in deadRows) {
+        [self _restoreClipForRow:deadRow];
+    }
     if (dropped > 0) [self _requestInvalidate:tableView minInterval:0.35];
 }
 
@@ -2508,6 +2756,14 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     BOOL needsInvalidate = NO;
     BOOL needsBurst = NO;      // 1.9.3：还有未确认的行 → 临时切 0.15s 快扫
     BOOL trustedHit = NO;
+    BOOL needClip = NO;
+    FLEXingHealerBlankRow *droppedRow = nil;
+
+    // 1.9.5：这一格刚从漂移里撤销过 → 等宿主结构定下来再谈重建。
+    if ([self _rowInDriftCooldown:key container:tableView]) {
+        self.driftCooldownSkips++;
+        return;
+    }
 
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:tableView];
@@ -2516,14 +2772,30 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         [gContainerStates setObject:state forKey:tableView];
     }
     FLEXingHealerBlankRow *row = state.rows[key];
-    if (row && row.cellClassName.length > 0 &&
-        ![row.cellClassName isEqualToString:className]) {
-        // 与 collection 侧对称：indexPath 上换了另一种 cell，旧记录已错位，
-        // 继续用它会让 heightForRow 把正常内容返回成 0.01。
-        [state.rows removeObjectForKey:key];
-        [gStateLock unlock];
-        [self _requestInvalidate:tableView minInterval:0.2];
-        return;
+    if (row && row.cellClassName.length > 0) {
+        if ([row.cellClassName isEqualToString:className]) {
+            row.suspectCount = 0;   // 假的漂移，计数清零
+        } else {
+            // 与 collection 侧对称：单帧不符不撤销（见 kHealerDriftSuspectTicks 注释）。
+            row.suspectCount += 1;
+            if (row.suspectCount < kHealerDriftSuspectTicks) {
+                row.lastSeen = CFAbsoluteTimeGetCurrent();
+                [gStateLock unlock];
+                // 让表重问高度：suspect 标记使身份指纹生效，行高立刻回正（同 collection 侧）。
+                [self _requestInvalidate:tableView minInterval:0.2];
+                return;
+            }
+            // 连续两轮不符 → 判定 indexPath 真漂移，撤销并进入冷却。
+            row.suspectCount = 0;
+            droppedRow = row;
+            [state.rows removeObjectForKey:key];
+            [gStateLock unlock];
+            [self _restoreClipForRow:droppedRow];
+            [self _markDriftCooldown:key container:tableView];
+            self.driftedRecordResets++;
+            [self _requestInvalidate:tableView minInterval:0.2];
+            return;
+        }
     }
     if (!row) {
         // 与 collection 侧对称的单容器上限（见 _trackCell）。
@@ -2553,10 +2825,14 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     }
     if (row.confirms < kHealerConfirmTicks) needsBurst = YES;
     if (trusted && row.confirms >= kHealerConfirmTicks) trustedHit = YES;
+    if (row.confirms >= kHealerConfirmTicks && row.clippedView == nil) needClip = YES;
     [gStateLock unlock];
 
     if (needsBurst) [self _armFastBurst];
     if (trustedHit) self.trustedRuleConfirms++;
+    // 1.9.5：确认要收这一行 → 先裁住 contentView。行高变成 0.01 之后，
+    // 未裁剪的内容会画到下一行上（雪球推荐卡糊在状态卡上就是这个）。
+    if (needClip) [self _applyClipForRow:row cell:cell];
 
     if (announce) [gKnownBlankClasses addObject:className];
     if (needsHook && !announce && [self _heightSourceCoversTableView:tableView]) {
@@ -2595,21 +2871,51 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     return confirmed;
 }
 
+- (void)_pruneExpiredRows {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSMutableArray<FLEXingHealerBlankRow *> *dead = [NSMutableArray array];
+    [gStateLock lock];
+    for (UIScrollView *container in gContainerStates.keyEnumerator) {
+        FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
+        if (!state || state.rows.count == 0) continue;
+        NSMutableArray<NSNumber *> *deadKeys = nil;
+        for (NSNumber *key in state.rows) {
+            FLEXingHealerBlankRow *row = state.rows[key];
+            if (!row) continue;
+            if (now - row.lastSeen <= kHealerRowTTL) continue;
+            if (!deadKeys) deadKeys = [NSMutableArray array];
+            [deadKeys addObject:key];
+            [dead addObject:row];
+        }
+        if (deadKeys.count > 0) [state.rows removeObjectsForKeys:deadKeys];
+    }
+    [gStateLock unlock];
+    // 1.9.5：过期记录对应的 cell 可能还带着坍陷期间的裁剪 —— 必须还回去，
+    // 否则它被复用成正常行时会一直裁着内容（门禁原则②：改过宿主状态必须有人收尾）。
+    for (FLEXingHealerBlankRow *row in dead) {
+        [self _restoreClipForRow:row];
+    }
+}
+
 - (void)_dropRowForKey:(NSNumber *)key inCollectionView:(UIScrollView *)collectionView {
     if (!key || !collectionView) return;
     BOOL removed = NO;
     BOOL wasConfirmed = NO;
+    FLEXingHealerBlankRow *dropped = nil;
     [gStateLock lock];
     FLEXingHealerContainerState *state = [gContainerStates objectForKey:collectionView];
     if (state) {
         FLEXingHealerBlankRow *row = state.rows[key];
         if (row) {
             wasConfirmed = (row.confirms >= kHealerConfirmTicks);
+            dropped = row;
             [state.rows removeObjectForKey:key];
             removed = YES;
         }
     }
     [gStateLock unlock];
+    // 1.9.5：撤销记录 = 这一行要还原成正常高度，坍陷期间打的内容裁剪必须还回去。
+    [self _restoreClipForRow:dropped];
     // 只有「已经被收掉」的行撤销时才需要重排；观察中的行删了不影响布局。
     if (removed && wasConfirmed) {
         [self _requestInvalidate:collectionView minInterval:0.2];
@@ -2872,9 +3178,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     FLEXingHealerRevertHeightSourceHooks();
     [gStateLock lock];
     NSMutableArray<UIScrollView *> *containers = [NSMutableArray array];
+    NSMutableArray<FLEXingHealerBlankRow *> *clippedRows = [NSMutableArray array];
     for (UIScrollView *container in gContainerStates.keyEnumerator) {
         FLEXingHealerContainerState *state = [gContainerStates objectForKey:container];
         if (!state) continue;
+        // 1.9.5：坍陷期间给 contentView 打的裁剪属于「改过宿主状态」，停机必须还回去。
+        [clippedRows addObjectsFromArray:state.rows.allValues];
         [state.rows removeAllObjects];
         state.sizeSourceHooked = NO;
         if (container) [containers addObject:container];
@@ -2889,7 +3198,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 这与「自愈收行把宿主弄崩」是同一类问题（同一个 _requestInvalidate 里的三条
     // 护栏，这条路径一条都没走），所以这里统一改道，不再自己调 UIKit。
     NSArray<UIScrollView *> *redo = [containers copy];
+    NSArray<FLEXingHealerBlankRow *> *restoreClipRows = [clippedRows copy];
     void (^reflow)(void) = ^{
+        // 先还裁剪，再让行高长回去：否则还原的那一帧里内容仍被裁着。
+        for (FLEXingHealerBlankRow *row in restoreClipRows) {
+            [self _restoreClipForRow:row];
+        }
         for (UIScrollView *container in redo) {
             // _requestInvalidate 内部已做：去抖 / window 检查 / 滚动中延后 /
             // 表格空更新 @try 兜底。interval 传 0 表示这次必须执行。
@@ -2958,6 +3272,28 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"reapplied": @(self.headerSpaceReapplied),
         @"restored": @(self.headerSpaceRestored),
         @"liveHosts": @(self.headerHosts.count),
+        // 1.9.5：表头删掉之后补正 contentOffset 的次数。>0 说明之前那种
+        // 「表头没了、顶上还留几十 pt，要刷新才对齐」确实存在，现已收尾。
+        @"offsetFixes": @(self.headerOffsetFixes),
+    };
+    // 1.9.5 稳定性：这几项专门解释「为什么空白又弹回来 / 为什么收放好几轮」。
+    //   driftCooldownSkips ⇒ 撤销后主动压住了重建（冷却），不是失效；
+    //   collapseCycles     ⇒ 某格在反复撤销-重建，key 就是「section-row」；
+    //   clipApplied        ⇒ 收行前裁了 contentView（叠加已在源头掐死）。
+    NSMutableDictionary<NSString *, NSNumber *> *cycles = [NSMutableDictionary dictionary];
+    for (NSNumber *key in self.collapseCycles) {
+        NSUInteger count = [self.collapseCycles[key] unsignedIntegerValue];
+        if (count < 2) continue;
+        cycles[[NSString stringWithFormat:@"%ld-%ld",
+                (long)(key.unsignedIntegerValue >> 20),
+                (long)(key.unsignedIntegerValue & 0xFFFFF)]] = @(count);
+    }
+    info[@"stability"] = @{
+        @"driftSuspectTicks": @(kHealerDriftSuspectTicks),
+        @"driftCooldownSeconds": @(kHealerDriftCooldown),
+        @"driftCooldownSkips": @(self.driftCooldownSkips),
+        @"clipApplied": @(self.clipApplied),
+        @"collapseCycles": [cycles copy],
     };
     if (self.headerSpaceNotes.count > 0) {
         info[@"headerSpaceNotes"] = [self.headerSpaceNotes copy];
