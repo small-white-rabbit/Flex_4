@@ -154,12 +154,23 @@ jobs:
             set -x
           fi
 
+          # 判据用真实存在的文件：theos 仓库里没有 bin/theos 这个入口
+          # （只有 bin/install-sdk、bin/install-theos），拿它当判据会永远判「没装好」。
           theos_ready() {
-            [ -x "$THEOS/bin/theos" ] || return 1
+            [ -f "$THEOS/bin/install-sdk" ] || return 1
+            [ -d "$THEOS/makefiles" ] || return 1
             [ -d "$THEOS/vendor/include" ] || return 1
             [ -d "$THEOS/vendor/lib" ] || return 1
             [ -d "$THEOS/vendor/logos" ] || return 1
             return 0
+          }
+          theos_missing() {
+            [ -f "$THEOS/bin/install-sdk" ] || { echo "bin/install-sdk missing"; return 0; }
+            [ -d "$THEOS/makefiles" ] || { echo "makefiles/ missing"; return 0; }
+            [ -d "$THEOS/vendor/include" ] || { echo "vendor/include missing"; return 0; }
+            [ -d "$THEOS/vendor/lib" ] || { echo "vendor/lib missing"; return 0; }
+            [ -d "$THEOS/vendor/logos" ] || { echo "vendor/logos missing"; return 0; }
+            echo "complete"
           }
 
           # --recursive 是必需的：vendor/include (roothide/headers) 与 vendor/lib
@@ -176,7 +187,7 @@ jobs:
               echo "::warning::git clone roothide/theos failed or timed out (try ${i}/2)"
               sleep $((i * 10))
             done
-            theos_ready || { echo "::error::roothide/theos clone failed twice (network or repo unreachable)"; exit 1; }
+            theos_ready || { echo "::error::roothide/theos is incomplete after two clone attempts: $(theos_missing)"; exit 1; }
             echo "roothide/theos HEAD: $(git -C "$THEOS" rev-parse HEAD)"
           fi
 
