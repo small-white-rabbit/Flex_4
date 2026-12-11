@@ -59,6 +59,7 @@ jobs:
       THEOS_PACKAGE_SCHEME: roothide
       ARCHS: arm64
       FLEX_REF: ${{ inputs.flex_ref || 'pinned' }}
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository with submodules
@@ -90,23 +91,101 @@ jobs:
           echo "Reflex submodule (not built by the root Makefile):"
           git submodule status libreflex/Reflex || true
 
+      - name: Restore theos toolchain and SDK cache
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          # 命中缓存时下面的安装步骤完全不需要网络（theos + sdks 都在缓存目录里）。
+          # 需要刷新上游 theos / SDK 时，把 key 里的 v1 改成 v2 即可（旧缓存自动作废）。
+          path: ${{ github.workspace }}/theos
+          key: theos-roothide-${{ runner.os }}-v1
+
       - name: Install roothide/theos (no apt)
         shell: bash
+        # 硬上限：这一步曾在没有任何超时的情况下挂住 20 分钟以上，只能人工取消重跑。
+        timeout-minutes: 20
         env:
-          # install-sdk queries api.github.com for the latest theos/sdks release;
-          # an authenticated request avoids the unauthenticated 60 req/hour limit.
+          # install-sdk / api.github.com 都走 token，避免未认证的 60 req/hour 限流。
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
-          # bin/install-theos hardcodes the "libxml2" apt package, which has no
-          # installation candidate on recent Ubuntu images, and exits 3 on that
-          # dependency step. Hosted runners already ship everything else Theos
-          # needs (clang/make, curl, git, perl, zip, rsync, xz, dpkg-deb,
-          # ncurses), so reproduce the installer's Linux steps without apt.
-          # --recursive is mandatory: vendor/include (roothide/headers) and
-          # vendor/lib (roothide/lib) are submodules needed by the roothide mod.
-          git clone --recursive https://github.com/roothide/theos.git "$THEOS"
-          echo "roothide/theos HEAD: $(git -C "$THEOS" rev-parse HEAD)"
+          # 每条命令带 UTC 时间戳：下次卡住时一眼看出是哪一条命令、卡了多久。
+          export PS4='+ $(date -u +%H:%M:%SZ) '
+          # 需要凭据的交互立刻失败：CI 里没人能回答提示，等待就等于永久挂住。
+          export GIT_TERMINAL_PROMPT=0
+          export GCM_INTERACTIVE=never
+
+          test -n "${THEOS:-}" || { echo "::error::THEOS is not set"; exit 1; }
+
+          # macOS runner 默认没有 GNU timeout：优先 timeout / gtimeout，兜底 perl alarm。
+          to() {
+            local limit="$1"; shift
+            if command -v timeout >/dev/null 2>&1; then timeout "$limit" "$@"
+            elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$limit" "$@"
+            else perl -e 'alarm shift; exec @ARGV' "$limit" "$@"
+            fi
+          }
+          # 同一命令最多 3 次，每次都带硬超时：卡死时几分钟内失败重试，而不是挂到天荒地老。
+          retry() {
+            local label="$1" limit="$2"; shift 2
+            local i rc
+            for i in 1 2 3; do
+              echo "==> ${label} (try ${i}/3, timeout ${limit}s)"
+              if to "$limit" "$@"; then return 0; fi
+              rc=$?
+              echo "::warning::${label} failed or timed out (exit ${rc}); retry in $((i * 5))s"
+              sleep $((i * 5))
+            done
+            echo "::error::${label} failed 3 times (last exit ${rc})"
+            return 1
+          }
+
+          # 匿名 git clone 一旦撞上 GitHub 限流就会停在凭据提示上（CI 无人应答 = 永久挂住）。
+          # 用 checkout 同款机制把 token 放进请求头；文件只写到 $RUNNER_TEMP，
+          # 不写 ~/.gitconfig、也不进 .git/config —— 缓存目录里不会留下凭据。
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            set +x
+            {
+              if [ -f "$HOME/.gitconfig" ]; then cat "$HOME/.gitconfig"; fi
+              printf '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic %s\n' \
+                "$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+            } > "$RUNNER_TEMP/git-auth.cfg"
+            export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/git-auth.cfg"
+            set -x
+          fi
+
+          theos_ready() {
+            [ -x "$THEOS/bin/theos" ] || return 1
+            [ -d "$THEOS/vendor/include" ] || return 1
+            [ -d "$THEOS/vendor/lib" ] || return 1
+            [ -d "$THEOS/vendor/logos" ] || return 1
+            return 0
+          }
+
+          # --recursive 是必需的：vendor/include (roothide/headers) 与 vendor/lib
+          # (roothide/lib) 是 roothide mod 依赖的子模块。
+          if theos_ready; then
+            echo "theos already present (cache hit): $(git -C "$THEOS" rev-parse HEAD 2>/dev/null || echo 'no .git')"
+          else
+            for i in 1 2; do
+              rm -rf "$THEOS"
+              if to 300 git -c http.lowSpeedLimit=5000 -c http.lowSpeedTime=25 \
+                   clone --recursive https://github.com/roothide/theos.git "$THEOS"; then
+                break
+              fi
+              echo "::warning::git clone roothide/theos failed or timed out (try ${i}/2)"
+              sleep $((i * 10))
+            done
+            theos_ready || { echo "::error::roothide/theos clone failed twice (network or repo unreachable)"; exit 1; }
+            echo "roothide/theos HEAD: $(git -C "$THEOS" rev-parse HEAD)"
+          fi
+
+          if git -C "$THEOS" submodule status 2>/dev/null | grep -q '^-'; then
+            retry "git submodule update --recursive" 240 \
+              git -C "$THEOS" -c http.lowSpeedLimit=5000 -c http.lowSpeedTime=25 \
+              submodule update --init --recursive \
+              || { echo "::error::theos submodules still missing (vendor/include and vendor/lib are required by the roothide mod)"; exit 1; }
+          fi
 
           if [ "$RUNNER_OS" = "Linux" ]; then
             arch="$(uname -m)"
@@ -115,29 +194,77 @@ jobs:
               *) echo "::error::No precompiled iOS toolchain for $arch"; exit 1 ;;
             esac
             mkdir -p "$THEOS/toolchain"
-            # Same asset the upstream installer downloads. It bundles clang,
-            # cctools and ldid, so no system ldid package is needed either.
-            # NOTE: L1ghtmann's clang 19 prerelease was tried here but its libc++
-            # headers lack __config_site, so Theos' -fmodules builds fail with
-            # hundreds of "could not build module" errors. Stay on v11.1.0-L3.
-            # clang 11 是 Linux 上可用的稳定工具链；设置面板移除后不再对
-            # Preferences bundle 做 arm64e 版本化 ABI 检查，Linux 构建可正常使用。
-            curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${arch}.tar.xz" \
-              | tar -xJf - -C "$THEOS/toolchain/"
+            # Same asset the upstream installer downloads: it bundles clang, cctools and ldid.
+            # NOTE: L1ghtmann's clang 19 prerelease lacks __config_site in its libc++ headers,
+            # so Theos' -fmodules builds fail with "could not build module". Stay on v11.1.0-L3.
+            # clang 11 是 Linux 上可用的稳定工具链；设置面板移除后不再对 Preferences
+            # bundle 做 arm64e 版本化 ABI 检查，Linux 构建可正常使用。
+            if [ -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+              echo "Linux toolchain already present (cache hit)"
+            else
+              retry "iOSToolchain download" 480 bash -c "
+                curl -fsSL --connect-timeout 20 --max-time 420 --retry 2 \
+                  'https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${arch}.tar.xz' \
+                  | tar -xJf - -C '$THEOS/toolchain/'
+              " || { echo "::error::Linux iOS toolchain download failed"; exit 1; }
+            fi
             test -x "$THEOS/toolchain/linux/iphone/bin/clang"
             "$THEOS/toolchain/linux/iphone/bin/clang" --version
             echo "ldid bundled with toolchain: $(find "$THEOS/toolchain" -type f -name ldid -print -quit)"
           else
             # 设置面板已移除，不再需要 arm64e 版本化 ABI 的 Preferences 构建；
-            # 仍保留 macOS runner，避免切换工具链导致其他产物回归。
-            # 仅 ldid 不在 stock 镜像中。
-            brew install ldid xz dpkg \
-              || echo "::warning::brew install failed; continuing with preinstalled tools"
+            # 仍保留 macOS runner，避免切换工具链导致其他产物回归。仅 ldid 不在 stock 镜像中。
+            missing=""
+            for tool in ldid dpkg-deb xz; do
+              command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+            done
+            if [ -z "$missing" ]; then
+              echo "ldid / dpkg-deb / xz already available (image preinstalled); skipping brew"
+            else
+              echo "missing tools:${missing} -> brew install ldid xz dpkg"
+              retry "brew install ldid xz dpkg" 480 brew install ldid xz dpkg \
+                || echo "::warning::brew install failed; continuing with preinstalled tools"
+            fi
             clang --version || true
           fi
 
-          # install-sdk only uses curl + tar; no package manager is involved.
-          "$THEOS/bin/install-sdk" latest
+          # theos 自带的 bin/install-sdk 用裸 curl（没有 --max-time）：连接一卡住就永久挂住，
+          # 这正是这一步历史上「一直卡在这里」的直接原因。这里改成自己下载：
+          #   api.github.com 查列表（90s 上限，带 token）+ tarball（540s 上限，curl 自带重试），
+          # 两条都不通时才退回 install-sdk（同样套 360s 硬超时）。
+          if [ -d "$THEOS/sdks" ] && [ -n "$(ls -A "$THEOS/sdks" 2>/dev/null || true)" ]; then
+            echo "SDK already present (cache hit): $(ls "$THEOS/sdks")"
+          else
+            mkdir -p "$THEOS/sdks"
+            sdk_url=""
+            for i in 1 2 3; do
+              sdk_url="$(curl -fsSL --connect-timeout 15 --max-time 90 --retry 2 \
+                           -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                           -H "Accept: application/vnd.github+json" \
+                           "https://api.github.com/repos/theos/sdks/releases/latest" \
+                         | grep -o '"browser_download_url": *"[^"]*iPhoneOS[^"]*\.sdk\.tar\.xz"' \
+                         | sed 's/.*"\(https[^"]*\)"/\1/' | sort -V | tail -n1)" || sdk_url=""
+              if [ -n "$sdk_url" ]; then break; fi
+              echo "::warning::api.github.com SDK listing failed or timed out (try ${i}/3)"
+              sleep $((i * 5))
+            done
+            if [ -n "$sdk_url" ]; then
+              echo "SDK url: $sdk_url"
+              sdk_tar="$RUNNER_TEMP/sdk.tar.xz"
+              to 600 curl -fL --connect-timeout 20 --max-time 540 --retry 3 --retry-delay 5 \
+                -o "$sdk_tar" "$sdk_url" \
+                || { echo "::error::SDK download failed: $sdk_url"; exit 1; }
+              # macOS 自带 bsdtar 能解 xz；万一这个镜像上的 tar 不支持 -J，退到 xz -dc | tar -xf
+              tar -xJf "$sdk_tar" -C "$THEOS/sdks" 2>/dev/null \
+                || { echo "::warning::tar -J unsupported here; retrying via xz -dc"; \
+                     xz -dc "$sdk_tar" | tar -xf - -C "$THEOS/sdks"; }
+              rm -f "$sdk_tar"
+            else
+              echo "::warning::direct download unavailable; falling back to theos install-sdk (360s hard timeout)"
+              retry "install-sdk latest" 360 "$THEOS/bin/install-sdk" latest \
+                || { echo "::error::install-sdk failed 3 times"; exit 1; }
+            fi
+          fi
           test -d "$THEOS/sdks"
           ls -la "$THEOS/sdks"
 
