@@ -1010,6 +1010,10 @@ static NSHashTable<UIView *> *gFlatHeaderHosts;
 /// 类 → 该类的 setFrame: 原实现（卸载时还原）。
 static NSMutableDictionary<NSNumber *, FLEXingHealerSizeSourceRecord *> *gHeaderFrameRecords;
 static NSUInteger gHealerFrameGuardHits = 0;
+/// 1.9.15：兜底原实现（第一个装 frame 约束的类的 setFrame: 原 IMP）。
+/// setFrame: 钩子可能被装在 UIView 这种「全 App 共用」的基类上，而调用方的类
+/// 可能比它深很多；查表失败时绝不能把这次 setFrame: 吞掉（见下面 FLEXingHealerGuardedSetFrame）。
+static IMP gHealerFrameFallbackOriginal = NULL;
 
 static inline BOOL FLEXingHealerHostShouldStayFlat(UIView *host) {
     return host != nil && gFlatHeaderHosts != nil &&
@@ -1030,17 +1034,26 @@ static inline BOOL FLEXingHealerRememberedFlatHeaderClass(NSString *className) {
 @end
 
 /// 查这个对象所属类（含 KVO 动态子类）的 setFrame: 原实现。
+///
+/// 1.9.15：必须走完**整条**继承链，并且查不到时退回兜底 IMP —— 绝不返回空。
+/// 以前只查 4 层、查不到就让钩子直接 return：UIView 层级 ≥4 的类
+/// （UITextEffectsWindow / UIRemoteKeyboardWindow / MJRefresh 组件…）每次
+/// setFrame: 都被静默吞掉，frame 永远写不进去。威锋回帖时键盘整块错位就是
+/// 键盘窗口的 frame 没落地（窗口 center 停在 0,0，键盘画到屏幕左上角外）。
 static IMP FLEXingHealerFrameOriginal(id obj) {
-    if (!obj || gHeaderFrameRecords == nil) return NULL;
-    Class cursor = object_getClass(obj);
-    NSInteger guard = 0;
-    while (cursor && guard++ < 4) {
-        FLEXingHealerSizeSourceRecord *record =
-            gHeaderFrameRecords[@((uintptr_t)cursor)];
-        if (record && record.original) return record.original;
-        cursor = class_getSuperclass(cursor);
+    if (!obj) return gHealerFrameFallbackOriginal;
+    if (gHeaderFrameRecords.count > 0) {
+        Class cursor = object_getClass(obj);
+        while (cursor) {
+            FLEXingHealerSizeSourceRecord *record =
+                gHeaderFrameRecords[@((uintptr_t)cursor)];
+            if (record && record.original) return record.original;
+            cursor = class_getSuperclass(cursor);
+        }
     }
-    return NULL;
+    // 记录已被卸载路径拿走（热重载竞态）或类不在记录里：宁可调兜底实现，
+    // 也不能让这次 setFrame: 消失 —— 布局错位比一次多余的调用严重得多。
+    return gHealerFrameFallbackOriginal;
 }
 
 /// 宿主每次写回 banner 高度时立刻归零 —— 而不是等 0.6s 后的巡检再压。
@@ -1051,6 +1064,8 @@ static IMP FLEXingHealerFrameOriginal(id obj) {
 /// 新建的宿主第一次布局时也抢先压平 —— 用户要的「重启 App 也不出现空白」。
 /// 仍然只压「当前不可见」的实例，避免把同类里正在正常显示的 banner 压掉。
 static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
+    // 1.9.15：这里拿到的 original 一定非空（FLEXingHealerFrameOriginal 有兜底），
+    // 原实现必须在最后无条件调用 —— 只做「要不要压平」的判断，不接管是否落地。
     IMP original = FLEXingHealerFrameOriginal(self);
     if (original) {
         UIView *view = (UIView *)self;
@@ -1077,8 +1092,6 @@ static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
                 }
             });
         }
-    }
-    if (original) {
         ((void (*)(id, SEL, CGRect))original)(self, _cmd, frame);
     }
 }
@@ -1101,6 +1114,13 @@ static BOOL FLEXingHealerInstallFrameGuard(Class cls) {
     record.original = original;
     record.addedMethod = added;
     gHeaderFrameRecords[key] = record;
+    // 1.9.15：兜底原实现只在「被钩的是 UIView」时才记。
+    // 这时任何子类（UITextEffectsWindow、MJRefresh 组件…）查表失败都退回 UIView 的
+    // 实现 —— 与它继承到的实现完全一致；换成自定义表头类当兜底会把别人的 IMP
+    // 用到不相关的对象上，所以宁可不设。
+    if (cls == [UIView class] && !gHealerFrameFallbackOriginal) {
+        gHealerFrameFallbackOriginal = original;
+    }
     return YES;
 }
 
