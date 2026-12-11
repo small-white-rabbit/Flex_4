@@ -831,21 +831,45 @@ static void FLEXingHealerMemoryWriteSnapshot(NSString *bundleID,
     }
 }
 
+/// 1.9.12：类名集合的安全快照（排序 + 过滤 + 不抛异常）。
+/// 1.9.11 的必崩闪退就是原先这里写成 `@selector(compare)` —— **无参选择器**，
+/// NSString 只有 `-compare:`。NSArray 排序时给 __NSCFString 发 `-compare` 直接
+/// unrecognized selector → NSInvalidArgumentException → SIGABRT，而且发生在
+/// `_collapseHeaderHost:` 里（表头正要压平那一刻），所以表头压实、记忆、诊断
+/// 全都没机会跑完，冷启动 3.7 秒必崩。
+/// 现在统一走 comparator，并且：① 过滤掉任何非 NSString 元素（落盘文件是外部输入，
+/// 可能被写坏）；② @try 兜住集合在别的线程被改动的竞态。**纯数据处理绝不升级为
+/// 未捕获异常** —— 宁可这一轮不写盘，也绝不拖整个 App 一起 abort。
+static NSArray<NSString *> *FLEXingHealerSortedNames(NSSet *set) {
+    if (!set) return @[];
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:set.count];
+    @try {
+        for (id item in set) {
+            if ([item isKindOfClass:[NSString class]] && [(NSString *)item length] > 0) {
+                [names addObject:(NSString *)item];
+            }
+        }
+    } @catch (__unused NSException *e) {
+        return @[];
+    }
+    [names sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a compare:b];
+    }];
+    return names;
+}
+
 /// 主线程拍快照（两个集合都不是线程安全的，后台绝不直接读）。
 static void FLEXingHealerMemoryPersist(NSString *bundleID) {
     if (bundleID.length == 0) return;
-    NSArray<NSString *> *classes = [[gPersistedBlankClasses allObjects]
-                                    sortedArrayUsingSelector:@selector(compare)];
+    NSArray<NSString *> *classes = FLEXingHealerSortedNames(gPersistedBlankClasses);
     if (classes.count > kHealerMemoryMaxClasses) {
         classes = [classes subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
     }
-    NSArray<NSString *> *ambiguous = [[gAmbiguousClasses allObjects]
-                                      sortedArrayUsingSelector:@selector(compare)];
+    NSArray<NSString *> *ambiguous = FLEXingHealerSortedNames(gAmbiguousClasses);
     if (ambiguous.count > kHealerMemoryMaxClasses) {
         ambiguous = [ambiguous subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
     }
-    NSArray<NSString *> *flatHeaders = [[gFlatHeaderClasses allObjects]
-                                        sortedArrayUsingSelector:@selector(compare)];
+    NSArray<NSString *> *flatHeaders = FLEXingHealerSortedNames(gFlatHeaderClasses);
     if (flatHeaders.count > kHealerMemoryMaxClasses) {
         flatHeaders = [flatHeaders subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
     }
@@ -2845,7 +2869,16 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 会重入表的布局。挪到下一轮 runloop 再动 UIKit，判定仍在 _collapseHeaderHost:
     // 里现查现判 —— 这里只负责把「谁该收尾」传下去。
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self _collapseHeaderHost:host];
+        @try {
+            [self _collapseHeaderHost:host];
+        } @catch (NSException *exception) {
+            // 1.9.12：这个 block 就是 1.9.11 闪退的调用栈顶端
+            // （_dispatch_call_block_and_release → _collapseHeaderHost: →
+            //  NoteFlatHeaderClass → Persist → sortedArrayUsingSelector:）。
+            // 隐藏通知触发的收尾一律不许把异常抛到 runloop —— 只记下来、本轮不收。
+            NSLog(@"[FlexPatch] 占位自愈：表头入口压实被异常中断（%@）：%@",
+                  exception.name, exception.reason);
+        }
     });
     return YES;
 }
@@ -3013,6 +3046,7 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     __weak UIView *weakHost = host;
     __weak UITableView *weakTable = table;
     dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         UIView *strongHost = weakHost;
         UITableView *strongTable = weakTable;
@@ -3041,6 +3075,12 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
             NSLog(@"[FlexPatch] 占位自愈：表头压平后 contentOffset %.1f → %.1f"
                    "（原表头 %.1f，inset.top %.1f）",
                   offset, top, originalHeight, -top);
+        }
+        } @catch (NSException *exception) {
+            // 1.9.12：主队列 block 里的任何异常只降级（本轮不收尾），绝不让它
+            // 变成未捕获异常把宿主 App abort。1.9.11 的闪退就发生在这种 block 里。
+            NSLog(@"[FlexPatch] 占位自愈：表头收尾被异常中断（%@）：%@",
+                  exception.name, exception.reason);
         }
     });
     return YES;
@@ -4206,8 +4246,7 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"persistedClasses": @((unsigned long)gPersistedBlankClasses.count),
         @"maxClasses": @(kHealerMemoryMaxClasses),
         // 1.9.11：跨启动记住的表头容器类名（下次启动一挂上表就被认出并压实）。
-        @"flatHeaderClasses": [[gFlatHeaderClasses allObjects]
-                               sortedArrayUsingSelector:@selector(compare)] ?: @[],
+        @"flatHeaderClasses": FLEXingHealerSortedNames(gFlatHeaderClasses) ?: @[],
     };
     // 1.9.5 稳定性：这几项专门解释「为什么空白又弹回来 / 为什么收放好几轮」。
     //   driftCooldownSkips ⇒ 撤销后主动压住了重建（冷却），不是失效；
@@ -4235,8 +4274,7 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"regrownReleases": @(self.regrownReleases),
         // 1.9.10：被判「行级无法区分空白与正常」而拉黑的类（跨启动生效）。
         // 这些类的行从此一律不坍陷 —— 「只显示一部分」的自锁就断在这里。
-        @"ambiguousClasses": [[gAmbiguousClasses allObjects]
-                              sortedArrayUsingSelector:@selector(compare)] ?: @[],
+        @"ambiguousClasses": FLEXingHealerSortedNames(gAmbiguousClasses) ?: @[],
         @"ambiguousSkips": @(self.ambiguousSkips),
         @"ambiguousPurgedRows": @(self.ambiguousPurgedRows),
         // 1.9.11：因「没有确定性广告信号」被拦下（只观察、不收）的次数。
