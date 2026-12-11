@@ -283,6 +283,12 @@ static NSMutableSet<NSString *> *gFlatHeaderClasses;
 /// 重启后表头对象是新建的，巡检看到它时 frame 已被 setFrame: 钩子压成 0，
 /// 没有原始高度就无法还原，也无法判断 contentInset.top 是不是为它预留的。
 static NSMutableDictionary<NSString *, NSNumber *> *gFlatHeaderHeights;
+/// 1.9.14：被「规则亲手隐藏 + 当时整行已空」证明过的 cell 类。
+/// 雪球 SNBPublicTimelineADBannerCell 的广告子视图类名（SNBCubeDiscoveryEdtorialView）
+/// 不在广告词表里；规则又常在 cell 还没挂进表时就完成隐藏，行记账拿不到容器。
+/// 结果：广告确实藏了，但 F6 的准入闸（必须看到「类名像广告」的隐藏子视图）永远不成立。
+/// 这里用「规则隐藏事件 + 当时整行已空」留下类级确定性信号，仍然只在行判空时使用。
+static NSMutableSet<NSString *> *gTrustedAdCellClasses;
 /// 1.9.13：记忆文件结构版本。黑名单是「针对某一版判据」的结论，换版本必须作废：
 /// 旧版本（1.9.9~1.9.12）曾把 SNBPublicTimelineADBannerCell 这类广告位拉黑，
 /// 升级后若继续沿用，广告空白就永远收不掉。
@@ -295,6 +301,12 @@ static NSUInteger gHealerAmbiguousPardons = 0;
 static inline BOOL FLEXingHealerClassIsAmbiguous(NSString *className) {
     if (className.length == 0 || gAmbiguousClasses == nil) return NO;
     return [gAmbiguousClasses containsObject:className];
+}
+
+/// 1.9.14：这个类是否被规则隐藏事件证明过是广告行。
+static inline BOOL FLEXingHealerClassIsTrustedAdCell(NSString *className) {
+    if (className.length == 0 || gTrustedAdCellClasses == nil) return NO;
+    return [gTrustedAdCellClasses containsObject:className];
 }
 
 static inline NSNumber *FLEXingHealerRowKey(NSIndexPath *indexPath) {
@@ -817,6 +829,7 @@ static void FLEXingHealerMemoryLoadAmbiguous(NSString *bundleID) {
     gAmbiguousClasses = [NSMutableSet set];
     gFlatHeaderClasses = [NSMutableSet set];
     gFlatHeaderHeights = [NSMutableDictionary dictionary];
+    gTrustedAdCellClasses = [NSMutableSet set];
     NSString *path = FLEXingHealerMemoryPath(bundleID);
     NSDictionary *stored = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
     if (![stored isKindOfClass:[NSDictionary class]]) return;
@@ -850,6 +863,16 @@ static void FLEXingHealerMemoryLoadAmbiguous(NSString *bundleID) {
         }
     }
 
+    NSArray *trustedClasses = stored[@"trustedAdCellClasses"];
+    if ([trustedClasses isKindOfClass:[NSArray class]]) {
+        for (id item in trustedClasses) {
+            if (![item isKindOfClass:[NSString class]]) continue;
+            if ([(NSString *)item length] == 0) continue;
+            if (gTrustedAdCellClasses.count >= kHealerMemoryMaxClasses) break;
+            [gTrustedAdCellClasses addObject:item];
+        }
+    }
+
     NSArray *classes = stored[@"ambiguousClasses"];
     if (![classes isKindOfClass:[NSArray class]]) return;
     for (id item in classes) {
@@ -869,6 +892,7 @@ static void FLEXingHealerMemoryWriteSnapshot(NSString *bundleID,
                                              NSArray<NSString *> *ambiguous,
                                              NSArray<NSString *> *flatHeaders,
                                              NSDictionary<NSString *, NSNumber *> *flatHeights,
+                                             NSArray<NSString *> *trustedAdClasses,
                                              NSString *fingerprint) {
     if (bundleID.length == 0) return;
     NSString *path = FLEXingHealerMemoryPath(bundleID);
@@ -882,6 +906,7 @@ static void FLEXingHealerMemoryWriteSnapshot(NSString *bundleID,
         @"ambiguousClasses": ambiguous ?: @[],
         @"flatHeaderClasses": flatHeaders ?: @[],
         @"flatHeaderHeights": flatHeights ?: @{},
+        @"trustedAdCellClasses": trustedAdClasses ?: @[],
         @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
     };
     if (![payload writeToFile:path atomically:YES]) {
@@ -933,10 +958,14 @@ static void FLEXingHealerMemoryPersist(NSString *bundleID) {
     }
     NSDictionary<NSString *, NSNumber *> *flatHeights =
         gFlatHeaderHeights ? [gFlatHeaderHeights copy] : @{};
+    NSArray<NSString *> *trustedAdClasses = FLEXingHealerSortedNames(gTrustedAdCellClasses);
+    if (trustedAdClasses.count > kHealerMemoryMaxClasses) {
+        trustedAdClasses = [trustedAdClasses subarrayWithRange:NSMakeRange(0, kHealerMemoryMaxClasses)];
+    }
     NSString *fingerprint = [FLEXingHealerRulesFingerprint(bundleID) copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         FLEXingHealerMemoryWriteSnapshot(bundleID, classes, ambiguous, flatHeaders,
-                                         flatHeights, fingerprint);
+                                         flatHeights, trustedAdClasses, fingerprint);
     });
 }
 
@@ -968,6 +997,7 @@ static void FLEXingHealerMemoryReset(void) {
     gAmbiguousClasses = [NSMutableSet set];
     gFlatHeaderClasses = [NSMutableSet set];
     gFlatHeaderHeights = [NSMutableDictionary dictionary];
+    gTrustedAdCellClasses = [NSMutableSet set];
 }
 
 #pragma mark 1.9.11：表头「入口压实」——对象级 frame 约束
@@ -1113,6 +1143,21 @@ static void FLEXingHealerMemoryNoteFlatHeaderClass(NSString *bundleID, Class cls
         changed = YES;
     }
     if (changed && bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
+}
+
+/// 1.9.14：记住「规则亲手藏空过」的 cell 类（跨启动）。
+/// 只做「准入证」，不改变坍陷判据：扫描时仍然要整行不可见、不是加载中、不是推荐位，
+/// 才会真正收行。这样既补上广告词表识别不到的类（Edtorial / Discovery…），
+/// 又不会把仍有内容的正常行收掉。
+static void FLEXingHealerMemoryNoteTrustedAdCellClass(NSString *bundleID, NSString *className) {
+    if (className.length == 0) return;
+    if (!gTrustedAdCellClasses) gTrustedAdCellClasses = [NSMutableSet set];
+    if ([gTrustedAdCellClasses containsObject:className]) return;
+    if (gTrustedAdCellClasses.count >= kHealerMemoryMaxClasses) return;
+    [gTrustedAdCellClasses addObject:className];
+    NSLog(@"[FlexPatch] 占位自愈：%@ 被规则亲自藏空过，后续空白行按广告位处理"
+           "（不再依赖广告词表识别子视图类名）", className);
+    if (bundleID.length > 0) FLEXingHealerMemoryPersist(bundleID);
 }
 
 #pragma mark - 空白判定
@@ -1563,6 +1608,19 @@ static BOOL FLEXingHealerViewClassLooksLikeAd(Class cls) {
     return verdict;
 }
 
+/// 1.9.14：**cell 类名本身**就是广告位（…ADBannerCell / …AdCell / …BannerCell）。
+/// 之前的准入只检查 contentView 里有没有「类名像广告的隐藏子视图」；
+/// 雪球 SNBPublicTimelineADBannerCell 把广告藏在 SNBCubeDiscoveryEdtorialView 里，
+/// 这个名字识别不出来，于是广告都藏了、空白却永远收不掉。
+/// 行类名命中广告词表同样是确定性证据；推荐位仍先被 Recommend 闸排除。
+static inline BOOL FLEXingHealerCellClassNameLooksLikeAd(NSString *className) {
+    if (className.length == 0) return NO;
+    if (FLEXingHealerClassNameIsRecommendCell(className)) return NO;
+    if (FLEXingHealerNameLooksLikeBanner(className)) return YES;
+    Class cls = NSClassFromString(className);
+    return cls ? FLEXingHealerViewClassLooksLikeAd(cls) : NO;
+}
+
 /// contentView 子树里是否存在「被隐藏 / 全透明的、类名像广告」的子视图。
 /// 这是「这块空白是我们自己藏广告藏出来的」的确定性信号：隐藏动作就发生在几帧前，
 /// 不需要再用 3 轮扫描去确认。打开页面时那块一闪而过的空白，长度基本就等于确认期。
@@ -1640,7 +1698,9 @@ static BOOL FLEXingHealerShouldCollapse(id cell) {
     // 现在要求确定性信号：这一行里确实有「被藏掉的广告类子视图」。
     // 没有广告信号 = 内容还没到，不是空白占位 —— 绝不坍陷。
     if (!FLEXingHealerRecordForClass([view class])) return NO;
-    if (!FLEXingHealerCellHasHiddenAdSignal(cell)) return NO;
+    if (!FLEXingHealerCellHasHiddenAdSignal(cell) &&
+        !FLEXingHealerClassIsTrustedAdCell(NSStringFromClass([view class])) &&
+        !FLEXingHealerCellClassNameLooksLikeAd(NSStringFromClass([view class]))) return NO;
     UIView *contentView = nil;
     if ([view respondsToSelector:@selector(contentView)]) {
         contentView = [(id)view contentView];
@@ -1953,6 +2013,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     gHeaderFrameRecords = [NSMutableDictionary dictionary];
     gFlatHeaderClasses = [NSMutableSet set];
     gFlatHeaderHeights = [NSMutableDictionary dictionary];
+    gTrustedAdCellClasses = [NSMutableSet set];
 }
 
 + (instancetype)sharedHealer {
@@ -2407,7 +2468,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 1.9.10 第一道闸：推荐位不是广告位 + 误收黑名单。
     // 这两类一律不判空、不记账、不装钩子 —— 「什么都不做」是这里唯一正确的动作。
     if (FLEXingHealerClassNameIsRecommendCell(className) ||
-        FLEXingHealerClassIsAmbiguous(className)) {
+        (FLEXingHealerClassIsAmbiguous(className) &&
+         !FLEXingHealerClassIsTrustedAdCell(className) &&
+         !FLEXingHealerCellClassNameLooksLikeAd(className))) {
         self.ambiguousSkips++;
         [self.probeCounts removeObjectForKey:className];
         objc_setAssociatedObject(cell, kFLEXingHealerConfirmedKey, nil,
@@ -2465,7 +2528,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     // 以前靠「连续 3 轮判空」兜底，结果把正常推荐行一起收了（同类同高、
     // 类名复核与身高指纹全失效）。现在没有 hiddenAdSignal 就只观察、不记账、
     // 不写实例确认标记、不装类级钩子 —— 用户要看的内容再也不会被压成 2/3。
-    BOOL hiddenAdSignal = FLEXingHealerCellHasHiddenAdSignal(cell);
+    BOOL hiddenAdSignal = FLEXingHealerCellHasHiddenAdSignal(cell) ||
+                          FLEXingHealerClassIsTrustedAdCell(className) ||
+                          FLEXingHealerCellClassNameLooksLikeAd(className);
     if (!hiddenAdSignal) {
         self.signalOnlySkips++;
         [self.probeCounts removeObjectForKey:className];
@@ -2880,8 +2945,7 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 }
 
 - (void)_noteHiddenContentInView:(UIView *)view trusted:(BOOL)trusted {
-    // 没启动 / 没开开关时什么都不做（timer 只在真正启动后才存在）。
-    if (!view || !self.timer) return;
+    if (!view) return;
     if (![NSThread isMainThread]) return;
 
     UIView *cell = nil;
@@ -2910,6 +2974,20 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         }
         cursor = cursor.superview;
     }
+    // 1.9.14：先留「准入证」，再判断运行时是否就绪。
+    // 规则常在 cell 还没挂进表时就完成隐藏 —— 此时 container == nil，行记账走不到；
+    // 而广告子视图的类名又可能不在广告词表里（雪球 SNBCubeDiscoveryEdtorialView），
+    // 扫描期就永远拿不到 hiddenAdSignal，空白一直留着。
+    // 这里用「规则亲手隐藏 + 当时整行已空」记下这个 cell 类；后续仍然要等整行判空
+    // 且不是加载中才收，不会把有内容的正常行收掉。
+    if (trusted && cell != nil && FLEXingHealerCellContentInvisible(cell)) {
+        NSString *trustedClass = NSStringFromClass([cell class]);
+        if (!FLEXingHealerClassNameIsRecommendCell(trustedClass)) {
+            FLEXingHealerMemoryNoteTrustedAdCellClass(self.bundleIdentifier, trustedClass);
+        }
+    }
+    // 没启动 / 没开开关时，后续记账与巡检都不做（timer 只在真正启动后才存在）。
+    if (!self.timer) return;
     if (!cell || !container) {
         // 视图不在任何列表行里（悬浮广告 / 页面级 banner / 表头表脚）：
         // 行高本来就不归它管，收不掉是结构问题，不是 F6 失效。
@@ -3323,7 +3401,11 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     UIEdgeInsets insets = table.contentInset;
     CGFloat top = insets.top;
     if (top <= 0.5) return;   // 已经贴顶（1.9.11 之前这里记的是 last，会自锁）
-    if (top < 6.0 || top > originalHeight + 16.0) return;
+    // 1.9.14：只有「就是为这块表头预留的 inset」才扣 —— 值和表头原高对得上（±16）。
+    // 刷新条 / 悬浮分类栏的 inset（30 / 55 …）与表头原高对不上，扣掉会把分组头
+    // _UITableViewHeaderFooterContentView 顶到 SNBPortfolioRecommendVC 的悬浮 UIView
+    // 底下（用户反馈 headerfootercontentview 被藏起来）。
+    if (fabs(top - originalHeight) > 16.0) return;
     NSInteger probe = 0;
     BOOL justified = [self.headerHiddenHosts containsObject:host] ||
                      FLEXingHealerNameLooksLikeBanner(NSStringFromClass([host class])) ||
@@ -3566,7 +3648,9 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 整行收掉就是用户看到的「推荐只显示一部分」。
     NSString *trackedClass = NSStringFromClass([cell class]);
     if (FLEXingHealerClassNameIsRecommendCell(trackedClass) ||
-        FLEXingHealerClassIsAmbiguous(trackedClass)) {
+        (FLEXingHealerClassIsAmbiguous(trackedClass) &&
+         !FLEXingHealerClassIsTrustedAdCell(trackedClass) &&
+         !FLEXingHealerCellClassNameLooksLikeAd(trackedClass))) {
         self.ambiguousSkips++;
         return;
     }
@@ -3623,7 +3707,10 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // forceCollapse：调用方（规则 / 兜底隐藏）刚刚亲手把这一行的内容藏掉，属于确定性
     // 信号，不必再等 3 轮扫描确认，否则滚动到这块空白时用户会先看到 1.8s 的空档。
     // trusted（1.9.3）：同一件事，但来自「规则亲自隐藏」这条入口，语义更硬。
-    BOOL hiddenAdSignal = forceCollapse || trusted || FLEXingHealerCellHasHiddenAdSignal(cell);
+    BOOL hiddenAdSignal = forceCollapse || trusted ||
+                          FLEXingHealerCellHasHiddenAdSignal(cell) ||
+                          FLEXingHealerClassIsTrustedAdCell(className) ||
+                          FLEXingHealerCellClassNameLooksLikeAd(className);
     // 1.9.11：与 _probeCell: 同口径的唯一准入闸。
     // 没有「规则亲手隐藏」或「看到被藏的广告子视图」，就绝不建/续行记录。
     // 「整行看不见内容」只能证明内容还没到，不能证明这是广告留下的占位。
@@ -3919,7 +4006,9 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     // 1.9.10：与 collection 侧同一道闸（推荐位 / 黑名单类不记账）。
     NSString *trackedClass = NSStringFromClass([(UIView *)cell class]);
     if (FLEXingHealerClassNameIsRecommendCell(trackedClass) ||
-        FLEXingHealerClassIsAmbiguous(trackedClass)) {
+        (FLEXingHealerClassIsAmbiguous(trackedClass) &&
+         !FLEXingHealerClassIsTrustedAdCell(trackedClass) &&
+         !FLEXingHealerCellClassNameLooksLikeAd(trackedClass))) {
         self.ambiguousSkips++;
         return;
     }
@@ -3969,7 +4058,10 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
     NSString *className = NSStringFromClass([view class]);
     BOOL knownClass = [gKnownBlankClasses containsObject:className];
     // trusted（1.9.3）：规则亲自隐藏 → honest 的确定性信号，不必等 2 轮观察。
-    BOOL hiddenAdSignal = forceCollapse || trusted || FLEXingHealerCellHasHiddenAdSignal(cell);
+    BOOL hiddenAdSignal = forceCollapse || trusted ||
+                          FLEXingHealerCellHasHiddenAdSignal(cell) ||
+                          FLEXingHealerClassIsTrustedAdCell(className) ||
+                          FLEXingHealerCellClassNameLooksLikeAd(className);
     // 1.9.11：与 collection 侧、_probeCell: 三处同口径的唯一准入闸。
     if (!hiddenAdSignal) {
         self.signalOnlySkips++;
@@ -4541,6 +4633,8 @@ static UIView *FLEXingHealerOutermostUnderTable(UIView *view, UITableView **outT
         @"flatHeaderClasses": FLEXingHealerSortedNames(gFlatHeaderClasses) ?: @[],
         // 1.9.13：原始高度（重启后新建宿主还原 + inset 判定都用它）。
         @"flatHeaderHeights": gFlatHeaderHeights ? [gFlatHeaderHeights copy] : @{},
+        // 1.9.14：规则亲手藏空过的 cell 类（准入证；仍然要整行判空才收）。
+        @"trustedAdCellClasses": FLEXingHealerSortedNames(gTrustedAdCellClasses) ?: @[],
     };
     // 1.9.5 稳定性：这几项专门解释「为什么空白又弹回来 / 为什么收放好几轮」。
     //   driftCooldownSkips ⇒ 撤销后主动压住了重建（冷却），不是失效；
