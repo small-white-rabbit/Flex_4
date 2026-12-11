@@ -1854,7 +1854,9 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
     if (!cell || !container) {
         // 视图不在任何列表行里（悬浮广告 / 页面级 banner / 表头表脚）：
         // 行高本来就不归它管，收不掉是结构问题，不是 F6 失效。
-        if (trusted) {
+        // 只对「真的已经在屏幕上」的视图留证：规则常常在视图还没挂进窗口时就应用，
+        // 那种情况不是收不掉，只是还没进入列表。
+        if (trusted && view.window != nil) {
             [self _noteUncollapsibleRow:view hiddenView:view reason:@"no-list-row"];
         }
         return;
@@ -1878,8 +1880,8 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
         //   * 自适应高度行（高度由 contentView 约束决定）→ 一次重排就会按新约束缩短，
         //     这里顺手试一次，不猜高度、不改宿主状态；
         //   * 行高由 delegate 固定返回 → 重排不会变，只能走数据层剔条目。
-        [self _noteUncollapsibleRow:cell hiddenView:view reason:@"row-has-visible-content"];
         if (trusted) {
+            [self _noteUncollapsibleRow:cell hiddenView:view reason:@"row-has-visible-content"];
             self.partialRemeasures++;
             [self _requestInvalidate:container minInterval:0.25];
         }
