@@ -8,7 +8,6 @@
 #import "FLEXingRuleStore.h"
 #import "FLEXingRuleInstaller.h"
 #import "FLEXingUnitEngine.h"
-#import "FLEXingSubscriptionManager.h"
 #import "FLEXingMethodPickerController.h"
 #import "Shared/FLEXingAppConfig.h"
 #import "FLEXingHitStats.h"
@@ -51,7 +50,7 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
 @implementation FLEXingRuleListSwitch
 @end
 
-// ─── 规则列表页（嵌入 Tab） ───────────────────────────────────────────────────
+// ─── 规则列表页（嵌入子 VC） ─────────────────────────────────────────────────
 
 @interface FLEXingRuleListViewController : UITableViewController
 @property (nonatomic, copy) NSString *bundleID;
@@ -59,19 +58,11 @@ static BOOL FLEXingActionSupportsCondition(FLEXingRuleAction action) {
 - (void)reload;
 @end
 
-// ─── 订阅源列表页（嵌入 Tab） ─────────────────────────────────────────────────
-
-@interface FLEXingSubscriptionListViewController : UITableViewController
-- (void)reload;
-@end
-
 // ─── FLEXingRuleEditorController ─────────────────────────────────────────────
 
 @interface FLEXingRuleEditorController ()
 @property (nonatomic, copy) NSString *bundleID;
-@property (nonatomic, strong) UISegmentedControl *segControl;
 @property (nonatomic, strong) FLEXingRuleListViewController *ruleListVC;
-@property (nonatomic, strong) FLEXingSubscriptionListViewController *subListVC;
 @end
 
 
@@ -119,17 +110,7 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
-
-    // 顶部分段控件：规则列表 / 订阅源
-    // 独立 App 已有全局「订阅」页，这里只保留规则列表，避免两处重复。
-#if FLEXING_MANAGER_APP
     self.title = @"FlexPatch 规则";
-#else
-    _segControl = [[UISegmentedControl alloc] initWithItems:@[@"规则列表", @"订阅源"]];
-    _segControl.selectedSegmentIndex = 0;
-    [_segControl addTarget:self action:@selector(_segChanged) forControlEvents:UIControlEventValueChanged];
-    self.navigationItem.titleView = _segControl;
-#endif
 
     // 添加按钮
     UIBarButtonItem *addBtn = [[UIBarButtonItem alloc]
@@ -140,17 +121,8 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     // 子 VC
     _ruleListVC = [[FLEXingRuleListViewController alloc] init];
     _ruleListVC.bundleID = _bundleID;
-    _subListVC  = [[FLEXingSubscriptionListViewController alloc] init];
 
     [self _showVC:_ruleListVC];
-}
-
-- (void)_segChanged {
-    if (_segControl.selectedSegmentIndex == 0) {
-        [self _showVC:_ruleListVC];
-    } else {
-        [self _showVC:_subListVC];
-    }
 }
 
 - (void)_showVC:(UIViewController *)vc {
@@ -169,110 +141,58 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
 }
 
 - (void)_addTapped {
-    if (_segControl.selectedSegmentIndex == 0) {
-        // 弹 ActionSheet：两种添加规则方式
-        UIAlertController *sheet = [UIAlertController
-            alertControllerWithTitle:@"添加规则"
-            message:nil
-            preferredStyle:UIAlertControllerStyleActionSheet];
+    // 弹 ActionSheet：两种添加规则方式
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"添加规则"
+        message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
 
-        __weak typeof(self) weak = self;
+    __weak typeof(self) weak = self;
 
-        // 方案A：从 Explorer 选取方法（运行时读取，typeEncoding 自动填入）
-        [sheet addAction:[UIAlertAction
-            actionWithTitle:@"从 Explorer 选取方法"
-            style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *a) {
-                __strong typeof(weak) strongSelf = weak;
-                if (!strongSelf) return;
-                // 等 action sheet 完全收起后再 present。边收起边 present 时，
-                // 模态导航控制器可能停留在转场中间态，表现为页面变形、底部按钮点不到。
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    __strong typeof(weak) presenter = weak;
-                    if (!presenter) return;
+    // 方案A：从 Explorer 选取方法（运行时读取，typeEncoding 自动填入）
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:@"从 Explorer 选取方法"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            __strong typeof(weak) strongSelf = weak;
+            if (!strongSelf) return;
+            // 等 action sheet 完全收起后再 present。边收起边 present 时，
+            // 模态导航控制器可能停留在转场中间态，表现为页面变形、底部按钮点不到。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong typeof(weak) presenter = weak;
+                if (!presenter) return;
 
-                    FLEXingMethodPickerController *picker =
-                        [[FLEXingMethodPickerController alloc] initForBundle:presenter.bundleID];
-                    __weak typeof(presenter) weakPresenter = presenter;
-                    picker.onSaved = ^(FLEXingRule *rule) {
-                        [weakPresenter.ruleListVC reload];
-                    };
-                    UINavigationController *nav =
-                        [[UINavigationController alloc] initWithRootViewController:picker];
-                    nav.modalPresentationStyle = UIModalPresentationFormSheet;
-                    [presenter presentViewController:nav animated:YES completion:nil];
-                });
-            }]];
-
-        // 方案B：手动填写（适用于未运行的 App 或离线填写）
-        [sheet addAction:[UIAlertAction
-            actionWithTitle:@"手动填写规则"
-            style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *a) {
-                FLEXingRule *draft = [FLEXingRule newLocalRuleForBundle:weak.bundleID];
-                FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
-                    initWithRule:draft bundleID:weak.bundleID isNew:YES];
-                detail.onSaved = ^(FLEXingRule *rule) {
-                    __strong typeof(weak) strongSelf = weak;
-                    [strongSelf.ruleListVC reload];
+                FLEXingMethodPickerController *picker =
+                    [[FLEXingMethodPickerController alloc] initForBundle:presenter.bundleID];
+                __weak typeof(presenter) weakPresenter = presenter;
+                picker.onSaved = ^(FLEXingRule *rule) {
+                    [weakPresenter.ruleListVC reload];
                 };
-                [weak.navigationController pushViewController:detail animated:YES];
-            }]];
+                UINavigationController *nav =
+                    [[UINavigationController alloc] initWithRootViewController:picker];
+                nav.modalPresentationStyle = UIModalPresentationFormSheet;
+                [presenter presentViewController:nav animated:YES completion:nil];
+            });
+        }]];
 
-        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:sheet animated:YES completion:nil];
-    } else {
-        // 添加新订阅源
-        [self _promptAddSubscription];
-    }
-}
+    // 方案B：手动填写（适用于未运行的 App 或离线填写）
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:@"手动填写规则"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            FLEXingRule *draft = [FLEXingRule newLocalRuleForBundle:weak.bundleID];
+            FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
+                initWithRule:draft bundleID:weak.bundleID isNew:YES];
+            detail.onSaved = ^(FLEXingRule *rule) {
+                __strong typeof(weak) strongSelf = weak;
+                [strongSelf.ruleListVC reload];
+            };
+            [weak.navigationController pushViewController:detail animated:YES];
+        }]];
 
-- (void)_promptAddSubscription {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"添加订阅源"
-        message:@"请输入 HTTPS 规则源 URL 和显示名称"
-        preferredStyle:UIAlertControllerStyleAlert];
-
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"https://example.com/rules.json";
-        tf.keyboardType = UIKeyboardTypeURL;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"订阅源名称（可选）";
-    }];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *url  = alert.textFields[0].text ?: @"";
-        NSString *name = alert.textFields[1].text;
-        if (url.length == 0) return;
-        if (!name.length) name = url.lastPathComponent;
-
-        FLEXingSubscription *sub = [FLEXingSubscription subscriptionWithName:name url:url];
-        [[FLEXingSubscriptionManager sharedManager] addSubscription:sub];
-        [self->_subListVC reload];
-
-        // 立即拉取
-        [[FLEXingSubscriptionManager sharedManager] fetchSubscription:sub
-            completion:^(NSInteger count, NSError *error) {
-                [self->_subListVC reload];
-                if (error) {
-                    UIAlertController *err = [UIAlertController
-                        alertControllerWithTitle:@"拉取失败"
-                        message:error.localizedDescription
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                    // 来自添加弹窗的动作回调，等其完全收起再弹错误提示。
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{
-                        [self presentViewController:err animated:YES completion:nil];
-                    });
-                }
-            }];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end
@@ -608,94 +528,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
         [self reload];
     }
-}
-
-@end
-
-// ─── FLEXingSubscriptionListViewController ───────────────────────────────────
-
-@implementation FLEXingSubscriptionListViewController {
-    NSArray<FLEXingSubscription *> *_subs;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.tableView.backgroundColor = UIColor.systemBackgroundColor;
-    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"SubCell"];
-    [self reload];
-}
-
-- (void)reload {
-    _subs = [[FLEXingSubscriptionManager sharedManager] allSubscriptions];
-    [self.tableView reloadData];
-}
-
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
-    return _subs.count > 0 ? _subs.count : 1;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"SubCell" forIndexPath:indexPath];
-    cell.textLabel.numberOfLines = 2;
-
-    if (_subs.count == 0) {
-        cell.textLabel.text = @"暂无订阅源\n点击右上角 + 添加";
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        return cell;
-    }
-
-    FLEXingSubscription *sub = _subs[(NSUInteger)indexPath.row];
-
-    // 开关
-    UISwitch *sw = [[UISwitch alloc] init];
-    sw.on = sub.enabled;
-    sw.tag = indexPath.row;
-    [sw addTarget:self action:@selector(_toggleSub:) forControlEvents:UIControlEventValueChanged];
-    cell.accessoryView = sw;
-
-    NSString *lastFetch = sub.lastFetchedAt ? [NSString stringWithFormat:@"更新于 %@", sub.lastFetchedAt] : @"未拉取";
-    NSString *errorPart = sub.lastError ? [NSString stringWithFormat:@" ⚠ %@", sub.lastError] : @"";
-    cell.textLabel.text = [NSString stringWithFormat:@"%@\n%@ · %ld 条规则%@",
-        sub.name, lastFetch, (long)sub.ruleCount, errorPart];
-
-    return cell;
-}
-
-- (void)_toggleSub:(UISwitch *)sw {
-    if ((NSUInteger)sw.tag >= _subs.count) return;
-    FLEXingSubscription *sub = [_subs[(NSUInteger)sw.tag] copy];
-    sub.enabled = sw.on;
-    [[FLEXingSubscriptionManager sharedManager] updateSubscription:sub];
-#if !FLEXING_MANAGER_APP
-    // 触发热重载（Manager App 只编辑规则，不安装 hook）
-    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-#endif
-}
-
-// 左滑删除 / 刷新
-- (NSArray<UITableViewRowAction *> *)tableView:(UITableView *)tv
-                          editActionsForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (_subs.count == 0) return @[];
-
-    FLEXingSubscription *sub = _subs[(NSUInteger)indexPath.row];
-
-    UITableViewRowAction *del = [UITableViewRowAction
-        rowActionWithStyle:UITableViewRowActionStyleDestructive title:@"删除"
-        handler:^(UITableViewRowAction *a, NSIndexPath *ip) {
-            [[FLEXingSubscriptionManager sharedManager] removeSubscriptionWithUUID:sub.subscriptionUUID];
-            [self reload];
-        }];
-
-    UITableViewRowAction *refresh = [UITableViewRowAction
-        rowActionWithStyle:UITableViewRowActionStyleNormal title:@"刷新"
-        handler:^(UITableViewRowAction *a, NSIndexPath *ip) {
-            [[FLEXingSubscriptionManager sharedManager] fetchSubscription:sub
-                completion:^(NSInteger count, NSError *error) {
-                    [self reload];
-                }];
-        }];
-    refresh.backgroundColor = UIColor.systemBlueColor;
-    return @[del, refresh];
 }
 
 @end

@@ -3,9 +3,14 @@
 //  FlexPatch — 从运行时选取方法快速生成规则
 //
 //  三级导航：
-//    1. FLEXingClassPickerController   — 类搜索页（本文件为入口）
-//    2. FLEXingMethodListController    — 方法列表页（内部，不对外暴露）
+//    1. FLEXingMethodPickerController   — 类 / 方法搜索页（本文件为入口）
+//    2. FLEXingMethodListController     — 方法列表页（内部，不对外暴露）
 //    3. FLEXingRuleQuickConfirmController — 快速确认页（内部）
+//
+//  搜索页支持两级命中：
+//    · 无输入：纯类名列表，点击进入该类完整方法列表
+//    · 有输入：类名整串命中 → 类行；否则按「类名 → 方法名」分层匹配，
+//      命中的实例 / 类方法以树形挂在类下面，可直接点方法生成规则
 //
 //  使用方式：
 //    FLEXingMethodPickerController *picker =
@@ -21,7 +26,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 类搜索页（入口页），呈现为一个可搜索的 UITableViewController
+/// 类 / 方法搜索页（入口页），呈现为一个可搜索的 UITableViewController
 @interface FLEXingMethodPickerController : UITableViewController
 
 - (instancetype)initForBundle:(NSString *)bundleID;

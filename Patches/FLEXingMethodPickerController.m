@@ -14,6 +14,7 @@
 #import "FLEXingTypeEncoding.h"
 #import <objc/runtime.h>
 #import <string.h>
+#import <ctype.h>
 
 // ─── 前向声明（方法列表页在本文件后段定义）────────────────────────────────────
 @interface FLEXingMethodListController : UITableViewController
@@ -21,12 +22,135 @@
 @property (nonatomic, copy, nullable) void (^onSaved)(FLEXingRule *rule);
 @end
 
-// ─── FLEXingMethodPickerController（类搜索页）────────────────────────────────
+// ─── 方法条目模型（内部）──────────────────────────────────────────────────────
+
+@interface _FLEXingMethodEntry : NSObject
+@property (nonatomic, copy)   NSString *selectorName;
+@property (nonatomic, copy)   NSString *typeEncoding;
+@property (nonatomic)         BOOL      isClassMethod;
+@property (nonatomic, weak)   Class     ownerClass;   // 仅用于展示，不持有
+@end
+
+@implementation _FLEXingMethodEntry
+@end
+
+// ─── 快速确认页（本文件后段定义）──────────────────────────────────────────────
+@interface FLEXingRuleQuickConfirmController : UITableViewController
+- (instancetype)initWithEntry:(_FLEXingMethodEntry *)entry bundleID:(NSString *)bundleID;
+@property (nonatomic, copy, nullable) void (^onSaved)(FLEXingRule *rule);
+@end
+
+// ─── 搜索结果树模型 ──────────────────────────────────────────────────────────
+// 一个类 = 一个分组；分组下面挂「类名层级 → 方法名层级」都命中的方法。
+// 类名整串命中的类同样会把方法名里带关键词的方法挂到下面，默认按数量决定展开态。
+
+@interface _FLEXingPickerGroup : NSObject
+@property (nonatomic, copy)   NSString *className;
+@property (nonatomic, strong) NSArray<_FLEXingMethodEntry *> *methods;
+@property (nonatomic, assign) BOOL      expanded;
+@end
+
+@implementation _FLEXingPickerGroup
+@end
+
+/// 表格真正渲染的一行：类行（可展开）或缩进一级的方法行。
+@interface _FLEXingPickerDisplayRow : NSObject
+@property (nonatomic, assign) BOOL      isMethodRow;
+@property (nonatomic, copy)   NSString *className;
+@property (nonatomic, assign) NSInteger groupIndex;   // 类行对应的分组下标，-1 表示无分组
+@property (nonatomic, assign) NSInteger methodCount;
+@property (nonatomic, assign) BOOL      expanded;
+@property (nonatomic, strong) _FLEXingMethodEntry *method;
+@end
+
+@implementation _FLEXingPickerDisplayRow
+@end
+
+// 常见关键词（如 view）能命中几千个类，整棵树会长到几万行：限制展示规模。
+static const NSUInteger kFLEXingPickerMaxGroups = 200;
+static const NSUInteger kFLEXingPickerMaxMethodsPerClass = 40;
+// 一个类下命中方法超过这个数量时默认折叠，避免常见词把首屏铺满。
+static const NSUInteger kFLEXingPickerMaxAutoExpandMethods = 12;
+
+/// 大小写不敏感的子串判断。纯 C 预筛：枚举几万个方法时不为每个方法创建 NSString。
+static BOOL FLEXingPickerCStringContains(const char *haystack, const char *needle) {
+    if (!haystack || !needle || needle[0] == '\0') return YES;
+    size_t needleLength = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < needleLength && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == needleLength) return YES;
+    }
+    return NO;
+}
+
+/// 枚举一个类的实例方法 + 类方法，返回「类名 → 方法名」两级都命中的条目。
+/// 调用方保证最后一个层级词只能落在方法名上（类名整串命中时不会走到这里），
+/// 所以先按 lastToken 做 C 字符串预筛，再做完整的层级匹配。
+static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
+    Class cls, NSString *className, NSArray<NSString *> *tokens, const char *lastToken) {
+    NSMutableArray<_FLEXingMethodEntry *> *instances = [NSMutableArray array];
+    NSMutableArray<_FLEXingMethodEntry *> *classMethods = [NSMutableArray array];
+
+    for (NSInteger pass = 0; pass < 2; pass++) {
+        BOOL wantClassMethods = (pass == 1);
+        Class lookup = wantClassMethods ? object_getClass(cls) : cls;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(lookup, &count);
+        if (!methods) continue;
+
+        for (unsigned int i = 0; i < count; i++) {
+            const char *selectorName = sel_getName(method_getName(methods[i]));
+            if (!FLEXingPickerCStringContains(selectorName, lastToken)) continue;
+
+            NSString *selector = [NSString stringWithUTF8String:selectorName];
+            if (selector.length == 0) continue;
+            if (![FLEXingPathSearch matchesTokens:tokens
+                                           levels:@[className, selector]]) continue;
+
+            _FLEXingMethodEntry *entry = [_FLEXingMethodEntry new];
+            entry.selectorName  = selector;
+            const char *encoding = method_getTypeEncoding(methods[i]);
+            entry.typeEncoding  = encoding ? [NSString stringWithUTF8String:encoding] : @"";
+            entry.isClassMethod = wantClassMethods;
+            entry.ownerClass    = cls;
+            [(wantClassMethods ? classMethods : instances) addObject:entry];
+        }
+        free(methods);
+    }
+
+    [instances sortUsingComparator:^NSComparisonResult(_FLEXingMethodEntry *a, _FLEXingMethodEntry *b) {
+        return [a.selectorName compare:b.selectorName];
+    }];
+    [classMethods sortUsingComparator:^NSComparisonResult(_FLEXingMethodEntry *a, _FLEXingMethodEntry *b) {
+        return [a.selectorName compare:b.selectorName];
+    }];
+
+    NSMutableArray<_FLEXingMethodEntry *> *all =
+        [NSMutableArray arrayWithCapacity:instances.count + classMethods.count];
+    [all addObjectsFromArray:instances];
+    [all addObjectsFromArray:classMethods];
+    if (all.count > kFLEXingPickerMaxMethodsPerClass) {
+        return [all subarrayWithRange:NSMakeRange(0, kFLEXingPickerMaxMethodsPerClass)];
+    }
+    return all;
+}
+
+// ─── FLEXingMethodPickerController（类 / 方法搜索页）──────────────────────────
 
 @interface FLEXingMethodPickerController () <UISearchResultsUpdating, UISearchBarDelegate>
 @property (nonatomic, copy)   NSString *bundleID;
-@property (nonatomic, strong) NSArray<NSString *> *allClasses;      // 全量，启动时一次性加载
-@property (nonatomic, strong) NSArray<NSString *> *filteredClasses; // 搜索结果
+@property (nonatomic, strong) NSArray<NSString *> *allClasses;          // 全量，启动时一次性加载
+@property (nonatomic, strong) NSArray<_FLEXingPickerGroup *> *groups;    // 有查询时的搜索树
+@property (nonatomic, strong) NSArray<_FLEXingPickerDisplayRow *> *rows; // 扁平化后的展示行
+@property (nonatomic, assign) BOOL treeMode;          // YES = 正在展示类 / 方法树
+@property (nonatomic, assign) BOOL searchPending;     // 后台搜索进行中
+@property (nonatomic, assign) BOOL resultsTruncated;
+@property (nonatomic, assign) NSUInteger searchGeneration;
+@property (nonatomic, strong) dispatch_queue_t searchQueue;
 @property (nonatomic, strong) UISearchController *searchController;
 @end
 
@@ -35,6 +159,8 @@
 - (instancetype)initForBundle:(NSString *)bundleID {
     self = [super initWithStyle:UITableViewStylePlain];
     _bundleID = bundleID ?: @"";
+    _searchQueue = dispatch_queue_create("com.flexing.methodPicker.search",
+                                         DISPATCH_QUEUE_SERIAL);
     return self;
 }
 
@@ -43,7 +169,7 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = @"选择类";
+    self.title = @"选择类 / 方法";
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ClassCell"];
 
@@ -58,7 +184,7 @@
     _searchController.obscuresBackgroundDuringPresentation = NO;
     // 搜索激活时保持导航栏可见，否则搜索框上移会盖住左侧「取消」按钮。
     _searchController.hidesNavigationBarDuringPresentation = NO;
-    _searchController.searchBar.placeholder = @"类名搜索（空格分隔多级关键词）";
+    _searchController.searchBar.placeholder = @"类名 / 方法名搜索（空格分层）";
     _searchController.searchBar.delegate = self;
     self.navigationItem.searchController = _searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
@@ -104,54 +230,259 @@
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc {
     NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:sc.searchBar.text];
+
+    // 每次输入都换一代：旧一代即使在后台跑完也会被丢弃，避免结果回跳。
+    self.searchGeneration += 1;
+
     if (tokens.count == 0) {
-        _filteredClasses = _allClasses;
-    } else {
-        // 类名没有天然层级：单行退化，多个词按在类名里出现的顺序命中。
-        NSMutableArray<NSString *> *filtered = [NSMutableArray array];
-        for (NSString *className in _allClasses) {
-            if ([FLEXingPathSearch matchesTokens:tokens levels:@[className]]) {
-                [filtered addObject:className];
+        // 空查询维持老行为：纯类名列表，点击进入该类完整方法列表。
+        self.treeMode = NO;
+        self.groups = @[];
+        self.rows = nil;
+        self.searchPending = NO;
+        self.resultsTruncated = NO;
+        [self.tableView reloadData];
+        return;
+    }
+
+    self.treeMode = YES;
+    self.resultsTruncated = NO;
+    self.searchPending = YES;
+
+    NSArray<NSString *> *allClasses = self.allClasses;
+    if (allClasses.count == 0) {
+        // 类列表还没枚举完：只显示占位，加载完成后会带着关键词重新触发一次搜索。
+        self.groups = @[];
+        [self _rebuildRows];
+        [self.tableView reloadData];
+        return;
+    }
+
+    NSUInteger generation = self.searchGeneration;
+    // 沿用上一轮结果先显示，避免每敲一个字都闪空表。
+    [self _rebuildRows];
+    [self.tableView reloadData];
+
+    // 轻量去抖：连续输入时只让最后一次真正跑全量类 / 方法扫描。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   self.searchQueue, ^{
+        if (generation != self.searchGeneration) return;
+        [self _performSearchWithTokens:tokens classes:allClasses generation:generation];
+    });
+}
+
+/// 后台扫描：类名整串命中的类 + 方法名命中的类都生成分组，
+/// 命中方法以树形挂在所属类下面（类名 → 方法名两级匹配）。
+- (void)_performSearchWithTokens:(NSArray<NSString *> *)tokens
+                        classes:(NSArray<NSString *> *)allClasses
+                     generation:(NSUInteger)generation {
+    NSString *lastToken = tokens.lastObject ?: @"";
+    const char *lastTokenC = lastToken.UTF8String ?: "";
+
+    NSMutableArray<_FLEXingPickerGroup *> *groups = [NSMutableArray array];
+    BOOL truncated = NO;
+
+    for (NSString *className in allClasses) {
+        if (groups.count >= kFLEXingPickerMaxGroups) {
+            truncated = YES;
+            break;
+        }
+
+        BOOL nameMatched = [FLEXingPathSearch matchesTokens:tokens levels:@[className]];
+        Class cls = objc_getClass(className.UTF8String);
+        if (!nameMatched && !cls) continue;
+
+        NSArray<_FLEXingMethodEntry *> *methods = @[];
+        if (cls) {
+            if (nameMatched) {
+                // 类名整串命中：额外挂上「方法名里带最后一个关键词」的方法，
+                // 这样类名相同的类也能直接在树里选到方法。
+                methods = FLEXingPickerMatchingMethods(cls, @"", @[lastToken], lastTokenC);
+            } else {
+                // 类名没整串命中：要求「类名 → 方法名」按层级依次命中。
+                methods = FLEXingPickerMatchingMethods(cls, className, tokens, lastTokenC);
+                if (methods.count == 0) continue;
             }
         }
-        _filteredClasses = filtered;
+
+        _FLEXingPickerGroup *group = [_FLEXingPickerGroup new];
+        group.className = className;
+        group.methods   = methods;
+        // 命中方法太多时默认折叠，避免常见词一屏铺满；少量命中直接展开。
+        group.expanded  = methods.count <= kFLEXingPickerMaxAutoExpandMethods;
+        [groups addObject:group];
     }
-    [self.tableView reloadData];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (generation != self.searchGeneration) return; // 已被更新的输入取代
+        self.groups           = groups;
+        self.resultsTruncated = truncated;
+        self.searchPending    = NO;
+        [self _rebuildRows];
+        [self.tableView reloadData];
+    });
+}
+
+/// 把「分组 + 展开状态」摊平成表格行：类行后面紧跟它展开的匹配方法。
+- (void)_rebuildRows {
+    if (!self.treeMode) {
+        self.rows = nil;
+        return;
+    }
+
+    NSMutableArray<_FLEXingPickerDisplayRow *> *rows = [NSMutableArray array];
+    for (NSUInteger i = 0; i < self.groups.count; i++) {
+        _FLEXingPickerGroup *group = self.groups[i];
+
+        _FLEXingPickerDisplayRow *classRow = [_FLEXingPickerDisplayRow new];
+        classRow.className   = group.className;
+        classRow.groupIndex  = (NSInteger)i;
+        classRow.methodCount = (NSInteger)group.methods.count;
+        classRow.expanded    = group.expanded;
+        [rows addObject:classRow];
+
+        if (!group.expanded) continue;
+        for (_FLEXingMethodEntry *entry in group.methods) {
+            _FLEXingPickerDisplayRow *methodRow = [_FLEXingPickerDisplayRow new];
+            methodRow.isMethodRow = YES;
+            methodRow.className   = group.className;
+            methodRow.groupIndex  = (NSInteger)i;
+            methodRow.method      = entry;
+            [rows addObject:methodRow];
+        }
+    }
+    self.rows = rows;
 }
 
 // ─── UITableViewDataSource / Delegate ────────────────────────────────────────
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
-    if (_filteredClasses.count == 0 && _allClasses.count == 0) {
-        return 1; // 加载中占位行
+    if (!self.treeMode) {
+        return self.allClasses.count > 0 ? (NSInteger)self.allClasses.count : 1;
     }
-    return (NSInteger)_filteredClasses.count;
+    return self.rows.count > 0 ? (NSInteger)self.rows.count : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
+    if (self.treeMode && self.resultsTruncated) {
+        return [NSString stringWithFormat:@"结果较多，仅显示前 %lu 个类；请输入更精确的关键词。",
+                (unsigned long)kFLEXingPickerMaxGroups];
+    }
+    return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"ClassCell" forIndexPath:ip];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    // 用 Subtitle 样式才能显示 typeEncoding 副标题
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"PickerCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"PickerCell"];
+    }
+    // 复用行可能残留上一行的箭头 / 自定义 accessory，先统一清干净。
+    cell.accessoryType  = UITableViewCellAccessoryNone;
+    cell.accessoryView  = nil;
+    cell.indentationLevel = 0;
+    cell.indentationWidth = 16;
+    cell.textLabel.numberOfLines = 1;
+    cell.detailTextLabel.numberOfLines = 1;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
 
-    if (_filteredClasses.count == 0 && _allClasses.count == 0) {
-        cell.textLabel.text = @"正在加载类列表…";
+    // ── 占位行 ───────────────────────────────────────────────────────────────
+    if ((!self.treeMode && self.allClasses.count == 0) ||
+        (self.treeMode && self.rows.count == 0)) {
+        if (!self.treeMode) {
+            cell.textLabel.text = @"正在加载类列表…";
+        } else if (self.searchPending) {
+            cell.textLabel.text = @"正在搜索类与方法…";
+        } else {
+            cell.textLabel.text = @"未找到匹配的类或方法";
+        }
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.detailTextLabel.text = nil;
         return cell;
     }
 
-    NSString *name = _filteredClasses[(NSUInteger)ip.row];
-    cell.textLabel.text = name;
-    cell.textLabel.textColor = UIColor.labelColor;
-    // 子标题显示所在镜像（可选，不影响功能）
-    cell.detailTextLabel.text = nil;
+    // ── 空查询：类名列表 ─────────────────────────────────────────────────────
+    if (!self.treeMode) {
+        NSString *name = self.allClasses[(NSUInteger)ip.row];
+        cell.textLabel.text = name;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    // ── 搜索树 ───────────────────────────────────────────────────────────────
+    _FLEXingPickerDisplayRow *row = self.rows[(NSUInteger)ip.row];
+
+    if (row.isMethodRow) {
+        _FLEXingMethodEntry *entry = row.method;
+        cell.indentationLevel = 1;
+        cell.textLabel.text = [NSString stringWithFormat:@"%@ %@",
+                               entry.isClassMethod ? @"+" : @"-", entry.selectorName];
+
+        NSString *readable = [FLEXingTypeEncoding readableDescriptionForTypeEncoding:entry.typeEncoding];
+        NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:entry.typeEncoding];
+        if (unsupported) {
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"⚠ %@  %@", readable, entry.typeEncoding];
+            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  %@", readable, entry.typeEncoding];
+        }
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    cell.textLabel.text = row.className;
+    if (row.methodCount > 0) {
+        // 有匹配方法：右侧用 ▾ / ▸ 表示展开态，点击行切换展开，不跳页。
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 个匹配方法",
+                                     (long)row.methodCount];
+        UILabel *chevron = [[UILabel alloc] init];
+        chevron.text = row.expanded ? @"▾" : @"▸";
+        chevron.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        chevron.textColor = UIColor.secondaryLabelColor;
+        [chevron sizeToFit];
+        cell.accessoryView = chevron;
+    } else {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
     return cell;
 }
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
-    if (_filteredClasses.count == 0) return;
 
-    NSString *className = _filteredClasses[(NSUInteger)ip.row];
+    // 空查询：老行为，进该类的完整方法列表。
+    if (!self.treeMode) {
+        if (self.allClasses.count == 0 ||
+            ip.row >= (NSInteger)self.allClasses.count) return;
+        [self _pushMethodListForClassName:self.allClasses[(NSUInteger)ip.row]];
+        return;
+    }
+
+    if (self.rows.count == 0 || ip.row >= (NSInteger)self.rows.count) return;
+    _FLEXingPickerDisplayRow *row = self.rows[(NSUInteger)ip.row];
+
+    if (row.isMethodRow) {
+        [self _confirmWithEntry:row.method];
+        return;
+    }
+
+    // 类行：有匹配方法 → 展开 / 收起；只命中类名 → 进完整方法列表。
+    if (row.methodCount > 0 && row.groupIndex >= 0 &&
+        row.groupIndex < (NSInteger)self.groups.count) {
+        _FLEXingPickerGroup *group = self.groups[(NSUInteger)row.groupIndex];
+        group.expanded = !group.expanded;
+        [self _rebuildRows];
+        [self.tableView reloadData];
+        return;
+    }
+    [self _pushMethodListForClassName:row.className];
+}
+
+// ─── 跳转 ─────────────────────────────────────────────────────────────────────
+
+- (void)_pushMethodListForClassName:(NSString *)className {
     Class cls = objc_getClass(className.UTF8String);
     if (!cls) return;
 
@@ -165,24 +496,33 @@
     [self.navigationController pushViewController:methodVC animated:YES];
 }
 
-@end
+/// 树里直接点方法：与「方法列表页」一致，不支持的签名先提示、允许继续。
+- (void)_confirmWithEntry:(_FLEXingMethodEntry *)entry {
+    if (!entry) return;
 
-// ─── 方法条目模型（内部） ─────────────────────────────────────────────────────
+    NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:entry.typeEncoding];
+    if (unsupported) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"阶段1不支持此签名"
+            message:[NSString stringWithFormat:@"%@\n\n仍然可以创建规则，但安装时会提示不支持。", unsupported]
+            preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weak = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"仍然继续" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) { [weak _pushConfirmWithEntry:entry]; }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [self _pushConfirmWithEntry:entry];
+}
 
-@interface _FLEXingMethodEntry : NSObject
-@property (nonatomic, copy)   NSString *selectorName;
-@property (nonatomic, copy)   NSString *typeEncoding;
-@property (nonatomic)         BOOL      isClassMethod;
-@property (nonatomic, weak)   Class     ownerClass;   // 仅用于展示，不持有
-@end
+- (void)_pushConfirmWithEntry:(_FLEXingMethodEntry *)entry {
+    FLEXingRuleQuickConfirmController *confirm =
+        [[FLEXingRuleQuickConfirmController alloc] initWithEntry:entry bundleID:_bundleID];
+    confirm.onSaved = self.onSaved;
+    [self.navigationController pushViewController:confirm animated:YES];
+}
 
-@implementation _FLEXingMethodEntry
-@end
-
-// ─── 前向声明（快速确认页在本文件更后段定义）─────────────────────────────────
-@interface FLEXingRuleQuickConfirmController : UITableViewController
-- (instancetype)initWithEntry:(_FLEXingMethodEntry *)entry bundleID:(NSString *)bundleID;
-@property (nonatomic, copy, nullable) void (^onSaved)(FLEXingRule *rule);
 @end
 
 // ─── FLEXingMethodListController（方法列表页）────────────────────────────────
