@@ -128,6 +128,10 @@ jobs:
           set -euxo pipefail
           # 每条命令带 UTC 时间戳：下次卡住时一眼看出是哪一条命令、卡了多久。
           export PS4='+ $(date -u +%H:%M:%SZ) '
+          # set -e 退出时只给退出码、不给上下文（曾经整段日志在最后一行命令后
+          # 直接跳到 "Process completed with exit code 1"，无从下手）。ERR trap
+          # 把「退出码 + 行号 + 命令」补上，代价只有每步一个 trap。
+          trap 'rc=$?; echo "::error::step aborted: exit ${rc} at line ${LINENO}: ${BASH_COMMAND}"' ERR
           # 需要凭据的交互立刻失败：CI 里没人能回答提示，等待就等于永久挂住。
           export GIT_TERMINAL_PROMPT=0
           export GCM_INTERACTIVE=never
@@ -251,8 +255,9 @@ jobs:
             # 镜像没有 x86_64 bottle，那一条命令就是源码编译。ldid 改为直接取上游
             # 预编译静态二进制（只依赖 /usr/lib/libSystem.B + libc++，与 brew 版同版本
             # 同源），dpkg 只在有 bottle 的 arm64 镜像上用 brew 装。
-            tools_dir="$RUNNER_TEMP/flexing-tools"
-            mkdir -p "$tools_dir"
+            tools_dir="${RUNNER_TEMP:-$HOME/flexing-tools}"
+            echo "[tools] RUNNER_TEMP=${RUNNER_TEMP:-<unset>} -> tools_dir=${tools_dir}"
+            mkdir -p "$tools_dir" || { echo "::error::cannot create ${tools_dir} (cwd=$(pwd), uid=$(id -u), df: $(df -h . | tail -1))"; exit 1; }
 
             # ldid 是否真的能跑：只判 dyld / 架构类错误，不判退出码（-e 对没有
             # entitlements 的二进制返回非 0 是正常的）。失败时把原因打到 stderr，
