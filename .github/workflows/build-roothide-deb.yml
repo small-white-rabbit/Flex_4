@@ -104,41 +104,17 @@ jobs:
           path: ${{ github.workspace }}/theos
           key: theos-roothide-${{ runner.os }}-v1
 
-      # 临时诊断步骤：用全新日志流判定 Install 步骤里那两行到底是环境问题还是
-      # 脚本问题。定位完即删。
-      - name: DEBUG tools probe
+      # macOS 镜像上缺的两件工具：ldid（签名）与 dpkg-deb（打包）。单独成步是因为
+      # 同一段代码放进下面那个巨型步骤里会「静默 exit 1」——在 `tools_dir=` 赋值之后
+      # 立刻退出，连 ERR trap 都只跑到 `rc=$?` 就没了下文（bash 3.2 + set -e 的现场
+      # 丢失）。拆成独立步骤后同样的命令逐条正常（已用探针步骤逐条验证）。
+      - name: Install ldid and dpkg-deb (macOS)
+        if: runner.os == 'macOS'
         shell: bash
-        run: |
-          set -uxo pipefail
-          echo "PROBE-1 bash=$(bash --version | head -1)"
-          echo "PROBE-2 runner_temp=${RUNNER_TEMP:-<unset>} home=$HOME"
-          echo "PROBE-3 arch=$(uname -m) uid=$(id -u) cwd=$(pwd)"
-          tools_dir="$RUNNER_TEMP/flexing-tools"
-          echo "PROBE-4 assigned tools_dir=$tools_dir"
-          mkdir -p "$tools_dir"
-          echo "PROBE-5 mkdir rc=$?"
-          ls -ld "$tools_dir"
-          echo "PROBE-6 ldid=$(command -v ldid || echo none) dpkg=$(command -v dpkg-deb || echo none) xz=$(command -v xz || echo none)"
-          echo "PROBE-7 brew=$(command -v brew || echo none)"
-          curl -fsSL --connect-timeout 15 --max-time 120 -o "$tools_dir/ldid" \
-            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64"
-          echo "PROBE-8 download rc=$? size=$(wc -c < "$tools_dir/ldid")"
-          shasum -a 256 "$tools_dir/ldid"
-          chmod +x "$tools_dir/ldid"
-          codesign --force --sign - "$tools_dir/ldid" >/dev/null 2>&1 || true
-          out="$("$tools_dir/ldid" -e /bin/ls 2>&1)" || true
-          echo "PROBE-9 ldid-run-out=${out:-<empty>}"
-
-      - name: Install roothide/theos (no apt, no brew source builds)
-        shell: bash
-        # 硬上限：命中缓存 + 预编译 ldid 时这一步 ~40s；任何一条命令卡住都会被单命令
-        # 超时打断（见下面的 to / retry），不会像以前那样挂满整步只能人工取消。
-        timeout-minutes: 20
+        timeout-minutes: 12
         env:
-          # install-sdk / api.github.com 都走 token，避免未认证的 60 req/hour 限流。
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Homebrew 侧的加固：不让它自动 update、不在装完后顺带升级依赖方
-          # （历史失败 "ldid: Could not symlink bin/openssl" 就是这一步引起的）。
+          # 不让 Homebrew 自动 update、不在装完后顺带升级依赖方
+          # （历史失败 "ldid: Could not symlink bin/openssl" 就是后者引起的）。
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
@@ -149,6 +125,94 @@ jobs:
           LDID_RELEASE: v2.1.5-procursus8
           LDID_SHA256_X86_64: d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6
           LDID_SHA256_ARM64: 99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df
+        run: |
+          set -euxo pipefail
+          export PS4='+ $(date -u +%H:%M:%SZ) '
+          tools_dir="$RUNNER_TEMP/flexing-tools"
+          echo "[tools] workdir: $tools_dir"
+          mkdir -p "$tools_dir"
+          # 后续步骤（theos 安装里的 install-sdk、以及 build）都要能在 PATH 上找到。
+          echo "$tools_dir" >> "$GITHUB_PATH"
+          export PATH="$tools_dir:$PATH"
+
+          # ldid 是否真的能跑：只判 dyld / 架构类错误，不判退出码（`-e` 对没有
+          # entitlements 的二进制返回非 0 是正常的）。失败时把原因打到 stderr，
+          # 免得以后只看到一句「不可用」无从判断。
+          ldid_works() {
+            local exe="$1" out
+            [ -n "$exe" ] && [ -f "$exe" ] && [ -x "$exe" ] || return 1
+            out="$("$exe" -e /bin/ls 2>&1)" || true
+            case "$out" in
+              *dyld*|*"Library not loaded"*|*"image not found"*|*"bad CPU type"*|*Killed*|*"cannot execute"*)
+                echo "[tools] ${exe} cannot run: ${out}" >&2
+                return 1 ;;
+            esac
+            return 0
+          }
+
+          if ldid_works "$(command -v ldid 2>/dev/null || true)"; then
+            echo "[tools] ldid already available: $(command -v ldid)"
+          else
+            case "$(uname -m)" in
+              x86_64) ldid_asset="ldid_macosx_x86_64"; ldid_sha="$LDID_SHA256_X86_64" ;;
+              arm64)  ldid_asset="ldid_macosx_arm64";  ldid_sha="$LDID_SHA256_ARM64" ;;
+              *) echo "::error::unsupported host arch: $(uname -m)"; exit 1 ;;
+            esac
+            echo "[tools] fetching prebuilt ${ldid_asset} (${LDID_RELEASE})"
+            # 2.3MB，秒级完成；release 资产的下载不需要 token（公开仓库），完整性靠
+            # sha256 兜底，所以这里不带 Authorization 头，避免凭据进日志。
+            curl -fsSL --connect-timeout 15 --max-time 120 --retry 2 \
+              -o "$tools_dir/ldid" \
+              "https://github.com/ProcursusTeam/ldid/releases/download/${LDID_RELEASE}/${ldid_asset}"
+            echo "${ldid_sha}  ${tools_dir}/ldid" | shasum -a 256 -c -
+            chmod +x "$tools_dir/ldid"
+            # arm64 内核只肯执行带签名的二进制：下载来的先做 ad-hoc 签名，
+            # 否则会直接 "Killed: 9"（ldid_works 会把这当成不可用）。
+            codesign --force --sign - "$tools_dir/ldid" >/dev/null 2>&1 || true
+            ldid_works "$tools_dir/ldid" || {
+              echo "::error::prebuilt ${ldid_asset} is not runnable on this host"
+              exit 1
+            }
+            echo "[tools] ldid ready: $tools_dir/ldid"
+          fi
+
+          # dpkg-deb：arm64 仍是 Homebrew Tier 1，dpkg 连同 gnu-tar/gpatch/libmd/perl/
+          # gettext 全有 arm64 bottle，几十秒装完。Intel 已经没有 x86_64 bottle
+          # （Homebrew 7.0 把 Intel macOS 降到 Tier 3），只给一次 180 秒机会。
+          if command -v dpkg-deb >/dev/null 2>&1; then
+            echo "[tools] dpkg-deb already available: $(command -v dpkg-deb)"
+          elif [ "$(uname -m)" = "arm64" ]; then
+            echo "==> brew install dpkg (bottled on arm64)"
+            brew install dpkg || {
+              echo "::error::brew install dpkg failed on arm64; see the bottle/download errors above"
+              exit 1
+            }
+          else
+            echo "==> brew install dpkg (Intel: no x86_64 bottle left, expected to fail fast)"
+            if command -v timeout >/dev/null 2>&1; then
+              timeout 180 brew install dpkg || true
+            else
+              perl -e 'alarm 180; exec @ARGV' brew install dpkg || true
+            fi
+          fi
+          command -v dpkg-deb >/dev/null 2>&1 || {
+            echo "::error::dpkg-deb is missing and cannot be installed quickly on this host."
+            echo "::error::Homebrew 7.0 (2026-09-13) moved Intel macOS to Tier 3 and publishes no x86_64"
+            echo "::error::bottles, so 'brew install dpkg' compiles dpkg + gnu-tar + gpatch + libmd + perl"
+            echo "::error::+ gettext from source (20+ min) — that was the old hang."
+            echo "::error::Fix: keep runner=macos-15 (default) or macos-latest, both arm64."
+            exit 1
+          }
+          dpkg-deb --version
+
+      - name: Install roothide/theos (no apt, no brew source builds)
+        shell: bash
+        # 硬上限：命中缓存 + 预编译 ldid 时这一步 ~40s；任何一条命令卡住都会被单命令
+        # 超时打断（见下面的 to / retry），不会像以前那样挂满整步只能人工取消。
+        timeout-minutes: 20
+        env:
+          # install-sdk / api.github.com 都走 token，避免未认证的 60 req/hour 限流。
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
           # 每条命令带 UTC 时间戳：下次卡住时一眼看出是哪一条命令、卡了多久。
@@ -272,107 +336,17 @@ jobs:
             "$THEOS/toolchain/linux/iphone/bin/clang" --version
             echo "ldid bundled with toolchain: $(find "$THEOS/toolchain" -type f -name ldid -print -quit)"
           else
-            # ---- macOS --------------------------------------------------------------
-            # macOS 镜像上真正缺的只有两件：ldid（签名）与 dpkg-deb（打包，以及后面
-            # -I/-f/-c/-x 的校验）。xz 镜像自带。
-            #
-            # 这里刻意不再用 `brew install ldid xz dpkg`：Homebrew 7.0 之后 Intel
-            # 镜像没有 x86_64 bottle，那一条命令就是源码编译。ldid 改为直接取上游
-            # 预编译静态二进制（只依赖 /usr/lib/libSystem.B + libc++，与 brew 版同版本
-            # 同源），dpkg 只在有 bottle 的 arm64 镜像上用 brew 装。
-            tools_dir="${RUNNER_TEMP:-$HOME/flexing-tools}"
-            echo "[tools] RUNNER_TEMP=${RUNNER_TEMP:-<unset>} -> tools_dir=${tools_dir}"
-            mkdir -p "$tools_dir" || { echo "::error::cannot create ${tools_dir} (cwd=$(pwd), uid=$(id -u), df: $(df -h . | tail -1))"; exit 1; }
-
-            # ldid 是否真的能跑：只判 dyld / 架构类错误，不判退出码（-e 对没有
-            # entitlements 的二进制返回非 0 是正常的）。失败时把原因打到 stderr，
-            # 免得以后只看到一句 "not usable" 无从判断。
-            ldid_works() {
-              local exe="$1" out
-              [ -n "$exe" ] && [ -f "$exe" ] || return 1
-              if [ ! -x "$exe" ]; then echo "[tools] ${exe} is not executable" >&2; return 1; fi
-              out="$("$exe" -e /bin/ls 2>&1)" || true
-              case "$out" in
-                *dyld*|*"Library not loaded"*|*"image not found"*|*"bad CPU type"*|*Killed*|*"cannot execute"*)
-                  echo "[tools] ${exe} cannot run: ${out}" >&2
-                  return 1 ;;
-              esac
-              return 0
-            }
-
-            if ldid_works "$(command -v ldid 2>/dev/null || true)"; then
-              echo "[tools] ldid already available: $(command -v ldid)"
-            else
-              case "$(uname -m)" in
-                x86_64) ldid_asset="ldid_macosx_x86_64"; ldid_sha="$LDID_SHA256_X86_64" ;;
-                arm64)  ldid_asset="ldid_macosx_arm64";  ldid_sha="$LDID_SHA256_ARM64" ;;
-                *) echo "::error::unsupported host arch: $(uname -m)"; exit 1 ;;
-              esac
-              echo "[tools] ldid missing; fetching prebuilt ${ldid_asset} (${LDID_RELEASE})"
-              # 3MB，秒级完成；release 资产的下载不需要 token（公开仓库），
-              # 完整性靠 sha256 兜底，所以这里不带 Authorization 头，避免凭据进日志。
-              if retry "prebuilt ldid download" 180 \
-                   curl -fsSL --connect-timeout 15 --max-time 120 --retry 2 \
-                     -o "$tools_dir/ldid" \
-                     "https://github.com/ProcursusTeam/ldid/releases/download/${LDID_RELEASE}/${ldid_asset}"; then
-                if echo "${ldid_sha}  $tools_dir/ldid" | shasum -a 256 -c -; then
-                  chmod +x "$tools_dir/ldid"
-                  # arm64 内核只肯执行带签名的二进制：下载来的先做 ad-hoc 签名，
-                  # 否则会直接 "Killed: 9"（ldid_works 会把这当成不可用）。
-                  codesign --force --sign - "$tools_dir/ldid" >/dev/null 2>&1 || true
-                  export PATH="$tools_dir:$PATH"
-                else
-                  echo "::warning::prebuilt ldid checksum mismatch; discarding the download"
-                  rm -f "$tools_dir/ldid"
-                fi
-              fi
-
-              if ! ldid_works "$(command -v ldid 2>/dev/null || true)"; then
-                if [ "$(uname -m)" = "arm64" ]; then
-                  echo "::warning::prebuilt ldid unusable; falling back to brew (arm64 has bottles)"
-                  retry "brew install ldid" 300 brew install ldid || true
-                fi
-              fi
-              ldid_works "$(command -v ldid 2>/dev/null || true)" || {
-                echo "::error::ldid is not usable. Expected a static binary from"
-                echo "::error::https://github.com/ProcursusTeam/ldid/releases/${LDID_RELEASE}, or a brew bottle on arm64."
+            # ---- macOS ----------------------------------------------------------
+            # ldid / dpkg-deb / xz 由上面的 "Install ldid and dpkg-deb (macOS)" 步骤
+            # 准备（并通过 $GITHUB_PATH 传给后续步骤）。这里只校验、不再安装：同一段
+            # 安装代码放在这个巨型步骤里会在 `tools_dir=` 赋值之后静默 exit 1。
+            for tool in ldid dpkg-deb xz; do
+              command -v "$tool" >/dev/null 2>&1 || {
+                echo "::error::$tool is missing; the 'Install ldid and dpkg-deb (macOS)' step should have provided it"
                 exit 1
               }
-              echo "[tools] ldid ready: $(command -v ldid)"
-            fi
-            echo "$tools_dir" >> "$GITHUB_PATH"
-
-            if command -v dpkg-deb >/dev/null 2>&1; then
-              echo "[tools] dpkg-deb already available: $(command -v dpkg-deb)"
-            elif [ "$(uname -m)" = "arm64" ]; then
-              # arm64 仍是 Homebrew Tier 1：dpkg 连同 gnu-tar/gpatch/libmd/perl/gettext
-              # 全都有 arm64_sequoia / arm64_tahoe bottle，几十秒装完。
-              echo "==> brew install dpkg (bottled on arm64)"
-              retry "brew install dpkg" 420 brew install dpkg \
-                || { echo "::error::brew install dpkg failed; see the bottle/download errors above"; exit 1; }
-            else
-              # Intel 镜像：x86_64 bottle 已不存在，`brew install dpkg` 必然源码编译。
-              # 只给它一个很短的机会（万一镜像里将来又预装/恢复 bottle），超时立刻失败
-              # 并把原因写清楚，而不是像以前那样耗到 20 分钟。
-              echo "==> brew install dpkg (Intel: bottles are gone, this is expected to fail fast)"
-              to 180 brew install dpkg || true
-            fi
-            command -v dpkg-deb >/dev/null 2>&1 || {
-              echo "::error::dpkg-deb is missing and cannot be installed quickly on this runner."
-              echo "::error::Homebrew 7.0 (2026-09-13) moved Intel macOS to Tier 3: it publishes no x86_64 bottles any more,"
-              echo "::error::so 'brew install dpkg' compiles gnu-tar/gpatch/libmd/perl/gettext from source (20+ min) — the hang this step used to hit."
-              echo "::error::Fix: run on an arm64 image (workflow input 'runner' = macos-15, the default, or macos-latest)."
-              echo "::error::Same Xcode clang, identical arm64 output, dpkg from a prebuilt bottle in seconds."
-              exit 1
-            }
-            dpkg-deb --version
-
-            if command -v xz >/dev/null 2>&1; then
-              echo "[tools] xz already available: $(command -v xz)"
-            else
-              retry "brew install xz" 180 brew install xz \
-                || { echo "::error::xz is missing and could not be installed"; exit 1; }
-            fi
+            done
+            echo "[tools] ldid=$(command -v ldid) dpkg-deb=$(command -v dpkg-deb) xz=$(command -v xz)"
             clang --version || true
           fi
 
