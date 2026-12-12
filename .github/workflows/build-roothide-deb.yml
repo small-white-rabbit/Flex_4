@@ -104,6 +104,31 @@ jobs:
           path: ${{ github.workspace }}/theos
           key: theos-roothide-${{ runner.os }}-v1
 
+      # 临时诊断步骤：用全新日志流判定 Install 步骤里那两行到底是环境问题还是
+      # 脚本问题。定位完即删。
+      - name: DEBUG tools probe
+        shell: bash
+        run: |
+          set -uxo pipefail
+          echo "PROBE-1 bash=$(bash --version | head -1)"
+          echo "PROBE-2 runner_temp=${RUNNER_TEMP:-<unset>} home=$HOME"
+          echo "PROBE-3 arch=$(uname -m) uid=$(id -u) cwd=$(pwd)"
+          tools_dir="$RUNNER_TEMP/flexing-tools"
+          echo "PROBE-4 assigned tools_dir=$tools_dir"
+          mkdir -p "$tools_dir"
+          echo "PROBE-5 mkdir rc=$?"
+          ls -ld "$tools_dir"
+          echo "PROBE-6 ldid=$(command -v ldid || echo none) dpkg=$(command -v dpkg-deb || echo none) xz=$(command -v xz || echo none)"
+          echo "PROBE-7 brew=$(command -v brew || echo none)"
+          curl -fsSL --connect-timeout 15 --max-time 120 -o "$tools_dir/ldid" \
+            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64"
+          echo "PROBE-8 download rc=$? size=$(wc -c < "$tools_dir/ldid")"
+          shasum -a 256 "$tools_dir/ldid"
+          chmod +x "$tools_dir/ldid"
+          codesign --force --sign - "$tools_dir/ldid" >/dev/null 2>&1 || true
+          out="$("$tools_dir/ldid" -e /bin/ls 2>&1)" || true
+          echo "PROBE-9 ldid-run-out=${out:-<empty>}"
+
       - name: Install roothide/theos (no apt, no brew source builds)
         shell: bash
         # 硬上限：命中缓存 + 预编译 ldid 时这一步 ~40s；任何一条命令卡住都会被单命令
