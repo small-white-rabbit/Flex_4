@@ -8,6 +8,7 @@
 #import "FLEXingPatchListViewController.h"
 #import "FLEXingSubscriptionsViewController.h"
 #import "FLEXingSettingsViewController.h"
+#import "../Shared/FLEXingNavigationController.h"
 
 @implementation FLEXingTabBarController
 
@@ -54,7 +55,7 @@
                                                    title:(NSString *)title
                                                imageName:(NSString *)imageName {
     UINavigationController *navigationController =
-        [[UINavigationController alloc] initWithRootViewController:root];
+        [[FLEXingNavigationController alloc] initWithRootViewController:root];
     navigationController.tabBarItem = [[UITabBarItem alloc] initWithTitle:title
                                                                     image:[UIImage systemImageNamed:imageName]
                                                             selectedImage:nil];

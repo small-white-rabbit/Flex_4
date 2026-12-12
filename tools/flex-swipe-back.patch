@@ -1,0 +1,109 @@
+diff --git a/Classes/Core/Controllers/FLEXNavigationController.m b/Classes/Core/Controllers/FLEXNavigationController.m
+index ec695e8..8da3d00 100644
+--- a/Classes/Core/Controllers/FLEXNavigationController.m
++++ b/Classes/Core/Controllers/FLEXNavigationController.m
+@@ -38,6 +38,11 @@
+     
+     self.waitingToAddTab = YES;
+     
++    // 接管左缘右滑返回：FLEX 内的页面大量使用自定义左栏按钮，替换掉系统
++    // 返回按钮后系统会关掉这个手势；只按栈深放行，根页不会误触发。
++    self.interactivePopGestureRecognizer.delegate = self;
++    self.interactivePopGestureRecognizer.enabled = YES;
++    
+     // Add gesture to reveal toolbar if hidden
+     UITapGestureRecognizer *navbarTapGesture = [[UITapGestureRecognizer alloc]
+         initWithTarget:self action:@selector(handleNavigationBarTap:)
+@@ -47,21 +52,9 @@
+     navbarTapGesture.cancelsTouchesInView = NO;
+     [self.navigationBar addGestureRecognizer:navbarTapGesture];
+     
+-    // Add gesture to dismiss if not presented with a sheet style
+-    if (@available(iOS 13, *)) {
+-        switch (self.modalPresentationStyle) {
+-            case UIModalPresentationAutomatic:
+-            case UIModalPresentationPageSheet:
+-            case UIModalPresentationFormSheet:
+-                break;
+-                
+-            default:
+-                [self addNavigationBarSwipeGesture];
+-                break;
+-        }
+-    } else {
+-        [self addNavigationBarSwipeGesture];
+-    }
++    // Add gesture to dismiss on navigation bar swipe. sheet 也挂上：
++    // FLEX 的 sheet 有中/大两档，系统下滑只会先收成小卡片，用户要的是直接关掉。
++    [self addNavigationBarSwipeGesture];
+ }
+ 
+ - (void)viewWillAppear:(BOOL)animated {
+@@ -171,6 +164,10 @@
+ 
+ - (void)handleNavigationBarSwipe:(UISwipeGestureRecognizer *)sender {
+     if (sender.state == UIGestureRecognizerStateRecognized) {
++        // 上面还压着 alert / 选择页时先不抢，交给它自己处理
++        if (self.presentedViewController || self.isBeingDismissed) {
++            return;
++        }
+         [self.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+     }
+ }
+@@ -198,6 +195,19 @@
+     return NO;
+ }
+ 
++- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
++    if (gesture == self.interactivePopGestureRecognizer) {
++        return self.viewControllers.count > 1 &&
++               !self.isBeingPresented && !self.isBeingDismissed;
++    }
++    if (gesture == self.navigationBarSwipeGesture) {
++        return self.presentingViewController != nil &&
++               self.presentedViewController == nil &&
++               !self.isBeingDismissed;
++    }
++    return YES;
++}
++
+ - (void)_gestureRecognizedInteractiveHide:(UIPanGestureRecognizer *)sender {
+     if (sender.state == UIGestureRecognizerStateRecognized) {
+         BOOL show = self.canShowToolbar;
+diff --git a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
+--- a/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
++++ b/Classes/ObjectExplorers/FLEXObjectExplorerViewController.m
+@@ -295,12 +295,13 @@
+ }
+ 
+ - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1 shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)g2 {
++    // 左缘右滑返回优先：这里是「切换类层级」的左右滑，不能把系统返回手势抢掉。
++    if (g2 == self.navigationController.interactivePopGestureRecognizer) {
++        return YES;
++    }
++
+     // Prioritize important pan gestures over our swipe gesture
+     if ([g2 isKindOfClass:[UIPanGestureRecognizer class]]) {
+-        if (g2 == self.navigationController.interactivePopGestureRecognizer) {
+-            return NO;
+-        }
+-        
+         if (g2 == self.tableView.panGestureRecognizer) {
+             return NO;
+         }
+@@ -310,6 +311,15 @@
+ }
+ 
+ - (BOOL)gestureRecognizerShouldBegin:(UISwipeGestureRecognizer *)gesture {
++    // 屏幕左缘的右滑留给系统返回手势，避免同一次滑动既返回又切类层级
++    if (gesture.direction == UISwipeGestureRecognizerDirectionRight &&
++        self.navigationController.viewControllers.count > 1) {
++        CGPoint location = [gesture locationInView:self.view];
++        if (location.x <= 30) {
++            return NO;
++        }
++    }
++
+     // Don't allow swiping from the carousel
+     CGPoint location = [gesture locationInView:self.tableView];
+     if ([self.carousel hitTest:location withEvent:nil]) {

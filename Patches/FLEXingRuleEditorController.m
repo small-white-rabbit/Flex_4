@@ -10,6 +10,7 @@
 #import "FLEXingUnitEngine.h"
 #import "FLEXingMethodPickerController.h"
 #import "Shared/FLEXingAppConfig.h"
+#import "Shared/FLEXingNavigationController.h"
 #import "FLEXingHitStats.h"
 #import <CoreFoundation/CoreFoundation.h>
 
@@ -169,8 +170,8 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
                 picker.onSaved = ^(FLEXingRule *rule) {
                     [weakPresenter.ruleListVC reload];
                 };
-                UINavigationController *nav =
-                    [[UINavigationController alloc] initWithRootViewController:picker];
+                FLEXingNavigationController *nav =
+                    [[FLEXingNavigationController alloc] initWithRootViewController:picker];
                 nav.modalPresentationStyle = UIModalPresentationFormSheet;
                 [presenter presentViewController:nav animated:YES completion:nil];
             });

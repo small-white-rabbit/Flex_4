@@ -11,6 +11,7 @@
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
 #import "Shared/FLEXingUIStyle.h"
+#import "Shared/FLEXingNavigationController.h"
 #import "Shared/FLEXingNoticePanel.h"
 #import "Shared/FLEXingProcessIdentity.h"
 #import "Patches/FLEXingRuleInstaller.h"
@@ -523,7 +524,8 @@ static void FLEX4BetaOpenForceOpenLogsMenu(__kindof UITableViewController *host)
     if (host.navigationController) {
         [host.navigationController pushViewController:logs animated:YES];
     } else {
-        UINavigationController *navigationController = [[UINavigationController alloc] initWithRootViewController:logs];
+        FLEXingNavigationController *navigationController =
+            [[FLEXingNavigationController alloc] initWithRootViewController:logs];
         [(UIViewController *)host presentViewController:navigationController animated:YES completion:nil];
     }
 }
@@ -533,7 +535,8 @@ static void FLEX4BetaOpenForceOpenAppsMenu(__kindof UITableViewController *host)
     if (host.navigationController) {
         [host.navigationController pushViewController:forceOpenApps animated:YES];
     } else {
-        UINavigationController *navigationController = [[UINavigationController alloc] initWithRootViewController:forceOpenApps];
+        FLEXingNavigationController *navigationController =
+            [[FLEXingNavigationController alloc] initWithRootViewController:forceOpenApps];
         [(UIViewController *)host presentViewController:navigationController animated:YES completion:nil];
     }
 }

@@ -152,6 +152,11 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 @property (nonatomic, assign) NSUInteger searchGeneration;
 @property (nonatomic, strong) dispatch_queue_t searchQueue;
 @property (nonatomic, strong) UISearchController *searchController;
+// 批量选择：正常态「取消 / 批量选择」，批量态「退出批量 / 添加选中（N）」
+@property (nonatomic, strong) UIBarButtonItem *cancelItem;
+@property (nonatomic, strong) UIBarButtonItem *batchItem;
+@property (nonatomic, strong) UIBarButtonItem *exitBatchItem;
+@property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
 @end
 
 @implementation FLEXingMethodPickerController
@@ -172,11 +177,32 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     self.title = @"选择类 / 方法";
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ClassCell"];
+    // 批量选择用 iOS 13+ 原生编辑多选（勾选框 + 两指拖选），不挂自定义手势。
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    self.tableView.allowsMultipleSelection = NO;
 
     // 取消按钮
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+    _cancelItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
         target:self action:@selector(_cancel)];
+    self.navigationItem.leftBarButtonItem = _cancelItem;
+
+    // 批量选择按钮（只有搜索结果里有可选方法时才可用）
+    _batchItem = [[UIBarButtonItem alloc] initWithTitle:@"批量选择"
+                                                 style:UIBarButtonItemStylePlain
+                                                target:self
+                                                action:@selector(_enterBatchMode)];
+    _batchItem.enabled = NO;
+    _exitBatchItem = [[UIBarButtonItem alloc] initWithTitle:@"退出批量"
+                                                     style:UIBarButtonItemStylePlain
+                                                    target:self
+                                                    action:@selector(_exitBatchMode)];
+    _addSelectedItem = [[UIBarButtonItem alloc] initWithTitle:@"添加选中"
+                                                       style:UIBarButtonItemStyleDone
+                                                      target:self
+                                                     action:@selector(_commitBatchSelection)];
+    _addSelectedItem.enabled = NO;
+    self.navigationItem.rightBarButtonItem = _batchItem;
 
     // 搜索控制器
     _searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
@@ -196,6 +222,141 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 
 - (void)_cancel {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+// ─── 批量选择 ────────────────────────────────────────────────────────────────
+
+- (void)_enterBatchMode {
+    if (!self.treeMode || self.rows.count == 0 || self.tableView.editing) return;
+
+    [self.tableView setEditing:YES animated:YES];
+    self.navigationItem.leftBarButtonItem  = self.exitBatchItem;
+    self.navigationItem.rightBarButtonItem = self.addSelectedItem;
+    self.title = @"批量选择";
+    [self.tableView reloadData];
+    [self _updateBatchState];
+}
+
+- (void)_exitBatchMode {
+    if (!self.tableView.editing) return;
+
+    [self.tableView setEditing:NO animated:YES];
+    for (NSIndexPath *indexPath in [self.tableView.indexPathsForSelectedRows copy]) {
+        [self.tableView deselectRowAtIndexPath:indexPath animated:NO];
+    }
+    self.navigationItem.leftBarButtonItem  = self.cancelItem;
+    self.navigationItem.rightBarButtonItem = self.batchItem;
+    self.title = @"选择类 / 方法";
+    [self.tableView reloadData];
+    [self _updateBatchState];
+}
+
+- (void)_updateBatchState {
+    NSUInteger selectedCount = self.tableView.indexPathsForSelectedRows.count;
+    self.addSelectedItem.enabled = (selectedCount > 0);
+    self.addSelectedItem.title = selectedCount > 0
+        ? [NSString stringWithFormat:@"添加选中（%lu）", (unsigned long)selectedCount]
+        : @"添加选中";
+}
+
+/// 取某行对应的方法条目：批量态只有方法行可选，类行 / 占位行返回 nil。
+- (nullable _FLEXingMethodEntry *)_entryAtIndexPath:(NSIndexPath *)indexPath {
+    if (!self.treeMode) return nil;
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.rows.count) return nil;
+    _FLEXingPickerDisplayRow *row = self.rows[(NSUInteger)indexPath.row];
+    return row.isMethodRow ? row.method : nil;
+}
+
+/// 与「快速确认」页保存的规则完全同构（skip 动作 + 默认值 + ABI 已标记）。
+- (FLEXingRule *)_ruleForEntry:(_FLEXingMethodEntry *)entry {
+    FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:_bundleID];
+    rule.className     = [NSString stringWithFormat:@"%s", class_getName(entry.ownerClass)];
+    rule.selector      = entry.selectorName;
+    rule.typeEncoding  = entry.typeEncoding;
+    rule.isClassMethod = entry.isClassMethod;
+    rule.action        = FLEXingRuleActionSkip;
+    rule.valueType     = FLEXingRuleValueTypeForTypeEncoding(entry.typeEncoding);
+    rule.value         = FLEXingRuleDefaultValueForValueType(rule.valueType);
+    rule.abiValidated  = YES;
+    rule.name          = [NSString stringWithFormat:@"%@.%@", rule.className, rule.selector];
+    return rule;
+}
+
+- (void)_commitBatchSelection {
+    NSArray<NSIndexPath *> *selectedRows = self.tableView.indexPathsForSelectedRows;
+    if (selectedRows.count == 0) return;
+
+    NSMutableArray<FLEXingRule *> *rules = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSUInteger skipped = 0;
+
+    for (NSIndexPath *indexPath in [selectedRows sortedArrayUsingSelector:@selector(compare:)]) {
+        _FLEXingMethodEntry *entry = [self _entryAtIndexPath:indexPath];
+        if (!entry) continue;
+
+        // 与快速确认页一致：ABI 敏感签名装不上，直接跳过，不产生「保存成功但装不上」的规则。
+        FLEXingRuleValueType valueType = FLEXingRuleValueTypeForTypeEncoding(entry.typeEncoding);
+        if (valueType == FLEXingRuleValueTypeCGRect &&
+            !FLEXingRuleTypeEncodingIsCGRect(entry.typeEncoding)) {
+            skipped++;
+            continue;
+        }
+        if (valueType == FLEXingRuleValueTypeClass &&
+            (entry.typeEncoding.length == 0 || entry.typeEncoding.UTF8String[0] != '#')) {
+            skipped++;
+            continue;
+        }
+
+        FLEXingRule *rule = [self _ruleForEntry:entry];
+        NSString *key = [NSString stringWithFormat:@"%@|%@", rule.className, rule.selector];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [rules addObject:rule];
+    }
+
+    if (rules.count == 0) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"没有可添加的方法"
+            message:@"所选方法签名暂不支持生成规则。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    NSError *err = nil;
+    // 批量合并落盘：一次写盘、一次通知，避免逐条保存触发多次热重载卡主线程。
+    [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rules error:&err];
+    if (err) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"保存失败"
+            message:err.localizedDescription ?: @"未知错误"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+#if !FLEXING_MANAGER_APP
+    [[FLEXingRuleInstaller sharedInstaller] reloadRules];
+#endif
+
+    if (self.onSaved) self.onSaved(rules.firstObject);
+
+    UIViewController *presenter = self.presentingViewController;
+    NSUInteger addedCount = rules.count;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (skipped == 0 || !presenter || presenter.presentedViewController ||
+            presenter.view.window == nil) return;
+        // 关闭后再提示跳过的条数，避免在转场中间态弹窗。
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"部分方法已跳过"
+            message:[NSString stringWithFormat:@"已添加 %lu 条规则，%lu 条签名不支持已跳过。",
+                     (unsigned long)addedCount, (unsigned long)skipped]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 // ─── 类列表加载（后台线程枚举，主线程刷新）────────────────────────────────────
@@ -236,11 +397,14 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 
     if (tokens.count == 0) {
         // 空查询维持老行为：纯类名列表，点击进入该类完整方法列表。
+        // 类列表没有可选方法，直接退出批量态，避免勾选框挂在不可选的行上。
+        if (self.tableView.editing) [self _exitBatchMode];
         self.treeMode = NO;
         self.groups = @[];
         self.rows = nil;
         self.searchPending = NO;
         self.resultsTruncated = NO;
+        self.batchItem.enabled = NO;
         [self.tableView reloadData];
         return;
     }
@@ -352,6 +516,13 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
         }
     }
     self.rows = rows;
+
+    // 批量选择只在搜索结果里有方法行时可用
+    if (!self.tableView.editing) {
+        self.batchItem.enabled = (rows.count > 0);
+    } else {
+        [self _updateBatchState];
+    }
 }
 
 // ─── UITableViewDataSource / Delegate ────────────────────────────────────────
@@ -449,7 +620,33 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     return cell;
 }
 
+// 批量态：只有方法行可勾选，类行 / 占位行不可选。
+- (NSIndexPath *)tableView:(UITableView *)tv willSelectRowAtIndexPath:(NSIndexPath *)ip {
+    if (!tv.editing) return ip;
+    return [self _entryAtIndexPath:ip] ? ip : nil;
+}
+
+// iOS 13+ 两指拖选：本地已进入编辑多选态，直接放行并同步按钮文案。
+- (BOOL)tableView:(UITableView *)tv
+    shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)ip {
+    return [self _entryAtIndexPath:ip] != nil;
+}
+
+- (void)tableView:(UITableView *)tv
+    didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)ip {
+    [self _updateBatchState];
+}
+
+- (void)tableViewDidEndMultipleSelectionInteraction:(UITableView *)tv {
+    [self _updateBatchState];
+}
+
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    // 批量态不能 deselect，否则勾选会被自己立刻取消。
+    if (tv.editing) {
+        [self _updateBatchState];
+        return;
+    }
     [tv deselectRowAtIndexPath:ip animated:YES];
 
     // 空查询：老行为，进该类的完整方法列表。
@@ -478,6 +675,10 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
         return;
     }
     [self _pushMethodListForClassName:row.className];
+}
+
+- (void)tableView:(UITableView *)tv didDeselectRowAtIndexPath:(NSIndexPath *)ip {
+    if (tv.editing) [self _updateBatchState];
 }
 
 // ─── 跳转 ─────────────────────────────────────────────────────────────────────
@@ -519,7 +720,11 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 - (void)_pushConfirmWithEntry:(_FLEXingMethodEntry *)entry {
     FLEXingRuleQuickConfirmController *confirm =
         [[FLEXingRuleQuickConfirmController alloc] initWithEntry:entry bundleID:_bundleID];
-    confirm.onSaved = self.onSaved;
+    __weak typeof(self) weak = self;
+    confirm.onSaved = ^(FLEXingRule *rule) {
+        if (weak.onSaved) weak.onSaved(rule);
+        [weak dismissViewControllerAnimated:YES completion:nil];
+    };
     [self.navigationController pushViewController:confirm animated:YES];
 }
 

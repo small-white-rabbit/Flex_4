@@ -6,6 +6,7 @@
 #import "FLEXingRuleBridge.h"
 #import <UIKit/UIKit.h>
 #import "../Shared/FLEXingUIStyle.h"
+#import "../Shared/FLEXingNavigationController.h"
 #import "FLEXingRuleEditorController.h"
 #import "FLEXingRuleInstaller.h"
 #import "FLEXingRuleStore.h"
@@ -945,7 +946,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             if (host.navigationController) {
                 [host.navigationController pushViewController:vc animated:YES];
             } else {
-                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                UINavigationController *nav = [[FLEXingNavigationController alloc] initWithRootViewController:vc];
                 [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
             }
         };
@@ -976,7 +977,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             if (host.navigationController) {
                 [host.navigationController pushViewController:vc animated:YES];
             } else {
-                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                UINavigationController *nav = [[FLEXingNavigationController alloc] initWithRootViewController:vc];
                 [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
             }
         };
@@ -1003,7 +1004,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             if (host.navigationController) {
                 [host.navigationController pushViewController:vc animated:YES];
             } else {
-                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                UINavigationController *nav = [[FLEXingNavigationController alloc] initWithRootViewController:vc];
                 [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
             }
         };
@@ -1030,7 +1031,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             if (host.navigationController) {
                 [host.navigationController pushViewController:vc animated:YES];
             } else {
-                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                UINavigationController *nav = [[FLEXingNavigationController alloc] initWithRootViewController:vc];
                 [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
             }
         };
@@ -1127,7 +1128,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             [strongCenter.navigationController pushViewController:picker animated:YES];
         } else {
             UINavigationController *nav =
-                [[UINavigationController alloc] initWithRootViewController:picker];
+                [[FLEXingNavigationController alloc] initWithRootViewController:picker];
             nav.modalPresentationStyle = UIModalPresentationFormSheet;
             [strongCenter presentViewController:nav animated:YES completion:nil];
         }
@@ -1148,7 +1149,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         }
     };
 
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:center];
+    UINavigationController *nav = [[FLEXingNavigationController alloc] initWithRootViewController:center];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
     [self _presentSafely:nav onHost:host];
 }
@@ -1376,7 +1377,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             [[FLEXingViewEngine sharedEngine] applyDeferredRulesToView:view];
         };
         UINavigationController *navigationController =
-            [[UINavigationController alloc] initWithRootViewController:detail];
+            [[FLEXingNavigationController alloc] initWithRootViewController:detail];
         [self _presentSafely:navigationController onHost:host];
     }]];
 
@@ -1445,7 +1446,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     };
 
     UINavigationController *navigationController =
-        [[UINavigationController alloc] initWithRootViewController:picker];
+        [[FLEXingNavigationController alloc] initWithRootViewController:picker];
     navigationController.modalPresentationStyle = UIModalPresentationFormSheet;
     [self _presentSafely:navigationController onHost:host];
 }
@@ -1818,7 +1819,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     };
 
     UINavigationController *navigationController =
-        [[UINavigationController alloc] initWithRootViewController:picker];
+        [[FLEXingNavigationController alloc] initWithRootViewController:picker];
 
     // 分析结果可能漏掉一些方法（例如方法定义在非视图类上）。提供跳转到 FLEX
     // 原生完整方法列表的兜底入口，避免"找不到就没办法"。
@@ -2163,7 +2164,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     if (host.navigationController) {
         [host.navigationController pushViewController:detail animated:YES];
     } else {
-        UINavigationController *nav = [[UINavigationController alloc]
+        FLEXingNavigationController *nav = [[FLEXingNavigationController alloc]
             initWithRootViewController:detail];
         [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
     }
@@ -2481,7 +2482,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
     // 直接引用同 dylib 内已声明的类方法；NSClassFromString 仅用于给出友好提示。
     UIViewController *scout = [FLEXingGlobalAdScoutController scoutController];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:scout];
+    UINavigationController *nav = [[FLEXingNavigationController alloc] initWithRootViewController:scout];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
     [host presentViewController:nav animated:YES completion:nil];
 }

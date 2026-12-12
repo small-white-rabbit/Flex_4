@@ -12,6 +12,7 @@
 #import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingShareCenter.h"
 #import "../Shared/FLEXingShareInbox.h"
+#import "../Shared/FLEXingNavigationController.h"
 
 /// 把 App 名转成可安全用于文件名的片段：去掉路径分隔符与非法字符，保留中文。
 /// 全部导出不使用它，文件名保持 FLEXingRules-日期.json 不变。
@@ -323,7 +324,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     };
 
     UINavigationController *navigation =
-        [[UINavigationController alloc] initWithRootViewController:picker];
+        [[FLEXingNavigationController alloc] initWithRootViewController:picker];
     navigation.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:navigation animated:YES completion:nil];
 }

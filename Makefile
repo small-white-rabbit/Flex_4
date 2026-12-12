@@ -34,6 +34,13 @@ ifneq ($(wildcard $(FLEX_GLOBAL_AD_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_GLOBAL_AD_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_GLOBAL_AD_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 多级页面手势：左缘右滑返回（对象浏览器原本的左右滑切类层级会抢走边缘手势）
+# + 导航栏下滑直接关闭 FLEX 弹窗（sheet 有中/大两档时系统下滑只会先收窄）。
+FLEX_SWIPE_BACK_PATCH := $(CURDIR)/tools/flex-swipe-back.patch
+ifneq ($(wildcard $(FLEX_SWIPE_BACK_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SWIPE_BACK_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SWIPE_BACK_PATCH) >/dev/null 2>&1 || true)
+endif
+
 # 只保留 plist 生成脚本：其余历史兼容脚本的效果已固化进源码，
 # 构建期不再对 Tweak.xm / Shared 做文本注入（1.7.29 清理）。
 ifneq ($(wildcard tools/flex4-autoflex-option-a.py),)
@@ -47,6 +54,7 @@ TWEAK_NAME = FLEXing
 $(TWEAK_NAME)_GENERATOR = internal
 $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
+	Shared/FLEXingNavigationController.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
@@ -129,6 +137,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingUsageViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
+	Shared/FLEXingNavigationController.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingAppEnumerator.m \
 	Shared/FLEXingNoticePanel.m \
