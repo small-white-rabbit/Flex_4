@@ -115,6 +115,35 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
 
 #pragma mark - 引擎
 
+/// 私有方法必须在这里显式声明：ObjC 对「先调用后定义」的私有方法会按 id 返回值
+/// 做隐式推断，返回 BOOL 的方法被当成对象指针读会得到错误结果。CR 编译期 -w 把
+/// 警告压掉了，运行期照样出错——所以不靠警告，靠声明。
+@interface FLEXingAdProbeEngine ()
+- (void)_disarmAll;
+- (FLEXingRule *)_ruleForStep:(NSDictionary<NSString *, id> *)step;
+- (BOOL)_installArmedStep:(NSInteger)index;
+- (NSArray<NSDictionary<NSString *, id> *> *)_discoverColdStepsForBundle:(NSString *)bundleID;
+- (void)_startBaselineWatch;
+- (void)_baselineTickWithStart:(NSDate *)start;
+- (void)_handleVerdict:(FLEXingAdProbeVerdict)verdict detail:(NSString *)detail;
+- (void)_handleBaselineVerdict:(FLEXingAdProbeVerdict)verdict detail:(NSString *)detail;
+- (void)_retryBaselineOrGiveUp:(NSString *)reason;
+- (void)_handleProbeVerdict:(FLEXingAdProbeVerdict)verdict detail:(NSString *)detail;
+- (void)_handleConfirmArmVerdict:(FLEXingAdProbeVerdict)verdict detail:(NSString *)detail;
+- (void)_handleConfirmOffVerdict:(FLEXingAdProbeVerdict)verdict detail:(NSString *)detail;
+- (void)_finishWithoutConfirm:(NSInteger)index;
+- (void)_advanceOrGiveUpWithReason:(NSString *)reason;
+- (BOOL)_spendAndRelaunch;
+- (void)_runHotProbes;
+- (CGFloat)_areaPercentOfAnchor:(UIView *)anchor;
+- (void)_appendStepToJournal:(NSDictionary<NSString *, id> *)step;
+- (void)_runHotStepAtIndex:(NSInteger)index anchor:(UIView *)anchor;
+- (BOOL)_applyBoolFlips:(UIView *)anchor;
+- (void)_revertBoolFlips;
+- (void)_goColdWithReason:(NSString *)reason;
+- (void)_promoteStep:(NSDictionary<NSString *, id> *)step partial:(BOOL)partial detail:(NSString *)detail;
+@end
+
 @implementation FLEXingAdProbeEngine {
     NSString *_bundleID;
     BOOL _running;
@@ -128,6 +157,8 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
     /// 这份迟到的结论必须丢掉，否则会拿基线轮的结论去跑探测轮的分支。
     NSInteger _observationStage;
     BOOL _hotStarted;
+    /// 热候选在 steps 里的起始下标（冷候选可能已经排在前面，不能写死 0）。
+    NSInteger _hotBaseIndex;
 }
 
 + (instancetype)sharedEngine {
@@ -283,7 +314,7 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
     rule.detectionConfidence = 90;
     rule.executionSafety = FLEXingAdExecutionSafetyPass;
 
-    if (kind == FLEXingAdProbeKindFinishCountdown || kind == FLEXingAdProbeKindActivateControl) {
+    if (kind == FLEXingAdProbeKindFinishCountdown || kind == FLEXingAdProbeKindActivateSkipControl) {
         rule.layer = FLEXingRuleLayerL2;
         rule.action = (kind == FLEXingAdProbeKindFinishCountdown)
             ? FLEXingRuleActionFinishCountdown : FLEXingRuleActionActivateControl;
@@ -754,7 +785,7 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
     FLEXingAdProbeJournal *journal = [FLEXingAdProbeJournal sharedJournal];
     UIView *anchor = [FLEXingAdProbeOracle adAnchor];
     if (!anchor) {
-        [journal noteStepResultAtIndex:0 state:FLEXingAdProbeStepStateFailed note:@"没有可用的广告锚点，转冷通道"];
+        [_hotLog addObject:@"没有可用锚点，跳过热通道"];
         [self _goColdWithReason:@"无锚点"];
         return;
     }
@@ -771,6 +802,7 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
         [kept addObject:step];
     }
     [journal setSteps:kept];
+    _hotBaseIndex = (NSInteger)kept.count;
 
     NSMutableArray<NSDictionary *> *steps = [NSMutableArray array];
     [steps addObject:FLEXingAdProbeHotStep(FLEXingAdProbeKindFinishCountdown, @"FinishSplash(S2→S1)")];
@@ -781,7 +813,7 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
         mutable[@"cls"] = cls;
         [self _appendStepToJournal:mutable];
     }
-    [self _runHotStepAtIndex:0 anchor:anchor];
+    [self _runHotStepAtIndex:_hotBaseIndex anchor:anchor];
 }
 
 - (CGFloat)_areaPercentOfAnchor:(UIView *)anchor {

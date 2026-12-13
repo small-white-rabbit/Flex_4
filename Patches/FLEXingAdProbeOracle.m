@@ -122,6 +122,16 @@ static NSArray<FLEXingAdProbeCandidate *> *FLEXingAdProbeAllCandidates(UIWindow 
 
 #pragma mark - Oracle
 
+@interface FLEXingAdProbeOracle ()
+/// 显式声明：BOOL 返回值的方法若靠隐式推断会被当成 id，读数必然错。
++ (BOOL)_hasIntentFromSummary:(NSDictionary<NSString *, id> *)summary;
+- (void)_tickWithToken:(NSInteger)token
+                 start:(NSDate *)start
+                window:(NSTimeInterval)window
+             lastState:(FLEXingAdPresenceState)lastState;
+- (void)_finishWithToken:(NSInteger)token elapsed:(NSTimeInterval)elapsed;
+@end
+
 @implementation FLEXingAdProbeOracle {
     NSInteger _token;
     NSTimeInterval _firstAdAt;
