@@ -10,13 +10,6 @@
 //    P0：跳过（不调用原实现，返回值整块置零）
 //    P1：改返回值、原方法后改返回值；规则值写回出错连续 5 次自动停用
 //    P2：改参数（任意参数号）；条件拦截（条件不满足时原样调用原实现）
-    /// 不调用原实现；返回规则值（void 方法等同跳过）。
-    FLEXingForwardActionReturnValue = 1,
-    /// 先调用原实现（参数原样透传），再用规则值覆盖返回值。原实现抛出的异常照常向上抛。
-    FLEXingForwardActionCallOrigThenOverride = 2,
-    /// 把第 argumentIndex 个参数（从 1 起）改成规则值后调用原实现，返回原实现的返回值。
-    /// 结构体参数不能改；指针 / C 字符串 / SEL / Block 参数只能改成 nil / 0。
-    FLEXingForwardActionSetArgument = 3,
 //
 //  约束：
 //    · 只在注入侧编译（Manager App 不编译本文件）。
@@ -36,6 +29,13 @@ NS_ASSUME_NONNULL_BEGIN
 typedef NS_ENUM(NSInteger, FLEXingForwardAction) {
     /// 不调用原实现；返回值按 methodReturnLength 整块置零（void 方法什么都不做）。
     FLEXingForwardActionSkip = 0,
+    /// 不调用原实现；返回规则值（void 方法等同跳过）。
+    FLEXingForwardActionReturnValue = 1,
+    /// 先调用原实现（参数原样透传），再用规则值覆盖返回值。原实现抛出的异常照常向上抛。
+    FLEXingForwardActionCallOrigThenOverride = 2,
+    /// 把第 argumentIndex 个参数（从 1 起）改成规则值后调用原实现，返回原实现的返回值。
+    /// 结构体参数不能改；指针 / C 字符串 / SEL / Block 参数只能改成 nil / 0。
+    FLEXingForwardActionSetArgument = 3,
 };
 
 #ifdef __cplusplus
