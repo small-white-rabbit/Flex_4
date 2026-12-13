@@ -425,10 +425,10 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
                          completion:(void (^)(NSInteger rulesAdded, NSError * _Nullable error))completion {
     NSTimeInterval timeout = request.timeoutInterval > 0 ? request.timeoutInterval : 30.0;
     __weak typeof(self) weakSelf = self;
-    [FLEXingNetBrokerFetch:request.URL.absoluteString
-                   headers:[request allHTTPHeaderFields]
-                   timeout:timeout
-                completion:^(NSInteger statusCode, NSDictionary *responseHeaders, NSData *data, NSError *brokerError) {
+    FLEXingNetBrokerFetch(request.URL.absoluteString,
+                          [request allHTTPHeaderFields],
+                          timeout,
+                          ^(NSInteger statusCode, NSDictionary *responseHeaders, NSData *data, NSError *brokerError) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
 
@@ -453,7 +453,7 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
                                      headers:responseHeaders
                                         data:data
                                   completion:completion];
-    }];
+    });
 }
 
 - (void)_finishFetchSubscription:(FLEXingSubscription *)sub
