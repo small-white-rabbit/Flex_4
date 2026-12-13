@@ -2256,7 +2256,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
 
     // 订阅行：同样是「转为本地」+ 复制，不提供删除/置顶/改动作。
+    // 已被本地规则覆盖时不再提供接管，避免重复生成一条同目标本地规则。
     if (rule.source == FLEXingRuleSourceSubscribed) {
+        BOOL coveredByLocal = [rule.displayConflictNote containsString:@"本地规则优先"];
         __weak typeof(self) weakSelf = self;
         return [UIContextMenuConfiguration configurationWithIdentifier:nil
                                                        previewProvider:nil
