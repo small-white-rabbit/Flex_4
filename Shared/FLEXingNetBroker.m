@@ -18,6 +18,8 @@ NSString * const FLEXingNetBrokerRequestNotification =
     @"com.github.devnoname120.flexing.netbroker.request";
 NSString * const FLEXingNetBrokerResponseNotification =
     @"com.github.devnoname120.flexing.netbroker.response";
+NSString * const FLEXingNetBrokerHeartbeatNotification =
+    @"com.github.devnoname120.flexing.netbroker.heartbeat";
 
 static NSString * const kFLEXingNetBrokerRequestSuffix  = @".req.json";
 static NSString * const kFLEXingNetBrokerResponseSuffix = @".res.json";
@@ -365,6 +367,7 @@ static void FLEXingNetBrokerServePendingRequests(void) {
 }
 
 static NSMutableArray<dispatch_source_t> *gFLEXingNetBrokerWatchers = nil;
+static NSMutableArray<dispatch_source_t> *gFLEXingNetBrokerTimers = nil;
 static NSTimeInterval gFLEXingNetBrokerLastScan = 0;
 
 /// Darwin 通知和 vnode 事件可能连续到达（我们自己的写文件也会触发 vnode），
@@ -433,6 +436,22 @@ void FLEXingNetBrokerStartServerIfNeeded(void) {
         for (NSString *directory in FLEXingNetBrokerDirectories()) {
             FLEXingNetBrokerWatchDirectory(directory);
         }
+
+        // 每 5 秒广播一次心跳：管理 App 的「检测实时心跳」靠它判断插件是否
+        // 真的跑在 SpringBoard 里，不依赖对共享目录的写入权限。
+        gFLEXingNetBrokerTimers = [NSMutableArray array];
+        dispatch_source_t heartbeatTimer =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gFLEXingNetBrokerServerQueue);
+        dispatch_source_set_timer(heartbeatTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  5ull * NSEC_PER_SEC,
+                                  1ull * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(heartbeatTimer, ^{
+            FLEXingNetBrokerPostDarwin(FLEXingNetBrokerHeartbeatNotification);
+        });
+        dispatch_resume(heartbeatTimer);
+        [gFLEXingNetBrokerTimers addObject:heartbeatTimer];
+
         dispatch_async(gFLEXingNetBrokerServerQueue, ^{
             // 启动即落心跳：客户端超时时能区分「服务没装」和「服务在线但没回」。
             FLEXingNetBrokerWriteHeartbeat();

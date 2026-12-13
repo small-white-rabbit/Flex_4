@@ -24,6 +24,9 @@ extern "C" {
 
 extern NSString * const FLEXingNetBrokerRequestNotification;
 extern NSString * const FLEXingNetBrokerResponseNotification;
+/// SpringBoard 侧每 5 秒广播一次，用于判断插件是否真的运行在 SpringBoard 里
+/// （不依赖文件写入，可区分「没注入」和「写目录被沙盒拒绝」）。
+extern NSString * const FLEXingNetBrokerHeartbeatNotification;
 
 /// 启动 SpringBoard 侧代发服务（幂等）。只在 SpringBoard 进程里生效，其余进程直接返回。
 void FLEXingNetBrokerStartServerIfNeeded(void);

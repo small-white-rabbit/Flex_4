@@ -36,6 +36,17 @@ static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
     return [NSString stringWithFormat:@"每 %ld 天", (long)MAX(1.0, interval / 86400.0)];
 }
 
+/// 实时心跳检测的接收标记（SpringBoard 侧每 5 秒广播一次 Darwin 通知）。
+static BOOL FLEXingSubscriptionHeartbeatReceived = NO;
+
+static void FLEXingSubscriptionHeartbeatCallback(CFNotificationCenterRef center,
+                                                 void *observer,
+                                                 CFNotificationName name,
+                                                 const void *object,
+                                                 CFDictionaryRef userInfo) {
+    FLEXingSubscriptionHeartbeatReceived = YES;
+}
+
 @interface FLEXingSubscriptionSwitch : UISwitch
 @property (nonatomic, copy) NSString *subscriptionUUID;
 @end
@@ -173,12 +184,44 @@ static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
     NSString *writable = [info[@"writableDirectory"] isKindOfClass:NSString.class]
         ? info[@"writableDirectory"] : @"";
 
-    [self showAlert:@"网络代理诊断"
-             message:[NSString stringWithFormat:
-                      @"SpringBoard 代发：%@\n\n本 App 写入目录：%@\n\n候选目录：\n%@",
-                      serverLine,
-                      writable.length > 0 ? writable : @"（全部不可写）",
-                      [directories componentsJoinedByString:@"\n"]]];
+    NSString *baseMessage = [NSString stringWithFormat:
+        @"SpringBoard 代发：%@\n\n本 App 写入目录：%@\n\n候选目录：\n%@",
+        serverLine,
+        writable.length > 0 ? writable : @"（全部不可写）",
+        [directories componentsJoinedByString:@"\n"]];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"网络代理诊断"
+                                                                   message:baseMessage
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"检测实时心跳"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf listenForBrokerHeartbeat];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)listenForBrokerHeartbeat {
+    FLEXingSubscriptionHeartbeatReceived = NO;
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(center, NULL, FLEXingSubscriptionHeartbeatCallback,
+                                    (__bridge CFStringRef)FLEXingNetBrokerHeartbeatNotification,
+                                    NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        CFNotificationCenterRemoveObserver(center, NULL,
+                                           (__bridge CFStringRef)FLEXingNetBrokerHeartbeatNotification,
+                                           NULL);
+        BOOL received = FLEXingSubscriptionHeartbeatReceived;
+        [weakSelf showAlert:(received ? @"SpringBoard 已加载插件" : @"未收到实时心跳")
+                    message:(received
+                        ? @"插件正在 SpringBoard 中运行。如果仍没有 server.status.json，说明是共享目录写入被沙盒拒绝，请把该结果告诉我。"
+                        : @"6 秒内没有收到插件心跳，说明插件没有在 SpringBoard 里运行（注入或过滤器问题），与网络无关。")];
+    });
 }
 
 #pragma mark - Subscriptions
