@@ -3,6 +3,18 @@ name: Build rootful DEB
 on:
   push:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish the package to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      publish_release:
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -65,7 +77,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ inputs.publish_release == true }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: rootful-${{ github.run_number }}

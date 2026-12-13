@@ -35,6 +35,20 @@ on:
         required: false
         default: true
         type: boolean
+  workflow_call:
+    inputs:
+      runner:
+        required: false
+        default: 'macos-15'
+        type: string
+      flex_ref:
+        required: false
+        default: 'master'
+        type: string
+      publish_release:
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: build-roothide-deb-${{ github.ref }}
