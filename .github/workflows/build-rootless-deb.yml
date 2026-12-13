@@ -26,12 +26,25 @@ jobs:
           libgcuniversal: true
           libgcuniversal-src: 'MrGcGamer/LibGcUniversalDocumentation'
           libgcuniversal-branch: 'master'
-          altlist: true
-          altlist-src: 'opa334/AltList'
-          altlist-branch: 'main'
 
       - name: Build rootless package
         run: make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Verify rootless package architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="$(find packages -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          if [ -z "$deb" ]; then
+            echo "::error::No rootless DEB was produced"
+            exit 1
+          fi
+          arch="$(dpkg-deb -f "$deb" Architecture)"
+          if [ "$arch" != "iphoneos-arm64" ]; then
+            echo "::error::Expected iphoneos-arm64, got $arch"
+            exit 1
+          fi
+          echo "OK: $deb ($arch)"
 
       - name: Upload DEB artifacts
         uses: actions/upload-artifact@v4

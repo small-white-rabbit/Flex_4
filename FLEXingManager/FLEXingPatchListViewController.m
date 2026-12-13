@@ -13,6 +13,7 @@
 #import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingShareCenter.h"
+#import "../Shared/FLEXingRuleDisplayCell.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
@@ -207,6 +208,9 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, assign) NSUInteger reloadGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
+/// 上次重建列表时的上下文，用于判断返回列表时是否真的需要 reloadData。
+@property (nonatomic, copy) NSString *lastBuiltSelectedBundleID;
+@property (nonatomic, copy) NSString *lastBuiltQuery;
 // 长按分组头拖动排序
 @property (nonatomic, strong) UILongPressGestureRecognizer *sectionReorderGesture;
 @property (nonatomic, copy) NSString *draggingSectionBundleID;
@@ -236,10 +240,12 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 - (void)toggleFlexQuickControlHidden;
 - (void)rebuildWheel;
 - (void)wheelDidSelectIndex:(NSInteger)index;
-- (void)reloadRulesFromStore;
+- (void)reloadRulesFromStorePreservingScroll:(BOOL)preserveScroll;
 - (void)applyInstallStatusesFromStats;
 - (void)scheduleContainerImportIfNeeded;
 - (void)scheduleHitStatsLoadIfNeeded;
+- (void)reloadVisibleRuleRows;
+- (void)restoreScrollOffset:(CGPoint)offset;
 /// 切到指定 App 但保留当前关键词：用于「搜索命中在其它 App」时的跳转。
 - (void)switchToBundleKeepingQuery:(NSString *)bundleID;
 - (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name;
@@ -989,7 +995,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self reloadRules];
+    // 从规则详情返回：尽量只刷新可见行；确实要重建时也保持滚动位置。
+    [self reloadRulesFromStorePreservingScroll:YES];
+    [self scheduleContainerImportIfNeeded];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -1004,10 +1012,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                      withHorizontalFittingPriority:UILayoutPriorityRequired
                                            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
     if (fabs(header.frame.size.height - fittingSize.height) > 0.5) {
+        // 重设 tableHeaderView 会让 contentOffset 跳动，先记下再恢复。
+        CGPoint offset = self.tableView.contentOffset;
         CGRect frame = header.frame;
         frame.size.height = fittingSize.height;
         header.frame = frame;
         self.tableView.tableHeaderView = header; // 触发 tableView 更新布局
+        self.tableView.contentOffset = offset;
     }
 }
 
@@ -1047,13 +1058,24 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)reloadRules {
     // 先用内存数据立即刷新，容器导入与命中统计全部转到后台，避免进页面卡顿。
-    [self reloadRulesFromStore];
+    [self reloadRulesFromStorePreservingScroll:NO];
     [self scheduleContainerImportIfNeeded];
 }
 
-- (void)reloadRulesFromStore {
+- (void)reloadRulesFromStorePreservingScroll:(BOOL)preserveScroll {
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
-    self.allRules = [store allLocalRules] ?: @[];
+    NSArray<FLEXingRule *> *newRules = [store allLocalRules] ?: @[];
+
+    // 从详情返回时，如果规则内容、选中 App、搜索词都没变，就不要 reloadData：
+    // reloadData + tableHeaderView 重新拟合是返回跳动的根源。
+    BOOL contextSame = self.sections != nil &&
+        (self.lastBuiltSelectedBundleID == self.selectedBundleID ||
+         [self.lastBuiltSelectedBundleID isEqualToString:self.selectedBundleID]) &&
+        (self.lastBuiltQuery == self.query ||
+         [self.lastBuiltQuery isEqualToString:self.query]);
+    BOOL canSkipReload = contextSame && [self rulesContentUnchanged:newRules];
+
+    self.allRules = newRules;
     // 本次运行见过规则的 App 全部记住：规则删空后滚轮仍保留入口，
     // 直到管理 App 下次冷启动才按「只显示有规则的 App」重新收敛。
     if (!self.sessionRetainedBundleIDs) self.sessionRetainedBundleIDs = [NSMutableSet set];
@@ -1063,12 +1085,48 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         }
     }
     [self applyInstallStatusesFromStats];
-    // 必须在 rebuildWheel 之前判定：自动切换要改 selectedBundleID，
-    // 滚轮随后按它定位索引，否则会先按旧选中项渲染再跳，出现一次闪动。
-    [self detectRuleChangesAndAutoSelect];
-    [self rebuildWheel];
-    [self rebuildSections];
+
+    if (canSkipReload) {
+        // 只刷新可见行的命中 / 状态文本，滚动位置完全不动。
+        [self reloadVisibleRuleRows];
+    } else {
+        CGPoint savedOffset = self.tableView.contentOffset;
+        // 必须在 rebuildWheel 之前判定：自动切换要改 selectedBundleID，
+        // 滚轮随后按它定位索引，否则会先按旧选中项渲染再跳，出现一次闪动。
+        [self detectRuleChangesAndAutoSelect];
+        [self rebuildWheel];
+        [self rebuildSections];
+        if (preserveScroll) [self restoreScrollOffset:savedOffset];
+    }
     [self scheduleHitStatsLoadIfNeeded];
+}
+
+- (BOOL)rulesContentUnchanged:(NSArray<FLEXingRule *> *)newRules {
+    if (newRules.count != self.allRules.count) return NO;
+    for (NSUInteger i = 0; i < newRules.count; i++) {
+        if (![[newRules[i] toDictionary] isEqualToDictionary:[self.allRules[i] toDictionary]]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// reloadData 之后把滚动位置钳制回原来的 offset，避免列表跳回顶部或错位。
+- (void)restoreScrollOffset:(CGPoint)offset {
+    [self.tableView layoutIfNeeded];
+    UIEdgeInsets inset = self.tableView.adjustedContentInset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = MAX(minY, self.tableView.contentSize.height - self.tableView.bounds.size.height + inset.bottom);
+    offset.y = MIN(MAX(offset.y, minY), maxY);
+    [self.tableView setContentOffset:offset animated:NO];
+}
+
+- (void)reloadVisibleRuleRows {
+    NSArray<NSIndexPath *> *visibleRows = self.tableView.indexPathsForVisibleRows;
+    if (visibleRows.count > 0) {
+        [self.tableView reloadRowsAtIndexPaths:visibleRows
+                              withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 
 /// 注入侧回写的装载状态（hits.json 里的 status）回填到内存规则上。
@@ -1100,7 +1158,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         if (imported > 0) {
             NSLog(@"[FlexPatch] 已导入 %lu 条在目标 App 内新建的规则", (unsigned long)imported);
         }
-        [strongSelf reloadRulesFromStore];
+        [strongSelf reloadRulesFromStorePreservingScroll:YES];
     }];
 }
 
@@ -1121,12 +1179,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             strongSelf.lastHitStatsLoadTime = CFAbsoluteTimeGetCurrent();
             strongSelf.hitStatsByBundle = stats;
             [strongSelf applyInstallStatusesFromStats];
-            // 只刷新可见行，避免整表重载打断滚动。
-            NSArray<NSIndexPath *> *visibleRows = strongSelf.tableView.indexPathsForVisibleRows;
-            if (visibleRows.count > 0) {
-                [strongSelf.tableView reloadRowsAtIndexPaths:visibleRows
-                                            withRowAnimation:UITableViewRowAnimationNone];
-            }
+            [strongSelf reloadVisibleRuleRows];
         });
     });
 }
@@ -1207,7 +1260,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)rulesDidSync:(NSNotification *)notification {
     // AppDelegate 已在后台完成容器导入，这里只重读内存即可，避免重复扫容器。
-    [self reloadRulesFromStore];
+    [self reloadRulesFromStorePreservingScroll:YES];
 }
 
 - (void)rebuildSections {
@@ -1293,6 +1346,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     self.sections = sections;
     [self.tableView reloadData];
+    self.lastBuiltSelectedBundleID = self.selectedBundleID;
+    self.lastBuiltQuery = self.query;
     [self updateSummary];
 }
 
@@ -1809,6 +1864,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     return FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
 }
 
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 规则行固定三行高度；空态 / 跨 App 命中行继续自适应。
+    if (self.sections.count > 0) return [FLEXingRuleDisplayCell rowHeight];
+    return UITableViewAutomaticDimension;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (self.sections.count == 0) {
         if (self.crossAppHits.count > 0 && indexPath.row < (NSInteger)self.crossAppHits.count) {
@@ -1845,9 +1906,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
 
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RuleCell"];
+    FLEXingRuleDisplayCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RuleCell"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RuleCell"];
+        cell = [[FLEXingRuleDisplayCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                             reuseIdentifier:@"RuleCell"];
     }
 
     NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
@@ -1860,15 +1922,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         ? [NSString stringWithFormat:@"%@.%@", className, rule.selector]
         : className;
 
-    // 第一行名称；第二行值类型 + 具体 selector；第三行动作（及命中 / 条件 / 状态）。
-    cell.textLabel.text = rule.name.length > 0 ? rule.name : target;
-    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    cell.textLabel.numberOfLines = 1;
-    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    // 第一行名称；第二行值类型 + 具体 selector（超长自动滚动）；第三行动作与命中。
+    cell.nameLabel.text = rule.name.length > 0 ? rule.name : target;
     if (rule.pinned && rule.enabled) {
-        cell.textLabel.textColor = UIColor.systemOrangeColor;
+        cell.nameLabel.textColor = UIColor.systemOrangeColor;
     } else {
-        cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
+        cell.nameLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
     }
     // 底色只标识置顶：浅橙。
     cell.backgroundColor = rule.pinned
@@ -1913,12 +1972,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [thirdParts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (statusText.length > 0) [thirdParts addObject:statusText];
 
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@",
-                                 secondLine, [thirdParts componentsJoinedByString:@" · "]];
-    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor
+    [cell setTargetText:secondLine];
+    cell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
+    cell.actionLabel.textColor = failed ? UIColor.systemRedColor
         : (waiting ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor);
-    cell.detailTextLabel.numberOfLines = 2;
 
     FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];
     toggle.ruleUUID = rule.ruleUUID;

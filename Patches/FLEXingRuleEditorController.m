@@ -11,6 +11,7 @@
 #import "FLEXingMethodPickerController.h"
 #import "Shared/FLEXingAppConfig.h"
 #import "Shared/FLEXingNavigationController.h"
+#import "Shared/FLEXingRuleDisplayCell.h"
 #import "FLEXingHitStats.h"
 #import <CoreFoundation/CoreFoundation.h>
 
@@ -206,7 +207,6 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     [super viewDidLoad];
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
     // 规则行改为三行（名称 / 值类型+selector / 动作），需要自适应行高。
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 76;
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ConfigCell"];
 
@@ -257,7 +257,15 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     for (FLEXingRule *rule in loaded) if (!rule.pinned) [ordered addObject:rule];
     self.rules = ordered;
     [self _applyHitStats];
+    // 从规则详情返回时保持滚动位置，避免长列表跳回顶部。
+    CGPoint offset = self.tableView.contentOffset;
     [self.tableView reloadData];
+    [self.tableView layoutIfNeeded];
+    UIEdgeInsets inset = self.tableView.adjustedContentInset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = MAX(minY, self.tableView.contentSize.height - self.tableView.bounds.size.height + inset.bottom);
+    offset.y = MIN(MAX(offset.y, minY), maxY);
+    [self.tableView setContentOffset:offset animated:NO];
 }
 
 // 跨进程命中统计：注入侧每 2 秒落盘，这里读出来贴到规则上。
@@ -331,18 +339,19 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     }
 
     // ── section 1：规则列表（原逻辑）────────────────────────────────────────
-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"RuleCell"];
+    FLEXingRuleDisplayCell *cell = [tv dequeueReusableCellWithIdentifier:@"RuleCell"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                      reuseIdentifier:@"RuleCell"];
+        cell = [[FLEXingRuleDisplayCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                             reuseIdentifier:@"RuleCell"];
     }
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessoryView = nil;
 
     if (self.rules.count == 0) {
-        cell.textLabel.text = @"暂无规则";
-        cell.detailTextLabel.text = @"点击右上角 + 快速新建";
-        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.nameLabel.text = @"暂无规则";
+        cell.nameLabel.textColor = UIColor.secondaryLabelColor;
+        [cell setTargetText:nil];
+        cell.actionLabel.text = @"点击右上角 + 快速新建";
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
@@ -358,10 +367,8 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
         : className;
     NSString *baseName = rule.name.length > 0 ? rule.name :
         [NSString stringWithFormat:@"[%@] %@", layerTag, target];
-    // 第一行名称；第二行值类型 + 具体 selector；第三行动作（及命中 / 条件 / 状态）。
-    cell.textLabel.text = baseName;
-    cell.textLabel.numberOfLines = 1;
-    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    // 第一行名称；第二行值类型 + 具体 selector（超长自动滚动）；第三行动作与命中。
+    cell.nameLabel.text = baseName;
 
     // 状态显示（统一走文案映射，避免这里显示 installed、别处显示已安装）
     NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
@@ -385,20 +392,18 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     }
     [thirdParts addObject:layerTag];
     if (status.length > 0) [thirdParts addObject:status];
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@",
-                                 secondLine, [thirdParts componentsJoinedByString:@" · "]];
-    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    cell.detailTextLabel.numberOfLines = 2;
+    [cell setTargetText:secondLine];
+    cell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
 
     // 颜色：置顶橙色 + 浅橙底；已安装正常色，禁用灰，错误红
     if (rule.pinned && rule.enabled) {
-        cell.textLabel.textColor = UIColor.systemOrangeColor;
+        cell.nameLabel.textColor = UIColor.systemOrangeColor;
     } else if ([rule.installStatus isEqualToString:@"installed"]) {
-        cell.textLabel.textColor = UIColor.labelColor;
+        cell.nameLabel.textColor = UIColor.labelColor;
     } else if (!rule.enabled) {
-        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.nameLabel.textColor = UIColor.secondaryLabelColor;
     } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] || [status containsString:@"不一致"]) {
-        cell.textLabel.textColor = UIColor.systemRedColor;
+        cell.nameLabel.textColor = UIColor.systemRedColor;
     }
     cell.backgroundColor = rule.pinned
         ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
@@ -412,6 +417,13 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     cell.accessoryView = toggle;
 
     return cell;
+}
+
+- (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1) {
+        return [FLEXingRuleDisplayCell rowHeight];
+    }
+    return 44.0;
 }
 
 - (void)_ruleSwitchChanged:(FLEXingRuleListSwitch *)sender {

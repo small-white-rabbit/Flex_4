@@ -8,6 +8,7 @@
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
+#import "../Shared/FLEXingRuleDisplayCell.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingHitStats.h"
@@ -410,13 +411,20 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     self.rules = ordered;
 
     if (self.ruleRowHeight <= 0) {
-        UIFont *titleFont = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-        UIFont *detailFont = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        self.ruleRowHeight = ceil(titleFont.lineHeight + detailFont.lineHeight * 2 + 22.0);
+        // 三行固定高度：名称 / 目标（单行滚动）/ 动作与命中。
+        self.ruleRowHeight = [FLEXingRuleDisplayCell rowHeight];
     }
 
     [self applyHitStatsIfAvailable];
+    // 从规则详情返回时保持滚动位置，避免长列表跳回顶部。
+    CGPoint offset = self.tableView.contentOffset;
     [self.tableView reloadData];
+    [self.tableView layoutIfNeeded];
+    UIEdgeInsets inset = self.tableView.adjustedContentInset;
+    CGFloat minY = -inset.top;
+    CGFloat maxY = MAX(minY, self.tableView.contentSize.height - self.tableView.bounds.size.height + inset.bottom);
+    offset.y = MIN(MAX(offset.y, minY), maxY);
+    [self.tableView setContentOffset:offset animated:NO];
     if (self.tableView.isEditing) {
         if (self.rules.count == 0) {
             [self exitSelectMode];
@@ -786,9 +794,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         : (indexPath.section == FLEXingAppSettingsSectionRules ? @"RuleCell" : @"SettingsCell");
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
     if (!cell) {
-        UITableViewCellStyle style = isNotes || indexPath.section == FLEXingAppSettingsSectionRules
-            ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
-        cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
+        if (indexPath.section == FLEXingAppSettingsSectionRules) {
+            // 规则行：第一行名称 / 第二行目标（单行滚动）/ 第三行动作与命中。
+            cell = [[FLEXingRuleDisplayCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                 reuseIdentifier:identifier];
+        } else {
+            UITableViewCellStyle style = isNotes ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1;
+            cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:identifier];
+        }
     }
 
     // 规则行始终使用系统默认选中样式（与测试台一致）：普通点击有短暂高亮，
@@ -869,11 +882,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     if (indexPath.section == FLEXingAppSettingsSectionRules) {
+        FLEXingRuleDisplayCell *ruleCell = (FLEXingRuleDisplayCell *)cell;
         if (self.rules.count == 0) {
-            cell.textLabel.text = @"暂无规则";
-            cell.textLabel.textColor = UIColor.secondaryLabelColor;
-            cell.detailTextLabel.text = @"在目标 App 内选取元素后会自动同步到这里";
-            cell.detailTextLabel.numberOfLines = 2;
+            ruleCell.nameLabel.text = @"暂无规则";
+            ruleCell.nameLabel.textColor = UIColor.secondaryLabelColor;
+            [ruleCell setTargetText:nil];
+            ruleCell.actionLabel.text = @"在目标 App 内选取元素后会自动同步到这里";
             return cell;
         }
 
@@ -887,8 +901,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             : className;
         NSString *baseName = rule.name.length > 0 ? rule.name :
             [NSString stringWithFormat:@"[%@] %@", layerTag, target];
-        // 第一行名称；第二行值类型 + 具体 selector；第三行动作（及命中 / 条件 / 状态）。
-        cell.textLabel.text = baseName;
+        // 第一行名称；第二行值类型 + 具体 selector（超长自动滚动）；第三行动作与命中。
+        ruleCell.nameLabel.text = baseName;
 
         NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
         NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
@@ -910,25 +924,24 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         }
         [thirdParts addObject:layerTag];
         if (status.length > 0) [thirdParts addObject:status];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@",
-                                     secondLine, [thirdParts componentsJoinedByString:@" · "]];
-        cell.detailTextLabel.numberOfLines = 2;
+        [ruleCell setTargetText:secondLine];
+        ruleCell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
 
         // 颜色：置顶=橙色；其余按装载状态着色。
         if (rule.pinned && rule.enabled) {
-            cell.textLabel.textColor = UIColor.systemOrangeColor;
+            ruleCell.nameLabel.textColor = UIColor.systemOrangeColor;
         } else if ([rule.installStatus hasPrefix:@"installed"]) {   // installed / installedForward
-            cell.textLabel.textColor = UIColor.labelColor;
+            ruleCell.nameLabel.textColor = UIColor.labelColor;
         } else if (!rule.enabled) {
-            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+            ruleCell.nameLabel.textColor = UIColor.secondaryLabelColor;
         } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] ||
                    [status containsString:@"不一致"] || [status containsString:@"不存在"] ||
                    [status containsString:@"自动停用"]) {
-            cell.textLabel.textColor = UIColor.systemRedColor;
+            ruleCell.nameLabel.textColor = UIColor.systemRedColor;
         } else if ([rule.installStatus isEqualToString:@"classNotFound"] ||
                    [rule.installStatus isEqualToString:@"queued"]) {
             // 借鉴 appfix 三态：绿 已装上 / 橙 等待（类未加载、等页面出现）/ 红 装不上
-            cell.textLabel.textColor = UIColor.systemOrangeColor;
+            ruleCell.nameLabel.textColor = UIColor.systemOrangeColor;
         }
         // 底色标识：置顶=浅橙，其余用默认分组底色。
         cell.backgroundColor = rule.pinned
