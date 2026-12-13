@@ -81,6 +81,10 @@ typedef NS_ENUM(NSInteger, FLEXingAdControlRole) {
 + (NSArray<FLEXingAdControlSuggestion *> *)launchChainFromSuggestions:(NSArray<FLEXingAdControlSuggestion *> *)suggestions
                                                           seedClasses:(nullable NSArray<NSString *> *)seedClasses
                                                                 limit:(NSUInteger)limit;
+/// 启动根点语义分（构建设置 > 倒计时 > 展示 > 请求 > 启动流程 > 结束）。
+/// 探索页兜底排序用；分数越高越接近「开屏根本不启动」。
++ (NSInteger)launchRootScoreForSelector:(NSString *)selector
+                                 action:(FLEXingRuleAction)action;
 
 /// 信息流专用：即使类名不含广告词，只要它是数据源 / 页面 / 模型，
 /// 也为其返回数组的 getter 生成「过滤广告条目」建议（行数减少，不留空行）。

@@ -130,12 +130,24 @@ static NSString *FLEXingAdFamilyKey(NSString *className) {
     static NSArray<NSString *> *suffixes;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        suffixes = @[@"ViewController", @"Controller", @"Manager", @"Service", @"Provider",
+        // 角色后缀必须覆盖 SDK 常见的中转层：GDTSplashAd / GDTSplashAdImp /
+        // GDTSplashAdMediator / GDTSplashAdAdapter 其实是同一个开屏实例的四个层。
+        // 旧词表只认 Adapter/View/Controller，导致多 SDK 聚合 App 里同一个开屏
+        // 被拆成十几个「家族」，潜在类清单因此重新膨胀到几十条。
+        suffixes = @[@"Implementation", @"Implement", @"ViewController", @"Controller",
+                     @"Manager", @"Service", @"Provider", @"Mediator", @"Adapter", @"Adaptor",
                      @"Downloader", @"Download", @"Configuration", @"Config", @"ImageView",
-                     @"View", @"Button", @"Label", @"Cell", @"Cache", @"Handler", @"Engine",
-                     @"Loader", @"Adapter", @"Helper", @"Model", @"Item", @"Info", @"Data",
-                     @"Request", @"Response", @"Task", @"Window", @"Page", @"Screen", @"Layer",
-                     @"Delegate"];
+                     @"ViewModel", @"View", @"Button", @"Label", @"Cell", @"Cache",
+                     @"Handler", @"Engine", @"Loader", @"Helper", @"Model", @"Item", @"Info",
+                     @"Data", @"Request", @"Response", @"Task", @"Window", @"Page",
+                     @"Screen", @"Layer", @"Delegate", @"Wrapper", @"Bridge", @"Connector",
+                     @"Coordinator", @"Interactor", @"Presenter", @"Factory", @"Builder",
+                     @"Creator", @"Recorder", @"Tracker", @"Reporter", @"Processor",
+                     @"Context", @"Session", @"Imp", @"Impl", @"VM",
+                     // 尾部 Ad / Ads 也要剥掉：CSJSplashAd 与 CSJSplashView 属于同一开屏。
+                     // 同时覆盖全大写 AD / ADS（LaunchADView vs LaunchAdManager）。
+                     // 只有完整 CamelCase 词才剥（大小写敏感），不会误伤 Download / Broad。
+                     @"Ads", @"Ad", @"ADS", @"AD"];
     });
     BOOL changed = YES;
     while (changed && name.length > 0) {
@@ -151,14 +163,40 @@ static NSString *FLEXingAdFamilyKey(NSString *className) {
     return name.lowercaseString ?: name;
 }
 
+/// 纯埋点 / 统计 / 上报方法：拦掉它们对开屏是否出现没有任何影响。
+/// 启动链路只有 3 个名额，绝不能被 xxxADTrackHelper -report 这类方法占掉。
+static BOOL FLEXingSelectorLooksLikeTracking(NSString *selector) {
+    NSString *lower = FLEXingLower(selector);
+    if (lower.length == 0) return YES;
+    // 不用裸 "stat" / "event"：会误伤 status（含 stat）、prevent（含 event）
+    // 这类正常生命周期方法。
+    NSArray<NSString *> *tokens = @[@"track", @"report", @"analytic", @"stats",
+                                    @"statistic", @"logger", @"log:", @"monitor",
+                                    @"exposure", @"impression", @"clickmonitor",
+                                    @"metric", @"beacon", @"telemetry"];
+    for (NSString *token in tokens) {
+        if ([lower containsString:token]) return YES;
+    }
+    return NO;
+}
+
 /// 根点语义分：越靠近「开屏根本不启动 / 立即结束」的分越高。
-/// setupLaunchAd / setupSplash 排最前，其次展示、请求、启动流程、倒计时、结束。
+/// setupLaunchAd / setupSplash 排最前，其次倒计时、展示、请求、启动流程、结束。
+/// 构建设置类（setup/build/create/make）再加权：跳过它，广告对象和整棵子视图
+/// 根本不会被创建，这是雪球 XHLaunchAd -setupLaunchAd 验证过的有效口径。
 static NSInteger FLEXingAdLaunchRootScore(NSString *selector, FLEXingRuleAction action) {
     NSString *lower = FLEXingLower(selector);
     NSInteger score = 0;
     if ([lower containsString:@"setuplaunch"] || [lower containsString:@"setupsplash"] ||
         [lower containsString:@"launchad"] || [lower containsString:@"splash"]) {
         score += 100;
+    }
+    if ([lower containsString:@"setup"] || [lower containsString:@"build"] ||
+        [lower containsString:@"create"] || [lower containsString:@"make"] ||
+        [lower containsString:@"construct"] || [lower containsString:@"assemble"] ||
+        [lower containsString:@"adview"] || [lower containsString:@"adcontainer"] ||
+        [lower containsString:@"adcontent"]) {
+        score += 30;
     }
     if ([lower containsString:@"show"] || [lower containsString:@"present"] ||
         [lower containsString:@"display"]) {
@@ -176,8 +214,18 @@ static NSInteger FLEXingAdLaunchRootScore(NSString *selector, FLEXingRuleAction 
     if (FLEXingSelectorLooksLikeCountdownControl(selector)) score += 90;
     if ([lower containsString:@"finish"] || [lower containsString:@"dismiss"] ||
         [lower containsString:@"close"] || [lower containsString:@"end"] ||
-        [lower containsString:@"complete"]) {
-        score += 40;
+        [lower containsString:@"complete"] || [lower containsString:@"skip"] ||
+        [lower containsString:@"stop"] || [lower containsString:@"timeup"]) {
+        score += 45;
+    }
+    // 纯配置 setter（setAdType / setAdSize / setTimeout…）不是开关：把类型设成 0
+    // 不等于广告不启动。降一档，避免它们和 setupLaunchAd 同分抢名额。
+    // 注意 setupLaunchAd 也以 set 开头，但它第 4 位是小写 u，不是 setter。
+    BOOL configurationSetter = selector.length > 3 && [selector hasPrefix:@"set"] &&
+        [[NSCharacterSet uppercaseLetterCharacterSet]
+            characterIsMember:[selector characterAtIndex:3]];
+    if (configurationSetter && !FLEXingSelectorLooksLikeCountdownControl(selector)) {
+        score -= 25;
     }
     if (action == FLEXingRuleActionSkip) score += 12;
     else if (action == FLEXingRuleActionReturnValue) score += 10;
@@ -398,7 +446,8 @@ static BOOL FLEXingSuggestionSelectorUnsafe(NSString *selector) {
 /// 开屏命名（与探索侧 FLEXingScoutClassLooksLaunchRelated 使用同一套词表）。
 static BOOL FLEXingClassNameLooksLikeLaunch(NSString *className) {
     NSString *lower = FLEXingLower(className);
-    NSArray<NSString *> *hints = @[@"splash", @"launch", @"openscreen", @"boot",
+    NSArray<NSString *> *hints = @[@"splash", @"launch", @"openscreen", @"openingscreen",
+                                   @"flashscreen", @"kaiping", @"boot",
                                    @"welcome", @"startup", @"startview", @"startad",
                                    @"startpage", @"openad", @"coldstart", @"adstart"];
     for (NSString *hint in hints) {
@@ -938,7 +987,26 @@ static BOOL FLEXingInsertionSelectorIsSystemStructural(NSString *selector) {
     }];
 
     if (limit > 0 && all.count > limit) {
-        return [all subarrayWithRange:NSMakeRange(0, limit)];
+        NSMutableArray<FLEXingAdControlSuggestion *> *kept =
+            [[all subarrayWithRange:NSMakeRange(0, limit)] mutableCopy];
+        NSMutableSet<NSString *> *keys = [NSMutableSet set];
+        for (FLEXingAdControlSuggestion *s in kept) {
+            [keys addObject:[NSString stringWithFormat:@"%d|%@|%@",
+                             s.isClassMethod ? 1 : 0, s.className, s.selector]];
+        }
+        // 启动链路的方法常常排不进前 120 条（被大量信息流 Manager 挤掉）。
+        // 这里把被截断部分里的开屏方法补回来，交给探索页的「≤3 根点」收敛；
+        // 不补的话，多 SDK App 里链路家族可能连一个候选都进不了。
+        for (FLEXingAdControlSuggestion *s in all) {
+            if (kept.count >= limit + 80) break;
+            if (!FLEXingClassNameLooksLikeLaunch(s.className)) continue;
+            NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                             s.isClassMethod ? 1 : 0, s.className, s.selector];
+            if ([keys containsObject:key]) continue;
+            [keys addObject:key];
+            [kept addObject:s];
+        }
+        return kept;
     }
     return all;
 }
@@ -951,16 +1019,37 @@ static NSArray<FLEXingAdControlSuggestion *> *FLEXingAdRankLaunchChain(
     NSSet<NSString *> *seedFamilies,
     NSUInteger limit) {
     if (limit == 0 || suggestions.count == 0) return @[];
+    // 先由「开屏命名」的类反推整个链路家族，再按家族收人。这样
+    // GDTSplashAd / GDTSplashAdImp / GDTSplashAdMediator 会归为同一族，
+    // 且族里不带 splash/launch 字样的中转层方法也能进入候选——否则真正
+    // 决定开屏不启动的方法常常就在这些中转层上，永远选不中。
+    NSMutableSet<NSString *> *launchFamilies = [NSMutableSet set];
+    if (seedFamilies.count > 0) [launchFamilies unionSet:seedFamilies];
+    for (FLEXingAdControlSuggestion *s in suggestions) {
+        if (s.className.length == 0) continue;
+        if (!FLEXingClassNameLooksLikeLaunch(s.className)) continue;
+        NSString *family = FLEXingAdFamilyKey(s.className);
+        if (family.length > 0) [launchFamilies addObject:family];
+    }
+    if (launchFamilies.count == 0) return @[];
+
     NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *bestByFamily =
         [NSMutableDictionary dictionary];
     for (FLEXingAdControlSuggestion *s in suggestions) {
         if (s.className.length == 0 || s.selector.length == 0) continue;
         NSString *family = FLEXingAdFamilyKey(s.className);
         if (family.length == 0) family = s.className.lowercaseString;
+        BOOL launchNamed = FLEXingClassNameLooksLikeLaunch(s.className);
+        if (![launchFamilies containsObject:family] && !launchNamed) continue;
+        // 埋点 / 上报 / 曝光统计不是开关，拦掉不影响开屏显示，不占 3 个名额。
+        if (FLEXingSelectorLooksLikeTracking(s.selector)) continue;
         BOOL seeded = [seeds containsObject:s.className] ||
                       (family.length > 0 && [seedFamilies containsObject:family]);
-        NSInteger score = FLEXingAdLaunchRootScore(s.selector, s.action);
-        score += MIN(MAX(s.authority, 0), 100) / 10;
+        NSInteger rootScore = FLEXingAdLaunchRootScore(s.selector, s.action);
+        // 纯配置 setter（setAdType / setAdSize…）根点分可能为负：除非它就是
+        // 屏上种子类的唯一线索，否则不放进链路。
+        if (rootScore < 28 && !seeded) continue;
+        NSInteger score = rootScore + MIN(MAX(s.authority, 0), 100) / 10;
         if (seeded) score += 1000;
         NSDictionary *existing = bestByFamily[family];
         if (existing && [existing[@"score"] integerValue] >= score) continue;
@@ -993,6 +1082,11 @@ static NSSet<NSString *> *FLEXingAdSeedFamilies(NSSet<NSString *> *seeds) {
         if (family.length > 0) [families addObject:family];
     }
     return families;
+}
+
++ (NSInteger)launchRootScoreForSelector:(NSString *)selector
+                                 action:(FLEXingRuleAction)action {
+    return FLEXingAdLaunchRootScore(selector ?: @"", action);
 }
 
 /// 从已有候选里收敛启动链路（探索页用：全局扫描结果已经拿到，不重复扫类表）。

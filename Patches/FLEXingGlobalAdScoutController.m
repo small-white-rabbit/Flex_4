@@ -1078,6 +1078,9 @@ static BOOL FLEXingScoutTryCloseAdObject(UIView *view) {
 // 前置声明：实现在下方「运行时类判定」段，此处先声明避免 C99 隐式声明错误。
 static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className);
 static BOOL FLEXingScoutClassNameIsBusinessPositive(NSString *name);
+// 运行时元数据指纹（协议 / ivar / 属性）判定开屏宿主，实现在「运行时类判定」段。
+static NSString *FLEXingScoutLaunchAdMetadataEvidence(NSString *className);
+static BOOL FLEXingScoutClassNameHasLaunchAdMetadata(NSString *className);
 
 static BOOL gFLEXingLaunchSkipFired = NO;
 BOOL FLEXingScoutLaunchSkipDidFire(void) { return gFLEXingLaunchSkipFired; }
@@ -2055,7 +2058,9 @@ static BOOL FLEXingScoutClassExcluded(NSString *className) {
 static FLEXingAdType FLEXingScoutClassAdType(NSString *className) {
     NSString *lower = className.lowercaseString;
     if ([lower containsString:@"splash"] || [lower containsString:@"launch"] ||
-        [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
+        [lower containsString:@"openscreen"] || [lower containsString:@"openingscreen"] ||
+        [lower containsString:@"flashscreen"] || [lower containsString:@"kaiping"] ||
+        [lower containsString:@"boot"] ||
         [lower containsString:@"welcome"] || [lower containsString:@"startup"]) {
         return FLEXingAdTypeLaunch;
     }
@@ -2075,13 +2080,35 @@ static FLEXingAdType FLEXingScoutClassAdType(NSString *className) {
 static BOOL FLEXingScoutClassLooksLaunchRelated(NSString *className) {
     NSString *lower = className.lowercaseString;
     if ([lower containsString:@"splash"] || [lower containsString:@"launch"] ||
-        [lower containsString:@"openscreen"] || [lower containsString:@"boot"] ||
+        [lower containsString:@"openscreen"] || [lower containsString:@"openingscreen"] ||
+        [lower containsString:@"flashscreen"] || [lower containsString:@"kaiping"] ||
+        [lower containsString:@"boot"] ||
         [lower containsString:@"welcome"] || [lower containsString:@"startup"]) return YES;
     // 国内 App 的开屏命名五花八门：StartView / StartAD / OpenAd / ColdStart / 开屏页。
     // 只做「类名旁证」，真正评级还要整屏形态或跳过控件联合命中，不会单靠类名定罪。
     return [lower containsString:@"startview"] || [lower containsString:@"startad"] ||
            [lower containsString:@"startpage"] || [lower containsString:@"openad"] ||
            [lower containsString:@"coldstart"] || [lower containsString:@"adstart"];
+}
+
+/// 与 FLEXingAdControlHeuristics 同一套家族后缀剥离（含 Imp / Mediator / Adapter /
+/// ViewModel / Ad）。多 SDK 聚合 App 里 GDTSplashAd / GDTSplashAdImp /
+/// GDTSplashAdMediator / GDTSplashAdAdapter 是同一个开屏的四个层，必须归一族，
+/// 否则「启动广告」清单会按层重新膨胀成几十条。
+static NSString *FLEXingScoutLaunchFamilyKey(NSString *className) {
+    return [FLEXingAdControlHeuristics classNameFamilyKey:className];
+}
+
+/// 类是否属于启动链路：类名命中开屏命名，或它的家族已被判定为启动链路家族。
+static BOOL FLEXingScoutClassInLaunchChain(NSString *className,
+                                           NSSet<NSString *> *chainFamilies) {
+    if (className.length == 0) return NO;
+    if (FLEXingScoutClassLooksLaunchRelated(className)) return YES;
+    // 运行时元数据指纹（BUSplashAdDelegate / splashAd / adImageView…）同样算
+    // 启动链路：类名可能叫 BS_AppGuideView，但它是真正的开屏宿主。
+    if (FLEXingScoutClassNameHasLaunchAdMetadata(className)) return YES;
+    NSString *family = FLEXingScoutLaunchFamilyKey(className);
+    return family.length > 0 && [chainFamilies containsObject:family];
 }
 
 /// 当前 App / 内嵌 Framework 中已加载、但当前页面未出现的广告相关类名。
@@ -2112,6 +2139,95 @@ static BOOL FLEXingScoutClassNameHasExplicitAdMarker(NSString *className) {
     return NO;
 }
 
+/// 运行时元数据里能直接看出「这是开屏广告宿主」的协议 / 成员名。
+/// 有些 App 的开屏宿主类名完全不含启动或广告词（如 BS_AppGuideView），但它
+/// 实现了 BUSplashAdDelegate、持有 splashAd / isShowSplash / adImageView，
+/// 这正是「隐藏它既能清广告、又能清掉残留启动图」的那个容器。
+static BOOL FLEXingScoutNameLooksLikeLaunchAdMetadata(NSString *rawName) {
+    if (rawName.length == 0) return NO;
+    NSString *lower = rawName.lowercaseString;
+    // 必须带 splash/launch + ad 的组合语义，不能只凭 adImageView：
+    // BUNativeAdRelatedView.logoADImageView 是信息流广告图标，不是开屏宿主。
+    if ([lower containsString:@"splashad"] || [lower containsString:@"launchad"] ||
+        [lower containsString:@"openscreenad"] || [lower containsString:@"flashscreenad"] ||
+        [lower containsString:@"isshowsplash"] || [lower containsString:@"showsplash"] ||
+        [lower containsString:@"splashskip"] || [lower containsString:@"splashcountdown"] ||
+        [lower containsString:@"splashdelegate"] || [lower containsString:@"splashadapter"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL FLEXingScoutClassIsUIViewSubclass(Class cls) {
+    Class uiview = NSClassFromString(@"UIView");
+    for (Class cursor = cls; cursor; cursor = class_getSuperclass(cursor)) {
+        if (uiview && cursor == uiview) return YES;
+        if (cursor == NSObject.class) break;
+    }
+    return NO;
+}
+
+/// 返回命中证据（协议 / ivar / 属性名，最多 4 个）；空串表示不是开屏宿主类。
+/// 全部使用 class_copy* 只读接口，不向 Class 发消息，避免触发 +initialize。
+static NSString *FLEXingScoutLaunchAdMetadataEvidence(NSString *className) {
+    if (className.length == 0) return @"";
+    static NSMutableDictionary<NSString *, NSString *> *cache;
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+        lock = [NSLock new];
+    });
+    [lock lock];
+    NSString *cached = cache[className];
+    [lock unlock];
+    if (cached) return cached;
+
+    NSString *evidence = @"";
+    Class cls = NSClassFromString(className);
+    if (cls && FLEXingScoutClassIsUIViewSubclass(cls) &&
+        !FLEXingScoutClassExcluded(className) &&
+        ![className hasPrefix:@"FLEX"] && ![className hasPrefix:@"FHS"] &&
+        ![FLEXingElementPriors isSystemClassName:className]) {
+        NSMutableArray<NSString *> *hits = [NSMutableArray array];
+        unsigned int protocolCount = 0;
+        Protocol *__unsafe_unretained *protocols = class_copyProtocolList(cls, &protocolCount);
+        for (unsigned int i = 0; i < protocolCount && hits.count < 4; i++) {
+            NSString *name = NSStringFromProtocol(protocols[i]) ?: @"";
+            if (FLEXingScoutNameLooksLikeLaunchAdMetadata(name)) [hits addObject:name];
+        }
+        if (protocols) free(protocols);
+
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(cls, &ivarCount);
+        for (unsigned int i = 0; i < ivarCount && hits.count < 4; i++) {
+            NSString *name = [NSString stringWithUTF8String:ivar_getName(ivars[i]) ?: ""] ?: @"";
+            if (FLEXingScoutNameLooksLikeLaunchAdMetadata(name)) [hits addObject:name];
+        }
+        if (ivars) free(ivars);
+
+        if (hits.count == 0) {
+            unsigned int propertyCount = 0;
+            objc_property_t *properties = class_copyPropertyList(cls, &propertyCount);
+            for (unsigned int i = 0; i < propertyCount && hits.count < 4; i++) {
+                NSString *name = [NSString stringWithUTF8String:property_getName(properties[i]) ?: ""] ?: @"";
+                if (FLEXingScoutNameLooksLikeLaunchAdMetadata(name)) [hits addObject:name];
+            }
+            if (properties) free(properties);
+        }
+        if (hits.count > 0) evidence = [hits componentsJoinedByString:@" / "];
+    }
+
+    [lock lock];
+    cache[className] = evidence;
+    [lock unlock];
+    return evidence;
+}
+
+static BOOL FLEXingScoutClassNameHasLaunchAdMetadata(NSString *className) {
+    return FLEXingScoutLaunchAdMetadataEvidence(className).length > 0;
+}
+
 static NSArray<NSString *> *FLEXingScoutStaticClassNamesForBundle(NSString *bundleID) {
     int capacity = objc_getClassList(NULL, 0);
     @synchronized (FLEXingGlobalAdScoutController.class) {
@@ -2140,14 +2256,21 @@ static NSArray<NSString *> *FLEXingScoutStaticClassNamesForBundle(NSString *bund
             [FLEXingElementPriors isSystemClassName:name]) continue;
         BOOL launchToken = FLEXingScoutClassLooksLaunchRelated(name);
         BOOL adClassToken = FLEXingScoutClassNameHasExplicitAdMarker(name);
-        if (!launchToken && !adClassToken) continue;
-        if (!launchToken && FLEXingScoutClassNameIsBusinessPositive(name)) continue;
+        // 类名完全不含开屏/广告词，但运行时协议或成员暴露了开屏宿主身份。
+        BOOL launchMeta = FLEXingScoutClassNameHasLaunchAdMetadata(name);
+        if (!launchToken && !adClassToken && !launchMeta) continue;
+        if (!launchToken && !launchMeta && FLEXingScoutClassNameIsBusinessPositive(name)) continue;
         [names addObject:name];
     }
     free(classes);
 
     NSArray<NSString *> *sorted = [[names allObjects] sortedArrayUsingComparator:
         ^NSComparisonResult(NSString *a, NSString *b) {
+            // 开屏宿主（协议 / 成员直接暴露 splashAd）排最前：它比 SDK 子视图
+            // 更接近「隐藏后广告和残留启动图一起消失」的根点。
+            BOOL aHost = FLEXingScoutClassNameHasLaunchAdMetadata(a);
+            BOOL bHost = FLEXingScoutClassNameHasLaunchAdMetadata(b);
+            if (aHost != bHost) return aHost ? NSOrderedAscending : NSOrderedDescending;
             BOOL aLaunch = FLEXingScoutClassLooksLaunchRelated(a);
             BOOL bLaunch = FLEXingScoutClassLooksLaunchRelated(b);
             if (aLaunch != bLaunch) return aLaunch ? NSOrderedAscending : NSOrderedDescending;
@@ -2936,6 +3059,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) BOOL hasPreciseRule;
 /// 当前界面未出现的静态类（从运行时类表推断），没有可即时操作的视图。
 @property (nonatomic) BOOL isStatic;
+/// 运行时协议 / 成员指纹确认的开屏广告宿主容器（如 BS_AppGuideView）。
+/// 宿主整页隐藏比拦 SDK 子视图方法更彻底：广告和残留启动图会一起消失。
+@property (nonatomic) BOOL isLaunchHost;
+/// 同一广告实例里被识别为主干的节点；其子树内的广告视图都作为分支折叠。
+@property (nonatomic) BOOL isTrunk;
+@property (nonatomic, copy) NSString *trunkClassName;
 // ── 新增：打分 / 分类 / 分档 / 动作 ──
 @property (nonatomic) FLEXingAdType adType;
 @property (nonatomic) NSInteger score;
@@ -3092,6 +3221,20 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger countRejectedHost;
 /// 启动广告视图项按实例合并掉的数量（同类族子视图不再各占一行）。
 @property (nonatomic) NSInteger countMergedLaunchGroups;
+/// 本次收敛出的启动链路方法（≤3 条）的 "类名|selector" 键。
+/// 用途：a) 清扫阶段据此判定已有「方法级根除」，不再写多余的类级隐藏规则；
+///       b) 默认勾选只勾这 3 个关键点；c) 潜在类分区按链路类名折叠。
+@property (nonatomic, strong) NSMutableSet<NSString *> *launchMethodKeys;
+/// 启动链路涉及的类名家族（含 Imp / Mediator / Adapter 等中转层）。
+@property (nonatomic, strong) NSSet<NSString *> *launchChainFamilies;
+/// 「潜在广告类」分区里被折叠掉的开屏类数量（只保留 ≤3 条代表）。
+@property (nonatomic) NSInteger countStaticLaunchCollapsed;
+/// 运行时元数据识别出的开屏宿主（如 BS_AppGuideView），会提升为主清单的关键点。
+@property (nonatomic, strong) NSArray<FLEXingGlobalAdGroup *> *launchHostGroups;
+/// 开屏宿主类名集合：用于默认勾选、抑制子视图行与 SDK 方法链路默认项。
+@property (nonatomic, copy) NSSet<NSString *> *launchHostClassNames;
+/// 按「主干-分支」折叠掉的广告视图项数量（信息流 / 横幅 / 插屏通用）。
+@property (nonatomic) NSInteger countCollapsedBranchGroups;
 /// 多维证据（批次 4a′）实际介入了几次候选判定，用于页头反馈。
 @property (nonatomic) NSInteger countMultiEvidence;
 @property (nonatomic) NSTimeInterval scanElapsed;
@@ -3159,6 +3302,12 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.countPrecise = 0;
     self.countRejectedHost = 0;
     self.countMergedLaunchGroups = 0;
+    self.launchMethodKeys = [NSMutableSet set];
+    self.launchChainFamilies = [NSSet set];
+    self.countStaticLaunchCollapsed = 0;
+    self.launchHostGroups = @[];
+    self.launchHostClassNames = [NSSet set];
+    self.countCollapsedBranchGroups = 0;
     self.countMultiEvidence = 0;
     self.countBehaviorEvidence = 0;
     self.scanPreciseCount = 0;
@@ -3806,7 +3955,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                 // 全屏遮罩」的宿主自定义开屏容器（这类类名常完全不含启动词，
                 // 旧逻辑只认类名，会整类漏掉）。
                 if (self.scanLaunchRoots.count < 12 &&
-                    (FLEXingScoutClassLooksLaunchRelated(className) ||
+                    (p.launchClassToken ||
                      (p.fullScreen && (p.separateWindow || p.highWindowLevel))) &&
                     ![self.scanLaunchClassNames containsObject:className]) {
                     [self.scanLaunchClassNames addObject:className];
@@ -3832,7 +3981,10 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     p.sdkIntegrated = [self.sdkIntegratedClasses containsObject:className];
     p.suspiciousClass = [FLEXingElementPriors isSuspiciousClassName:className];
     p.externalIntelClass = [self.externalIntelClassNames containsObject:className];
-    p.launchClassToken = FLEXingScoutClassLooksLaunchRelated(className);
+    // 类名不含开屏词但协议 / 成员暴露了开屏宿主身份（BS_AppGuideView）时，
+    // 同样按开屏类处理，后续类型判定与实例合并才有机会选它做代表点。
+    p.launchClassToken = FLEXingScoutClassLooksLaunchRelated(className) ||
+                         FLEXingScoutClassNameHasLaunchAdMetadata(className);
     p.protectedView = [FLEXingElementPriors isProtectedView:view];
     // D14：类名命中业务正向词（导航 / 输入 / 播放控制 / 评论 / 支付…）。
     p.businessPositive = FLEXingScoutClassNameIsBusinessPositive(className);
@@ -4003,6 +4155,22 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             [FLEXingLaunchLifecycleAnalyzer controlObjectClassNameForView:launchView];
         if (controlClass.length > 0) [launchSeeds addObject:controlClass];
     }
+    // 链路家族 = 屏上开屏类 / 宿主 VC 的家族 + 任何开屏命名建议类的家族。
+    // 这一步把 Imp / Mediator / Adapter / ViewModel 这些中转层并回同一开屏：
+    // 真正让开屏「不启动」的方法经常就落在中转层上，旧逻辑只认类名带
+    // splash/launch 的类，于是永远选不中，别的 App 依旧一堆冗余条目。
+    NSMutableSet<NSString *> *launchFamilies = [NSMutableSet set];
+    for (NSString *seed in launchSeeds) {
+        NSString *family = FLEXingScoutLaunchFamilyKey(seed);
+        if (family.length > 0) [launchFamilies addObject:family];
+    }
+    for (FLEXingAdControlSuggestion *s in suggestions) {
+        if (!FLEXingScoutClassLooksLaunchRelated(s.className)) continue;
+        NSString *family = FLEXingScoutLaunchFamilyKey(s.className);
+        if (family.length > 0) [launchFamilies addObject:family];
+    }
+    self.launchChainFamilies = [launchFamilies copy];
+
     NSArray<FLEXingAdControlSuggestion *> *launchChain =
         [FLEXingAdControlHeuristics launchChainFromSuggestions:suggestions
                                                    seedClasses:launchSeeds
@@ -4012,32 +4180,67 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     NSMutableArray<FLEXingAdControlSuggestion *> *converged = [NSMutableArray array];
     NSMutableSet<NSString *> *convergedKeys = [NSMutableSet set];
     NSMutableArray<FLEXingAdControlSuggestion *> *launchKept = [NSMutableArray array];
+    NSMutableSet<NSString *> *usedLaunchFamilies = [NSMutableSet set];
+    [self.launchMethodKeys removeAllObjects];
     for (FLEXingAdControlSuggestion *s in launchChain) {
-        if (!FLEXingScoutClassLooksLaunchRelated(s.className)) continue;
+        if (!FLEXingScoutClassInLaunchChain(s.className, launchFamilies)) continue;
+        NSString *family = FLEXingScoutLaunchFamilyKey(s.className);
+        if (family.length > 0 && [usedLaunchFamilies containsObject:family]) continue;
         NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
                          s.isClassMethod ? 1 : 0, s.className, s.selector];
         if ([convergedKeys containsObject:key]) continue;
         [convergedKeys addObject:key];
+        [self.launchMethodKeys addObject:key];
+        if (family.length > 0) [usedLaunchFamilies addObject:family];
         [launchKept addObject:s];
         if (launchKept.count >= 3) break;
     }
+    // 兜底：链路排序因根点阈值把候选全部滤掉时，从种子家族里按根点语义补 1~3 条。
     if (launchKept.count < 3) {
+        NSMutableArray<FLEXingAdControlSuggestion *> *rest = [NSMutableArray array];
+        NSMutableSet<NSString *> *restFamilies = [NSMutableSet set];
         for (FLEXingAdControlSuggestion *suggestion in suggestions) {
+            if (launchKept.count + rest.count >= 3) break;
+            if (!FLEXingScoutClassInLaunchChain(suggestion.className, launchFamilies)) continue;
+            NSString *family = FLEXingScoutLaunchFamilyKey(suggestion.className);
+            if (family.length > 0 &&
+                ([usedLaunchFamilies containsObject:family] ||
+                 [restFamilies containsObject:family])) continue;
+            NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                             suggestion.isClassMethod ? 1 : 0,
+                             suggestion.className, suggestion.selector];
+            if ([convergedKeys containsObject:key]) continue;
+            if (family.length > 0) [restFamilies addObject:family];
+            [rest addObject:suggestion];
+        }
+        [rest sortUsingComparator:^NSComparisonResult(FLEXingAdControlSuggestion *a,
+                                                      FLEXingAdControlSuggestion *b) {
+            NSInteger sa = [FLEXingAdControlHeuristics launchRootScoreForSelector:a.selector
+                                                                          action:a.action];
+            NSInteger sb = [FLEXingAdControlHeuristics launchRootScoreForSelector:b.selector
+                                                                          action:b.action];
+            if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
+            if (a.authority != b.authority) {
+                return a.authority > b.authority ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return [a.className compare:b.className];
+        }];
+        for (FLEXingAdControlSuggestion *suggestion in rest) {
             if (launchKept.count >= 3) break;
-            if (!FLEXingScoutClassLooksLaunchRelated(suggestion.className)) continue;
-            if (![launchSeeds containsObject:suggestion.className]) continue;
             NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
                              suggestion.isClassMethod ? 1 : 0,
                              suggestion.className, suggestion.selector];
             if ([convergedKeys containsObject:key]) continue;
             [convergedKeys addObject:key];
+            [self.launchMethodKeys addObject:key];
             [launchKept addObject:suggestion];
         }
     }
     [converged addObjectsFromArray:launchKept];
-    // 非启动类建议维持原样（信息流数据层 / 展示层等）。
+    // 非启动链路建议维持原样（信息流数据层 / 展示层等）。链路家族的成员即使
+    // 类名不含 splash/launch，也已经在上面收敛过，这里不再重复露出。
     for (FLEXingAdControlSuggestion *suggestion in suggestions) {
-        if (FLEXingScoutClassLooksLaunchRelated(suggestion.className)) continue;
+        if (FLEXingScoutClassInLaunchChain(suggestion.className, launchFamilies)) continue;
         NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
                          suggestion.isClassMethod ? 1 : 0,
                          suggestion.className, suggestion.selector];
@@ -4058,7 +4261,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             group.authority = suggestion.authority;
             // 开屏类的方法控制点固定排最前：启动广告是最需要「倒计时失效 / 不启动」
             // 的一类，混在几十个信息流数据层建议里用户根本找不到关键点。
-            if (FLEXingScoutClassLooksLaunchRelated(suggestion.className)) {
+            if (FLEXingScoutClassInLaunchChain(suggestion.className, launchFamilies)) {
                 group.authority = MAX(group.authority, 96);
             }
             groupByClass[suggestion.className] = group;
@@ -4084,12 +4287,14 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     // 同一个开屏族的静态类只保留一个代表（XHLaunchAd 优于 XHLaunchAdCache / Download…），
     // 否则「潜在广告类」分区仍会被同一实例的十几个层类占满。
     NSMutableSet<NSString *> *staticLaunchFamilies = [NSMutableSet set];
+    NSMutableArray<FLEXingGlobalAdGroup *> *launchHostGroups = [NSMutableArray array];
     NSArray<NSString *> *staticClassNames = FLEXingScoutStaticClassNamesForBundle(self.bundleID ?: @"");
     for (NSString *className in staticClassNames) {
         if ([liveNames containsObject:className]) continue;
         // CocoaPods 的链接占位类，没有任何广告行为，只是名字里带了 Pod 名。
         if ([className hasPrefix:@"PodsDummy_"]) continue;
-        BOOL launchToken = FLEXingScoutClassLooksLaunchRelated(className);
+        BOOL launchMeta = FLEXingScoutClassNameHasLaunchAdMetadata(className);
+        BOOL launchToken = FLEXingScoutClassLooksLaunchRelated(className) || launchMeta;
         BOOL adClassToken = FLEXingScoutClassNameHasExplicitAdMarker(className);
         // 启动流程类（SNBLaunchModule / SNBStartupTool / LaunchRulesEngine…）不是广告，
         // 只凭 "Launch / Startup / Boot" 命名进清单会把「启动广告」撑成几十条。
@@ -4100,7 +4305,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                            [staticLower containsString:@"flashscreen"] ||
                            [staticLower containsString:@"kaiping"];
         if (!launchToken && !adClassToken) continue;
-        if (!adClassToken && !splashToken) continue;
+        if (!adClassToken && !splashToken && !launchMeta) continue;
         if (launchToken) {
             NSString *family = [FLEXingAdControlHeuristics classNameFamilyKey:className];
             if (family.length > 0) {
@@ -4112,28 +4317,144 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         group.className = className;
         group.sdkName = [FLEXingAdSDKPresets sdkNameForClassName:className];
         group.isStatic = YES;
-        group.adType = FLEXingScoutClassAdType(className);
-        group.score = (launchToken && adClassToken) ? 65 : (launchToken ? 62 : 60);
-        group.tier = group.score >= 60 ? FLEXingScoutTierSuspect : FLEXingScoutTierObserve;
-        group.action = FLEXingScoutActionPersistentHide;
+        group.isLaunchHost = launchMeta;
+        group.adType = launchMeta ? FLEXingAdTypeLaunch : FLEXingScoutClassAdType(className);
+        // 宿主来自运行时协议 / 成员指纹，比纯类名候选强得多：给推荐档，
+        // 让它成为「只改 1 个元素」的那个关键点，而不是埋在潜在类里。
+        group.score = launchMeta ? 88
+                    : ((launchToken && adClassToken) ? 65 : (launchToken ? 62 : 60));
+        group.tier = launchMeta ? FLEXingScoutTierRecommend
+                   : (group.score >= 60 ? FLEXingScoutTierSuspect : FLEXingScoutTierObserve);
+        group.action = launchMeta ? FLEXingScoutActionSkipControl
+                                  : FLEXingScoutActionPersistentHide;
         NSMutableArray<NSString *> *reasons = [NSMutableArray array];
+        if (launchMeta) {
+            [reasons addObject:[NSString stringWithFormat:
+                @"运行时协议 / 成员报文命中开屏广告宿主：%@", FLEXingScoutLaunchAdMetadataEvidence(className)]];
+            [reasons addObject:@"该容器同时承载 SDK 广告视图与非广告启动兜底图；只拦 SDK 子视图方法会残留启动图，宿主级隐藏才能一次性清掉"];
+            [reasons addObject:@"类名不含 splash/launch，纯类名探测会漏掉；本条由运行时元数据识别"];
+        }
         if (launchToken) [reasons addObject:@"运行时类表命中开屏 / 启动类名线索"];
         if (adClassToken) [reasons addObject:@"运行时类表命中广告容器 / 广告控件类名线索"];
         if (group.sdkName.length > 0) [reasons addObject:[NSString stringWithFormat:@"SDK 类指纹：%@（仅弱旁证，不单独触发 Hook）", group.sdkName]];
-        [reasons addObject:@"当前页面没有该类实例，尚未取得尺寸 / 层级 / 子树 / 交互证据"];
+        if (!launchMeta) [reasons addObject:@"当前页面没有该类实例，尚未取得尺寸 / 层级 / 子树 / 交互证据"];
         group.reasons = reasons;
         group.negativeReasons = @[];
         group.conflicted = NO;
         group.broadHost = NO;
         group.preciseTarget = NO;
+        if (launchMeta) {
+            // 开屏宿主单独进主清单（默认勾选），不混在「潜在类」里被折叠掉。
+            if (launchHostGroups.count < 3) [launchHostGroups addObject:group];
+            continue;
+        }
         [staticGroups addObject:group];
         if (staticGroups.count >= 120) break;
     }
+    // 启动广告潜在类再收一层：多 SDK 聚合 App 会同时带 GDT / CSJ / 百度 / 聚合 SDK
+    // 的十几个开屏类，按家族去重后仍有十几条。一个开屏真正只需要 1~3 个关键点，
+    // 这里优先保留与方法链路同族 / Splash 命名 / 更短的 SDK 基类，最多 3 条；
+    // 其余折叠进代表项说明，不再各占一行、也不再被「全选潜在类」一起勾上。
+    NSMutableArray<FLEXingGlobalAdGroup *> *launchStatics = [NSMutableArray array];
+    NSMutableArray<FLEXingGlobalAdGroup *> *otherStatics = [NSMutableArray array];
+    for (FLEXingGlobalAdGroup *group in staticGroups) {
+        if (FLEXingScoutClassLooksLaunchRelated(group.className)) {
+            [launchStatics addObject:group];
+        } else {
+            [otherStatics addObject:group];
+        }
+    }
+    if (launchStatics.count > 3) {
+        NSSet<NSString *> *chainFamilies = self.launchChainFamilies ?: [NSSet set];
+        [launchStatics sortUsingComparator:^NSComparisonResult(FLEXingGlobalAdGroup *a,
+                                                               FLEXingGlobalAdGroup *b) {
+            // 这里只看「家族是否落在方法链路里」：静态候选本身都带开屏命名，
+            // 用 FLEXingScoutClassInLaunchChain 会全部返回 YES，失去区分度。
+            NSString *fa = FLEXingScoutLaunchFamilyKey(a.className);
+            NSString *fb = FLEXingScoutLaunchFamilyKey(b.className);
+            BOOL ca = fa.length > 0 && [chainFamilies containsObject:fa];
+            BOOL cb = fb.length > 0 && [chainFamilies containsObject:fb];
+            if (ca != cb) return ca ? NSOrderedAscending : NSOrderedDescending;
+            NSString *la = a.className.lowercaseString ?: @"";
+            NSString *lb = b.className.lowercaseString ?: @"";
+            BOOL sa = [la containsString:@"splash"] || [la containsString:@"openscreen"];
+            BOOL sb = [lb containsString:@"splash"] || [lb containsString:@"openscreen"];
+            if (sa != sb) return sa ? NSOrderedAscending : NSOrderedDescending;
+            // 更短的通常是 SDK 基类（GDTSplashAd 优于 GDTSplashAdImp / Mediator）。
+            if (a.className.length != b.className.length) {
+                return a.className.length < b.className.length ? NSOrderedAscending
+                                                              : NSOrderedDescending;
+            }
+            if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+            return [a.className compare:b.className];
+        }];
+        NSMutableArray<NSString *> *folded = [NSMutableArray array];
+        for (NSUInteger i = 3; i < launchStatics.count; i++) {
+            [folded addObject:launchStatics[i].className];
+        }
+        self.countStaticLaunchCollapsed = (NSInteger)folded.count;
+        NSInteger kept = MIN((NSInteger)launchStatics.count, 3);
+        NSArray<NSString *> *preview = [folded subarrayWithRange:
+            NSMakeRange(0, MIN((NSUInteger)4, folded.count))];
+        NSString *note = [NSString stringWithFormat:
+            @"同链路另有 %lu 个开屏类已折叠（%@%@），隐藏代表类即可覆盖同族实例",
+            (unsigned long)folded.count,
+            [preview componentsJoinedByString:@"、"],
+            folded.count > preview.count ? @"…" : @""];
+        FLEXingGlobalAdGroup *keeper = launchStatics.firstObject;
+        keeper.reasons = [@[note] arrayByAddingObjectsFromArray:keeper.reasons ?: @[]];
+        [launchStatics removeObjectsInRange:NSMakeRange((NSUInteger)kept,
+                                                        launchStatics.count - (NSUInteger)kept)];
+    }
+    [launchStatics addObjectsFromArray:otherStatics];
+    staticGroups = launchStatics;
+
     self.staticGroups = [staticGroups sortedArrayUsingComparator:
         ^NSComparisonResult(FLEXingGlobalAdGroup *a, FLEXingGlobalAdGroup *b) {
             if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
             return [a.className compare:b.className];
         }];
+    // 开屏宿主可能不止一个（App 自有 GuideView + SDK SplashCardView）。
+    // 优先 App 自有实现（sdkName 为空）且带 delegate 协议、成员证据多的那个：
+    // 实测自有宿主才是「一个规则同时清掉广告和启动图」的根点。自有宿主只留 1 条，
+    // 纯 SDK 宿主最多留 2 条，保证「启动广告」仍然只有 1~3 个关键点。
+    if (launchHostGroups.count > 1) {
+        [launchHostGroups sortUsingComparator:^NSComparisonResult(FLEXingGlobalAdGroup *a,
+                                                                  FLEXingGlobalAdGroup *b) {
+            NSInteger pa = a.sdkName.length == 0 ? 100 : 0;
+            NSInteger pb = b.sdkName.length == 0 ? 100 : 0;
+            NSString *ea = FLEXingScoutLaunchAdMetadataEvidence(a.className).lowercaseString;
+            NSString *eb = FLEXingScoutLaunchAdMetadataEvidence(b.className).lowercaseString;
+            if ([ea containsString:@"delegate"]) pa += 30;
+            if ([eb containsString:@"delegate"]) pb += 30;
+            pa += (NSInteger)MIN((NSUInteger)4,
+                                 [ea componentsSeparatedByString:@" / "].count) * 5;
+            pb += (NSInteger)MIN((NSUInteger)4,
+                                 [eb componentsSeparatedByString:@" / "].count) * 5;
+            if ([ea containsString:@"card"]) pa -= 15;
+            if ([eb containsString:@"card"]) pb -= 15;
+            if (pa != pb) return pa > pb ? NSOrderedAscending : NSOrderedDescending;
+            return [a.className compare:b.className];
+        }];
+        FLEXingGlobalAdGroup *topHost = launchHostGroups.firstObject;
+        BOOL appOwnedTop = topHost.sdkName.length == 0;
+        BOOL delegateTop = [FLEXingScoutLaunchAdMetadataEvidence(topHost.className).lowercaseString
+                            containsString:@"delegate"];
+        // App 自有宿主、或带开屏 delegate 协议的宿主已经足够确定，只留 1 条；
+        // 只有纯 SDK 弱证据宿主才允许留 2 条兜底。
+        NSUInteger keep = (appOwnedTop || delegateTop)
+            ? 1 : MIN((NSUInteger)2, launchHostGroups.count);
+        if (launchHostGroups.count > keep) {
+            [launchHostGroups removeObjectsInRange:
+                NSMakeRange(keep, launchHostGroups.count - keep)];
+        }
+    }
+    self.launchHostGroups = [launchHostGroups copy];
+    NSMutableSet<NSString *> *hostNames = [NSMutableSet set];
+    for (FLEXingGlobalAdGroup *group in launchHostGroups) {
+        if (group.className.length > 0) [hostNames addObject:group.className];
+    }
+    self.launchHostClassNames = [hostNames copy];
 
     // 准备打分候选：先全量收集有信号的视图，再粗排并截断到硬上限。
     // 必须先排序后截断，否则高分候选可能因为排在视图树后面被丢掉。
@@ -4318,6 +4639,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         group.score = -1;
         self.scanGroupsByClass[p.className] = group;
     }
+    if (FLEXingScoutClassNameHasLaunchAdMetadata(p.className)) {
+        group.isLaunchHost = YES;
+    }
     [group.views addObject:p.view];
     for (NSString *reason in p.reasons) {
         if (group.reasons.count >= 6) break;
@@ -4348,6 +4672,105 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     }
 }
 
+/// 通用「主干-分支」裁决：同一广告实例里，最外层广告视图是主干，它子树内
+/// 其它被判成广告的视图都是分支。主干只保留 1 行 / 1 条规则，分支折叠进主干
+/// 说明。信息流、横幅、插屏、浮层都走同一套逻辑——先把树干立起来，再看枝叶。
+- (NSInteger)_collapseAdBranchGroups {
+    if (self.groups.count < 2) return 0;
+    NSArray<FLEXingGlobalAdGroup *> *groups = self.groups;
+    NSUInteger count = groups.count;
+    if (count < 2) return 0;
+
+    NSMutableArray<NSArray<UIView *> *> *samples = [NSMutableArray arrayWithCapacity:count];
+    for (FLEXingGlobalAdGroup *group in groups) {
+        NSMutableArray<UIView *> *views = [NSMutableArray array];
+        for (UIView *view in group.views) {
+            if (view) [views addObject:view];
+            if (views.count >= 8) break;   // 每组最多抽样 8 个，控制 O(n²) 成本
+        }
+        [samples addObject:views];
+    }
+
+    // ancestorOf[i][j]：i 的某个视图是 j 的某个视图的祖先。
+    BOOL *ancestor = calloc(count * count, sizeof(BOOL));
+    if (!ancestor) return 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        for (NSUInteger j = 0; j < count; j++) {
+            if (i == j) continue;
+            BOOL hit = NO;
+            for (UIView *ancestorView in samples[i]) {
+                for (UIView *descendantView in samples[j]) {
+                    if (ancestorView == descendantView) continue;
+                    if ([descendantView isDescendantOfView:ancestorView]) { hit = YES; break; }
+                }
+                if (hit) break;
+            }
+            ancestor[i * count + j] = hit;
+        }
+    }
+
+    NSMutableIndexSet *branchIndexes = [NSMutableIndexSet indexSet];
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *branchNames = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *branchGroupIndexes = [NSMutableDictionary dictionary];
+    for (NSUInteger j = 0; j < count; j++) {
+        FLEXingGlobalAdGroup *branch = groups[j];
+        // 开屏宿主永远不被当作分支折叠，它就是启动实例的主干。
+        if (branch.isLaunchHost) continue;
+        NSInteger trunkIndex = -1;
+        for (NSUInteger i = 0; i < count; i++) {
+            if (i == j || !ancestor[i * count + j]) continue;
+            // 取覆盖面积最大的祖先作为主干：越过中间层，直接挂到树干上。
+            if (trunkIndex < 0 ||
+                groups[i].screenCoverage > groups[(NSUInteger)trunkIndex].screenCoverage) {
+                trunkIndex = (NSInteger)i;
+            }
+        }
+        if (trunkIndex < 0) continue;
+        [branchIndexes addIndex:j];
+        NSNumber *key = @(trunkIndex);
+        NSMutableArray<NSString *> *names = branchNames[key];
+        if (!names) { names = [NSMutableArray array]; branchNames[key] = names; }
+        if (branch.className.length > 0 && ![names containsObject:branch.className]) {
+            [names addObject:branch.className];
+        }
+        NSMutableArray<NSNumber *> *indexes = branchGroupIndexes[key];
+        if (!indexes) { indexes = [NSMutableArray array]; branchGroupIndexes[key] = indexes; }
+        [indexes addObject:@(j)];
+    }
+    free(ancestor);
+    if (branchIndexes.count == 0) return 0;
+
+    NSMutableArray<FLEXingGlobalAdGroup *> *kept = [NSMutableArray array];
+    for (NSUInteger i = 0; i < count; i++) {
+        FLEXingGlobalAdGroup *group = groups[i];
+        if ([branchIndexes containsIndex:i]) continue;
+        NSArray<NSString *> *names = branchNames[@(i)];
+        NSArray<NSNumber *> *foldedIndexes = branchGroupIndexes[@(i)];
+        if (names.count > 0) {
+            group.isTrunk = YES;
+            NSArray<NSString *> *preview = [names subarrayWithRange:
+                NSMakeRange(0, MIN((NSUInteger)4, names.count))];
+            NSString *note = [NSString stringWithFormat:
+                @"主干点：已折叠 %lu 个分支视图项（%@%@），只需处理本行",
+                (unsigned long)foldedIndexes.count,
+                [preview componentsJoinedByString:@"、"],
+                names.count > preview.count ? @"…" : @""];
+            NSMutableArray<NSString *> *reasons = [group.reasons mutableCopy]
+                ?: [NSMutableArray array];
+            if (![reasons containsObject:note]) [reasons insertObject:note atIndex:0];
+            group.reasons = reasons;
+            // 分支视图并入主干，立即隐藏仍然覆盖整棵子树。
+            for (NSNumber *index in branchGroupIndexes[@(i)]) {
+                [group.views addObjectsFromArray:groups[index.unsignedIntegerValue].views];
+            }
+        }
+        [kept addObject:group];
+    }
+    self.countCollapsedBranchGroups = (NSInteger)branchIndexes.count;
+    self.groups = kept;
+    return (NSInteger)branchIndexes.count;
+}
+
 - (void)_finishScanWithReason:(nullable NSString *)reason {
     self.scanning = NO;
     self.scanElapsed = [NSDate date].timeIntervalSince1970 - self.scanStart;
@@ -4375,11 +4798,17 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     // 这里只保留代表项（优先整屏覆盖、其次分数），其余视图合并进代表项的即时处理
     // 列表，但不再各占一行、不再各生成一条规则。
     if (self.groups.count > 1) {
+        // 判定口径从「adType == 启动」放宽到「属于启动链路家族」：开屏 SDK 的
+        // 各层子视图几何不同，常被分别判成横幅 / 内嵌，旧逻辑只合并 adType 正好
+        // 是启动的那部分，其它层仍各占一行。家族判定把它们都收进同一实例。
+        NSSet<NSString *> *chainFamilies = self.launchChainFamilies ?: [NSSet set];
         NSMutableArray<FLEXingGlobalAdGroup *> *collapsed = [NSMutableArray array];
         FLEXingGlobalAdGroup *launchRepresentative = nil;
         NSInteger mergedLaunch = 0;
         for (FLEXingGlobalAdGroup *group in self.groups) {
-            if (group.adType != FLEXingAdTypeLaunch) {
+            BOOL launchChain = (group.adType == FLEXingAdTypeLaunch) ||
+                FLEXingScoutClassInLaunchChain(group.className, chainFamilies);
+            if (!launchChain) {
                 [collapsed addObject:group];
                 continue;
             }
@@ -4388,9 +4817,14 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                 [collapsed addObject:group];
                 continue;
             }
-            BOOL better = group.screenCoverage > launchRepresentative.screenCoverage;
-            if (!better && group.screenCoverage == launchRepresentative.screenCoverage) {
-                better = group.score > launchRepresentative.score;
+            // 开屏宿主优先于广告子视图：宿主通常整屏覆盖，且隐藏它能同时清掉
+            // 非广告启动兜底图（实测 CSJ 子视图方法被拦后会残留启动图）。
+            BOOL better = (group.isLaunchHost && !launchRepresentative.isLaunchHost);
+            if (group.isLaunchHost == launchRepresentative.isLaunchHost) {
+                better = group.screenCoverage > launchRepresentative.screenCoverage;
+                if (!better && group.screenCoverage == launchRepresentative.screenCoverage) {
+                    better = group.score > launchRepresentative.score;
+                }
             }
             if (better) {
                 FLEXingGlobalAdGroup *previous = launchRepresentative;
@@ -4405,9 +4839,91 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             }
             mergedLaunch++;
         }
+        if (launchRepresentative) {
+            // 合并后的唯一一行必须回到「启动广告」分组：否则会出现
+            // 「横幅广告 · SplashXXX」这种自相矛盾的标题。
+            if (!launchRepresentative.isReusableCell) {
+                launchRepresentative.adType = FLEXingAdTypeLaunch;
+                if (launchRepresentative.action != FLEXingScoutActionTemporary &&
+                    launchRepresentative.action != FLEXingScoutActionDataLayerOnly) {
+                    launchRepresentative.action = FLEXingScoutActionSkipControl;
+                }
+            }
+            NSMutableArray<NSString *> *reasons = [launchRepresentative.reasons mutableCopy]
+                ?: [NSMutableArray array];
+            NSString *note = mergedLaunch > 0
+                ? [NSString stringWithFormat:
+                    @"同一启动实例的其它 %ld 个视图 / 类已合并到本行，只需处理这一个代表点",
+                    (long)mergedLaunch]
+                : @"同一启动实例的多个层已合并为这一个代表点";
+            if (![reasons containsObject:note]) [reasons insertObject:note atIndex:0];
+            launchRepresentative.reasons = reasons;
+        }
         self.countMergedLaunchGroups = mergedLaunch;
         if (mergedLaunch > 0) self.groups = collapsed;
     }
+
+    // ── 开屏宿主提升 ─────────────────────────────────────────────────────
+    // 运行时协议 / 成员识别出的宿主容器（如 BS_AppGuideView）比 SDK 广告子视图
+    // 更接近根点：它同时装着广告视图和非广告启动兜底图。实测只拦
+    // CSJNativeExpressAdView -nativeAd 时广告没了但会残留启动图；宿主整页隐藏
+    // 才能一次清掉。这里把宿主提升为主清单唯一的启动行，并折叠其它启动子视图行。
+    NSArray<FLEXingGlobalAdGroup *> *hostGroups = self.launchHostGroups ?: @[];
+    // 扫到开屏正在显示时，宿主类会被 liveNames 排除、进不了静态宿主列表；
+    // 这里把视图阶段识别出的 isLaunchHost 也并进来，保证两种时机口径一致。
+    NSMutableSet<NSString *> *mergedHostNames =
+        [NSMutableSet setWithSet:self.launchHostClassNames ?: [NSSet set]];
+    for (FLEXingGlobalAdGroup *group in self.groups) {
+        if (group.isLaunchHost && group.className.length > 0) {
+            [mergedHostNames addObject:group.className];
+        }
+    }
+    self.launchHostClassNames = [mergedHostNames copy];
+    if (self.launchHostClassNames.count > 0) {
+        NSSet<NSString *> *hostNames = self.launchHostClassNames;
+        NSMutableArray<FLEXingGlobalAdGroup *> *kept = [NSMutableArray array];
+        NSMutableSet<NSString *> *usedHosts = [NSMutableSet set];
+        for (FLEXingGlobalAdGroup *group in self.groups) {
+            BOOL launchChain = (group.adType == FLEXingAdTypeLaunch) ||
+                FLEXingScoutClassInLaunchChain(group.className, self.launchChainFamilies);
+            if ([hostNames containsObject:group.className]) {
+                group.isLaunchHost = YES;
+                group.adType = FLEXingAdTypeLaunch;
+                group.tier = FLEXingScoutTierRecommend;
+                group.action = FLEXingScoutActionSkipControl;
+                NSMutableArray<NSString *> *reasons = [group.reasons mutableCopy] ?: [NSMutableArray array];
+                NSString *note = @"开屏宿主容器：整页隐藏可同时清掉 SDK 广告与非广告启动兜底图";
+                if (![reasons containsObject:note]) [reasons insertObject:note atIndex:0];
+                group.reasons = reasons;
+                [kept addObject:group];
+                [usedHosts addObject:group.className];
+                continue;
+            }
+            // 宿主已覆盖整个启动实例，其它启动子视图行不再重复出现。
+            if (launchChain) continue;
+            [kept addObject:group];
+        }
+        for (FLEXingGlobalAdGroup *host in hostGroups) {
+            if (host.className.length == 0 ||
+                [usedHosts containsObject:host.className]) continue;
+            [kept addObject:host];
+        }
+        self.groups = [kept sortedArrayUsingComparator:
+            ^NSComparisonResult(FLEXingGlobalAdGroup *a, FLEXingGlobalAdGroup *b) {
+                if (a.isLaunchHost != b.isLaunchHost) {
+                    return a.isLaunchHost ? NSOrderedAscending : NSOrderedDescending;
+                }
+                if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+                if (a.views.count != b.views.count) {
+                    return a.views.count > b.views.count ? NSOrderedAscending : NSOrderedDescending;
+                }
+                return [a.className compare:b.className];
+            }];
+    }
+
+    // 主干-分支折叠：对信息流 / 横幅 / 插屏 / 浮层同样生效。先立主干，
+    // 再把子树里其它广告视图作为分支降权折叠，避免一棵广告树冒出十几行。
+    [self _collapseAdBranchGroups];
 
     // 旧规则复核：此前版本可能已经为混合容器生成了整类隐藏规则。新版不再生成，
     // 但旧规则仍在生效，必须明确提示用户在管理 App 里删除，否则内容依旧被抹掉。
@@ -4511,11 +5027,41 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             @"窗口层级 / 子树形态 / 交互目标 / SDK 指纹 / 业务闸门 / 历史采纳率）。",
             (long)self.countMultiEvidence];
     }
-    if (self.countMergedLaunchGroups > 0) {
+    if (self.countMergedLaunchGroups > 0 || self.launchMethodKeys.count > 0) {
+        if (self.launchMethodKeys.count > 0) {
+            [precision appendFormat:
+                @"\n启动广告已收敛：视图项合并 %ld 个同类层，方法控制点只保留 %lu 个链路根点"
+                @"（setup / build / show / load / countdown），其余同类子视图、缓存、下载、"
+                @"Imp / Mediator / Adapter 中转层已折叠。",
+                (long)self.countMergedLaunchGroups, (unsigned long)self.launchMethodKeys.count];
+        } else {
+            [precision appendFormat:
+                @"\n启动广告已收敛：视图项合并 %ld 个同类层，其余同类子视图 / 缓存 / 下载 / "
+                @"Imp / Mediator / Adapter 中转层已折叠。",
+                (long)self.countMergedLaunchGroups];
+        }
+    }
+    if (self.countCollapsedBranchGroups > 0) {
         [precision appendFormat:
-            @"\n启动广告已按实例合并 %ld 个同类视图项；方法控制点只保留 ≤3 个链路根点"
-            @"（setup / show / load / countdown），其余同类子视图、缓存、下载类已折叠。",
-            (long)self.countMergedLaunchGroups];
+            @"\n已按「主干-分支」折叠 %ld 个分支视图项：同一条广告树只保留最外层主干，"
+            @"支线降权折叠，不再各自生成规则。信息流 / 横幅 / 插屏 / 浮层通用。",
+            (long)self.countCollapsedBranchGroups];
+    }
+    if (self.launchHostClassNames.count > 0) {
+        NSArray<NSString *> *hosts = [[self.launchHostClassNames allObjects]
+            sortedArrayUsingSelector:@selector(compare:)];
+        NSArray<NSString *> *preview = [hosts subarrayWithRange:
+            NSMakeRange(0, MIN((NSUInteger)3, hosts.count))];
+        [precision appendFormat:
+            @"\n已识别开屏宿主容器：%@。宿主整页隐藏可同时清掉 SDK 广告和非广告启动兜底图；"
+            @"实测只拦 SDK 子视图方法会残留启动图，因此宿主行优先默认勾选。",
+            [preview componentsJoinedByString:@"、"]];
+        [precision appendString:
+            @"\n潜在开屏类只保留 ≤3 个代表，其余同链路类已折叠（不再参与「全选潜在类」）。"];
+    } else if (self.countStaticLaunchCollapsed > 0) {
+        [precision appendFormat:
+            @"\n潜在开屏类只保留 ≤3 个代表，另 %ld 个同链路类已折叠（不再参与「全选潜在类」）。",
+            (long)self.countStaticLaunchCollapsed];
     }
     if (self.staticGroups.count > 0) {
         [precision appendFormat:@"\n另发现 %ld 个当前页面未出现的静态类名候选（最高 65 分，仅人工选择，不参与全选）。",
@@ -4701,14 +5247,33 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         BOOL select = NO;
         if ([self _isMethodSection:indexPath.section]) {
             FLEXingGlobalAdMethodGroup *group = self.methodGroups[indexPath.row];
-            select = (group.role == FLEXingAdControlRoleDataModel ||
-                      group.role == FLEXingAdControlRolePage);
+            // 启动链路（已收敛到 ≤3 个根点）无论角色一律默认勾选：
+            // 这正是「只需改 3 个以内的关键元素即可控制启动广告」的落点。
+            BOOL launchChain = NO;
+            for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
+                NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                                 suggestion.isClassMethod ? 1 : 0,
+                                 suggestion.className, suggestion.selector];
+                if ([self.launchMethodKeys containsObject:key]) { launchChain = YES; break; }
+            }
+            // 已识别出开屏宿主时，不再默认勾选 SDK 子视图的方法链路：
+            // 实测只拦 CSJNativeExpressAdView -nativeAd 会残留启动图，宿主整页
+            // 隐藏才是那个真正「1 个就够」的关键点。非启动类方法建议保持原规则。
+            select = launchChain ? (self.launchHostClassNames.count == 0)
+                                 : (group.role == FLEXingAdControlRoleDataModel ||
+                                    group.role == FLEXingAdControlRolePage);
         } else if (![self _isStaticSection:indexPath.section]) {
             FLEXingGlobalAdGroup *group = self.groups[indexPath.row];
+            // 启动广告已有方法级根除点时，视图隐藏只是兜底，不再默认勾选，
+            // 避免用户以为「又要多改一个元素」。宿主行本身就是关键点，必须保留勾选。
+            BOOL coveredByLaunchMethod = !group.isLaunchHost &&
+                self.launchHostClassNames.count == 0 &&
+                self.launchMethodKeys.count > 0 &&
+                FLEXingScoutClassInLaunchChain(group.className, self.launchChainFamilies);
             select = (group.tier == FLEXingScoutTierRecommend &&
                       !group.conflicted && !group.versionReview &&
                       group.action != FLEXingScoutActionDataLayerOnly &&
-                      !group.hasExistingRule);
+                      !group.hasExistingRule && !coveredByLaunchMethod);
         }
         if (select) {
             [self.tableView selectRowAtIndexPath:indexPath
@@ -5043,8 +5608,13 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     BOOL isStatic = [self _isStaticSection:indexPath.section];
     FLEXingGlobalAdGroup *group = isStatic
         ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
-    cell.textLabel.text = [NSString stringWithFormat:@"%@ · %@",
-                           FLEXingScoutTypeName(group.adType), group.className];
+    NSString *roleTag = group.isLaunchHost ? @"宿主"
+                      : (group.isTrunk ? @"主干" : nil);
+    cell.textLabel.text = roleTag
+        ? [NSString stringWithFormat:@"【%@】%@ · %@", roleTag,
+           FLEXingScoutTypeName(group.adType), group.className]
+        : [NSString stringWithFormat:@"%@ · %@",
+           FLEXingScoutTypeName(group.adType), group.className];
     BOOL applied = group.hasExistingRule || group.hasPreciseRule;
     cell.textLabel.textColor = applied
         ? [UIColor secondaryLabelColor] : [UIColor labelColor];
@@ -5710,32 +6280,37 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
     // 按钮或换模板就失效。只要方法控制点里存在开屏相关类（倒计时归零 / 拦截请求 /
     // 不启动流程），就把这些建议一并并进本次应用，落成 L1 方法规则。
     NSMutableArray<FLEXingGlobalAdMethodGroup *> *effectiveMethodGroups = [methodGroups mutableCopy];
-    NSMutableSet<NSString *> *effectiveMethodClassNames = [NSMutableSet set];
+    // 启动链路键已在扫描阶段收敛到 ≤3 条，并且排除了埋点 / 上报 / 纯配置 setter。
+    // 只要链路存在，就说明有「不启动 / 时间归零 / 拦截请求」的方法级根除点。
+    // 但识别出开屏宿主时以宿主整页隐藏为准：实测 SDK 子视图方法会残留启动图。
+    BOOL launchHostAvailable = self.launchHostClassNames.count > 0;
+    BOOL launchKillAvailable = self.launchMethodKeys.count > 0 && !launchHostAvailable;
+    NSMutableSet<NSString *> *effectiveMethodKeys = [NSMutableSet set];
     for (FLEXingGlobalAdMethodGroup *g in effectiveMethodGroups) {
-        [effectiveMethodClassNames addObject:g.className];
+        for (FLEXingAdControlSuggestion *s in g.suggestions) {
+            [effectiveMethodKeys addObject:[NSString stringWithFormat:@"%d|%@|%@",
+                                            s.isClassMethod ? 1 : 0, s.className, s.selector]];
+        }
     }
-    BOOL launchKillAvailable = NO;
     for (FLEXingGlobalAdMethodGroup *candidate in self.methodGroups) {
-        if (!FLEXingScoutClassLooksLaunchRelated(candidate.className)) continue;
-        // 只认真的能让开屏「不启动 / 时间归零 / 提前结束」的方法：纯埋点、纯统计
-        // 的 helper（如 xxxFrequencyADTrackHelper）拦掉不影响开屏，不能据此放弃隐藏规则。
-        BOOL killsLaunch = NO;
+        if (!launchKillAvailable) break;
+        BOOL hasLaunchKey = NO;
+        NSMutableArray<NSString *> *chainKeys = [NSMutableArray array];
         for (FLEXingAdControlSuggestion *s in candidate.suggestions) {
-            NSString *lower = s.selector.lowercaseString;
-            if ([lower containsString:@"countdown"] || [lower containsString:@"remain"] ||
-                [lower containsString:@"adtime"] || [lower containsString:@"skip"] ||
-                [lower containsString:@"dismiss"] || [lower containsString:@"close"] ||
-                [lower containsString:@"request"] || [lower containsString:@"load"] ||
-                [lower containsString:@"show"] || [lower containsString:@"finish"] ||
-                [lower containsString:@"timeup"] || [lower containsString:@"complete"]) {
-                killsLaunch = YES;
-                break;
+            NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                             s.isClassMethod ? 1 : 0, s.className, s.selector];
+            if ([self.launchMethodKeys containsObject:key]) {
+                hasLaunchKey = YES;
+                [chainKeys addObject:key];
             }
         }
-        if (!killsLaunch) continue;
-        launchKillAvailable = YES;
-        if ([effectiveMethodClassNames containsObject:candidate.className]) continue;
-        [effectiveMethodClassNames addObject:candidate.className];
+        if (!hasLaunchKey) continue;
+        BOOL alreadyCovered = YES;
+        for (NSString *key in chainKeys) {
+            if (![effectiveMethodKeys containsObject:key]) { alreadyCovered = NO; break; }
+        }
+        if (alreadyCovered) continue;
+        [effectiveMethodKeys addObjectsFromArray:chainKeys];
         [effectiveMethodGroups addObject:candidate];
     }
 
@@ -5794,7 +6369,11 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
         if (group.conflicted) continue;
         // 启动广告有方法级根除点时不再写类级隐藏规则：隐藏只是盖住画面，
         // 方法控制点（倒计时归零 / 拦截请求）才是「不启动广告」。
-        if (group.adType == FLEXingAdTypeLaunch && launchKillAvailable) continue;
+        // 判定用链路家族而不是 adType：合并后的代表行可能是被纠正过的启动类型，
+        // 也可能来自同族的 Imp / Mediator 层。
+        if (!group.isLaunchHost && (launchKillAvailable || launchHostAvailable) &&
+            (group.adType == FLEXingAdTypeLaunch ||
+             FLEXingScoutClassInLaunchChain(group.className, self.launchChainFamilies))) continue;
 
         FLEXingRule *rule = [self _draftRuleForGroup:group bundleID:bundleID];
         if (!rule) continue;
@@ -5873,7 +6452,10 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
         ? [NSString stringWithFormat:@"（备用跳过已开：关闭方法 %ld 次 / 跳过控件 %ld 次，失败均隐藏兜底）",
            (long)closeMethodTriggered, (long)skipTriggered]
         : @"（备用跳过未开：直接隐藏）";
-    if (launchKillAvailable) {
+    if (launchHostAvailable) {
+        skipResult = [skipResult stringByAppendingString:
+            @"；启动广告已改为宿主容器整页隐藏（广告与残留启动图会一起清掉），未再默认勾选 SDK 子视图方法"];
+    } else if (launchKillAvailable) {
         skipResult = [skipResult stringByAppendingString:
             @"；启动广告已改为方法级根除（倒计时归零 / 拦截请求 / 不启动），未再写类级隐藏规则"];
     }
