@@ -905,8 +905,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         ruleCell.nameLabel.text = baseName;
 
         NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
+        FLEXingRuleValueType displayType = rule.valueType == FLEXingRuleValueTypeVoid && rule.typeEncoding.length > 0
+            ? FLEXingRuleValueTypeForTypeEncoding(rule.typeEncoding) : rule.valueType;
         NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
-                                FLEXingRuleValueTypeShortName(rule.valueType), target];
+                                FLEXingRuleValueTypeShortName(displayType), target];
         NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
         if (rule.pinned) [thirdParts addObject:@"置顶"];
         [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];

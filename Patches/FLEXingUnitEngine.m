@@ -441,18 +441,13 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
     // 类方法 → 元类
     Class lookupClass = rule.isClassMethod ? object_getClass(targetClass) : targetClass;
 
-    // 取 Method（只在本类，不走继承链，分支5）
-    Method method = NULL;
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(lookupClass, &count);
+    // 取 Method：沿继承链查找。很多广告过滤规则 hook 的是属性 getter
+    // （toolbarItems / dataSource / listAdapter …），它们往往声明在父类或系统基类，
+    // 只查本类会把这些规则误判成 methodNotFound。
     SEL sel = NSSelectorFromString(rule.selector);
-    for (unsigned int idx = 0; idx < count; idx++) {
-        if (method_getName(methods[idx]) == sel) {
-            method = methods[idx];
-            break;
-        }
-    }
-    free(methods);
+    Method method = rule.isClassMethod
+        ? class_getClassMethod(targetClass, sel)
+        : class_getInstanceMethod(targetClass, sel);
 
     if (!method) {
         rule.installStatus = @"methodNotFound";

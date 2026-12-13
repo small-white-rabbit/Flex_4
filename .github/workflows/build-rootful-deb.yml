@@ -48,6 +48,15 @@ jobs:
         # 标准 Theos 用空 scheme 表示 rootful；显式空值同时阻止 Makefile 默认回 rootless。
         run: make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME= ARCHS=arm64
 
+      - name: Install dpkg-deb for verification
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          if ! command -v dpkg-deb >/dev/null 2>&1; then
+            brew install dpkg
+          fi
+          dpkg-deb --version
+
       - name: Verify rootful package
         shell: bash
         run: |

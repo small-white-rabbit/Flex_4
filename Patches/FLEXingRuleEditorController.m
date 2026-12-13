@@ -372,8 +372,12 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
 
     // 状态显示（统一走文案映射，避免这里显示 installed、别处显示已安装）
     NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
+    // 智能分析生成的 FilterAdItems 规则 valueType 常是默认 void，
+    // 但 typeEncoding 实际是 @（getter 返回对象），显示时以签名推导为准。
+    FLEXingRuleValueType displayType = rule.valueType == FLEXingRuleValueTypeVoid && rule.typeEncoding.length > 0
+        ? FLEXingRuleValueTypeForTypeEncoding(rule.typeEncoding) : rule.valueType;
     NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
-                            FLEXingRuleValueTypeShortName(rule.valueType), target];
+                            FLEXingRuleValueTypeShortName(displayType), target];
     NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
     if (rule.pinned) [thirdParts addObject:@"置顶"];
     [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];

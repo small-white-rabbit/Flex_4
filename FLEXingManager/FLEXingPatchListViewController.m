@@ -1944,9 +1944,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     BOOL waiting = rule.enabled &&
         ([failure isEqualToString:@"classNotFound"] || [failure isEqualToString:@"queued"]);
 
-    // 第二行固定为「值类型 · 具体 selector」，不再和命中 / 条件混在同一行。
+    // 第二行固定为「值类型 · 具体 selector」；void 占位时按真实签名推导（getter 返回对象显示 id）。
+    FLEXingRuleValueType displayType = rule.valueType == FLEXingRuleValueTypeVoid && rule.typeEncoding.length > 0
+        ? FLEXingRuleValueTypeForTypeEncoding(rule.typeEncoding) : rule.valueType;
     NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
-                            FLEXingRuleValueTypeShortName(rule.valueType), target];
+                            FLEXingRuleValueTypeShortName(displayType), target];
 
     NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
     if (rule.pinned) [thirdParts addObject:@"置顶"];
