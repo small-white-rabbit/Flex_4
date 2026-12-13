@@ -807,6 +807,21 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
     return NO;
 }
 
++ (BOOL)selectorLooksLikeFinishOrSkip:(NSString *)selector {
+    if (selector.length == 0) return NO;
+    static NSSet<NSString *> *hints;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        hints = [NSSet setWithArray:@[
+            @"finish", @"finished", @"didfinish", @"close", @"dismiss", @"skip",
+            @"complete", @"completed", @"stop", @"end", @"cancel", @"timeup",
+            @"countdownend", @"endcountdown", @"countdowncomplete", @"countdownfinish",
+            @"skipad", @"closead", @"hidead",
+        ]];
+    });
+    return [FLEXingTokensInSelector(selector) intersectsSet:hints];
+}
+
 + (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount {
     return [self rankCandidatesForGlobalClasses:maxCount progress:nil cancelled:nil];
 }

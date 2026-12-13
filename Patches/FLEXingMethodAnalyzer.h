@@ -94,6 +94,9 @@ typedef BOOL (^FLEXingGlobalScanShouldCancel)(void);
 /// 仅供启动场景的控制对象候选判定使用，不影响 rankCandidatesForView: 的现有打分与排序。
 + (BOOL)selectorLooksLikeLifecycleCallback:(NSString *)selector;
 
+/// 是否命中结束/跳过词表。按 camelCase 词元匹配，避免 Recommend 末尾的 end 被误判。
++ (BOOL)selectorLooksLikeFinishOrSkip:(NSString *)selector;
+
 @end
 
 NS_ASSUME_NONNULL_END

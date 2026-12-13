@@ -7,24 +7,6 @@
 #import "FLEXingAdControlHeuristics.h"
 #import <objc/runtime.h>
 
-/// 结束/跳过词表：独立于 FLEXingMethodAnalyzer 内部词表，只服务于本模块对
-/// "哪个方法最可能是结束/跳过动作"的判定，不影响任何现有打分逻辑。
-static BOOL FLEXingSelectorLooksLikeFinishOrSkip(NSString *selector) {
-    NSString *lower = selector.lowercaseString;
-    NSArray<NSString *> *hints = @[@"finish", @"finished", @"didfinish", @"close",
-                                   @"dismiss", @"skip", @"complete", @"completed",
-                                   @"stop", @"end", @"cancel",
-                                   // 开屏倒计时走完 = 结束动作：命中这些说明它就是
-                                   // 「时间到 → 收广告」的落点，优先级高于纯 tick。
-                                   @"timeup", @"countdownend", @"endcountdown",
-                                   @"countdowncomplete", @"countdownfinish",
-                                   @"skipad", @"closead", @"hidead"];
-    for (NSString *hint in hints) {
-        if ([lower containsString:hint]) return YES;
-    }
-    return NO;
-}
-
 @implementation FLEXingLaunchLifecycleAnalyzer
 
 + (nullable UIViewController *)_hostViewControllerForView:(UIView *)view {
@@ -143,7 +125,7 @@ static BOOL FLEXingSelectorLooksLikeFinishOrSkip(NSString *selector) {
             if ([seen containsObject:selector]) continue;
 
             BOOL matchesLifecycle = [FLEXingMethodAnalyzer selectorLooksLikeLifecycleCallback:selector];
-            BOOL matchesFinishOrSkip = FLEXingSelectorLooksLikeFinishOrSkip(selector);
+            BOOL matchesFinishOrSkip = [FLEXingMethodAnalyzer selectorLooksLikeFinishOrSkip:selector];
             if (!matchesLifecycle && !matchesFinishOrSkip) continue;
 
             const char *enc = method_getTypeEncoding(methods[i]);

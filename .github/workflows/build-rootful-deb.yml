@@ -42,7 +42,7 @@ jobs:
       - name: Prepare rootful package metadata
         shell: bash
         run: |
-          python3 -c "from pathlib import Path; p = Path('control'); s = p.read_text(encoding='utf-8'); assert 'Depends: ellekit' in s; p.write_text(s.replace('Depends: ellekit', 'Depends: mobilesubstrate'), encoding='utf-8')"
+          python3 -c "from pathlib import Path; p = Path('control'); s = p.read_text(encoding='utf-8'); assert 'Depends: ellekit' in s and 'Architecture: iphoneos-arm64' in s; p.write_text(s.replace('Depends: ellekit', 'Depends: mobilesubstrate').replace('Architecture: iphoneos-arm64', 'Architecture: iphoneos-arm'), encoding='utf-8')"
 
       - name: Build rootful package
         # 标准 Theos 用空 scheme 表示 rootful；显式空值同时阻止 Makefile 默认回 rootless。

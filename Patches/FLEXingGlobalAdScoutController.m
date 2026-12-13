@@ -4113,6 +4113,14 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         NSArray<FLEXingMethodCandidate *> *finishes =
             [FLEXingLaunchLifecycleAnalyzer finishCandidatesForControlObject:control maxCount:4];
         for (FLEXingMethodCandidate *candidate in finishes) {
+            // 生命周期分析只提供待人工核对的结束 selector 候选，并不知道应该挂在哪个
+            // 宿主方法上。缺少另一个有效 value 时不能自动生成 S2，否则规则必然 Hook 失败。
+            if (candidate.suggestedAction == FLEXingRuleActionInvokeAdFinish &&
+                (candidate.suggestedValue.length == 0 ||
+                 [candidate.suggestedValue containsString:@":"] ||
+                 [candidate.suggestedValue isEqualToString:candidate.selector])) {
+                continue;
+            }
             if (candidate.className.length == 0 || candidate.selector.length == 0) continue;
             NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
                              candidate.isClassMethod ? 1 : 0,
