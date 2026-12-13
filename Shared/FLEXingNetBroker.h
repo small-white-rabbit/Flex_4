@@ -38,6 +38,13 @@ void FLEXingNetBrokerFetch(NSString *urlString,
                                               NSData * _Nullable data,
                                               NSError * _Nullable error));
 
+/// 诊断：serverSeen（是否检测到 SpringBoard 代发心跳）、serverStatus（心跳内容）、
+/// writableDirectory（本进程实际写入的目录）、directories（全部候选目录）。
+NSDictionary *FLEXingNetBrokerDiagnostics(void);
+
+/// SpringBoard 代发服务是否可用（检测到心跳）。不可用时不要排队等待，直接走失败提示。
+BOOL FLEXingNetBrokerServerIsAvailable(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -301,6 +301,9 @@ static BOOL FLEXingSubscriptionErrorIsNetworkPermissionDenied(NSError *error) {
            error.code == NSURLErrorNotConnectedToInternet;
 }
 
+/// 直连订阅文件大小上限，防止异常源把内存/磁盘打满。
+static const unsigned long long kFLEXingSubscriptionMaxDownloadBytes = 64ULL * 1024 * 1024;
+
 /// 规则库文件在多订阅并发更新时会被同时读改写，必须串行化，
 /// 否则后保存的订阅会丢掉前一个订阅刚写入的规则。
 static NSLock *FLEXingSubscriptionRuleMergeLock(void) {
@@ -380,20 +383,22 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
     // 无 Wi-Fi 时直接判失败；同时不落磁盘缓存，保证每次都拿最新规则。
     NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     configuration.timeoutIntervalForRequest = 30;
-    configuration.timeoutIntervalForResource = 60;
+    // 规则文件可能较大，资源超时给到 5 分钟，避免慢速网络下 64MB 文件被提前掐断。
+    configuration.timeoutIntervalForResource = 300;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     configuration.allowsCellularAccess = YES;
     configuration.allowsExpensiveNetworkAccess = YES;
     configuration.allowsConstrainedNetworkAccess = YES;
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:req
-                                           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    NSURLSessionDownloadTask *task =
+        [session downloadTaskWithRequest:req
+                       completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
         [session finishTasksAndInvalidate];
 
         if (error) {
             if (FLEXingSubscriptionErrorIsNetworkPermissionDenied(error)) {
-                NSLog(@"[FlexPatch] 订阅源 %@ 直连被系统拒绝（%ld），改由 SpringBoard 代发",
+                NSLog(@"[FlexPatch] 订阅源 %@ 直连被系统拒绝（%ld），尝试 SpringBoard 代发",
                       sub.name, (long)error.code);
                 [self _fetchSubscriptionViaBroker:sub
                                           request:req
@@ -408,9 +413,40 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
 
         NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class]
             ? (NSHTTPURLResponse *)response : nil;
+        NSInteger statusCode = http.statusCode;
+        NSDictionary *headers = http.allHeaderFields ?: @{};
+
+        // 304 没有响应体，直接走未变化分支。
+        if (statusCode != 304) {
+            NSString *invalidMessage = nil;
+            if (!location) {
+                invalidMessage = @"下载完成但没有收到文件";
+            } else {
+                NSDictionary *attributes =
+                    [NSFileManager.defaultManager attributesOfItemAtPath:location.path error:nil];
+                unsigned long long fileSize = [attributes[NSFileSize] unsignedLongLongValue];
+                if (statusCode == 200 && fileSize == 0) {
+                    invalidMessage = @"订阅源返回了空文件，已保留上一次的规则";
+                } else if (fileSize > kFLEXingSubscriptionMaxDownloadBytes) {
+                    invalidMessage = @"订阅源文件过大（超过 64MB）";
+                }
+            }
+            if (invalidMessage.length > 0) {
+                [self _updateSub:sub error:invalidMessage];
+                NSError *invalidError = [NSError errorWithDomain:@"FlexPatch" code:422
+                                                        userInfo:@{NSLocalizedDescriptionKey: invalidMessage}];
+                if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, invalidError); });
+                return;
+            }
+        }
+
+        // 先校验状态码与体积，再读入内存解析；location 在回调返回后会被系统删除。
+        NSData *data = location ? [NSData dataWithContentsOfFile:location.path] : nil;
+        if (!data) data = [NSData data];
+
         [self _finishFetchSubscription:sub
-                            statusCode:http.statusCode
-                               headers:http.allHeaderFields
+                            statusCode:statusCode
+                               headers:headers
                                   data:data
                             completion:completion];
     }];
@@ -423,6 +459,23 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
                             request:(NSURLRequest *)request
                       originalError:(NSError *)originalError
                          completion:(void (^)(NSInteger rulesAdded, NSError * _Nullable error))completion {
+    // 代发只是兜底：服务没就绪时立刻返回，不要让用户白等 45 秒。
+    if (!FLEXingNetBrokerServerIsAvailable()) {
+        NSString *message = [NSString stringWithFormat:
+            @"%@\n\n直连被系统拒绝，且没有检测到 SpringBoard 代发服务"
+            @"（通常是插件没有注入 SpringBoard，可在「订阅源 → 网络代理诊断」查看）。",
+            originalError.localizedDescription ?: @"网络不可用"];
+        [self _updateSub:sub error:message];
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:message
+                                                                      forKey:NSLocalizedDescriptionKey];
+        if (originalError) info[NSUnderlyingErrorKey] = originalError;
+        NSError *error = [NSError errorWithDomain:NSURLErrorDomain
+                                             code:NSURLErrorDataNotAllowed
+                                         userInfo:info];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, error); });
+        return;
+    }
+
     NSTimeInterval timeout = request.timeoutInterval > 0 ? request.timeoutInterval : 30.0;
     __weak typeof(self) weakSelf = self;
     FLEXingNetBrokerFetch(request.URL.absoluteString,
@@ -515,6 +568,17 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
         }
     }
 
+    // 解析出 0 条可用规则时视为失败：宁可保留上一次成功导入的规则，
+    // 也不能把该订阅源的规则清空（否则一次异常响应就会让规则全部消失）。
+    if (newRules.count == 0) {
+        NSString *msg = @"订阅源里没有解析出可用规则，已保留上一次的规则";
+        [self _updateSub:sub error:msg];
+        NSError *e = [NSError errorWithDomain:@"FlexPatch" code:422
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, e); });
+        return;
+    }
+
     // 合并到订阅缓存：先移除该源的旧规则，再加入新规则。
     // 多个订阅并行更新时，读改写必须串行，否则后保存的会覆盖掉其他订阅刚写入的规则。
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
@@ -523,8 +587,19 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
     NSMutableArray<FLEXingRule *> *existing = [[store allSubscribedRules] mutableCopy];
     [existing filterUsingPredicate:[NSPredicate predicateWithFormat:@"subscriptionUUID != %@", sub.subscriptionUUID]];
     [existing addObjectsFromArray:newRules];
-    [store saveSubscribedRules:existing error:nil];
+    NSError *saveError = nil;
+    BOOL saved = [store saveSubscribedRules:existing error:&saveError];
     [mergeLock unlock];
+
+    // 写盘失败时规则文件保持旧版本，不能把订阅元数据改成成功。
+    if (!saved) {
+        NSString *msg = saveError.localizedDescription ?: @"规则写入失败，已保留上一次的规则";
+        [self _updateSub:sub error:msg];
+        NSError *e = [NSError errorWithDomain:@"FlexPatch" code:500
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, e); });
+        return;
+    }
 
     // 更新订阅记录元数据
     FLEXingSubscription *updated = [sub copy];
@@ -536,6 +611,13 @@ static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
     [self updateSubscription:updated];
 
     NSLog(@"[FlexPatch] 订阅源 %@ 拉取完成：%lu 条规则", sub.name, (unsigned long)newRules.count);
+
+    // 通知本进程内的规则列表 / 智能识别中心刷新缓存（Darwin 通知只到注入侧）。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:FLEXingRuleStoreDidReloadNotification
+                                                            object:nil];
+    });
+
     if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(newRules.count, nil); });
 }
 

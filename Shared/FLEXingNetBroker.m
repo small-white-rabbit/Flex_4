@@ -6,6 +6,8 @@
 #import "FLEXingNetBroker.h"
 #import "FLEXingConfig.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 #ifndef FLEXING_MANAGER_APP
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
@@ -20,6 +22,8 @@ NSString * const FLEXingNetBrokerResponseNotification =
 static NSString * const kFLEXingNetBrokerRequestSuffix  = @".req.json";
 static NSString * const kFLEXingNetBrokerResponseSuffix = @".res.json";
 static NSString * const kFLEXingNetBrokerBodySuffix     = @".res.body";
+/// SpringBoard 侧启动后落的心跳文件，客户端/诊断界面用它判断代发服务是否真的在运行。
+static NSString * const kFLEXingNetBrokerStatusFileName = @"server.status.json";
 static const NSTimeInterval kFLEXingNetBrokerRequestMaxAge = 120.0;
 // 单次订阅响应体上限。规则库可能很大，这里只防 SpringBoard 被异常大响应拖垮；
 // 64MB 远高于正常订阅规则体积。响应体单独落文件，不放进 JSON / base64。
@@ -80,7 +84,13 @@ static void FLEXingNetBrokerPostDarwin(NSString *name) {
 }
 
 static BOOL FLEXingNetBrokerIsSpringBoardProcess(void) {
-    return [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.springboard"];
+    NSString *bundleIdentifier = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    if ([bundleIdentifier isEqualToString:@"com.apple.springboard"]) return YES;
+    // 个别越狱/注入器在 %ctor 阶段拿不到 mainBundle 的标识，补进程名与可执行路径判断。
+    NSString *processName = NSProcessInfo.processInfo.processName ?: @"";
+    if ([processName isEqualToString:@"SpringBoard"]) return YES;
+    NSString *executablePath = NSProcessInfo.processInfo.arguments.firstObject ?: @"";
+    return [executablePath hasSuffix:@"/SpringBoard.app/SpringBoard"];
 }
 
 static NSError *FLEXingNetBrokerError(NSInteger code, NSString *message) {
@@ -153,6 +163,42 @@ static void FLEXingNetBrokerWriteResponse(NSString *requestID,
         [json writeToFile:path atomically:YES];
     }
     FLEXingNetBrokerPostDarwin(FLEXingNetBrokerResponseNotification);
+}
+
+/// 定期把「代发服务在线」写到共享目录，客户端据此判断 SpringBoard 侧是否真的装上了。
+static void FLEXingNetBrokerWriteHeartbeat(void) {
+    NSDictionary *status = @{
+        @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
+        @"process": NSProcessInfo.processInfo.processName ?: @"",
+        @"pid": @(NSProcessInfo.processInfo.processIdentifier),
+        @"time": @([NSDate.date timeIntervalSince1970]),
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:status options:0 error:nil];
+    if (!json) return;
+    for (NSString *directory in FLEXingNetBrokerDirectories()) {
+        if (!FLEXingNetBrokerEnsureDirectoryAtPath(directory)) continue;
+        [json writeToFile:[directory stringByAppendingPathComponent:kFLEXingNetBrokerStatusFileName]
+               atomically:YES];
+    }
+}
+
+/// 读 SpringBoard 侧心跳：返回 nil 表示从没见到代发服务。
+static NSDictionary *FLEXingNetBrokerServerStatus(void) {
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    for (NSString *directory in FLEXingNetBrokerDirectories()) {
+        NSString *path = [directory stringByAppendingPathComponent:kFLEXingNetBrokerStatusFileName];
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:path error:nil];
+        if (!attributes) continue;
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSMutableDictionary *status = [json isKindOfClass:NSDictionary.class]
+            ? [json mutableCopy] : [NSMutableDictionary dictionary];
+        status[@"path"] = path;
+        NSDate *modified = attributes[NSFileModificationDate];
+        if (modified) status[@"age"] = @([[NSDate date] timeIntervalSinceDate:modified]);
+        return status;
+    }
+    return nil;
 }
 
 static void FLEXingNetBrokerServeRequestAtPath(NSString *requestPath) {
@@ -273,6 +319,14 @@ static void FLEXingNetBrokerServePendingRequests(void) {
     if (!gFLEXingNetBrokerInFlightIDs) {
         gFLEXingNetBrokerInFlightIDs = [NSMutableSet set];
     }
+    // 心跳最多每分钟写一次，避免频繁落盘。
+    static NSTimeInterval lastHeartbeat = 0;
+    NSTimeInterval timestamp = [NSDate.date timeIntervalSince1970];
+    if (timestamp - lastHeartbeat > 60.0) {
+        lastHeartbeat = timestamp;
+        FLEXingNetBrokerWriteHeartbeat();
+    }
+
     NSFileManager *fileManager = NSFileManager.defaultManager;
     NSDate *now = NSDate.date;
     for (NSString *directory in FLEXingNetBrokerDirectories()) {
@@ -310,6 +364,41 @@ static void FLEXingNetBrokerServePendingRequests(void) {
     }
 }
 
+static NSMutableArray<dispatch_source_t> *gFLEXingNetBrokerWatchers = nil;
+static NSTimeInterval gFLEXingNetBrokerLastScan = 0;
+
+/// Darwin 通知和 vnode 事件可能连续到达（我们自己的写文件也会触发 vnode），
+/// 做 150ms 合并，避免同一批请求被反复扫描。
+static void FLEXingNetBrokerRequestScan(void) {
+    NSTimeInterval now = [NSDate.date timeIntervalSince1970];
+    if (now - gFLEXingNetBrokerLastScan < 0.15) return;
+    gFLEXingNetBrokerLastScan = now;
+    FLEXingNetBrokerServePendingRequests();
+}
+
+static void FLEXingNetBrokerWatchDirectory(NSString *directory) {
+    if (!FLEXingNetBrokerEnsureDirectoryAtPath(directory)) return;
+    int fd = open(directory.fileSystemRepresentation, O_EVTONLY);
+    if (fd < 0) return;
+    dispatch_source_t source =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+                               DISPATCH_VNODE_WRITE | DISPATCH_VNODE_EXTEND,
+                               gFLEXingNetBrokerServerQueue);
+    if (!source) {
+        close(fd);
+        return;
+    }
+    dispatch_source_set_event_handler(source, ^{
+        FLEXingNetBrokerRequestScan();
+    });
+    dispatch_source_set_cancel_handler(source, ^{
+        close(fd);
+    });
+    dispatch_resume(source);
+    if (!gFLEXingNetBrokerWatchers) gFLEXingNetBrokerWatchers = [NSMutableArray array];
+    [gFLEXingNetBrokerWatchers addObject:source];
+}
+
 static void FLEXingNetBrokerNotificationCallback(CFNotificationCenterRef center,
                                                  void *observer,
                                                  CFNotificationName name,
@@ -317,7 +406,7 @@ static void FLEXingNetBrokerNotificationCallback(CFNotificationCenterRef center,
                                                  CFDictionaryRef userInfo) {
     if (!gFLEXingNetBrokerServerQueue) return;
     dispatch_async(gFLEXingNetBrokerServerQueue, ^{
-        FLEXingNetBrokerServePendingRequests();
+        FLEXingNetBrokerRequestScan();
     });
 }
 
@@ -339,6 +428,16 @@ void FLEXingNetBrokerStartServerIfNeeded(void) {
                                         (__bridge CFStringRef)FLEXingNetBrokerRequestNotification,
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
+
+        // Darwin 通知在个别越狱/沙盒组合下可能收不到，直接监听目录事件作为第二条唤醒路径。
+        for (NSString *directory in FLEXingNetBrokerDirectories()) {
+            FLEXingNetBrokerWatchDirectory(directory);
+        }
+        dispatch_async(gFLEXingNetBrokerServerQueue, ^{
+            // 启动即落心跳：客户端超时时能区分「服务没装」和「服务在线但没回」。
+            FLEXingNetBrokerWriteHeartbeat();
+            FLEXingNetBrokerRequestScan();
+        });
         NSLog(@"[FlexPatch] 网络代理已在 SpringBoard 就绪");
     });
 }
@@ -423,8 +522,11 @@ static void FLEXingNetBrokerPollResponse(NSString *requestID,
         FLEXingNetBrokerRemoveFiles(requestID, kFLEXingNetBrokerRequestSuffix);
         FLEXingNetBrokerRemoveFiles(requestID, kFLEXingNetBrokerResponseSuffix);
         FLEXingNetBrokerRemoveFiles(requestID, kFLEXingNetBrokerBodySuffix);
+        NSString *message = FLEXingNetBrokerServerStatus()
+            ? @"SpringBoard 代发请求超时（服务在线但未返回结果）"
+            : @"SpringBoard 代发服务未就绪：没检测到代发心跳，通常是越狱没有把插件注入 SpringBoard，请注销或重启后重试";
         FLEXingNetBrokerComplete(0, nil, nil,
-                                 FLEXingNetBrokerError(504, @"SpringBoard 代发请求超时"),
+                                 FLEXingNetBrokerError(504, message),
                                  completion);
         return;
     }
@@ -478,4 +580,19 @@ void FLEXingNetBrokerFetch(NSString *urlString,
     FLEXingNetBrokerPostDarwin(FLEXingNetBrokerRequestNotification);
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:effectiveTimeout + 15.0];
     FLEXingNetBrokerPollResponse(requestID, deadline, completion);
+}
+
+NSDictionary *FLEXingNetBrokerDiagnostics(void) {
+    NSDictionary *status = FLEXingNetBrokerServerStatus();
+    NSString *writable = FLEXingNetBrokerWritableDirectory();
+    return @{
+        @"serverSeen": @(status != nil),
+        @"serverStatus": status ?: @{},
+        @"writableDirectory": writable ?: @"",
+        @"directories": FLEXingNetBrokerDirectories(),
+    };
+}
+
+BOOL FLEXingNetBrokerServerIsAvailable(void) {
+    return FLEXingNetBrokerServerStatus() != nil;
 }

@@ -12,6 +12,7 @@
 #import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingShareCenter.h"
 #import "../Shared/FLEXingShareInbox.h"
+#import "../Shared/FLEXingNetBroker.h"
 #import "../Shared/FLEXingNavigationController.h"
 
 /// 把 App 名转成可安全用于文件名的片段：去掉路径分隔符与非法字符，保留中文。
@@ -150,6 +151,34 @@ static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
     sheet.popoverPresentationController.sourceView = self.view;
     sheet.popoverPresentationController.sourceRect = self.view.bounds;
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentNetworkBrokerDiagnostics {
+    NSDictionary *info = FLEXingNetBrokerDiagnostics();
+    NSDictionary *status = [info[@"serverStatus"] isKindOfClass:NSDictionary.class]
+        ? info[@"serverStatus"] : @{};
+
+    NSString *serverLine;
+    if ([info[@"serverSeen"] boolValue]) {
+        NSNumber *age = [status[@"age"] isKindOfClass:NSNumber.class] ? status[@"age"] : @0;
+        NSString *pid = [status[@"pid"] isKindOfClass:NSNumber.class] ? [status[@"pid"] stringValue] : @"?";
+        serverLine = [NSString stringWithFormat:@"已就绪（pid %@，心跳 %ld 秒前）",
+                      pid, (long)MAX(0, age.doubleValue)];
+    } else {
+        serverLine = @"未检测到。通常是越狱没有把插件注入 SpringBoard，请注销或重启设备后再试。";
+    }
+
+    NSArray *directories = [info[@"directories"] isKindOfClass:NSArray.class]
+        ? info[@"directories"] : @[];
+    NSString *writable = [info[@"writableDirectory"] isKindOfClass:NSString.class]
+        ? info[@"writableDirectory"] : @"";
+
+    [self showAlert:@"网络代理诊断"
+             message:[NSString stringWithFormat:
+                      @"SpringBoard 代发：%@\n\n本 App 写入目录：%@\n\n候选目录：\n%@",
+                      serverLine,
+                      writable.length > 0 ? writable : @"（全部不可写）",
+                      [directories componentsJoinedByString:@"\n"]]];
 }
 
 #pragma mark - Subscriptions
@@ -479,7 +508,7 @@ static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 3;
+    if (section == 0) return 4;
     if (section == 1) return self.subscriptions.count > 0 ? (NSInteger)self.subscriptions.count : 1;
     if (section == 2) return 5;
 }
@@ -517,11 +546,15 @@ static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
             cell.textLabel.text = @"刷新全部订阅源";
             cell.textLabel.textColor = self.refreshingAll ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
             cell.detailTextLabel.text = self.refreshingAll ? @"正在更新…" : @"逐个拉取已启用的订阅源";
-        } else {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"自动刷新间隔";
             cell.textLabel.textColor = UIColor.systemBlueColor;
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · App 回到前台时触发",
                                          FLEXingSubscriptionIntervalText([FLEXingSubscriptionManager autoRefreshInterval])];
+        } else {
+            cell.textLabel.text = @"网络代理诊断";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.detailTextLabel.text = @"检查 SpringBoard 代发是否就绪";
         }
         return cell;
     }
@@ -599,6 +632,7 @@ static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
     if (indexPath.section == 0) {
         if (indexPath.row == 1) [self refreshAllTapped];
         else if (indexPath.row == 2) [self presentAutoRefreshIntervalOptions];
+        else if (indexPath.row == 3) [self presentNetworkBrokerDiagnostics];
         return;
     }
 
