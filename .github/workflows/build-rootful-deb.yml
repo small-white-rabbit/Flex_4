@@ -45,7 +45,8 @@ jobs:
           python3 -c "from pathlib import Path; p = Path('control'); s = p.read_text(encoding='utf-8'); assert 'Depends: ellekit' in s; p.write_text(s.replace('Depends: ellekit', 'Depends: mobilesubstrate'), encoding='utf-8')"
 
       - name: Build rootful package
-        run: make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootful ARCHS=arm64
+        # 标准 Theos 用空 scheme 表示 rootful；显式空值同时阻止 Makefile 默认回 rootless。
+        run: make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME= ARCHS=arm64
 
       - name: Verify rootful package
         shell: bash

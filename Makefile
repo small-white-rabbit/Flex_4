@@ -251,7 +251,7 @@ before-package::
 		arch=$$(awk -F': *' '/^Architecture:/ {print $$2}' "$$ctrl"); \
 		case "$(THEOS_PACKAGE_SCHEME)" in \
 			roothide) want=iphoneos-arm64e ;; \
-			rootful) want=iphoneos-arm ;; \
+			"") want=iphoneos-arm ;; \
 			*) want=iphoneos-arm64 ;; \
 		esac; \
 		if [ "$$arch" = "$$want" ]; then \
