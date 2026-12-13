@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-2.0.3-green)](control)
+[![Version](https://img.shields.io/badge/version-2.0.5-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -35,7 +35,6 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - [规则引擎](#规则引擎)
 - [全局广告探索](#全局广告探索)
 - [启动广告备用跳过与位置记忆](#启动广告备用跳过与位置记忆)
-- [广告反事实探针（自动验证）](#广告反事实探针自动验证)
 - [AI 分析包与规则回导](#ai-分析包与规则回导)
 - [分享（Share Extension 与三通道导出）](#分享share-extension-与三通道导出)
 - [网页广告](#网页广告)
@@ -247,27 +246,6 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 
 ---
 
-## 广告反事实探针（自动验证）
-
-入口：探索页右上角「自动验证」。**默认关闭**，只有用户显式点「开始」才会运行，运行期间会重启目标 App。
-
-它解决的是「识别太广」的另一半问题：评分器再准也只能说「这个元素像广告」，而探针回答的是「改这一点，广告是不是真的结束了」。
-
-- **判定是三态，不是二态**：广告意图（LAT 的 S0 拦截 / 定时器 fire / dismiss block 计数 + 窗口树命中）与广告在场（可见 / 被规则藏掉 / 无载体）分别观测。
-  - 有意图 + 广告没出现 = 干预**生效**；
-  - 有意图 + 广告出现 = **无效**，回滚换下一个；
-  - 没有意图 = **无供给**，不计成功；连续 2 次挂起 24 小时，避免服务端开屏限频把「本来就没广告」刷成「屏蔽成功」。
-- **判成功不看 hidden，看有没有真的进首页**：广告载体被规则藏掉但仍占屏（典型是「广告没了、倒计时还在走」）判失败，不算干预成功。
-- **热通道（同实例、不花重启）**：倒计时归零（走 `FLEXingLaunchAdTerminatorFinishSplash` 的 S2→S1）、点广告区内文案匹配且面积 ≤6% 的跳过控件、把 `skipEnabled` / `closable` 类 bool 置 NO。失败即回滚，同一个广告实例可以连着试三个候选。
-- **冷通道（跨启动，单轮 ≤3 次）**：插入点跳过、请求返回 nil、setter 恒 NO。候选从已识别 SDK 的方法表里按语义词挑；每条都要一次冷启动，因为必须在广告出现之前生效。
-- **确认通道**：装一次复现 + 关掉一次验证必要性，两次都对才判 `Pass`，否则 `Partial`（只写案例库、不落持久规则）。
-- **重启**：`LSApplicationWorkspace → openApplicationWithBundleID:` → `SBSLaunchApplicationWithIdentifier` → 提示手动重开；退出用 `_exit(0)`（不跑 atexit / 静态析构），退出前 disarm 全部钩子。预算：单轮 3 / 每小时 6 / 每天 20。
-- **跨进程台账**：`Library/Preferences/com.github.devnoname120.flexing.adprobe.plist`，记阶段 / 游标 / 本次武装的干预 / 每条结论 / 预算 / 黑名单；武装前写 `pending`、观察终点写 `stable`，下次启动读到「pending 未收尾」即判该步骤崩溃并永久进黑名单（复用 LAT 的崩溃闸形态，不新增崩溃上报）。
-- **结论晋升**：验证通过只落 **1 条**规则（L1 SetArgument / L2 FinishCountdown / L2 ActivateControl），同步写 `FLEXingAdCase`（`verificationResult=Pass/Partial`）；同一实例里被证伪的候选记进 `failureReason`，下次同 SDK 版本直接折叠，不再重复出现在建议列表里。
-- 诊断：页面「复制诊断报告」含意图明细、在场状态、基线是否确认、预算余量、重启链路各路径可用性与每条候选的结论。
-
----
-
 ## AI 分析包与规则回导
 
 - 采集页字段固定为：关注目标（可选取当前页面 UI 或搜索添加类，写入 `focus.viewNodes`）、一句话描述、截图开关、文本脱敏开关、类引用开关。**不要再加其它字段**；「记录生命周期基线」「列表运行时观察」是独立动作按钮，不写入 intent。
@@ -430,11 +408,6 @@ Flex_4/
 │   ├── FLEXingRuleAudit.h/.m              # 规则检查（命中后回看：有效 / 空白 / 无效）
 │   ├── FLEXingRuleBridge.m                # FLEX 全局菜单与 ads 入口桥接
 │   ├── FLEXingAICapture*.m / FLEXingAI*  # AI 分析包采集、上下文、规则规范与校验
-│   ├── FLEXingAdProbeJournal.h/.m        # 反事实探针：跨进程台账（阶段/预算/崩溃闸）
-│   ├── FLEXingAdProbeOracle.h/.m         # 反事实探针：意图与在场三态判定
-│   ├── FLEXingAdProbeEngine.h/.m         # 反事实探针：基线→热→冷→确认→晋升
-│   ├── FLEXingAppRelauncher.h/.m         # 冷启动重启（LSWorkspace → SBSLaunch → 手动）
-│   ├── FLEXingAdProbeController.h/.m     # 反事实探针页面（状态/预算/候选结论）
 │   └── FLEXingNetworkAdBlocker.m          # WKWebView CSS 隐藏 + DOM 只读探测
 ├── Shared/                      # tweak 与管理 App 共用配置 / 枚举 / 路径搜索
 │   ├── FLEXingAppConfig.h/.m   # 按 App 配置、备用跳过开关、学习坐标与容器读取

@@ -1470,6 +1470,22 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     reverseOrder.state = self.sortDescending
         ? UIMenuElementStateOn : UIMenuElementStateOff;
 
+    UIAction *enableAll = [UIAction
+        actionWithTitle:@"启用全部规则"
+                  image:[UIImage systemImageNamed:@"checkmark.circle"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf setAllRulesEnabled:YES forBundleID:bundleID];
+    }];
+
+    UIAction *disableAll = [UIAction
+        actionWithTitle:@"关闭全部规则"
+                  image:[UIImage systemImageNamed:@"xmark.circle"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf setAllRulesEnabled:NO forBundleID:bundleID];
+    }];
+
     UIAction *deleteAll = [UIAction
         actionWithTitle:[NSString stringWithFormat:@"删除该应用全部 %lu 条规则", (unsigned long)ruleCount]
                   image:[UIImage systemImageNamed:@"trash"]
@@ -1480,7 +1496,26 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     deleteAll.attributes = UIMenuElementAttributesDestructive;
 
     header.flexMenuButton.menu = [UIMenu menuWithTitle:appName
-                                              children:@[toggle, reverseOrder, deleteAll]];
+                                              children:@[toggle, reverseOrder, enableAll, disableAll, deleteAll]];
+}
+
+/// 分组头「…」菜单：一次性启用 / 关闭该应用的全部规则，并合并落盘一次。
+- (void)setAllRulesEnabled:(BOOL)enabled forBundleID:(NSString *)bundleID {
+    NSMutableArray<FLEXingRule *> *targets = [NSMutableArray array];
+    for (FLEXingRule *rule in self.allRules) {
+        if (![rule.bundleIdentifier isEqualToString:bundleID]) continue;
+        if (rule.enabled == enabled) continue;
+        rule.enabled = enabled;
+        [targets addObject:rule];
+    }
+    if (targets.count == 0) return;
+
+    NSError *error = nil;
+    [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
+    [self reloadRules];
+    if (error) {
+        [self showAlert:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
+    }
 }
 
 - (void)confirmDeleteAllRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {

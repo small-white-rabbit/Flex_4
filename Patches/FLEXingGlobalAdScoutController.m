@@ -68,7 +68,6 @@
 #import "FLEXingRuleBridge.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingLaunchAdTerminator.h"
-#import "FLEXingAdProbeController.h"
 #import "Shared/FLEXingExternalAdLexicon.h"
 #import "FLEXingAppConfig.h"
 #import "Shared/FLEXingConfig.h"
@@ -3003,9 +3002,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 // 不挂任何自定义手势——自定义 LongPress / Pan 会抢占原生 MultipleSelectionInteraction。
 @property (nonatomic, strong) UIBarButtonItem *cleanItem;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
-/// 「潜在广告类」分区专用全选：滚动到该分区时浮在左下角，只勾本区，
+/// 「潜在广告类」分区专用全选：固定在底部工具栏「清扫选中」左侧，只勾本区，
 /// 不并入顶部「全选清单」，避免一次性把未出现在界面上的类名全塞进清扫。
-@property (nonatomic, strong) UIButton *staticSelectAllButton;
+@property (nonatomic, strong) UIBarButtonItem *staticSelectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *reportItem;
 @property (nonatomic, strong) UIBarButtonItem *adSkipFallbackItem;
 @property (nonatomic, strong) UILabel *headerLabel;
@@ -3027,8 +3026,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 /// D7/D8/D9 深度扫描观察窗：用户手动开启、45 秒有界、关闭页面即解除。
 @property (nonatomic, strong, nullable) FLEXingNavigationObservationSession *observationSession;
 @property (nonatomic, strong, nullable) UIBarButtonItem *deepScanItem;
-/// 反事实探针入口：只跳转页面，不在这里装任何钩子（真正的动作在引擎里）。
-@property (nonatomic, strong, nullable) UIBarButtonItem *probeItem;
 @property (nonatomic, copy, nullable) NSString *observationSummary;
 @property (nonatomic) NSInteger countBehaviorEvidence;
 /// 分组详情里的 14 维评分文案缓存（按类名），避免滚动时反复跑整树评分。
@@ -3100,7 +3097,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSTimeInterval scanElapsed;
 
 - (void)_refreshAppliedState;
-- (void)_layoutStaticSelectAllButton;
+- (void)_updateStaticSelectAllItem;
 - (NSArray<NSIndexPath *> *)_staticSelectableIndexPaths;
 /// 备用跳过在当前 bundle 的最终生效值（App 覆盖 > 总开关 > NO）。
 - (BOOL)_adSkipFallbackEnabled;
@@ -3234,7 +3231,6 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     // 会被这里的 rightBarButtonItems 整体覆盖，导致两个入口永远不显示。
     NSMutableArray<UIBarButtonItem *> *rightItems = [NSMutableArray arrayWithObject:self.adSkipFallbackItem];
     if (self.deepScanItem) [rightItems addObject:self.deepScanItem];
-    if (self.probeItem) [rightItems addObject:self.probeItem];
     [rightItems addObject:self.selectAllItem];
     [rightItems addObject:self.reportItem];
     self.navigationItem.rightBarButtonItems = rightItems;
@@ -3642,12 +3638,6 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     [super viewDidLayoutSubviews];
     // 用布局完成后的真实宽度重排 header，修正首屏错位。
     [self _layoutHeaderForWidth:CGRectGetWidth(self.tableView.bounds)];
-    [self _layoutStaticSelectAllButton];
-}
-
-- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    // 只在「潜在广告类」分区进入视野时显示左下角局部全选。
-    [self _layoutStaticSelectAllButton];
 }
 
 - (NSInteger)_staticSectionIndex {
@@ -3666,46 +3656,24 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     return paths;
 }
 
-- (BOOL)_staticSectionVisibleInTableView {
-    if (self.staticGroups.count == 0 || self.tableView.window == nil) return NO;
-    NSInteger section = [self _staticSectionIndex];
-    CGRect visibleRect = CGRectMake(0, self.tableView.contentOffset.y,
-                                    CGRectGetWidth(self.tableView.bounds),
-                                    CGRectGetHeight(self.tableView.bounds));
-    if (CGRectIntersectsRect([self.tableView rectForHeaderInSection:section], visibleRect)) return YES;
-    for (NSIndexPath *path in [self.tableView indexPathsForVisibleRows] ?: @[]) {
-        if (path.section == section) return YES;
-    }
-    return NO;
-}
-
-- (void)_layoutStaticSelectAllButton {
-    UIButton *button = self.staticSelectAllButton;
-    if (!button) return;
+/// 底部「全选潜在类」按钮：只统计尚未添加规则的静态类，与顶部「全选清单」互不影响。
+- (void)_updateStaticSelectAllItem {
+    if (!self.staticSelectAllItem) return;
     NSArray<NSIndexPath *> *paths = [self _staticSelectableIndexPaths];
-    BOOL visible = (paths.count > 0 && !self.scanning && [self _staticSectionVisibleInTableView]);
-    button.hidden = !visible;
-    if (!visible) return;
-
     NSSet<NSIndexPath *> *selected =
         [NSSet setWithArray:self.tableView.indexPathsForSelectedRows ?: @[]];
     NSUInteger selectedCount = 0;
     for (NSIndexPath *path in paths) if ([selected containsObject:path]) selectedCount++;
-    NSString *title = (selectedCount == paths.count)
-        ? @"取消全选本区"
-        : [NSString stringWithFormat:@"全选潜在广告类（%lu）", (unsigned long)paths.count];
-    if (![button.titleLabel.text isEqualToString:title]) {
-        [button setTitle:title forState:UIControlStateNormal];
-        [button sizeToFit];
+    BOOL allSelected = (paths.count > 0 && selectedCount >= paths.count);
+    self.staticSelectAllItem.enabled = (paths.count > 0 && !self.scanning);
+    if (paths.count == 0) {
+        self.staticSelectAllItem.title = @"全选潜在类";
+    } else if (allSelected) {
+        self.staticSelectAllItem.title = @"取消全选潜在类";
+    } else {
+        self.staticSelectAllItem.title =
+            [NSString stringWithFormat:@"全选潜在类（%lu）", (unsigned long)paths.count];
     }
-
-    CGFloat height = 36.0;
-    CGFloat maxWidth = CGRectGetWidth(self.view.bounds) - 24.0;
-    CGFloat width = MIN(maxWidth, MAX(110.0, CGRectGetWidth(button.bounds) + 4.0));
-    button.frame = CGRectMake(12.0,
-                              CGRectGetHeight(self.view.bounds) - height - 12.0 - self.view.safeAreaInsets.bottom,
-                              width, height);
-    button.layer.cornerRadius = height / 2.0;
 }
 
 - (void)_staticSelectAllTapped {
@@ -4805,11 +4773,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.deepScanItem = [[UIBarButtonItem alloc]
         initWithTitle:@"深度扫描" style:UIBarButtonItemStylePlain
                target:self action:@selector(_deepScanTapped)];
-    // 自动验证：不再靠评分猜关键点，改成"改一个点、看广告结束没有"。
-    self.probeItem = [[UIBarButtonItem alloc]
-        initWithTitle:@"自动验证" style:UIBarButtonItemStylePlain
-               target:self action:@selector(_probeTapped)];
-    self.navigationItem.rightBarButtonItems = @[self.adSkipFallbackItem, self.deepScanItem, self.probeItem];
+    self.navigationItem.rightBarButtonItems = @[self.adSkipFallbackItem, self.deepScanItem];
 
     self.selectAllItem = [[UIBarButtonItem alloc]
         initWithTitle:@"全选清单" style:UIBarButtonItemStylePlain
@@ -4821,32 +4785,14 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.cleanItem = [[UIBarButtonItem alloc]
         initWithTitle:@"清扫选中" style:UIBarButtonItemStyleDone
                target:self action:@selector(_cleanSelected)];
-    // 撤销能力已移交独立管理 App，底部工具栏只保留「清扫选中」，居中显示。
+    // 「潜在广告类」局部全选：固定在「清扫选中」左侧，只勾本区，不影响顶部全选清单。
+    self.staticSelectAllItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"全选潜在类" style:UIBarButtonItemStyleDone
+               target:self action:@selector(_staticSelectAllTapped)];
     UIBarButtonItem *space = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    self.toolbarItems = @[space, self.cleanItem, space];
+    self.toolbarItems = @[space, self.staticSelectAllItem, self.cleanItem, space];
     [self.navigationController setToolbarHidden:NO animated:NO];
-
-    // 潜在广告类的局部全选：只在滚动到该分区时出现在左下角。
-    UIButton *staticButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    staticButton.titleLabel.font = FLEXingUIBarFont();
-    staticButton.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
-    [staticButton setTitleColor:FLEXingUIAccentColor() forState:UIControlStateNormal];
-    [staticButton setTitleColor:[FLEXingUIAccentColor() colorWithAlphaComponent:0.55]
-                       forState:UIControlStateHighlighted];
-    staticButton.backgroundColor = FLEXingUIBarBackgroundColor();
-    staticButton.layer.borderWidth = 1.0;
-    staticButton.layer.borderColor = FLEXingUIAccentColor().CGColor;
-    staticButton.layer.shadowColor = UIColor.blackColor.CGColor;
-    staticButton.layer.shadowOpacity = 0.18;
-    staticButton.layer.shadowRadius = 6.0;
-    staticButton.layer.shadowOffset = CGSizeMake(0, 2);
-    [staticButton addTarget:self
-                     action:@selector(_staticSelectAllTapped)
-           forControlEvents:UIControlEventTouchUpInside];
-    staticButton.hidden = YES;
-    [self.view addSubview:staticButton];
-    self.staticSelectAllButton = staticButton;
 
     // 「备用跳过 / 深度扫描 / 全选 / 停止 / 清扫选中」统一字体与颜色。
     FLEXingApplyUniformAppearance(self);
@@ -4902,16 +4848,6 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     // 语义色保留（开=橙 / 关=蓝），但字体与前景色仍走统一外观，不受宿主 App 影响。
     FLEXingStyleBarButtonItem(self.adSkipFallbackItem,
                               enabled ? FLEXingUIWarningColor() : FLEXingUIAccentColor());
-}
-
-- (void)_probeTapped {
-    FLEXingAdProbeController *controller = [FLEXingAdProbeController probeController];
-    if (self.navigationController) {
-        [self.navigationController pushViewController:controller animated:YES];
-    } else {
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:controller];
-        [self presentViewController:nav animated:YES completion:nil];
-    }
 }
 
 - (void)_adSkipFallbackTapped {
@@ -5020,7 +4956,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     }
     if ([self _isStaticSection:section]) {
         return [NSString stringWithFormat:
-            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类 · 不参与顶部全选清单，滚动到本区后可用左下角按钮全选",
+            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类 · 不参与顶部全选清单，可用底部「全选潜在类」一键全选",
             (unsigned long)self.staticGroups.count];
     }
     NSInteger total = 0;
@@ -5667,8 +5603,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
     BOOL allSelected = (selectable > 0 && selectedSelectable == selectable);
     self.allSelected = allSelected;
     self.selectAllItem.title = allSelected ? @"取消全选" : @"全选清单";
-    // 局部全选的标题跟着本区勾选数走；顶部「全选清单」仍不含静态类。
-    [self _layoutStaticSelectAllButton];
+    // 底部「全选潜在类」的标题跟着本区勾选数走；顶部「全选清单」仍不含静态类。
+    [self _updateStaticSelectAllItem];
 }
 
 - (void)_cleanSelected {
