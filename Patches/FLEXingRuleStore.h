@@ -136,6 +136,22 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 否则任何一条新的调用路径都会绕开它。
 - (BOOL)hasEnabledRulesForBundle:(NSString *)bundleID;
 
+// ─── 展示用合并列表（本地 + 订阅，带来源与冲突标记）──────────────────────────
+
+/// 返回「本地规则（原顺序）+ 订阅规则（按订阅源优先级）」。
+/// 会填好每条规则的 displayOriginLabel / displayConflictNote / displayShadowed
+/// 三个运行时字段（不持久化）。停用的规则、停用订阅源的规则也会返回，只是标记为
+/// 未生效，调用方自行决定置灰方式。
+/// 订阅优先级 = FLEXingSubscriptionManager 的数组顺序；本地永远高于全部订阅。
+- (NSArray<FLEXingRule *> *)displayRulesForBundle:(NSString *)bundleID;
+
+/// 订阅规则的全局统计（跨所有 App）：
+/// total / effective / shadowedByLocal / shadowedByDuplicate / sourceDisabled / ruleDisabled。
+- (NSDictionary<NSString *, NSNumber *> *)subscribedRuleStats;
+
+/// 按订阅源拆分统计：subscriptionUUID → { total, effective, shadowed }。
+- (NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *)subscribedRuleStatsBySubscription;
+
 // ─── 已建规则索引（方法 / 类列表的「✎ 已建 N 条」标记） ────────────────────
 
 /// 方法索引 key：「类名#selector#0/1」（1 = 类方法）。方法列表、批量去重统一用它。

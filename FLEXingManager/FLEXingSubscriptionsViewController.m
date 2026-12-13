@@ -28,6 +28,13 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     return slug.length > 0 ? slug : @"App";
 }
 
+static NSString *FLEXingSubscriptionIntervalText(NSTimeInterval interval) {
+    if (interval <= 0) return @"已关闭";
+    if (interval < 3600) return [NSString stringWithFormat:@"每 %ld 分钟", (long)MAX(1.0, interval / 60.0)];
+    if (interval < 86400) return [NSString stringWithFormat:@"每 %ld 小时", (long)MAX(1.0, interval / 3600.0)];
+    return [NSString stringWithFormat:@"每 %ld 天", (long)MAX(1.0, interval / 86400.0)];
+}
+
 @interface FLEXingSubscriptionSwitch : UISwitch
 @property (nonatomic, copy) NSString *subscriptionUUID;
 @end
@@ -38,6 +45,14 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 @interface FLEXingSubscriptionsViewController () <UIDocumentPickerDelegate>
 
 @property (nonatomic, copy) NSArray<FLEXingSubscription *> *subscriptions;
+/// 订阅规则全局统计（生效 / 被本地覆盖 / 订阅间重复 / 停用）。
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *subscribedRuleStats;
+/// subscriptionUUID → { total, effective, shadowed }。
+@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *subscriptionStats;
+/// 正在拉取的订阅源 UUID（用于列表内显示「正在更新…」，不阻塞界面）。
+@property (nonatomic, strong) NSMutableSet<NSString *> *fetchingSubscriptionUUIDs;
+/// 「刷新全部订阅源」是否在运行。
+@property (nonatomic) BOOL refreshingAll;
 
 - (void)openShareInboxTapped;
 - (void)importShareInboxItemAtPath:(NSString *)path;
@@ -60,6 +75,8 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];
+
+    self.fetchingSubscriptionUUIDs = [NSMutableSet set];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -73,22 +90,31 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 }
 
 - (void)reloadData {
-    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    [store reloadFromDisk];
     self.subscriptions = [[FLEXingSubscriptionManager sharedManager] allSubscriptions] ?: @[];
+    self.subscribedRuleStats = [store subscribedRuleStats];
+    self.subscriptionStats = [store subscribedRuleStatsBySubscription];
     [self.tableView reloadData];
 }
 
 #pragma mark - Overview
 
 - (void)refreshAllTapped {
+    if (self.refreshingAll) return;
     if (self.subscriptions.count == 0) {
         [self showAlert:@"没有订阅源" message:@"先点击右上角 + 添加一个 HTTPS 规则源。"];
         return;
     }
 
+    self.refreshingAll = YES;
+    [self.tableView reloadData];
+
     __weak typeof(self) weakSelf = self;
     [[FLEXingSubscriptionManager sharedManager] fetchAllEnabledWithCompletion:^(NSInteger total, NSInteger failed) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf.fetchingSubscriptionUUIDs removeAllObjects];
+        strongSelf.refreshingAll = NO;
         [strongSelf reloadData];
         NSString *message = [NSString stringWithFormat:@"本次拉取到 %ld 条规则%@。",
                              (long)total,
@@ -97,12 +123,41 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     }];
 }
 
+- (void)presentAutoRefreshIntervalOptions {
+    NSTimeInterval current = [FLEXingSubscriptionManager autoRefreshInterval];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"自动刷新间隔"
+                         message:@"App 回到前台时，距上次更新超过该间隔的订阅源会自动拉取。"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    NSArray<NSNumber *> *intervals = @[@(0), @(6 * 3600), @(12 * 3600), @(24 * 3600), @(7 * 24 * 3600)];
+    NSArray<NSString *> *titles = @[@"关闭自动刷新", @"每 6 小时", @"每 12 小时", @"每 24 小时（默认）", @"每 7 天"];
+    __weak typeof(self) weakSelf = self;
+    [intervals enumerateObjectsUsingBlock:^(NSNumber *value, NSUInteger index, BOOL *stop) {
+        NSString *title = titles[index];
+        if (fabs(value.doubleValue - current) < 1.0) {
+            title = [title stringByAppendingString:@" ✓"];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [FLEXingSubscriptionManager setAutoRefreshInterval:value.doubleValue];
+            [weakSelf reloadData];
+        }]];
+    }];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = self.view.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 #pragma mark - Subscriptions
 
 - (void)addSubscriptionTapped {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"添加订阅源"
-                         message:@"请输入 HTTPS 规则源 URL 和显示名称"
+                         message:@"请输入 HTTPS 规则源 URL 和显示名称。支持 GitHub Blob / Raw 链接，会自动转换为原始文件地址。"
                   preferredStyle:UIAlertControllerStyleAlert];
 
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
@@ -131,11 +186,13 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 
         FLEXingSubscription *subscription = [FLEXingSubscription subscriptionWithName:name url:url];
         [[FLEXingSubscriptionManager sharedManager] addSubscription:subscription];
+        [strongSelf.fetchingSubscriptionUUIDs addObject:subscription.subscriptionUUID];
         [strongSelf reloadData];
 
         [[FLEXingSubscriptionManager sharedManager] fetchSubscription:subscription
                                                            completion:^(NSInteger count, NSError *error) {
             __strong typeof(weakSelf) innerSelf = weakSelf;
+            [innerSelf.fetchingSubscriptionUUIDs removeObject:subscription.subscriptionUUID];
             [innerSelf reloadData];
             if (error) {
                 [innerSelf showAlert:@"拉取失败" message:error.localizedDescription];
@@ -147,10 +204,15 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 }
 
 - (void)refreshSubscription:(FLEXingSubscription *)subscription {
+    if ([self.fetchingSubscriptionUUIDs containsObject:subscription.subscriptionUUID]) return;
+    [self.fetchingSubscriptionUUIDs addObject:subscription.subscriptionUUID];
+    [self.tableView reloadData];
+
     __weak typeof(self) weakSelf = self;
     [[FLEXingSubscriptionManager sharedManager] fetchSubscription:subscription
                                                        completion:^(NSInteger count, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
+        [strongSelf.fetchingSubscriptionUUIDs removeObject:subscription.subscriptionUUID];
         [strongSelf reloadData];
         if (error) [strongSelf showAlert:@"拉取失败" message:error.localizedDescription];
     }];
@@ -169,6 +231,8 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
         [[FLEXingSubscriptionManager sharedManager] updateSubscription:updated];
         break;
     }
+    // 停用订阅源会让它的规则全部变成「未生效」，统计与列表需要同步刷新。
+    [self reloadData];
 }
 
 #pragma mark - Import / Export
@@ -406,7 +470,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
-        return @"订阅源必须是 HTTPS。执行时本地规则优先，订阅规则按 className+selector 去重后合并。App 回到前台时会自动刷新超过 24 小时的订阅。";
+        return @"订阅源必须是 HTTPS。列表顺序就是合并优先级：越靠上越高，冲突时取第一条，其余灰显；本地规则始终高于全部订阅。点订阅源可调整优先级，优先级改动在目标 App 下次启动时生效。App 回到前台时会按上方「自动刷新间隔」自动更新过期订阅。";
     }
     if (section == 2) {
         return @"导入会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标规则自动合并去重，并保留本地的启停与置顶状态。导出默认包含全部本地规则，也可只导出指定 App 的规则；导出后可选「系统分享面板」或「存储到文件」，系统面板点「更多」若在本机闪退，请改用「存储到文件」。其它 App 分享进来的内容会先落在「分享收件箱」。";
@@ -415,7 +479,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 2;
+    if (section == 0) return 3;
     if (section == 1) return self.subscriptions.count > 0 ? (NSInteger)self.subscriptions.count : 1;
     if (section == 2) return 5;
 }
@@ -437,14 +501,27 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
         if (indexPath.row == 0) {
             NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
             NSArray<FLEXingRule *> *subscribedRules = [[FLEXingRuleStore sharedStore] allSubscribedRules] ?: @[];
+            NSDictionary<NSString *, NSNumber *> *stats = self.subscribedRuleStats ?: @{};
+            NSInteger stopped = [stats[@"sourceDisabled"] integerValue] + [stats[@"ruleDisabled"] integerValue];
             cell.textLabel.text = @"规则统计";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条 · 订阅缓存 %lu 条 · 执行时自动合并去重",
-                                         (unsigned long)localRules.count, (unsigned long)subscribedRules.count];
+            cell.detailTextLabel.text = [NSString stringWithFormat:
+                @"本地 %lu 条 · 订阅 %lu 条\n订阅生效 %ld · 被本地覆盖 %ld · 订阅间重复 %ld · 停用 %ld",
+                (unsigned long)localRules.count,
+                (unsigned long)subscribedRules.count,
+                (long)[stats[@"effective"] integerValue],
+                (long)[stats[@"shadowedByLocal"] integerValue],
+                (long)[stats[@"shadowedByDuplicate"] integerValue],
+                (long)stopped];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"刷新全部订阅源";
+            cell.textLabel.textColor = self.refreshingAll ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
+            cell.detailTextLabel.text = self.refreshingAll ? @"正在更新…" : @"逐个拉取已启用的订阅源";
+        } else {
+            cell.textLabel.text = @"自动刷新间隔";
             cell.textLabel.textColor = UIColor.systemBlueColor;
-            cell.detailTextLabel.text = @"逐个拉取已启用的订阅源";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · App 回到前台时触发",
+                                         FLEXingSubscriptionIntervalText([FLEXingSubscriptionManager autoRefreshInterval])];
         }
         return cell;
     }
@@ -460,14 +537,25 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
         FLEXingSubscription *subscription = self.subscriptions[(NSUInteger)indexPath.row];
         cell.textLabel.text = subscription.name;
 
-        NSString *fetchState = subscription.lastFetchedAt.length > 0
-            ? [NSString stringWithFormat:@"更新于 %@", subscription.lastFetchedAt]
-            : @"未拉取";
-        NSString *errorPart = subscription.lastError.length > 0
+        BOOL fetching = [self.fetchingSubscriptionUUIDs containsObject:subscription.subscriptionUUID];
+        NSString *fetchState = fetching
+            ? @"正在更新…"
+            : (subscription.lastFetchedAt.length > 0
+                ? [NSString stringWithFormat:@"更新于 %@", subscription.lastFetchedAt]
+                : @"未拉取");
+        NSString *errorPart = (!fetching && subscription.lastError.length > 0)
             ? [NSString stringWithFormat:@" · ⚠ %@", subscription.lastError] : @"";
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %ld 条规则 · %@%@",
-                                     subscription.urlString, (long)subscription.ruleCount, fetchState, errorPart];
-        cell.detailTextLabel.textColor = subscription.lastError.length > 0
+        NSDictionary<NSString *, NSNumber *> *subStats =
+            self.subscriptionStats[subscription.subscriptionUUID ?: @""];
+        NSString *effectPart = subStats
+            ? [NSString stringWithFormat:@" · 生效 %ld/%ld",
+               (long)[subStats[@"effective"] integerValue],
+               (long)[subStats[@"total"] integerValue]]
+            : @"";
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %ld 条规则%@ · %@%@",
+                                     subscription.urlString, (long)subscription.ruleCount,
+                                     effectPart, fetchState, errorPart];
+        cell.detailTextLabel.textColor = (!fetching && subscription.lastError.length > 0)
             ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
 
         FLEXingSubscriptionSwitch *toggle = [[FLEXingSubscriptionSwitch alloc] init];
@@ -510,6 +598,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 
     if (indexPath.section == 0) {
         if (indexPath.row == 1) [self refreshAllTapped];
+        else if (indexPath.row == 2) [self presentAutoRefreshIntervalOptions];
         return;
     }
 
@@ -593,6 +682,15 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     [self documentPicker:nil didPickDocumentsAtURLs:@[[NSURL fileURLWithPath:path]]];
 }
 
+- (void)moveSubscription:(FLEXingSubscription *)subscription offset:(NSInteger)offset {
+    BOOL moved = [[FLEXingSubscriptionManager sharedManager]
+        moveSubscriptionWithUUID:subscription.subscriptionUUID byOffset:offset];
+    [self reloadData];
+    if (!moved) return;
+    [self showAlert:@"优先级已调整"
+             message:@"列表越靠上优先级越高。冲突规则会在目标 App 下次启动时按新顺序合并，其余规则不受影响。"];
+}
+
 - (void)presentSubscriptionActions:(FLEXingSubscription *)subscription {
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:subscription.name
@@ -603,6 +701,25 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"刷新" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [weakSelf refreshSubscription:subscription];
     }]];
+
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < self.subscriptions.count; i++) {
+        if ([self.subscriptions[i].subscriptionUUID isEqualToString:subscription.subscriptionUUID]) {
+            index = i;
+            break;
+        }
+    }
+    if (index != NSNotFound && index > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"提高优先级（上移）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf moveSubscription:subscription offset:-1];
+        }]];
+    }
+    if (index != NSNotFound && index + 1 < self.subscriptions.count) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"降低优先级（下移）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf moveSubscription:subscription offset:1];
+        }]];
+    }
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"删除订阅源" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         [weakSelf deleteSubscription:subscription];
     }]];

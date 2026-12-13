@@ -368,6 +368,14 @@ FOUNDATION_EXPORT BOOL FLEXingEvaluateLegacyCondition(NSString * _Nullable keyPa
 /// 置顶：确认有效后固定在列表最前面，防止误删；会随规则持久化。
 @property (nonatomic) BOOL pinned;
 
+// ─── 运行时来源展示（不持久化，仅列表渲染用）──────────────────────────────
+/// 来源标签：「本地」/「订阅 · 源名」/「订阅 · 未知源」。
+@property (nonatomic, copy, nullable) NSString *displayOriginLabel;
+/// 冲突说明：为空表示正常生效；非空时说明未生效原因，或本地覆盖了哪条订阅。
+@property (nonatomic, copy, nullable) NSString *displayConflictNote;
+/// YES = 合并执行时这条规则不会生效（被本地/其它订阅源覆盖，或源/规则已停用）。
+@property (nonatomic) BOOL displayShadowed;
+
 // ─── 工厂方法 ───────────────────────────────────────────────────────────────
 
 + (instancetype)newLocalRuleForBundle:(NSString *)bundleID;

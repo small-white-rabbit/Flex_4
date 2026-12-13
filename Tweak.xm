@@ -14,6 +14,7 @@
 #import "Shared/FLEXingNavigationController.h"
 #import "Shared/FLEXingNoticePanel.h"
 #import "Shared/FLEXingProcessIdentity.h"
+#import "Shared/FLEXingNetBroker.h"
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
 #import "Patches/FLEXingRuleStore.h"
@@ -885,6 +886,10 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
     if (FLEX4BetaIsShareServiceProcess()) {
         return;
     }
+
+    // 国行设备联网授权兜底：管理 App 被系统拒绝（-1020）时，由常驻的
+    // SpringBoard 代发订阅请求（函数内部只在 SpringBoard 进程生效）。
+    FLEXingNetBrokerStartServerIfNeeded();
 
     BOOL FLEX4BetaEarlyForceOpenSelected = FLEX4BetaIsForceOpenBundle(currentBundleIdentifier);
     if (FLEX4BetaEarlyForceOpenSelected) {

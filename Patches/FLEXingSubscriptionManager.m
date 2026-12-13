@@ -8,11 +8,15 @@
 #import "FLEXingRuleModel.h"
 #import <UIKit/UIKit.h> // UIApplicationDidBecomeActiveNotification
 #import "Shared/FLEXingConfig.h" // FLEXING_ROOT_PATH_NS 宏
+#import "Shared/FLEXingNetBroker.h"
 
 #ifndef FLEXING_MANAGER_APP
 #define DISABLE_ROOTLESS_COMPAT_WARNING 1
 #import <rootless.h>
 #endif
+
+/// 订阅规则合并锁（定义在下方，供删除订阅等更早的方法使用）。
+static NSLock *FLEXingSubscriptionRuleMergeLock(void);
 
 // ─── FLEXingSubscription ──────────────────────────────────────────────────────
 
@@ -69,7 +73,8 @@
 @end
 
 // 默认定期刷新间隔：24小时
-static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
+static NSString * const kFLEXingSubscriptionRefreshIntervalKey = @"FLEXingSubscriptionRefreshInterval";
+static const NSTimeInterval kFLEXingSubscriptionDefaultRefreshInterval = 24 * 60 * 60;
 
 @implementation FLEXingSubscriptionManager
 
@@ -78,6 +83,26 @@ static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
     static dispatch_once_t t;
     dispatch_once(&t, ^{ m = [[FLEXingSubscriptionManager alloc] initPrivate]; });
     return m;
+}
+
++ (NSTimeInterval)autoRefreshInterval {
+    id value = FLEXingLoadPreferences()[kFLEXingSubscriptionRefreshIntervalKey];
+    if (![value isKindOfClass:NSNumber.class]) {
+        return kFLEXingSubscriptionDefaultRefreshInterval;
+    }
+    return MAX(0.0, [(NSNumber *)value doubleValue]);
+}
+
++ (void)setAutoRefreshInterval:(NSTimeInterval)interval {
+    NSMutableDictionary *preferences = [FLEXingLoadPreferences() mutableCopy] ?: [NSMutableDictionary dictionary];
+    preferences[kFLEXingSubscriptionRefreshIntervalKey] = @(MAX(0.0, interval));
+
+    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
 }
 
 - (instancetype)initPrivate {
@@ -94,7 +119,9 @@ static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
 }
 
 - (void)_appDidBecomeActive:(NSNotification *)note {
-    [self refreshIfStaleWithInterval:kFLEXingSubscriptionRefreshInterval];
+    NSTimeInterval interval = [FLEXingSubscriptionManager autoRefreshInterval];
+    if (interval <= 0) return; // 0 = 关闭自动刷新
+    [self refreshIfStaleWithInterval:interval];
 }
 
 /// 检查所有启用的订阅源，若距上次拉取已超过 interval 秒则重新拉取
@@ -207,20 +234,133 @@ static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
     [self _saveSubscriptions];
     [_lock unlock];
 
-    // 清理该订阅源在缓存中的规则
+    // 清理该订阅源在缓存中的规则（与订阅更新共用同一把锁，避免并发丢规则）
     FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    NSLock *mergeLock = FLEXingSubscriptionRuleMergeLock();
+    [mergeLock lock];
     NSMutableArray<FLEXingRule *> *remaining = [[store allSubscribedRules] mutableCopy];
     [remaining filterUsingPredicate:[NSPredicate predicateWithFormat:@"subscriptionUUID != %@", uuid]];
     [store saveSubscribedRules:remaining error:nil];
+    [mergeLock unlock];
+}
+
+- (nullable FLEXingSubscription *)subscriptionWithUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    [_lock lock];
+    FLEXingSubscription *found = nil;
+    for (FLEXingSubscription *sub in _subscriptions) {
+        if ([sub.subscriptionUUID isEqualToString:uuid]) {
+            found = sub;
+            break;
+        }
+    }
+    [_lock unlock];
+    return found;
+}
+
+- (nullable NSString *)displayNameForUUID:(NSString *)uuid {
+    return [self subscriptionWithUUID:uuid].name;
+}
+
+- (BOOL)moveSubscriptionWithUUID:(NSString *)uuid byOffset:(NSInteger)offset {
+    if (uuid.length == 0 || offset == 0) return NO;
+
+    [_lock lock];
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < _subscriptions.count; i++) {
+        if ([_subscriptions[i].subscriptionUUID isEqualToString:uuid]) {
+            index = i;
+            break;
+        }
+    }
+
+    BOOL moved = NO;
+    if (index != NSNotFound) {
+        NSInteger target = (NSInteger)index + offset;
+        if (target >= 0 && target < (NSInteger)_subscriptions.count && target != (NSInteger)index) {
+            FLEXingSubscription *sub = _subscriptions[index];
+            [_subscriptions removeObjectAtIndex:index];
+            [_subscriptions insertObject:sub atIndex:(NSUInteger)target];
+            [self _saveSubscriptions];
+            moved = YES;
+        }
+    }
+    [_lock unlock];
+    return moved;
 }
 
 // ─── 拉取单个订阅源 ───────────────────────────────────────────────────────────
 
+/// 国行设备未授权 App 联网时，CFNetwork 会直接返回 -1020（NSURLErrorDataNotAllowed，
+/// “A data connection is not currently allowed.”）；部分系统版本只表现为
+/// -1009（NotConnectedToInternet，“似乎已断开与互联网的连接”）。这两种都不是
+/// URL/服务端问题，重试同一个 App 内的连接没有意义，需要换一条链路（SpringBoard 代发）。
+static BOOL FLEXingSubscriptionErrorIsNetworkPermissionDenied(NSError *error) {
+    if (![error.domain isEqualToString:NSURLErrorDomain]) return NO;
+    return error.code == NSURLErrorDataNotAllowed ||
+           error.code == NSURLErrorNotConnectedToInternet;
+}
+
+/// 规则库文件在多订阅并发更新时会被同时读改写，必须串行化，
+/// 否则后保存的订阅会丢掉前一个订阅刚写入的规则。
+static NSLock *FLEXingSubscriptionRuleMergeLock(void) {
+    static NSLock *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [NSLock new];
+    });
+    return lock;
+}
+
+/// 把 GitHub 页面链接（Blob / Raw / Gist）转成可直接下载的原始文件地址。
+/// 用户从浏览器地址栏复制过来的通常是网页地址，直接请求会拿到 HTML 而不是 JSON。
+static NSString *FLEXingNormalizeGitHubRawURLString(NSString *urlString) {
+    if (urlString.length == 0) return urlString;
+
+    NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
+    if (!components || ![components.scheme.lowercaseString isEqualToString:@"https"]) {
+        return urlString;
+    }
+
+    NSString *host = components.host.lowercaseString;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in [components.path componentsSeparatedByString:@"/"]) {
+        if (part.length > 0) [parts addObject:part];
+    }
+
+    // https://github.com/{owner}/{repo}/blob/{ref}/{path}
+    // https://github.com/{owner}/{repo}/raw/{ref}/{path}
+    if (([host isEqualToString:@"github.com"] || [host isEqualToString:@"www.github.com"]) &&
+        parts.count >= 5 &&
+        ([parts[2] isEqualToString:@"blob"] || [parts[2] isEqualToString:@"raw"])) {
+        NSString *owner = parts[0];
+        NSString *repo = parts[1];
+        NSString *ref = parts[3];
+        NSString *path = [[parts subarrayWithRange:NSMakeRange(4, parts.count - 4)]
+                          componentsJoinedByString:@"/"];
+        return [NSString stringWithFormat:@"https://raw.githubusercontent.com/%@/%@/%@/%@",
+                owner, repo, ref, path];
+    }
+
+    // https://gist.github.com/{user}/{gistID} → 第一个文件的原始内容
+    if ([host isEqualToString:@"gist.github.com"] && parts.count >= 2) {
+        return [NSString stringWithFormat:@"https://gist.githubusercontent.com/%@/%@/raw",
+                parts[0], parts[1]];
+    }
+
+    return urlString;
+}
+
 - (void)fetchSubscription:(FLEXingSubscription *)sub
                completion:(void (^)(NSInteger rulesAdded, NSError * _Nullable error))completion {
 
-    NSURL *url = [NSURL URLWithString:sub.urlString];
-    if (!url || ![sub.urlString hasPrefix:@"https://"]) {
+    NSString *normalizedURLString = FLEXingNormalizeGitHubRawURLString(sub.urlString);
+    if (![normalizedURLString isEqualToString:sub.urlString]) {
+        NSLog(@"[FlexPatch] 订阅源 %@ 已转换为 GitHub 原始文件地址：%@", sub.name, normalizedURLString);
+    }
+
+    NSURL *url = [NSURL URLWithString:normalizedURLString];
+    if (!url || ![normalizedURLString hasPrefix:@"https://"]) {
         NSError *err = [NSError errorWithDomain:@"FlexPatch" code:400
                                        userInfo:@{NSLocalizedDescriptionKey: @"订阅源 URL 无效或非 HTTPS"}];
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, err); });
@@ -236,83 +376,167 @@ static const NSTimeInterval kFLEXingSubscriptionRefreshInterval = 24 * 60 * 60;
     }
     [req setValue:@"FlexPatch/1.0" forHTTPHeaderField:@"User-Agent"];
 
-    NSURLSession *session = [NSURLSession sharedSession];
+    // 独立会话而不是 sharedSession：允许蜂窝 / 昂贵网络，避免默认策略在
+    // 无 Wi-Fi 时直接判失败；同时不落磁盘缓存，保证每次都拿最新规则。
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 30;
+    configuration.timeoutIntervalForResource = 60;
+    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    configuration.allowsCellularAccess = YES;
+    configuration.allowsExpensiveNetworkAccess = YES;
+    configuration.allowsConstrainedNetworkAccess = YES;
+
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
     NSURLSessionDataTask *task = [session dataTaskWithRequest:req
                                            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        [session finishTasksAndInvalidate];
+
         if (error) {
+            if (FLEXingSubscriptionErrorIsNetworkPermissionDenied(error)) {
+                NSLog(@"[FlexPatch] 订阅源 %@ 直连被系统拒绝（%ld），改由 SpringBoard 代发",
+                      sub.name, (long)error.code);
+                [self _fetchSubscriptionViaBroker:sub
+                                          request:req
+                                    originalError:error
+                                       completion:completion];
+                return;
+            }
             [self _updateSub:sub error:error.localizedDescription];
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, error); });
             return;
         }
 
-        NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-
-        // 304 Not Modified：缓存仍有效，无需更新
-        if (http.statusCode == 304) {
-            NSLog(@"[FlexPatch] 订阅源 %@ 未变化（304）", sub.name);
-            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, nil); });
-            return;
-        }
-
-        if (http.statusCode != 200) {
-            NSString *msg = [NSString stringWithFormat:@"HTTP %ld", (long)http.statusCode];
-            [self _updateSub:sub error:msg];
-            NSError *e = [NSError errorWithDomain:@"FlexPatch" code:http.statusCode
-                                         userInfo:@{NSLocalizedDescriptionKey: msg}];
-            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, e); });
-            return;
-        }
-
-        // 解析 JSON
-        NSError *parseErr = nil;
-        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseErr];
-        NSArray *rawRules = nil;
-        if ([json isKindOfClass:NSArray.class]) {
-            rawRules = json;
-        } else if ([json isKindOfClass:NSDictionary.class] && [json[@"rules"] isKindOfClass:NSArray.class]) {
-            rawRules = json[@"rules"]; // 支持 {"rules": [...]} 包装格式
-        }
-
-        if (!rawRules) {
-            NSString *msg = @"订阅源 JSON 格式无效（需为规则数组或 {rules:[...]} 对象）";
-            [self _updateSub:sub error:msg];
-            NSError *e = [NSError errorWithDomain:@"FlexPatch" code:422
-                                         userInfo:@{NSLocalizedDescriptionKey: msg}];
-            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, e); });
-            return;
-        }
-
-        // 解析规则，标记来源为订阅
-        NSMutableArray<FLEXingRule *> *newRules = [NSMutableArray array];
-        for (id item in rawRules) {
-            FLEXingRule *r = [FLEXingRule fromDictionary:item];
-            if (r) {
-                r.source = FLEXingRuleSourceSubscribed;
-                r.subscriptionUUID = sub.subscriptionUUID;
-                [newRules addObject:r];
-            }
-        }
-
-        // 合并到订阅缓存：先移除该源的旧规则，再加入新规则
-        FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
-        NSMutableArray<FLEXingRule *> *existing = [[store allSubscribedRules] mutableCopy];
-        [existing filterUsingPredicate:[NSPredicate predicateWithFormat:@"subscriptionUUID != %@", sub.subscriptionUUID]];
-        [existing addObjectsFromArray:newRules];
-        [store saveSubscribedRules:existing error:nil];
-
-        // 更新订阅记录元数据
-        FLEXingSubscription *updated = [sub copy];
-        updated.ruleCount = newRules.count;
-        updated.lastError = nil;
-        updated.lastFetchedAt = [self _iso8601Now];
-        NSString *etag = [http allHeaderFields][@"ETag"];
-        if (etag) updated.etag = etag;
-        [self updateSubscription:updated];
-
-        NSLog(@"[FlexPatch] 订阅源 %@ 拉取完成：%lu 条规则", sub.name, (unsigned long)newRules.count);
-        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(newRules.count, nil); });
+        NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? (NSHTTPURLResponse *)response : nil;
+        [self _finishFetchSubscription:sub
+                            statusCode:http.statusCode
+                               headers:http.allHeaderFields
+                                  data:data
+                            completion:completion];
     }];
     [task resume];
+}
+
+/// 直连被系统拒绝时的兜底：把同一个请求交给 SpringBoard（Apple 平台进程，
+/// 不受国行「应用联网授权」限制）代发，结果回读到本地后走同一套解析逻辑。
+- (void)_fetchSubscriptionViaBroker:(FLEXingSubscription *)sub
+                            request:(NSURLRequest *)request
+                      originalError:(NSError *)originalError
+                         completion:(void (^)(NSInteger rulesAdded, NSError * _Nullable error))completion {
+    NSTimeInterval timeout = request.timeoutInterval > 0 ? request.timeoutInterval : 30.0;
+    __weak typeof(self) weakSelf = self;
+    [FLEXingNetBrokerFetch:request.URL.absoluteString
+                   headers:[request allHTTPHeaderFields]
+                   timeout:timeout
+                completion:^(NSInteger statusCode, NSDictionary *responseHeaders, NSData *data, NSError *brokerError) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        if (brokerError) {
+            NSString *reason = brokerError.localizedDescription ?: @"请求失败";
+            NSString *message = [NSString stringWithFormat:
+                @"%@\n\n如果设备已联网仍然失败，通常是国行设备没有给本 App 授予联网权限"
+                @"（系统提示：A data connection is not currently allowed.）。"
+                @"请先在「设置 → 蜂窝网络」里允许 FLEXing；若列表中没有这一项，"
+                @"可先连接 Wi-Fi 或安装联网权限修复插件后重试。", reason];
+            [strongSelf _updateSub:sub error:message];
+            NSError *error = [NSError errorWithDomain:NSURLErrorDomain
+                                                 code:NSURLErrorDataNotAllowed
+                                             userInfo:@{NSLocalizedDescriptionKey: message,
+                                                        NSUnderlyingErrorKey: originalError ?: brokerError}];
+            if (completion) completion(0, error);
+            return;
+        }
+
+        [strongSelf _finishFetchSubscription:sub
+                                  statusCode:statusCode
+                                     headers:responseHeaders
+                                        data:data
+                                  completion:completion];
+    }];
+}
+
+- (void)_finishFetchSubscription:(FLEXingSubscription *)sub
+                      statusCode:(NSInteger)statusCode
+                         headers:(NSDictionary *)headers
+                            data:(NSData *)data
+                      completion:(void (^)(NSInteger rulesAdded, NSError * _Nullable error))completion {
+
+    // 304 Not Modified：缓存仍有效，无需更新
+    if (statusCode == 304) {
+        NSLog(@"[FlexPatch] 订阅源 %@ 未变化（304）", sub.name);
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, nil); });
+        return;
+    }
+
+    if (statusCode != 200) {
+        NSString *msg = statusCode > 0
+            ? [NSString stringWithFormat:@"HTTP %ld", (long)statusCode]
+            : @"没有收到 HTTP 响应";
+        [self _updateSub:sub error:msg];
+        NSError *e = [NSError errorWithDomain:@"FlexPatch" code:statusCode > 0 ? statusCode : 500
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, e); });
+        return;
+    }
+
+    // 解析 JSON
+    NSError *parseErr = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseErr];
+    NSArray *rawRules = nil;
+    if ([json isKindOfClass:NSArray.class]) {
+        rawRules = json;
+    } else if ([json isKindOfClass:NSDictionary.class] && [json[@"rules"] isKindOfClass:NSArray.class]) {
+        rawRules = json[@"rules"]; // 支持 {"rules": [...]} 包装格式
+    }
+
+    if (!rawRules) {
+        NSString *contentType = headers[@"Content-Type"] ?: headers[@"content-type"];
+        BOOL looksLikeHTML = [contentType isKindOfClass:NSString.class] &&
+                             [contentType.lowercaseString containsString:@"text/html"];
+        NSString *msg = looksLikeHTML
+            ? @"订阅源返回的是网页而不是规则 JSON。GitHub 链接请使用 Raw 或 Blob 文件地址。"
+            : @"订阅源 JSON 格式无效（需为规则数组或 {rules:[...]} 对象）";
+        [self _updateSub:sub error:msg];
+        NSError *e = [NSError errorWithDomain:@"FlexPatch" code:422
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(0, e); });
+        return;
+    }
+
+    // 解析规则，标记来源为订阅
+    NSMutableArray<FLEXingRule *> *newRules = [NSMutableArray array];
+    for (id item in rawRules) {
+        FLEXingRule *r = [FLEXingRule fromDictionary:item];
+        if (r) {
+            r.source = FLEXingRuleSourceSubscribed;
+            r.subscriptionUUID = sub.subscriptionUUID;
+            [newRules addObject:r];
+        }
+    }
+
+    // 合并到订阅缓存：先移除该源的旧规则，再加入新规则。
+    // 多个订阅并行更新时，读改写必须串行，否则后保存的会覆盖掉其他订阅刚写入的规则。
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    NSLock *mergeLock = FLEXingSubscriptionRuleMergeLock();
+    [mergeLock lock];
+    NSMutableArray<FLEXingRule *> *existing = [[store allSubscribedRules] mutableCopy];
+    [existing filterUsingPredicate:[NSPredicate predicateWithFormat:@"subscriptionUUID != %@", sub.subscriptionUUID]];
+    [existing addObjectsFromArray:newRules];
+    [store saveSubscribedRules:existing error:nil];
+    [mergeLock unlock];
+
+    // 更新订阅记录元数据
+    FLEXingSubscription *updated = [sub copy];
+    updated.ruleCount = newRules.count;
+    updated.lastError = nil;
+    updated.lastFetchedAt = [self _iso8601Now];
+    NSString *etag = headers[@"ETag"];
+    if ([etag isKindOfClass:NSString.class] && etag.length > 0) updated.etag = etag;
+    [self updateSubscription:updated];
+
+    NSLog(@"[FlexPatch] 订阅源 %@ 拉取完成：%lu 条规则", sub.name, (unsigned long)newRules.count);
+    if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(newRules.count, nil); });
 }
 
 // ─── 拉取所有已启用的订阅源（串行） ──────────────────────────────────────────

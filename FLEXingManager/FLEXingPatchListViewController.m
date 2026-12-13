@@ -367,6 +367,18 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
 #pragma mark - 多选编辑模式
 
 - (void)enterSelectMode {
+    BOOL hasLocalRule = NO;
+    for (FLEXingRule *rule in self.allRules) {
+        if (self.selectedBundleID.length > 0 &&
+            [rule.bundleIdentifier isEqualToString:self.selectedBundleID]) {
+            hasLocalRule = YES;
+            break;
+        }
+    }
+    if (!hasLocalRule) {
+        [self showAlert:@"暂无本地规则" message:@"订阅规则需要先「转为本地」才能批量操作。"];
+        return;
+    }
     [self.tableView setEditing:YES animated:YES];
 
     self.navigationItem.rightBarButtonItems = @[self.doneBarButton];
@@ -415,7 +427,8 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
     NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
     for (NSIndexPath *indexPath in self.tableView.indexPathsForSelectedRows ?: @[]) {
         FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
-        if (rule) [result addObject:rule];
+        // 批量启用/停用/删除只作用于本地规则；订阅规则需要显式「转为本地」。
+        if (rule && rule.source == FLEXingRuleSourceLocal) [result addObject:rule];
     }
     return result;
 }
@@ -447,7 +460,8 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
         if (ip.section >= (NSInteger)self.sections.count) continue;
         NSArray<FLEXingRule *> *rules = self.sections[(NSUInteger)ip.section][FLEXingRulesKey];
         if (ip.row < (NSInteger)rules.count) {
-            [toDelete addObject:rules[(NSUInteger)ip.row]];
+            FLEXingRule *rule = rules[(NSUInteger)ip.row];
+            if (rule.source == FLEXingRuleSourceLocal) [toDelete addObject:rule];
         }
     }
 
@@ -476,7 +490,8 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
         if (ip.section >= (NSInteger)self.sections.count) continue;
         NSArray<FLEXingRule *> *rules = self.sections[(NSUInteger)ip.section][FLEXingRulesKey];
         if (ip.row < (NSInteger)rules.count) {
-            [targets addObject:rules[(NSUInteger)ip.row]];
+            FLEXingRule *rule = rules[(NSUInteger)ip.row];
+            if (rule.source == FLEXingRuleSourceLocal) [targets addObject:rule];
         }
     }
     if (targets.count == 0) return;
@@ -574,7 +589,9 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
 // 单指在其余区域只负责滚动，不再与自定义手势同时识别。
 - (BOOL)tableView:(UITableView *)tableView
 shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
-    return self.sections.count > 0;
+    // 订阅规则不能批量操作（删除/改动作都只作用于本地规则），不允许从这里起手多选。
+    FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
+    return self.sections.count > 0 && rule && rule.source == FLEXingRuleSourceLocal;
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -852,9 +869,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 /// 默认选中最后一条规则所属的 App（即最近添加规则的 App）。
 - (void)rebuildWheel {
     NSMutableArray<NSString *> *ordered = [NSMutableArray array];
-    for (FLEXingRule *rule in self.allRules) {
+    // 轮播必须同时覆盖「只有订阅规则」的 App，否则订阅来的规则在测试台里选不到。
+    NSMutableArray<FLEXingRule *> *displayableRules = [NSMutableArray arrayWithArray:self.allRules];
+    [displayableRules addObjectsFromArray:[[FLEXingRuleStore sharedStore] allSubscribedRules] ?: @[]];
+    for (FLEXingRule *rule in displayableRules) {
         NSString *bundleID = rule.bundleIdentifier ?: @"";
-        if (![ordered containsObject:bundleID]) [ordered addObject:bundleID];
+        if (bundleID.length > 0 && ![ordered containsObject:bundleID]) [ordered addObject:bundleID];
     }
 
     NSMutableArray<FLEXingAppWheelItem *> *items = [NSMutableArray arrayWithCapacity:ordered.count];
@@ -1106,34 +1126,47 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:self.query];
     NSString *selectedBundle = self.selectedBundleID;
 
-    NSMutableArray<FLEXingRule *> *matching = [NSMutableArray array];
-    for (FLEXingRule *rule in self.allRules) {
-        NSString *bundleID = rule.bundleIdentifier ?: @"";
-        // 只显示当前选中 App 的规则，其它 App 的数据一律不出现在下方模块。
-        if (!selectedBundle || ![bundleID isEqualToString:selectedBundle]) continue;
-        // 搜索范围严格限定为「当前选中 App 已添加的规则」：上面已按 bundleID 过滤，
-        // 这里用统一层级匹配：window → 祖先链各级 → 类 → 方法 → 名称 / 备注 / 动作。
-        // 多个词只前进不后退（可跳级、不可倒序），更不会跨到其它 App 的规则里。
-        if (tokens.count > 0 &&
-            ![FLEXingPathSearch matchesTokens:tokens
-                                      levels:[FLEXingPathSearch levelsForRule:rule appName:nil]]) {
-            continue;
+    NSMutableArray<FLEXingRule *> *localMatching = [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *subscribedMatching = [NSMutableArray array];
+    if (selectedBundle) {
+        // 展示口径 = 本地规则 + 订阅规则（含停用/被覆盖项），每条都带来源与冲突标记。
+        NSArray<FLEXingRule *> *displayRules =
+            [[FLEXingRuleStore sharedStore] displayRulesForBundle:selectedBundle];
+        for (FLEXingRule *rule in displayRules) {
+            // 搜索范围严格限定为「当前选中 App 已添加的规则」：用统一层级匹配：
+            // window → 祖先链各级 → 类 → 方法 → 名称 / 备注 / 动作。
+            // 多个词只前进不后退（可跳级、不可倒序），更不会跨到其它 App 的规则里。
+            if (tokens.count > 0 &&
+                ![FLEXingPathSearch matchesTokens:tokens
+                                          levels:[FLEXingPathSearch levelsForRule:rule appName:nil]]) {
+                continue;
+            }
+            if (rule.source == FLEXingRuleSourceSubscribed) {
+                [subscribedMatching addObject:rule];
+            } else {
+                [localMatching addObject:rule];
+            }
         }
-        [matching addObject:rule];
     }
 
-    // 规则行默认按添加顺序（1→9）显示；仅把「置顶」的规则整体提到本组最前面。
+    // 本地规则默认按添加顺序（1→9）显示；仅把「置顶」的规则整体提到最前面。
     // 切到 9→1 时非置顶部分按添加倒序排列，最新加的规则排最前，方便马上调整。
-    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:matching.count];
-    for (FLEXingRule *rule in matching) if (rule.pinned) [ordered addObject:rule];
+    // 订阅规则始终排在本地区块之后，并保持订阅源优先级顺序（置顶对订阅无意义）。
+    NSMutableArray<FLEXingRule *> *ordered =
+        [NSMutableArray arrayWithCapacity:localMatching.count + subscribedMatching.count];
+    for (FLEXingRule *rule in localMatching) if (rule.pinned) [ordered addObject:rule];
     if (self.sortDescending) {
-        for (NSUInteger i = matching.count; i > 0; i--) {
-            FLEXingRule *rule = matching[(NSUInteger)(i - 1)];
+        for (NSUInteger i = localMatching.count; i > 0; i--) {
+            FLEXingRule *rule = localMatching[(NSUInteger)(i - 1)];
             if (!rule.pinned) [ordered addObject:rule];
         }
     } else {
-        for (FLEXingRule *rule in matching) if (!rule.pinned) [ordered addObject:rule];
+        for (FLEXingRule *rule in localMatching) if (!rule.pinned) [ordered addObject:rule];
     }
+    [ordered addObjectsFromArray:subscribedMatching];
+
+    NSMutableArray<FLEXingRule *> *matching = [NSMutableArray arrayWithArray:localMatching];
+    [matching addObjectsFromArray:subscribedMatching];
 
     NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
     if (selectedBundle && ordered.count > 0) {
@@ -1150,7 +1183,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSMutableArray<NSDictionary *> *otherHits = [NSMutableArray array];
     if (tokens.count > 0 && matching.count == 0) {
         NSString *currentBundle = selectedBundle ?: @"";
-        for (FLEXingRule *rule in self.allRules) {
+        NSMutableArray<FLEXingRule *> *searchable = [NSMutableArray arrayWithArray:self.allRules];
+        [searchable addObjectsFromArray:[[FLEXingRuleStore sharedStore] allSubscribedRules] ?: @[]];
+        for (FLEXingRule *rule in searchable) {
             NSString *bundleID = rule.bundleIdentifier ?: @"";
             if (bundleID.length == 0 || [bundleID isEqualToString:currentBundle]) continue;
             if (![FLEXingPathSearch matchesTokens:tokens
@@ -1209,12 +1244,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
 
-    NSUInteger total = 0, enabled = 0;
-    for (FLEXingRule *rule in self.allRules) {
-        NSString *ruleBundle = rule.bundleIdentifier ?: @"";
-        if (![ruleBundle isEqualToString:bundleID]) continue;
-        total += 1;
-        if (rule.enabled) enabled += 1;
+    NSArray<FLEXingRule *> *displayRules = [[FLEXingRuleStore sharedStore] displayRulesForBundle:bundleID];
+    NSUInteger localCount = 0, subscribedCount = 0, effective = 0;
+    for (FLEXingRule *rule in displayRules) {
+        if (rule.source == FLEXingRuleSourceSubscribed) subscribedCount += 1;
+        else localCount += 1;
+        if (rule.enabled && !rule.displayShadowed) effective += 1;
     }
     NSArray *visibleRules = self.sections.firstObject[FLEXingRulesKey] ?: @[];
     NSString *secondLine = @"  左右滑动切换 App · 在目标 App 下次启动时生效";
@@ -1242,9 +1277,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         secondLine = @"  已自动切到本 App · 它的规则刚刚变动过";
     }
     self.summaryLabel.text = [NSString stringWithFormat:
-                              @"  %@ · %lu 条规则 · 已启用 %lu 条\n%@",
+                              @"  %@ · 本地 %lu · 订阅 %lu · 生效 %lu\n%@",
                               [self displayNameForBundle:bundleID],
-                              (unsigned long)total, (unsigned long)enabled, secondLine];
+                              (unsigned long)localCount,
+                              (unsigned long)subscribedCount,
+                              (unsigned long)effective, secondLine];
 }
 
 /// 搜索词开启时，空列表提示应指向「筛选」而不是「没有规则」。
@@ -1277,6 +1314,33 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     return nil;
 }
 
+/// 当前屏幕上这一行对应的规则（含订阅规则）。开关回调只拿得到 UUID。
+- (FLEXingRule *)displayedRuleForUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    for (NSDictionary *group in self.sections) {
+        for (FLEXingRule *rule in group[FLEXingRulesKey]) {
+            if ([rule.ruleUUID isEqualToString:uuid]) return rule;
+        }
+    }
+    return [self ruleForUUID:uuid];
+}
+
+/// 订阅规则是只读缓存：任何「修改 / 启停 / 编辑」都先复制成本地规则再改。
+/// 新规则换新 UUID、来源改为本地，原订阅规则会在下一次合并时被本地规则覆盖。
+- (FLEXingRule *)promoteSubscribedRuleToLocal:(FLEXingRule *)rule {
+    if (!rule || rule.source != FLEXingRuleSourceSubscribed) return rule;
+
+    FLEXingRule *copy = [rule copy];
+    copy.ruleUUID = [[NSUUID UUID] UUIDString];
+    copy.source = FLEXingRuleSourceLocal;
+    copy.subscriptionUUID = nil;
+    copy.pinned = NO;
+    copy.displayOriginLabel = nil;
+    copy.displayConflictNote = nil;
+    copy.displayShadowed = NO;
+    return copy;
+}
+
 #pragma mark - Actions
 
 - (void)addTapped {
@@ -1285,14 +1349,20 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)ruleSwitchChanged:(FLEXingRuleSwitch *)sender {
-    FLEXingRule *rule = [self ruleForUUID:sender.ruleUUID];
+    FLEXingRule *rule = [self displayedRuleForUUID:sender.ruleUUID];
     if (!rule) return;
 
-    rule.enabled = sender.isOn;
+    // 订阅规则不能原地改，先接管成本地规则；原订阅规则随后显示为「未生效 · 本地规则优先」。
+    FLEXingRule *target = [self promoteSubscribedRuleToLocal:rule];
+    target.enabled = sender.isOn;
     NSError *error = nil;
-    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:&error];
+    [[FLEXingRuleStore sharedStore] saveLocalRule:target error:&error];
     if (error) {
         NSLog(@"[FlexPatch] 保存规则开关失败：%@", error.localizedDescription);
+    }
+    if (target != rule) {
+        [self reloadRules];
+        return;
     }
     [self updateSummary];
     [self scheduleReload];
@@ -1303,6 +1373,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     FLEXingRule *copy = [rule copy];
     copy.ruleUUID = [[NSUUID UUID] UUIDString];
+    copy.source = FLEXingRuleSourceLocal;
+    copy.subscriptionUUID = nil;
+    copy.pinned = NO;
     copy.name = [NSString stringWithFormat:@"%@ 副本", rule.name.length ? rule.name : (rule.className ?: @"规则")];
 
     NSError *error = nil;
@@ -1335,15 +1408,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)deleteRule:(FLEXingRule *)rule {
-    if (!rule) return;
+    // 订阅规则只存在于订阅缓存，删除无意义且会在下次拉取时复活。
+    if (!rule || rule.source == FLEXingRuleSourceSubscribed) return;
     [[FLEXingRuleStore sharedStore] deleteLocalRuleWithUUID:rule.ruleUUID error:nil];
     [self reloadRules];
 }
 
 - (void)setRule:(FLEXingRule *)rule enabled:(BOOL)enabled {
     if (!rule) return;
-    rule.enabled = enabled;
-    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+    FLEXingRule *target = [self promoteSubscribedRuleToLocal:rule];
+    target.enabled = enabled;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:target error:nil];
     [self reloadRules];
 }
 
@@ -1422,13 +1497,20 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *group = self.sections[(NSUInteger)section];
     NSArray *rules = group[FLEXingRulesKey];
     NSString *bundleID = group[FLEXingBundleIDKey];
-    NSUInteger enabled = [self enabledCountInRules:rules];
+    NSUInteger localCount = 0, subscribedCount = 0, enabled = 0;
+    for (FLEXingRule *rule in rules) {
+        if (rule.source == FLEXingRuleSourceSubscribed) subscribedCount += 1;
+        else localCount += 1;
+        if (rule.enabled && !rule.displayShadowed) enabled += 1;
+    }
     BOOL collapsed = [self.collapsedBundleIDs containsObject:bundleID];
 
     header.bundleID = bundleID;
     [header configureWithTitle:group[FLEXingAppNameKey]
-                        detail:[NSString stringWithFormat:@"%lu/%lu 启用",
-                                (unsigned long)enabled, (unsigned long)rules.count]
+                        detail:[NSString stringWithFormat:@"本地 %lu · 订阅 %lu · 生效 %lu",
+                                (unsigned long)localCount,
+                                (unsigned long)subscribedCount,
+                                (unsigned long)enabled]
                      collapsed:collapsed
                   showsChevron:YES];
     [self configureMenuForHeader:header
@@ -1471,7 +1553,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         ? UIMenuElementStateOn : UIMenuElementStateOff;
 
     UIAction *enableAll = [UIAction
-        actionWithTitle:@"启用全部规则"
+        actionWithTitle:@"启用全部本地规则"
                   image:[UIImage systemImageNamed:@"checkmark.circle"]
              identifier:nil
                 handler:^(UIAction *action) {
@@ -1479,7 +1561,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
 
     UIAction *disableAll = [UIAction
-        actionWithTitle:@"关闭全部规则"
+        actionWithTitle:@"关闭全部本地规则"
                   image:[UIImage systemImageNamed:@"xmark.circle"]
              identifier:nil
                 handler:^(UIAction *action) {
@@ -1487,7 +1569,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
 
     UIAction *deleteAll = [UIAction
-        actionWithTitle:[NSString stringWithFormat:@"删除该应用全部 %lu 条规则", (unsigned long)ruleCount]
+        actionWithTitle:@"删除该应用全部本地规则"
                   image:[UIImage systemImageNamed:@"trash"]
              identifier:nil
                 handler:^(UIAction *action) {
@@ -1603,7 +1685,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                 ? @"搜索仅在当前 App 的规则内进行；空格分隔多层词（祖先 类 方法），或切换顶部 App。"
                 : @"还没有规则。点右上角 + 选择应用，再在目标 App 内选取元素。";
         }
-        return @"点击行编辑，左滑创建副本或删除，长按可复制规则 JSON。重启目标 App 后生效。";
+        return @"浅蓝底是订阅规则：开关或编辑会先复制成本地规则并接管，原订阅行标「未生效」。冲突时本地优先；订阅之间按订阅源列表顺序取第一条，其余灰显。左滑本地规则可建副本或删除，长按可复制规则 JSON。重启目标 App 后生效。";
     }
     return nil;
 }
@@ -1663,21 +1745,35 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         ? [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"]
         : (rule.className ?: @"?");
 
+    BOOL isSubscribed = rule.source == FLEXingRuleSourceSubscribed;
     // 标题只保留目标/自定义名称，值类型和动作放到副标题，减少首行噪音。
     NSString *baseName = rule.name.length > 0 ? rule.name : target;
+    if (isSubscribed && rule.displayShadowed) {
+        baseName = [NSString stringWithFormat:@"%@（未生效）", baseName];
+    }
     cell.textLabel.text = baseName;
     cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     cell.textLabel.numberOfLines = 1;
     cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    if (rule.pinned && rule.enabled) {
+    if (rule.displayShadowed) {
+        cell.textLabel.textColor = UIColor.tertiaryLabelColor;
+    } else if (rule.pinned && rule.enabled && !isSubscribed) {
         cell.textLabel.textColor = UIColor.systemOrangeColor;
+    } else if (isSubscribed) {
+        cell.textLabel.textColor = rule.enabled ? UIColor.systemBlueColor : UIColor.tertiaryLabelColor;
     } else {
         cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
     }
-    // 置顶行用浅橙底标识，和普通规则区分，降低误删概率。
-    cell.backgroundColor = rule.pinned
-        ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
-        : UIColor.secondarySystemGroupedBackgroundColor;
+    // 底色标识来源：置顶=浅橙；订阅有效=浅蓝；订阅未生效=浅灰。
+    if (isSubscribed) {
+        cell.backgroundColor = rule.displayShadowed
+            ? [UIColor.systemGrayColor colorWithAlphaComponent:0.12]
+            : [UIColor.systemBlueColor colorWithAlphaComponent:0.08];
+    } else {
+        cell.backgroundColor = rule.pinned
+            ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
+            : UIColor.secondarySystemGroupedBackgroundColor;
+    }
 
     NSString *failure = rule.installStatus ?: @"";
     NSString *statusText = [self _installStatusTextForRule:rule];
@@ -1690,6 +1786,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         ([failure isEqualToString:@"classNotFound"] || [failure isEqualToString:@"queued"]);
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    // 来源与冲突说明放最前：一行就能看出这条规则是谁的、是否真的生效。
+    if (isSubscribed) {
+        [parts addObject:rule.displayOriginLabel ?: @"订阅规则"];
+        if (rule.displayConflictNote.length > 0) [parts addObject:rule.displayConflictNote];
+    } else if (rule.displayConflictNote.length > 0) {
+        [parts addObject:rule.displayConflictNote];
+    }
     [parts addObject:[NSString stringWithFormat:@"(%@) %@",
                       FLEXingRuleValueTypeShortName(rule.valueType),
                       FLEXingRuleActionDisplayName(rule.action)]];
@@ -1712,7 +1815,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (conditionsText.length > 0) {
         [parts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
     }
-    if (rule.pinned) [parts insertObject:@"置顶" atIndex:0];
+    if (rule.pinned && !isSubscribed) [parts insertObject:@"置顶" atIndex:0];
 
     [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (statusText.length > 0) [parts addObject:statusText];
@@ -1726,6 +1829,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];
     toggle.ruleUUID = rule.ruleUUID;
     toggle.on = rule.enabled;
+    // 被本地规则覆盖时开关不可用：此时「关掉订阅副本」会让本地规则也失效，
+    // 反而让订阅规则重新生效，必须引导用户去改那条本地规则。
+    toggle.enabled = !(isSubscribed && [rule.displayConflictNote containsString:@"本地规则优先"]);
     [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 
     if (tableView.isEditing) {
@@ -1738,6 +1844,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     return cell;
+}
+
+/// 多选编辑时订阅行不可选：勾上却删不掉/改不了会让人以为选择被吞了。
+- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (!tableView.isEditing) return indexPath;
+    FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
+    if (rule && rule.source == FLEXingRuleSourceSubscribed) return nil;
+    return indexPath;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1764,8 +1878,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.row >= (NSInteger)rules.count) return;
 
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+    // 已被本地规则覆盖的订阅行不允许再接管，否则会多出一条同目标本地规则。
+    if (rule.source == FLEXingRuleSourceSubscribed &&
+        [rule.displayConflictNote containsString:@"本地规则优先"]) {
+        [self showAlert:@"已被本地规则覆盖"
+                 message:@"这条订阅规则当前不生效。请直接编辑上方同目标的本地规则，或先停用那条本地规则。"];
+        return;
+    }
+    // 订阅规则点击即进入「接管为本地」的编辑草稿：详情页保存才落盘，取消不产生副本。
+    FLEXingRule *editingRule = [self promoteSubscribedRuleToLocal:rule];
     FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
-        initWithRule:rule bundleID:rule.bundleIdentifier isNew:NO];
+        initWithRule:editingRule bundleID:rule.bundleIdentifier isNew:NO];
     __weak typeof(self) weakSelf = self;
     detail.onSaved = ^(FLEXingRule *savedRule) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1904,6 +2027,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (![self canReorder]) return @[];
     FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
     if (rule.ruleUUID.length == 0) return @[];
+    // 订阅规则来自缓存、顺序由订阅源决定，不参与本地拖拽排序。
+    if (rule.source != FLEXingRuleSourceLocal) return @[];
 
     NSItemProvider *provider = [[NSItemProvider alloc] initWithObject:rule.ruleUUID];
     provider.suggestedName = rule.ruleUUID;
@@ -1926,10 +2051,19 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     FLEXingRule *dragged = session.items.firstObject.localObject;
     if (![dragged isKindOfClass:FLEXingRule.class]) return cancel;
+    if (dragged.source != FLEXingRuleSourceLocal) return cancel;
 
     NSIndexPath *destination = destinationIndexPath ?: [self trailingDropIndexPathForRule:dragged];
     if (destination == nil) return cancel;
     if (destination.section >= (NSInteger)self.sections.count) return cancel;
+
+    // 不允许把本地规则插到订阅区块里：视觉上会误以为订阅规则被重排。
+    NSArray<FLEXingRule *> *destinationRules =
+        self.sections[(NSUInteger)destination.section][FLEXingRulesKey];
+    if (destination.row >= 0 && destination.row < (NSInteger)destinationRules.count) {
+        FLEXingRule *destinationRule = destinationRules[(NSUInteger)destination.row];
+        if (destinationRule.source != FLEXingRuleSourceLocal) return cancel;
+    }
 
     NSString *targetBundle = self.sections[(NSUInteger)destination.section][FLEXingBundleIDKey];
     // 跨应用拖动没有语义，只允许在本应用分组内调整先后
@@ -1957,6 +2091,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     UIDragItem *dragItem = coordinator.items.firstObject.dragItem;
     FLEXingRule *dragged = dragItem.localObject;
     if (![dragged isKindOfClass:FLEXingRule.class]) return;
+    if (dragged.source != FLEXingRuleSourceLocal) return;
 
     NSIndexPath *destination = coordinator.destinationIndexPath ?: [self trailingDropIndexPathForRule:dragged];
     if (destination == nil) return;
@@ -1965,6 +2100,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (section < 0 || section >= (NSInteger)self.sections.count) return;
     NSDictionary *group = self.sections[(NSUInteger)section];
     if (![group[FLEXingBundleIDKey] isEqualToString:dragged.bundleIdentifier]) return;
+
+    NSArray<FLEXingRule *> *destinationRules = group[FLEXingRulesKey];
+    if (destination.row >= 0 && destination.row < (NSInteger)destinationRules.count) {
+        FLEXingRule *destinationRule = destinationRules[(NSUInteger)destination.row];
+        if (destinationRule.source != FLEXingRuleSourceLocal) return;
+    }
 
     NSMutableArray<FLEXingRule *> *rules = [group[FLEXingRulesKey] mutableCopy];
     NSUInteger from = [rules indexOfObjectPassingTest:^BOOL(FLEXingRule *rule, NSUInteger idx, BOOL *stop) {
@@ -1996,6 +2137,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSDictionary *group in self.sections) {
         for (FLEXingRule *rule in group[FLEXingRulesKey]) {
+            // 订阅规则不属于本地文件，写回会把它固化成一条本地规则。
+            if (rule.source == FLEXingRuleSourceSubscribed) continue;
             if (rule.ruleUUID.length > 0 && [seen containsObject:rule.ruleUUID]) continue;
             [ordered addObject:rule];
             if (rule.ruleUUID.length > 0) [seen addObject:rule.ruleUUID];
@@ -2020,6 +2163,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     // allowsMultipleSelectionDuringEditing = YES 时系统自动用 checkmark，
     // 这个返回值在多选编辑模式下实际被忽略；但需要返回 Delete 以防止系统
     // 在进入 setEditing: 时因为 None 而不显示任何编辑控件。
+    // 订阅行显式返回 None：不显示勾选框，与「不能批量操作」保持一致。
+    FLEXingRule *rule = [self ruleAtIndexPath:indexPath];
+    if (rule && rule.source == FLEXingRuleSourceSubscribed) {
+        return UITableViewCellEditingStyleNone;
+    }
     return UITableViewCellEditingStyleDelete;
 }
 
@@ -2032,6 +2180,40 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
     if (indexPath.row >= (NSInteger)rules.count) return nil;
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+
+    // 订阅行只能「转为本地」或复制 JSON：删除/置顶对缓存无意义（下次拉取会复活）。
+    // 已被本地规则覆盖时不再提供接管，避免重复生成一条同目标本地规则。
+    if (rule.source == FLEXingRuleSourceSubscribed) {
+        BOOL coveredByLocal = [rule.displayConflictNote containsString:@"本地规则优先"];
+        UIContextualAction *takeOver = [UIContextualAction
+            contextualActionWithStyle:UIContextualActionStyleNormal
+                                title:@"转为本地"
+                              handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+            FLEXingRule *local = [self promoteSubscribedRuleToLocal:rule];
+            NSError *error = nil;
+            BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRule:local error:&error];
+            if (!saved) {
+                [self showAlert:@"转为本地失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
+                completionHandler(NO);
+                return;
+            }
+            [self reloadRules];
+            completionHandler(YES);
+        }];
+        takeOver.backgroundColor = UIColor.systemOrangeColor;
+
+        UIContextualAction *copyJSON = [UIContextualAction
+            contextualActionWithStyle:UIContextualActionStyleNormal
+                                title:@"复制 JSON"
+                              handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+            [self copyRuleJSONToPasteboard:rule];
+            completionHandler(YES);
+        }];
+        copyJSON.backgroundColor = UIColor.systemBlueColor;
+
+        return [UISwipeActionsConfiguration configurationWithActions:
+                coveredByLocal ? @[copyJSON] : @[takeOver, copyJSON]];
+    }
 
     UIContextualAction *deleteAction = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleDestructive
@@ -2072,6 +2254,40 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
     if (indexPath.row >= (NSInteger)rules.count) return nil;
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+
+    // 订阅行：同样是「转为本地」+ 复制，不提供删除/置顶/改动作。
+    if (rule.source == FLEXingRuleSourceSubscribed) {
+        __weak typeof(self) weakSelf = self;
+        return [UIContextMenuConfiguration configurationWithIdentifier:nil
+                                                       previewProvider:nil
+                                                        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            UIAction *takeOver = [UIAction
+                actionWithTitle:@"转为本地规则"
+                          image:[UIImage systemImageNamed:@"arrow.down.doc"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                FLEXingRule *local = [strongSelf promoteSubscribedRuleToLocal:rule];
+                NSError *error = nil;
+                if (![[FLEXingRuleStore sharedStore] saveLocalRule:local error:&error]) {
+                    [strongSelf showAlert:@"转为本地失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
+                    return;
+                }
+                [strongSelf reloadRules];
+            }];
+            UIAction *copyJSON = [UIAction
+                actionWithTitle:@"复制规则 JSON"
+                          image:[UIImage systemImageNamed:@"doc.on.clipboard"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                [strongSelf copyRuleJSONToPasteboard:rule];
+            }];
+            NSArray<UIMenuElement *> *children = coveredByLocal
+                ? @[copyJSON] : @[takeOver, copyJSON];
+            return [UIMenu menuWithTitle:(rule.displayOriginLabel ?: @"订阅规则")
+                                children:children];
+        }];
+    }
 
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
@@ -2142,8 +2358,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)setRule:(FLEXingRule *)rule action:(FLEXingRuleAction)action {
     if (!rule || rule.action == action) return;
-    rule.action = action;
-    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+    FLEXingRule *target = [self promoteSubscribedRuleToLocal:rule];
+    target.action = action;
+    [[FLEXingRuleStore sharedStore] saveLocalRule:target error:nil];
     [self reloadRules];
 }
 

@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingRuleStore.h"
+#import "FLEXingSubscriptionManager.h"
 #import "Shared/FLEXingConfig.h"
 #import <sys/stat.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -62,6 +63,10 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 @property (nonatomic, strong) NSDate *outcomeIndexMTime;
 /// 扫描批次内节流：1 秒内复用索引，避免每个候选都 stat 全部容器路径（ads 卡顿成因）。
 @property (nonatomic) NSTimeInterval outcomeIndexCheckedAt;
+/// 订阅源顺序缓存（执行快照用）：只读文件，按 mtime 失效。
+/// hasEnabledRulesForBundle 会被占位自愈模块在布局期反复调用，不能每次都读盘。
+@property (nonatomic, strong) NSArray<NSDictionary<NSString *, id> *> *subscriptionOrderCache;
+@property (nonatomic, strong) NSDate *subscriptionOrderCacheMTime;
 + (NSString *)processLocalRulesPath;
 + (NSString *)processDiagnosticPath;
 + (NSString *)processOutcomeHistoryPath;
@@ -512,6 +517,14 @@ static NSString * const FLEXingContainerRulesRelativePath =
                                            localPath:[FLEXingRuleStore processLocalRulesPath]];
     _subscribedRules = [self _loadRulesFromCandidates:[FLEXingRuleStore subscribedRulesPathCandidates]
                                            localPath:@""];
+    // 来源以「文件归属」为准：本地文件里的规则一律视为本地，订阅缓存一律视为订阅。
+    // 旧版本导出的规则可能带着相反 source，UI 会因此把订阅规则当成本地规则参与拖拽/写盘。
+    for (FLEXingRule *rule in _localRules) {
+        rule.source = FLEXingRuleSourceLocal;
+    }
+    for (FLEXingRule *rule in _subscribedRules) {
+        rule.source = FLEXingRuleSourceSubscribed;
+    }
     [_lock unlock];
 }
 
@@ -1668,7 +1681,265 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
     return copy;
 }
 
+// ─── 展示用合并列表（本地 + 订阅，带来源与冲突标记） ────────────────────────
+
+static void FLEXingBumpRuleStat(NSMutableDictionary<NSString *, NSNumber *> *stats, NSString *key) {
+    if (!stats || key.length == 0) return;
+    stats[key] = @([stats[key] integerValue] + 1);
+}
+
+- (NSSet<NSString *> *)_bundlesWithAnyRules {
+    [_lock lock];
+    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+    for (FLEXingRule *rule in _localRules) {
+        if (rule.bundleIdentifier.length > 0) [bundles addObject:rule.bundleIdentifier];
+    }
+    for (FLEXingRule *rule in _subscribedRules) {
+        if (rule.bundleIdentifier.length > 0) [bundles addObject:rule.bundleIdentifier];
+    }
+    [_lock unlock];
+    return bundles;
+}
+
+/// 对单个 App 做一次「谁生效 / 谁被谁覆盖」的判定：
+/// display 非空时按展示顺序追加规则；stats 非空时累加全局统计；
+/// bySubscription 非空时按下订阅源累加 { total, effective, shadowed }。
+- (void)_classifyRulesInBundle:(NSString *)bundleID
+                       display:(NSMutableArray<FLEXingRule *> *)display
+                         stats:(NSMutableDictionary<NSString *, NSNumber *> *)stats
+                bySubscription:(NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSNumber *> *> *)bySubscription {
+    [_lock lock];
+    NSArray<FLEXingRule *> *local = [_localRules copy] ?: @[];
+    NSArray<FLEXingRule *> *subscribed = [_subscribedRules copy] ?: @[];
+    [_lock unlock];
+
+    NSArray<FLEXingSubscription *> *subscriptions =
+        [[FLEXingSubscriptionManager sharedManager] allSubscriptions] ?: @[];
+    NSMutableDictionary<NSString *, FLEXingSubscription *> *subscriptionByUUID = [NSMutableDictionary dictionary];
+    for (FLEXingSubscription *sub in subscriptions) {
+        if (sub.subscriptionUUID.length > 0) subscriptionByUUID[sub.subscriptionUUID] = sub;
+    }
+
+    // 订阅规则按「订阅源列表顺序」排列；找不到订阅源的缓存规则放最后。
+    // firstSubscribedByKey 只记优先级最高的那条，用于给本地规则生成「覆盖了谁」的说明。
+    NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *subscribedBySub =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<FLEXingRule *> *orphanSubscribed = [NSMutableArray array];
+    NSMutableDictionary<NSString *, FLEXingRule *> *firstSubscribedByKey = [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in subscribed) {
+        if (![rule.bundleIdentifier isEqualToString:bundleID]) continue;
+        FLEXingSubscription *sub = rule.subscriptionUUID.length > 0
+            ? subscriptionByUUID[rule.subscriptionUUID] : nil;
+        if (sub) {
+            NSMutableArray<FLEXingRule *> *bucket = subscribedBySub[sub.subscriptionUUID];
+            if (!bucket) {
+                bucket = [NSMutableArray array];
+                subscribedBySub[sub.subscriptionUUID] = bucket;
+            }
+            [bucket addObject:rule];
+        } else {
+            [orphanSubscribed addObject:rule];
+        }
+        NSString *key = [rule deduplicationKey];
+        // 只有「真的会参与执行」的订阅规则才算被本地覆盖，停用源/停用规则的说明没有意义。
+        BOOL executable = rule.enabled && (!sub || sub.enabled);
+        if (executable && key.length > 0 && !firstSubscribedByKey[key]) {
+            firstSubscribedByKey[key] = rule;
+        }
+    }
+
+    NSMutableArray<FLEXingRule *> *orderedSubscribed = [NSMutableArray array];
+    for (FLEXingSubscription *sub in subscriptions) {
+        if (sub.subscriptionUUID.length == 0) continue;
+        NSArray<FLEXingRule *> *bucket = subscribedBySub[sub.subscriptionUUID];
+        if (bucket.count > 0) [orderedSubscribed addObjectsFromArray:bucket];
+    }
+    [orderedSubscribed addObjectsFromArray:orphanSubscribed];
+
+    // ── 本地规则：全部启用规则都会参与执行（去重键相同的本地规则也各自安装），
+    //    这里只负责标记来源，并记录「哪些去重键已被本地占用」以覆盖订阅规则。
+    NSMutableArray<FLEXingRule *> *localInBundle = [NSMutableArray array];
+    for (FLEXingRule *rule in local) {
+        if (![rule.bundleIdentifier isEqualToString:bundleID]) continue;
+        [localInBundle addObject:rule];
+    }
+
+    NSMutableSet<NSString *> *claimedKeys = [NSMutableSet set];
+    NSMutableDictionary<NSString *, FLEXingRule *> *keyOwner = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *localEnabledUUIDs = [NSMutableSet set];
+
+    for (FLEXingRule *rule in localInBundle) {
+        rule.displayOriginLabel = @"本地";
+        rule.displayShadowed = NO;
+        rule.displayConflictNote = nil;
+        if (!rule.enabled) {
+            if (display) [display addObject:rule];
+            continue;
+        }
+
+        NSString *key = [rule deduplicationKey];
+        if (key.length > 0) {
+            [claimedKeys addObject:key];
+            keyOwner[key] = rule;
+            // 本地覆盖订阅：给本地行一个说明，避免用户以为订阅规则凭空消失。
+            FLEXingRule *covered = firstSubscribedByKey[key];
+            if (covered) {
+                FLEXingSubscription *coveredSub = covered.subscriptionUUID.length > 0
+                    ? subscriptionByUUID[covered.subscriptionUUID] : nil;
+                NSString *coveredName = coveredSub.name.length > 0 ? coveredSub.name : @"未知源";
+                rule.displayConflictNote = [NSString stringWithFormat:
+                    @"覆盖订阅「%@」同目标规则", coveredName];
+            }
+        }
+        if (rule.ruleUUID.length > 0) [localEnabledUUIDs addObject:rule.ruleUUID];
+        if (display) [display addObject:rule];
+    }
+
+    // ── 订阅规则：按优先级依次判定是否真的会执行 ──
+    NSMutableSet<NSString *> *seenSubscribedUUIDs = [NSMutableSet set];
+    for (FLEXingRule *rule in orderedSubscribed) {
+        FLEXingSubscription *sub = rule.subscriptionUUID.length > 0
+            ? subscriptionByUUID[rule.subscriptionUUID] : nil;
+        rule.displayOriginLabel = sub
+            ? [NSString stringWithFormat:@"订阅 · %@", sub.name.length > 0 ? sub.name : @"未命名订阅源"]
+            : @"订阅 · 未知源";
+        rule.displayShadowed = NO;
+        rule.displayConflictNote = nil;
+
+        FLEXingBumpRuleStat(stats, @"total");
+        NSMutableDictionary<NSString *, NSNumber *> *subStats = nil;
+        if (bySubscription) {
+            NSString *subKey = sub.subscriptionUUID ?: @"";
+            subStats = bySubscription[subKey];
+            if (!subStats) {
+                subStats = [NSMutableDictionary dictionary];
+                bySubscription[subKey] = subStats;
+            }
+            FLEXingBumpRuleStat(subStats, @"total");
+        }
+
+        BOOL duplicateUUID = rule.ruleUUID.length > 0 && [seenSubscribedUUIDs containsObject:rule.ruleUUID];
+        if (rule.ruleUUID.length > 0) [seenSubscribedUUIDs addObject:rule.ruleUUID];
+        NSString *key = [rule deduplicationKey];
+
+        if (sub && !sub.enabled) {
+            rule.displayShadowed = YES;
+            rule.displayConflictNote = @"未生效 · 订阅源已停用";
+            FLEXingBumpRuleStat(stats, @"sourceDisabled");
+            FLEXingBumpRuleStat(subStats, @"shadowed");
+        } else if (!rule.enabled) {
+            rule.displayShadowed = YES;
+            rule.displayConflictNote = @"未生效 · 该订阅规则已停用";
+            FLEXingBumpRuleStat(stats, @"ruleDisabled");
+            FLEXingBumpRuleStat(subStats, @"shadowed");
+        } else if (duplicateUUID) {
+            rule.displayShadowed = YES;
+            rule.displayConflictNote = @"未生效 · 同一订阅源内重复";
+            FLEXingBumpRuleStat(stats, @"shadowedByDuplicate");
+            FLEXingBumpRuleStat(subStats, @"shadowed");
+        } else {
+            BOOL coveredByLocalUUID = rule.ruleUUID.length > 0 &&
+                [localEnabledUUIDs containsObject:rule.ruleUUID];
+            BOOL coveredByKey = key.length > 0 && [claimedKeys containsObject:key];
+            if (coveredByLocalUUID || coveredByKey) {
+                FLEXingRule *owner = key.length > 0 ? keyOwner[key] : nil;
+                BOOL byLocal = coveredByLocalUUID || owner.source == FLEXingRuleSourceLocal;
+                rule.displayShadowed = YES;
+                if (byLocal) {
+                    rule.displayConflictNote = @"未生效 · 本地规则优先";
+                    FLEXingBumpRuleStat(stats, @"shadowedByLocal");
+                } else {
+                    FLEXingSubscription *ownerSub = owner.subscriptionUUID.length > 0
+                        ? subscriptionByUUID[owner.subscriptionUUID] : nil;
+                    NSString *ownerName = ownerSub.name.length > 0 ? ownerSub.name : @"其它订阅源";
+                    rule.displayConflictNote = [NSString stringWithFormat:
+                        @"未生效 · 与订阅「%@」重复", ownerName];
+                    FLEXingBumpRuleStat(stats, @"shadowedByDuplicate");
+                }
+                FLEXingBumpRuleStat(subStats, @"shadowed");
+            } else {
+                rule.displayShadowed = NO;
+                if (key.length > 0) {
+                    [claimedKeys addObject:key];
+                    keyOwner[key] = rule;
+                }
+                FLEXingBumpRuleStat(stats, @"effective");
+                FLEXingBumpRuleStat(subStats, @"effective");
+            }
+        }
+
+        if (display) [display addObject:rule];
+    }
+}
+
+- (NSArray<FLEXingRule *> *)displayRulesForBundle:(NSString *)bundleID {
+    if (bundleID.length == 0) return @[];
+    NSMutableArray<FLEXingRule *> *display = [NSMutableArray array];
+    [self _classifyRulesInBundle:bundleID display:display stats:nil bySubscription:nil];
+    return display;
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)subscribedRuleStats {
+    NSMutableDictionary<NSString *, NSNumber *> *stats = [NSMutableDictionary dictionary];
+    for (NSString *bundleID in [self _bundlesWithAnyRules]) {
+        [self _classifyRulesInBundle:bundleID display:nil stats:stats bySubscription:nil];
+    }
+    return stats;
+}
+
+- (NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *)subscribedRuleStatsBySubscription {
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSNumber *> *> *bySubscription =
+        [NSMutableDictionary dictionary];
+    for (NSString *bundleID in [self _bundlesWithAnyRules]) {
+        [self _classifyRulesInBundle:bundleID display:nil stats:nil bySubscription:bySubscription];
+    }
+    return bySubscription;
+}
+
 // ─── 合并快照（本地 > 订阅，去重） ────────────────────────────────────────────
+
+/// 只读订阅源文件的顺序与启用状态，不实例化 FLEXingSubscriptionManager。
+/// 注入进程构造订阅单例会给每个宿主 App 挂上前台自动刷新（网络 + 写共享缓存），
+/// 执行快照只需要「谁排前面、谁被停用」，不该产生这些副作用。
+- (NSArray<NSDictionary<NSString *, id> *> *)_subscriptionOrderEntries {
+    NSString *path = [FLEXingSubscriptionManager subscriptionsPath];
+    if (path.length == 0) return @[];
+
+    NSDate *mtime = [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil]
+        objectForKey:NSFileModificationDate];
+
+    [_lock lock];
+    NSArray<NSDictionary<NSString *, id> *> *cached = self.subscriptionOrderCache;
+    NSDate *cachedMTime = self.subscriptionOrderCacheMTime;
+    [_lock unlock];
+    if (cached && (mtime == cachedMTime || [mtime isEqualToDate:cachedMTime])) {
+        return cached;
+    }
+
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    NSMutableArray<NSDictionary<NSString *, id> *> *entries = [NSMutableArray array];
+    if (data) {
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([json isKindOfClass:NSArray.class]) {
+            for (id item in (NSArray *)json) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *dict = item;
+                NSString *uuid = [dict[@"subscriptionUUID"] isKindOfClass:NSString.class]
+                    ? dict[@"subscriptionUUID"] : nil;
+                if (uuid.length == 0) continue;
+                BOOL enabled = dict[@"enabled"] ? [dict[@"enabled"] boolValue] : YES;
+                NSString *name = [dict[@"name"] isKindOfClass:NSString.class] ? dict[@"name"] : @"";
+                [entries addObject:@{@"uuid": uuid, @"enabled": @(enabled), @"name": name}];
+            }
+        }
+    }
+
+    [_lock lock];
+    self.subscriptionOrderCache = entries;
+    self.subscriptionOrderCacheMTime = mtime;
+    [_lock unlock];
+    return entries;
+}
 
 - (FLEXingRuleSnapshot *)mergedSnapshotForBundle:(NSString *)bundleID {
     [_lock lock];
@@ -1689,9 +1960,45 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
         merged[r.ruleUUID] = r;
     }
 
-    // 2. 订阅规则：去重键或 ruleUUID 已存在则跳过（本地优先）
+    // 2. 订阅规则：按订阅源列表顺序入表（越靠前优先级越高），本地优先逻辑不变。
+    //    停用的订阅源与停用的规则不参与执行；找不到订阅源的缓存规则排在最后，
+    //    避免删除订阅源后残留缓存永远占据一个去重键。
+    //    这里直接读订阅源文件，不构造 FLEXingSubscriptionManager 单例：注入进程
+    //    构造单例会挂上前台自动刷新（网络 + 写共享缓存），执行快照不该有副作用。
+    NSArray<NSDictionary<NSString *, id> *> *subscriptionOrder = [self _subscriptionOrderEntries];
+    NSMutableSet<NSString *> *knownSubscriptionUUIDs = [NSMutableSet set];
+    for (NSDictionary<NSString *, id> *entry in subscriptionOrder) {
+        [knownSubscriptionUUIDs addObject:entry[@"uuid"]];
+    }
+
+    NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *bySubscribedSource =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<FLEXingRule *> *orphanSubscribed = [NSMutableArray array];
     for (FLEXingRule *r in subscribed) {
         if (![r.bundleIdentifier isEqualToString:bundleID]) continue;
+        if (!r.enabled) continue;
+        NSString *sourceUUID = r.subscriptionUUID;
+        if (sourceUUID.length > 0 && [knownSubscriptionUUIDs containsObject:sourceUUID]) {
+            NSMutableArray<FLEXingRule *> *bucket = bySubscribedSource[sourceUUID];
+            if (!bucket) {
+                bucket = [NSMutableArray array];
+                bySubscribedSource[sourceUUID] = bucket;
+            }
+            [bucket addObject:r];
+        } else {
+            [orphanSubscribed addObject:r];
+        }
+    }
+
+    NSMutableArray<FLEXingRule *> *orderedSubscribed = [NSMutableArray array];
+    for (NSDictionary<NSString *, id> *entry in subscriptionOrder) {
+        if (![entry[@"enabled"] boolValue]) continue;
+        NSArray<FLEXingRule *> *bucket = bySubscribedSource[entry[@"uuid"]];
+        if (bucket.count > 0) [orderedSubscribed addObjectsFromArray:bucket];
+    }
+    [orderedSubscribed addObjectsFromArray:orphanSubscribed];
+
+    for (FLEXingRule *r in orderedSubscribed) {
         if (!r.enabled) continue;
         NSString *key = [r deduplicationKey];
         if (merged[key] || merged[r.ruleUUID]) continue;

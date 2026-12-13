@@ -65,6 +65,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
+	Shared/FLEXingNetBroker.m \
 	Shared/FLEXingAdMemory.m \
 	Shared/FLEXingExternalAdLexicon.m \
 	Patches/FLEXingRuleModel.m \
@@ -151,6 +152,7 @@ FLEXingManager_FILES = \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
 	Shared/FLEXingShareInbox.m \
+	Shared/FLEXingNetBroker.m \
 	Shared/FLEXingAdMemory.m \
 	Shared/FLEXingExternalAdLexicon.m \
 	Patches/FLEXingRuleModel.m \
