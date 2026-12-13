@@ -3,8 +3,7 @@
 //  FlexPatch — 规则持久化与内存快照
 //
 //  存储路线 A：ROOT_PATH_NS，与现有 .plist 同目录
-//  本地规则：  com.roothide.flexpatch.rules.json
-//  订阅缓存：  com.roothide.flexpatch.subscribed-rules.json
+//  规则文件：  com.roothide.flexpatch.rules.json
 //  合并快照：  仅内存，执行期只读白名单字段（见 FLEXingRuleModel.h §3.2）
 //
 
@@ -13,7 +12,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 本地规则或订阅缓存发生变化时 Darwin 通知名
+/// 本地规则发生变化时 Darwin 通知名
 extern NSString * const FLEXingRulesChangedNotification;
 
 /// 独立 App 内：从目标 App 沙盒导入规则、内存已更新后的本地通知名。
@@ -69,7 +68,7 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 添加或更新一条本地规则（以 ruleUUID 为键）；写入磁盘并发 Darwin 通知
 - (BOOL)saveLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing _Nullable *)error;
 
-/// 批量写入，用于订阅合并后一次性刷新缓存
+/// 批量写入，用于批量导入后一次性刷新缓存
 - (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
 
 /// 批量合并写入：按 ruleUUID 更新/追加，只做一次整表落盘和一次 Darwin 通知。
@@ -110,24 +109,16 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 + (NSArray<NSString *> *)outcomeHistoryPathCandidates;
 + (NSArray<NSString *> *)applicationContainerOutcomePaths;
 
-// ─── 订阅缓存 ─────────────────────────────────────────────────────────────────
-
-/// 写入订阅拉取结果缓存（整体替换，非增量）
-- (BOOL)saveSubscribedRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
-
-/// 读取订阅缓存（所有订阅源合并后的 raw 结果，不含本地规则）
-- (NSArray<FLEXingRule *> *)allSubscribedRules;
-
 // ─── 合并快照 ─────────────────────────────────────────────────────────────────
 
-/// 生成指定 bundleIdentifier 的合并执行快照（本地 > 订阅，去重）
+/// 生成指定 bundleIdentifier 的执行快照（去重）
 /// 执行期只调用此方法，不直接操作磁盘
 - (FLEXingRuleSnapshot *)mergedSnapshotForBundle:(NSString *)bundleID;
 
 /// 生成所有 bundle 的合并快照（构造期安装器用）
 - (FLEXingRuleSnapshot *)mergedSnapshotForCurrentBundle;
 
-/// 该 App 当前是否存在「启用中」的规则（合并快照口径，含订阅）。
+/// 该 App 当前是否存在「启用中」的规则。
 /// 常驻模块（占位自愈 F6、信息流兜底隐藏）用它决定**该不该启动**：
 /// 没有任何规则时，列表里不可能有「被我们藏出来的空白」，此时被判成空白的
 /// 行只可能是 App 自己的骨架屏 / 懒加载 / 空状态占位。收掉这些行会打乱宿主的
@@ -136,21 +127,10 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 否则任何一条新的调用路径都会绕开它。
 - (BOOL)hasEnabledRulesForBundle:(NSString *)bundleID;
 
-// ─── 展示用合并列表（本地 + 订阅，带来源与冲突标记）──────────────────────────
+// ─── 展示用列表 ──────────────────────────────────────────────────────────────
 
-/// 返回「本地规则（原顺序）+ 订阅规则（按订阅源优先级）」。
-/// 会填好每条规则的 displayOriginLabel / displayConflictNote / displayShadowed
-/// 三个运行时字段（不持久化）。停用的规则、停用订阅源的规则也会返回，只是标记为
-/// 未生效，调用方自行决定置灰方式。
-/// 订阅优先级 = FLEXingSubscriptionManager 的数组顺序；本地永远高于全部订阅。
+/// 返回该 App 的全部本地规则（原顺序），供 UI 列表展示。
 - (NSArray<FLEXingRule *> *)displayRulesForBundle:(NSString *)bundleID;
-
-/// 订阅规则的全局统计（跨所有 App）：
-/// total / effective / shadowedByLocal / shadowedByDuplicate / sourceDisabled / ruleDisabled。
-- (NSDictionary<NSString *, NSNumber *> *)subscribedRuleStats;
-
-/// 按订阅源拆分统计：subscriptionUUID → { total, effective, shadowed }。
-- (NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *)subscribedRuleStatsBySubscription;
 
 // ─── 已建规则索引（方法 / 类列表的「✎ 已建 N 条」标记） ────────────────────
 
@@ -159,16 +139,16 @@ FOUNDATION_EXPORT NSString *FLEXingRuleMethodIndexKey(NSString * _Nullable class
                                                       NSString * _Nullable selector,
                                                       BOOL isClassMethod);
 
-/// 该 bundle 下（本地 + 订阅）L1 规则按方法计数：FLEXingRuleMethodIndexKey → 条数。
+/// 该 bundle 下 L1 规则按方法计数：FLEXingRuleMethodIndexKey → 条数。
 /// 停用的规则也计入（避免重复建），只读内存，不碰磁盘。
 - (NSDictionary<NSString *, NSNumber *> *)methodRuleCountsForBundle:(NSString *)bundleID;
 
-/// 该 bundle 下（本地 + 订阅）全部规则按类名计数：类名 → 条数（含 L2/L3 视图规则）。
+/// 该 bundle 下全部规则按类名计数：类名 → 条数（含 L2/L3 视图规则）。
 - (NSDictionary<NSString *, NSNumber *> *)classRuleCountsForBundle:(NSString *)bundleID;
 
 // ─── 重载 ──────────────────────────────────────────────────────────────────
 
-/// 从磁盘重新加载规则（本地 + 订阅缓存），更新内存状态
+/// 从磁盘重新加载规则，更新内存状态
 /// 收到 Darwin 通知时由 FLEXingRuleInstaller 调用
 - (void)reloadFromDisk;
 
@@ -176,12 +156,10 @@ FOUNDATION_EXPORT NSString *FLEXingRuleMethodIndexKey(NSString * _Nullable class
 
 /// 主路径（jbroot 内）。仅用于展示，不一定可写。
 + (NSString *)localRulesPath;
-+ (NSString *)subscribedRulesPath;
 
 /// 实际读写的候选路径：jbroot 路径 + 未重写的真实 /var/mobile 路径。
 /// 读取取修改时间最新的那份，写入取第一个可写的目录。
 + (NSArray<NSString *> *)localRulesPathCandidates;
-+ (NSArray<NSString *> *)subscribedRulesPathCandidates;
 
 /// 独立 App：注入进程只能把规则写进目标 App 自己的沙盒，这里把这些沙盒规则
 /// 导入共享列表（按去重键合并），导入成功后删除沙盒副本。返回导入条数。

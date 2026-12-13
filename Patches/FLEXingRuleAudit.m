@@ -1069,7 +1069,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 - (void)reloadSingleApp {
     NSString *bundleID = self.bundleIdentifier ?: FLEXingAuditCurrentBundleID();
-    // 规则来源用合并快照（本地 + 订阅），与执行期看到的是同一份。
+    // 规则来源用执行快照，与执行期看到的是同一份。
     FLEXingRuleSnapshot *snapshot =
         [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
     self.rules = snapshot.rules ?: @[];

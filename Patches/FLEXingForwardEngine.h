@@ -2,8 +2,6 @@
 //  FLEXingForwardEngine.h
 //  FlexPatch — L1 消息转发兜底引擎（P0，2026-12-13）
 //
-//  设计文档：docs/FLEXing_ForwardFallback_Design.md
-//
 //  阶段1 typed IMP 装不上的签名（>2 个参数、指针 / 结构体参数、指针 / 结构体返回），
 //  把方法 IMP 换成 _objc_msgForward，再接管该类的 forwardInvocation:，用 NSInvocation
 //  统一处理任意参数。

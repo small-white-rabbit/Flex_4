@@ -60,15 +60,14 @@ typedef NS_ENUM(NSInteger, FLEXingRuleValueType) {
     FLEXingRuleValueTypeFloating,   // float / double
     FLEXingRuleValueTypeString,     // NSString 字面量
     FLEXingRuleValueTypeNull,       // nil / NULL
-    // 追加值，绝不改动 0~6 的数值：旧规则 / 订阅 / AI 规则全部保持原样。
+    // 追加值，绝不改动 0~6 的数值：旧规则 / AI 规则全部保持原样。
     FLEXingRuleValueTypeClass,      // Class（#）：value 为类名字符串，解析失败返回 Nil
     FLEXingRuleValueTypeCGRect,     // CGRect：value 为 "{x,y,w,h}" 或 NSStringFromCGRect
 };
 
 // 规则来源
 typedef NS_ENUM(NSInteger, FLEXingRuleSource) {
-    FLEXingRuleSourceLocal = 0,     // 本地手动创建，优先级最高
-    FLEXingRuleSourceSubscribed,    // 来自订阅源
+    FLEXingRuleSourceLocal = 0,     // 本地手动创建
 };
 
 // ─── 广告优先级决策层枚举（FLEXing_AdPriority_Design.md §7.2，骨架新增） ──────
@@ -185,7 +184,6 @@ BOOL FLEXingRuleTypeEncodingIsCGRect(NSString * _Nullable encoding);
 @end
 
 // ─── 多条件命中（P3a，2026-12-13）──────────────────────────────────────────
-// 设计：docs/FLEXing_MultiCondition_Design.md
 // 存储兼容：schemaVersion 保持 1。能无损表示成旧格式（1 条、自动主体、为真 / 为假 / 等于）时
 // 只写旧字段 conditionKeyPath / conditionValue；否则写 conditions，并把旧字段写成降级哨兵
 // FLEXingRuleConditionsSentinelKeyPath —— 旧版本只认旧字段，KVC 取哨兵必然取不到，
@@ -343,7 +341,6 @@ FOUNDATION_EXPORT BOOL FLEXingEvaluateLegacyCondition(NSString * _Nullable keyPa
 
 // 来源
 @property (nonatomic) FLEXingRuleSource source;
-@property (nonatomic, copy, nullable) NSString *subscriptionUUID; // 若来自订阅源
 
 // ─── 广告优先级决策层扩展字段（§7.2，骨架新增，schemaVersion 保持 1）────
 // 全部为可选字段，旧规则反序列化时均有安全缺省值；批次 0 只负责承载与展示，
@@ -367,14 +364,6 @@ FOUNDATION_EXPORT BOOL FLEXingEvaluateLegacyCondition(NSString * _Nullable keyPa
 @property (nonatomic) NSTimeInterval lastHitTime;
 /// 置顶：确认有效后固定在列表最前面，防止误删；会随规则持久化。
 @property (nonatomic) BOOL pinned;
-
-// ─── 运行时来源展示（不持久化，仅列表渲染用）──────────────────────────────
-/// 来源标签：「本地」/「订阅 · 源名」/「订阅 · 未知源」。
-@property (nonatomic, copy, nullable) NSString *displayOriginLabel;
-/// 冲突说明：为空表示正常生效；非空时说明未生效原因，或本地覆盖了哪条订阅。
-@property (nonatomic, copy, nullable) NSString *displayConflictNote;
-/// YES = 合并执行时这条规则不会生效（被本地/其它订阅源覆盖，或源/规则已停用）。
-@property (nonatomic) BOOL displayShadowed;
 
 // ─── 工厂方法 ───────────────────────────────────────────────────────────────
 

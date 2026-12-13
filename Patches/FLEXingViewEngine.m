@@ -1181,7 +1181,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     NSString *anchorClassName = NSStringFromClass(view.class);
     if (anchorClassName.length == 0) return NO;
     // 安装期硬门禁与 FLEXingRuleModel.validationError 保持一致：编辑器保存路径
-    // 有校验，但手工拼装/订阅导入的 JSON 可能绕过，这里必须再核一次。
+    // 有校验，但手工拼装/导入的 JSON 可能绕过，这里必须再核一次。
     if (rule.layer != FLEXingRuleLayerL2) {
         rule.installStatus = @"广告 Cell 受控坍陷属于 L2 动作，当前规则层级不符";
         return NO;

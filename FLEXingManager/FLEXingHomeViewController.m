@@ -120,13 +120,11 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
 @property (nonatomic, strong) UILabel *applicationValueLabel;
 @property (nonatomic, strong) UILabel *ruleValueLabel;
 @property (nonatomic, strong) UILabel *enabledValueLabel;
-@property (nonatomic, strong) UILabel *subscriptionValueLabel;
 + (UILabel *)valueLabel;
 + (UIView *)tileWithValue:(UILabel *)valueLabel caption:(NSString *)caption;
 - (void)updateWithApplicationCount:(NSUInteger)applicationCount
                          ruleCount:(NSUInteger)ruleCount
-                  enabledRuleCount:(NSUInteger)enabledRuleCount
-                   subscriptionCount:(NSUInteger)subscriptionCount;
+                  enabledRuleCount:(NSUInteger)enabledRuleCount;
 @end
 
 @implementation FLEXingHomeStatusView
@@ -160,13 +158,11 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
         self.applicationValueLabel = [FLEXingHomeStatusView valueLabel];
         self.ruleValueLabel = [FLEXingHomeStatusView valueLabel];
         self.enabledValueLabel = [FLEXingHomeStatusView valueLabel];
-        self.subscriptionValueLabel = [FLEXingHomeStatusView valueLabel];
 
         UIStackView *metrics = [[UIStackView alloc] initWithArrangedSubviews:@[
             [FLEXingHomeStatusView tileWithValue:self.applicationValueLabel caption:@"已授权 App"],
             [FLEXingHomeStatusView tileWithValue:self.ruleValueLabel caption:@"规则总数"],
             [FLEXingHomeStatusView tileWithValue:self.enabledValueLabel caption:@"已启用规则"],
-            [FLEXingHomeStatusView tileWithValue:self.subscriptionValueLabel caption:@"订阅规则"],
         ]];
         metrics.translatesAutoresizingMaskIntoConstraints = NO;
         metrics.axis = UILayoutConstraintAxisHorizontal;
@@ -194,7 +190,7 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
             [metrics.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16.0],
         ]];
 
-        [self updateWithApplicationCount:0 ruleCount:0 enabledRuleCount:0 subscriptionCount:0];
+        [self updateWithApplicationCount:0 ruleCount:0 enabledRuleCount:0];
     }
     return self;
 }
@@ -227,12 +223,10 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
 
 - (void)updateWithApplicationCount:(NSUInteger)applicationCount
                          ruleCount:(NSUInteger)ruleCount
-                  enabledRuleCount:(NSUInteger)enabledRuleCount
-                 subscriptionCount:(NSUInteger)subscriptionCount {
+                  enabledRuleCount:(NSUInteger)enabledRuleCount {
     self.applicationValueLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)applicationCount];
     self.ruleValueLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)ruleCount];
     self.enabledValueLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)enabledRuleCount];
-    self.subscriptionValueLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)subscriptionCount];
     self.statusLabel.text = applicationCount > 0 ? @"● 配置已就绪" : @"● 尚未启用任何应用";
     self.statusLabel.textColor = applicationCount > 0 ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
 }
@@ -396,11 +390,9 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
     self.ruleCountsByBundle = counts;
     self.enabledRuleCountsByBundle = enabledCounts;
 
-    NSArray<FLEXingRule *> *subscribedRules = [store allSubscribedRules] ?: @[];
     [self.statusView updateWithApplicationCount:enabledApplications
                                       ruleCount:localRules.count
-                               enabledRuleCount:enabledRules
-                              subscriptionCount:subscribedRules.count];
+                               enabledRuleCount:enabledRules];
     [self.tableView reloadData];
 }
 

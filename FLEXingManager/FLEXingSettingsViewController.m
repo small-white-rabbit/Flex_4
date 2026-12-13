@@ -714,10 +714,8 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         switch (indexPath.row) {
             case 0: {
                 NSUInteger localCount = [[FLEXingRuleStore sharedStore] allLocalRules].count;
-                NSUInteger subscribedCount = [[FLEXingRuleStore sharedStore] allSubscribedRules].count;
                 cell.textLabel.text = @"规则数量";
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条 · 订阅 %lu 条",
-                                             (unsigned long)localCount, (unsigned long)subscribedCount];
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条", (unsigned long)localCount];
                 break;
             }
             case 1:

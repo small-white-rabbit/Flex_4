@@ -1080,7 +1080,7 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
 @implementation FLEXingRuleLookup
 
 + (NSDictionary<NSString *, FLEXingRule *> *)rulesByDeduplicationKeyForBundle:(NSString *)bundleID {
-    // 【优化点】与安装器/评分器统一使用本地+订阅的已启用快照。
+    // 【优化点】与安装器/评分器统一使用本地的已启用快照。
     NSArray<FLEXingRule *> *rules =
         [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID ?: @""].rules;
     NSMutableDictionary<NSString *, FLEXingRule *> *map = [NSMutableDictionary dictionary];

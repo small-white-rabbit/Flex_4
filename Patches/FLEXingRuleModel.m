@@ -54,7 +54,6 @@ static NSString * const kScope                = @"scope";
 static NSString * const kSingleHookOwner      = @"singleHookOwner";
 static NSString * const kRecoverable          = @"recoverable";
 static NSString * const kSource               = @"source";
-static NSString * const kSubscriptionUUID     = @"subscriptionUUID";
 
 // 广告优先级决策层扩展字段 key（§7.2）
 static NSString * const kAdType                = @"adType";
@@ -707,7 +706,6 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
     r.recoverable     = dict[kRecoverable]  ? [dict[kRecoverable] boolValue] : YES;
 
     r.source            = (FLEXingRuleSource)[dict[kSource] integerValue];
-    r.subscriptionUUID  = dict[kSubscriptionUUID];
 
     // 广告优先级决策层扩展字段：旧规则（无这些 key）一律落到安全缺省值。
     r.adType              = (FLEXingAdType)[dict[kAdType] integerValue];
@@ -770,7 +768,7 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
     if (self.adFilterKeys)      d[kAdFilterKeys]      = self.adFilterKeys;
 
     // P3a：能无损表示成旧格式（1 条、自动主体、为真 / 为假 / 等于）就只写旧字段，
-    // 旧客户端 / 订阅里的旧版本完全兼容；否则写 conditions + 降级哨兵（旧版本里一律不生效）。
+    // 旧客户端里的旧版本完全兼容；否则写 conditions + 降级哨兵（旧版本里一律不生效）。
     NSArray<FLEXingRuleCondition *> *effective = self.effectiveConditions;
     FLEXingRuleCondition *single = effective.count == 1 ? effective.firstObject : nil;
     NSString *legacyExpected = single ? FLEXingConditionLegacyExpected(single) : nil;
@@ -798,7 +796,6 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
     if (self.ancestorSignature) d[kAncestorSignature] = self.ancestorSignature;
     if (self.windowClass)       d[kWindowClass]       = self.windowClass;
     if (self.preciseTargeting)  d[kPreciseTargeting]  = @YES;
-    if (self.subscriptionUUID)  d[kSubscriptionUUID]  = self.subscriptionUUID;
 
     if (self.reclaimTargets.count > 0) {
         NSMutableArray *raw = [NSMutableArray array];
@@ -955,7 +952,7 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
         return @"L2 规则缺少 className";
     }
 
-    // 广告优先级决策层新增动作的层级/准入硬门禁：防止手工拼装或订阅导入时
+    // 广告优先级决策层新增动作的层级/准入硬门禁：防止手工拼装或导入时
     // 把动作放在错误层级，或遗漏 S2/F5 的必要上下文而导致装上了但行为异常。
     if (self.action == FLEXingRuleActionSkipAdInsertion ||
         self.action == FLEXingRuleActionInvokeAdFinish) {

@@ -2067,12 +2067,12 @@ static void FLEXingHealerCollectContainers(UIView *view, NSMutableArray<UIScroll
 
 #pragma mark 启动 / 停止
 
-/// 本 App 当前是否有启用规则（合并快照，含订阅规则）。
+/// 本 App 当前是否有启用规则（执行快照口径）。
 /// 快照是内存态、只做过滤，但仍然会拷贝数组，所以只在启动与低频复查时调。
 - (BOOL)_bundleHasEnabledRules {
     NSString *bundleID = self.bundleIdentifier;
     if (bundleID.length == 0) return NO;
-    // 统一走仓库的口径（含订阅规则、已过滤 !enabled）：信息流兜底隐藏、
+    // 统一走仓库的口径（已过滤 !enabled）：信息流兜底隐藏、
     // 占位自愈、安装器三处必须用同一个答案，否则会出现「A 认为有规则、
     // B 认为没有」的半启动状态。
     return [[FLEXingRuleStore sharedStore] hasEnabledRulesForBundle:bundleID];

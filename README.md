@@ -3,12 +3,12 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-2.1.4-green)](control)
+[![Version](https://img.shields.io/badge/version-2.2.0-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
 
-项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出与订阅规则。
+项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出规则。
 
 版本号以 [control](control) 为单一来源；**逐版本更新内容随编译产物一起发布在 GitHub Releases**，本文件只描述项目本身。
 
@@ -162,12 +162,12 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
 ### 独立管理 App「FLEXing」
 
-固定四页：**首页 / 测试台 / 导入导出 / 设置**，订阅与规则导入导出只在第三页。
+固定四页：**首页 / 测试台 / 导入导出 / 设置**，规则导入导出只在第三页。
 
 - **首页**：运行状态、应用统计、已添加应用列表（真实图标、名称、总开关），右上角「+」进入应用选择/搜索。
 - **应用设置**：FLEX 状态、自动打开 FLEX、Hook 引擎策略、FLEX UI 加载时机、单 App 备用跳过开关与「清除本 App 跳过位置」、单 App 列表占位自愈开关、该应用全部规则、备注；右上角「+」直接启动目标 App。
 - **测试台**：顶部 App 图标滚轮只列出有规则的 App，首次进入停在最后一条规则所属的 App；**正中间的图标才是选中项**，App 多时首尾相接循环滚动，少时整组居中对称平铺；再点一次已选中的图标直接启动该 App。此后按**规则内容指纹**实时感知「哪个 App 的规则刚变过」并自动切过去（无论变动来自本页、应用设置页、导入还是目标 App 内新建），概况行会说明「已自动切到本 App」几秒；搜索中 / 多选编辑中不抢焦点。滚轮下方有可收起的 FLEX 快速开关（与首页的 FLEX 状态共用配置）。下方的规则列表只显示该 App 的规则，默认展开；导航栏搜索框常驻且只在当前选中 App 的规则内检索，切换 App 会清空关键词——**当前 App 0 命中但其它 App 有命中时**，空态会直接列出那些 App，点一行就切过去且保留当前关键词。每个 App 分组头右侧的「…」菜单可**收纳该组 / 倒序显示规则 / 删除该 App 全部规则**：倒序时非置顶规则按添加倒序排列（最新加的排最前，置顶仍固定最上），带勾选态且自动记忆，下次进入沿用。左滑规则可**创建副本或删除**，置顶也在左滑菜单里（置顶行浅橙底），长按复制规则 JSON。多选沿用 iOS 原生交互（两指拖动 / 编辑态沿勾选框滑选）。
-- **导入导出**：HTTPS 订阅源管理、从剪贴板 / 文件 / Flex3 补丁 plist / 目标 App 沙盒 / **分享收件箱**导入，导出为文件或复制 JSON 到剪贴板；导出后可走系统分享面板或「存储到文件」，见 [分享](#分享share-extension-与三通道导出)。
+- **导入导出**：从剪贴板 / 文件 / Flex3 补丁 plist / 目标 App 沙盒 / **分享收件箱**导入，导出为文件或复制 JSON 到剪贴板；导出后可走系统分享面板或「存储到文件」，见 [分享](#分享share-extension-与三通道导出)。
 - **设置**：默认规则（Hook 引擎、FLEX UI 加载时机、启动广告备用跳过、清除已学习的跳过位置、列表占位自愈）、应用列表、数据与诊断（规则数量、从目标 App 导入、路径诊断、本地规则 / 偏好文件路径、注入诊断、**规则检查**、**注入诊断 trace 总开关**）、关于（版本、GitHub、使用说明）。
 
 ---
@@ -286,7 +286,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 ## 规则同步与全站搜索
 
 - 规则保存在各 App 数据容器 + 共享目录，注入侧与管理 App 通过容器镜像双向同步；跨进程命中统计在规则列表展示「命中 N 次 · 多久之前」或「本次未命中」。
-- 导入合并去重（同 UUID 或同目标），保留本地启停与置顶状态；支持导出为文件分享到微信 / QQ / AirDrop；HTTPS 订阅源拉取与缓存。
+- 导入合并去重（同 UUID 或同目标），保留本地启停与置顶状态；支持导出为文件分享到微信 / QQ / AirDrop。
 
 所有 FLEXing 自研搜索框（测试台、应用选择、导出范围、类/方法选择器、全局类扫描、AI 关注目标）共用 `Shared/FLEXingPathSearch`：
 

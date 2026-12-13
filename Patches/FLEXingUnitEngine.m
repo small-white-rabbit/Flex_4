@@ -1575,7 +1575,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 - (IMP)_makeSkipAdInsertionIMPForRule:(FLEXingRule *)rule
                                 method:(Method)method
                                 holder:(FLEXingUnitIMPHolder *)holder {
-    // 防御性检查：即便规则是手工构造/订阅导入的，也不允许直接作用于系统基类，
+    // 防御性检查：即便规则是手工构造/导入的，也不允许直接作用于系统基类，
     // 与 AutoCleanAdSubviews 的保护逻辑一致（§6.3 F0 准入条件 ④）。
     NSString *className = rule.className ?: @"";
     if ([className hasPrefix:@"UI"] || [className hasPrefix:@"_UI"] ||

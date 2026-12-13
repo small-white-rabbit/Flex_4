@@ -468,7 +468,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     // ─── 1.7.30：安全模式也要拦在热重载前面 ────────────────────────────────
     // 之前只有冷启动 installForCurrentBundle 判安全模式；运行中任何一次 Darwin
-    // 通知（保存规则、切订阅、改设置）都会走这条热重载路径，把规则整套重新装回去
+    // 通知（保存规则、改设置）都会走这条热重载路径，把规则整套重新装回去
     // —— 等于用户进安全模式后，随手改一条规则就又回到了「可能继续崩」的状态。
     // 这与准入绕过同理：门禁只做在一条路径上。
     if ([[FLEXingLaunchGuard sharedGuard] shouldSkipAllRulesForBundle:bundleID]) {

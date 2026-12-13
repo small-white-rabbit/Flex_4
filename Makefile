@@ -65,7 +65,6 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Shared/FLEXingPathSearch.m \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
-	Shared/FLEXingNetBroker.m \
 	Shared/FLEXingAdMemory.m \
 	Shared/FLEXingExternalAdLexicon.m \
 	Patches/FLEXingRuleModel.m \
@@ -86,7 +85,6 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingLaunchGuard.m \
 	Patches/FLEXingRuleInstaller.m \
 	Patches/FLEXingLazyLoadController.m \
-	Patches/FLEXingSubscriptionManager.m \
 	Patches/FLEXingRuleBridge.m \
 	Patches/FLEXingRuleEditorController.m \
 	Patches/FLEXingMethodPickerController.m \
@@ -136,7 +134,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingAppIconLoader.m \
 	FLEXingManager/FLEXingAppWheelView.m \
 	FLEXingManager/FLEXingPatchListViewController.m \
-	FLEXingManager/FLEXingSubscriptionsViewController.m \
+	FLEXingManager/FLEXingDataViewController.m \
 	FLEXingManager/FLEXingRuleExportViewController.m \
 	FLEXingManager/FLEXingImportPreviewViewController.m \
 	FLEXingManager/FLEXingSettingsViewController.m \
@@ -152,13 +150,11 @@ FLEXingManager_FILES = \
 	Shared/FLEXingNoticePanel.m \
 	Shared/FLEXingShareCenter.m \
 	Shared/FLEXingShareInbox.m \
-	Shared/FLEXingNetBroker.m \
 	Shared/FLEXingAdMemory.m \
 	Shared/FLEXingExternalAdLexicon.m \
 	Patches/FLEXingRuleModel.m \
 	Patches/FLEXingTypeEncoding.m \
 	Patches/FLEXingRuleStore.m \
-	Patches/FLEXingSubscriptionManager.m \
 	Patches/FLEXingHitStats.m \
 	Patches/FLEXingRuleAudit.m \
 	Patches/FLEXingRuleEditorController.m \

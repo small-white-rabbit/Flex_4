@@ -6387,7 +6387,7 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
             if ([[candidate deduplicationKey] isEqualToString:key]) { existing = candidate; break; }
         }
         if (existing) {
-            // 已存在的本地 / 订阅规则（包括用户手动停用的规则）一律不覆盖、不重新启用。
+            // 已存在的规则（包括用户手动停用的规则）一律不覆盖、不重新启用。
             continue;
         }
         [rulesToSave addObject:rule];
@@ -6417,7 +6417,7 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
                 if ([[candidate deduplicationKey] isEqualToString:key]) { existing = candidate; break; }
             }
             if (existing) {
-                // 已存在的本地 / 订阅规则（包括停用规则）一律不覆盖、不重新启用。
+                // 已存在的规则（包括停用规则）一律不覆盖、不重新启用。
                 continue;
             }
             [rulesToSave addObject:rule];

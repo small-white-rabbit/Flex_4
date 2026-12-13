@@ -661,7 +661,7 @@ static CGFloat FLEXingScorerWindowLevelScore(UIView *view, BOOL jointEvidence, B
 
 - (NSSet<NSString *> *)_activeRuleKeysForBundle:(NSString *)bundleID {
     NSMutableSet<NSString *> *keys = [NSMutableSet set];
-    // 【优化点】评分器必须读取与安装器一致的本地+订阅生效快照。
+    // 【优化点】评分器必须读取与安装器一致的本地生效快照。
     FLEXingRuleSnapshot *snapshot = [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
     for (FLEXingRule *rule in snapshot.rules) {
         NSString *key = [rule deduplicationKey];

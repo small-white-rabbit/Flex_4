@@ -14,7 +14,6 @@
 #import "Shared/FLEXingNavigationController.h"
 #import "Shared/FLEXingNoticePanel.h"
 #import "Shared/FLEXingProcessIdentity.h"
-#import "Shared/FLEXingNetBroker.h"
 #import "Patches/FLEXingRuleInstaller.h"
 #import "Patches/FLEXingRuleBridge.h"
 #import "Patches/FLEXingRuleStore.h"
@@ -874,12 +873,6 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
 }
 
 %ctor {
-    // 网络代发服务必须在所有准入门禁之前启动：SpringBoard 上 %ctor 早期
-    // 可能还取不到 mainBundle 标识，会被下面的「分享/服务进程」闸门误判后
-    // 直接 return，导致代发服务从未注册（表现为管理 App 侧心跳永远缺失）。
-    // 该函数内部只认 SpringBoard 进程，其他进程零副作用。
-    FLEXingNetBrokerStartServerIfNeeded();
-
     currentBundleIdentifier = NSBundle.mainBundle.bundleIdentifier ?: @"";
 
     // ─── 第一道闸（1.7.31，审查 F1-3）：分享扩展 / 分享面板宿主 / 系统 XPC 服务 /

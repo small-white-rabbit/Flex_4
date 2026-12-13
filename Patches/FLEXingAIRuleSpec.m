@@ -51,7 +51,7 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
             @"SkipAdInsertion": @17, @"InvokeAdFinish": @18, @"CollapseAdCell": @19
         },
         @"valueType": @{@"Void": @0, @"Object": @1, @"Boolean": @2, @"Integer": @3, @"Floating": @4, @"String": @5, @"Null": @6},
-        @"source": @{@"Local": @0, @"Subscribed": @1},
+        @"source": @{@"Local": @0},
         @"adType": @{@"None": @0, @"Launch": @1, @"Feed": @2, @"Banner": @3, @"Interstitial": @4, @"Floating": @5, @"Embedded": @6},
         @"strategyRank": @{@"None": @0, @"S0": @1, @"S1": @2, @"S2": @3, @"S3": @4, @"S4": @5, @"F0": @6, @"F1": @7, @"F2": @8, @"F3": @9, @"F4": @10, @"F5": @11, @"F6": @12},
         @"executionSafety": @{@"Blocked": @0, @"Conditional": @1, @"Pass": @2},
