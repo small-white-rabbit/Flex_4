@@ -20,6 +20,7 @@
 #import "FLEXingLaunchAdTerminator.h"
 #import "FLEXingPageAdSlotTakeover.h"
 #import "FLEXingAdConfigRewriter.h"
+#import "FLEXingAdProbeEngine.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
 #import <mach-o/dyld.h>
@@ -254,6 +255,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [self _registerDarwinListener];   // 用户退出安全模式后仍能热重载
         return;
     }
+
+    // 广告反事实探针：只在用户显式开了一轮之后才有事做；内部自己判台账阶段、
+    // 自己判准入与预算，没在跑时是一次读盘 + 立即返回，不装任何钩子。
+    FLEXingAdProbeNoteLaunch(bundleID);
 
     // 1.7.31：网页广告透明钩子不再在 +load 里装（+load 早于一切门禁）。这里是准入门禁
     // 之后、安全模式判定之后的第一站：授权进程在 App 创建任何 WKWebView 之前把它们装好，

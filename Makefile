@@ -106,6 +106,11 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingAdCandidate.m \
 	Patches/FLEXingAdVerification.m \
 	Patches/FLEXingAdCaseStore.m \
+	Patches/FLEXingAdProbeJournal.m \
+	Patches/FLEXingAdProbeOracle.m \
+	Patches/FLEXingAppRelauncher.m \
+	Patches/FLEXingAdProbeEngine.m \
+	Patches/FLEXingAdProbeController.m \
 	Patches/FLEXingNetworkAdBlocker.m \
 	Patches/FLEXingAdConfigRewriter.m \
 	Patches/FLEXingDataFlowAnalyzer.m \

@@ -68,6 +68,7 @@
 #import "FLEXingRuleBridge.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingLaunchAdTerminator.h"
+#import "FLEXingAdProbeController.h"
 #import "Shared/FLEXingExternalAdLexicon.h"
 #import "FLEXingAppConfig.h"
 #import "Shared/FLEXingConfig.h"
@@ -3026,6 +3027,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 /// D7/D8/D9 深度扫描观察窗：用户手动开启、45 秒有界、关闭页面即解除。
 @property (nonatomic, strong, nullable) FLEXingNavigationObservationSession *observationSession;
 @property (nonatomic, strong, nullable) UIBarButtonItem *deepScanItem;
+/// 反事实探针入口：只跳转页面，不在这里装任何钩子（真正的动作在引擎里）。
+@property (nonatomic, strong, nullable) UIBarButtonItem *probeItem;
 @property (nonatomic, copy, nullable) NSString *observationSummary;
 @property (nonatomic) NSInteger countBehaviorEvidence;
 /// 分组详情里的 14 维评分文案缓存（按类名），避免滚动时反复跑整树评分。
@@ -3228,6 +3231,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     // 会被这里的 rightBarButtonItems 整体覆盖，导致两个入口永远不显示。
     NSMutableArray<UIBarButtonItem *> *rightItems = [NSMutableArray arrayWithObject:self.adSkipFallbackItem];
     if (self.deepScanItem) [rightItems addObject:self.deepScanItem];
+    if (self.probeItem) [rightItems addObject:self.probeItem];
     [rightItems addObject:self.selectAllItem];
     [rightItems addObject:self.reportItem];
     self.navigationItem.rightBarButtonItems = rightItems;
@@ -4673,7 +4677,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     self.deepScanItem = [[UIBarButtonItem alloc]
         initWithTitle:@"深度扫描" style:UIBarButtonItemStylePlain
                target:self action:@selector(_deepScanTapped)];
-    self.navigationItem.rightBarButtonItems = @[self.adSkipFallbackItem, self.deepScanItem];
+    // 自动验证：不再靠评分猜关键点，改成"改一个点、看广告结束没有"。
+    self.probeItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"自动验证" style:UIBarButtonItemStylePlain
+               target:self action:@selector(_probeTapped)];
+    self.navigationItem.rightBarButtonItems = @[self.adSkipFallbackItem, self.deepScanItem, self.probeItem];
 
     self.selectAllItem = [[UIBarButtonItem alloc]
         initWithTitle:@"全选清单" style:UIBarButtonItemStylePlain
@@ -4766,6 +4774,16 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     // 语义色保留（开=橙 / 关=蓝），但字体与前景色仍走统一外观，不受宿主 App 影响。
     FLEXingStyleBarButtonItem(self.adSkipFallbackItem,
                               enabled ? FLEXingUIWarningColor() : FLEXingUIAccentColor());
+}
+
+- (void)_probeTapped {
+    FLEXingAdProbeController *controller = [FLEXingAdProbeController probeController];
+    if (self.navigationController) {
+        [self.navigationController pushViewController:controller animated:YES];
+    } else {
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:controller];
+        [self presentViewController:nav animated:YES completion:nil];
+    }
 }
 
 - (void)_adSkipFallbackTapped {
