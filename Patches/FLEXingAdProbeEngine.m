@@ -275,7 +275,11 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
 - (BOOL)relaunchNow {
     NSString *bundleID = _bundleID ?: NSBundle.mainBundle.bundleIdentifier ?: @"";
     if (![FLEXingAppRelauncher canRelaunchBundle:bundleID]) return NO;
-    [[FLEXingAdProbeJournal sharedJournal] save];
+    FLEXingAdProbeJournal *journal = [FLEXingAdProbeJournal sharedJournal];
+    // 关键：这是「我们主动重启」，不是崩溃。先收掉 pending，否则下次冷启动会读到
+    // 「pending 还开着」→ 崩溃闸把这条干预误判成 Crashed 并永久拉黑。
+    [journal markLaunchStable];
+    [journal save];
     return [FLEXingAppRelauncher relaunchBundle:bundleID afterDelay:0.6];
 }
 
@@ -964,15 +968,28 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
 
 - (void)_promoteStep:(NSDictionary *)step partial:(BOOL)partial detail:(NSString *)detail {
     NSString *bundleID = _bundleID ?: NSBundle.mainBundle.bundleIdentifier ?: @"";
-    FLEXingRule *rule = [self _ruleForStep:step];
+    NSString *cls = step[@"cls"];
     NSMutableString *failure = [NSMutableString string];
-    if (!rule) {
-        [failure appendString:@"无法构造规则（缺 selector / typeEncoding 或类未加载）"];
+
+    // 晋升前的硬闸门：类名不像广告就绝不落类级规则。
+    // 反例：锚点常常是铺满全屏的通用容器（纯 UIView / 业务容器），把它写成 className
+    // 会得到「所有 UIView 都被 FinishCountdown / 隐藏」——一次验证换来整 App 崩坏。
+    BOOL classSafe = (cls.length > 0)
+        && (FLEXingLaunchAdTerminatorClassLooksLaunch(cls)
+            || [FLEXingAdSDKPresets sdkNameForClassName:cls].length > 0);
+    FLEXingRule *rule = nil;
+    if (!classSafe) {
+        [failure appendFormat:@"锚点类 %@ 不像广告，只保留结论、不落类级规则", cls ?: @"?"];
     } else {
-        NSString *error = [rule validationError];
-        if (error.length > 0) {
-            [failure appendFormat:@"规则校验失败：%@", error];
-            rule = nil;
+        rule = [self _ruleForStep:step];
+        if (!rule) {
+            [failure appendString:@"无法构造规则（缺 selector / typeEncoding 或类未加载）"];
+        } else {
+            NSString *error = [rule validationError];
+            if (error.length > 0) {
+                [failure appendFormat:@"规则校验失败：%@", error];
+                rule = nil;
+            }
         }
     }
 
