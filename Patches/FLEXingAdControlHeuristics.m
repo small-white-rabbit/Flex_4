@@ -98,6 +98,93 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
     return index < encoding.length ? (char)[encoding characterAtIndex:index] : 0;
 }
 
+// 下面两个判定实现在文件后段（选择器词表 / 开屏命名词表），这里先声明，
+// 供前段的启动链路打分与家族收敛使用。
+static BOOL FLEXingSelectorLooksLikeCountdownControl(NSString *selector);
+static BOOL FLEXingClassNameLooksLikeLaunch(NSString *className);
+
+/// 只认当前 App 自身镜像（含内嵌 Frameworks）里的类。
+/// 全类表里有大量系统框架类也带 Splash / Launch / Welcome 命名
+/// （OBPrivacySplashController、PXCloudPhotoWelcomeViewController…），
+/// 它们不是目标 App 的广告，混进方法控制点会把「启动广告」清单撑到几十上百条。
+static BOOL FLEXingAdClassInMainBundle(Class cls) {
+    if (!cls) return NO;
+    const char *image = class_getImageName(cls);
+    if (!image) return NO;
+    if (strstr(image, "/System/Library/") || strstr(image, "/usr/lib")) return NO;
+    NSString *path = [NSString stringWithUTF8String:image];
+    if (path.length == 0) return NO;
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
+    if (bundlePath.length == 0) return YES;
+    return [path hasPrefix:bundlePath];
+}
+
+/// 家族键：XHLaunchAd / XHLaunchAdButton / XHLaunchAdCache / XHLaunchAdController
+/// 归为同一族（xhlaunchad）。同一个开屏广告的这些类只是同一实例的不同层，
+/// 不应各自产出一条「启动广告」建议。
+static NSString *FLEXingAdFamilyKey(NSString *className) {
+    if (className.length == 0) return @"";
+    NSString *name = className;
+    NSRange dot = [name rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location != NSNotFound) name = [name substringFromIndex:dot.location + 1];
+    static NSArray<NSString *> *suffixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        suffixes = @[@"ViewController", @"Controller", @"Manager", @"Service", @"Provider",
+                     @"Downloader", @"Download", @"Configuration", @"Config", @"ImageView",
+                     @"View", @"Button", @"Label", @"Cell", @"Cache", @"Handler", @"Engine",
+                     @"Loader", @"Adapter", @"Helper", @"Model", @"Item", @"Info", @"Data",
+                     @"Request", @"Response", @"Task", @"Window", @"Page", @"Screen", @"Layer",
+                     @"Delegate"];
+    });
+    BOOL changed = YES;
+    while (changed && name.length > 0) {
+        changed = NO;
+        for (NSString *suffix in suffixes) {
+            if (name.length > suffix.length + 2 && [name hasSuffix:suffix]) {
+                name = [name substringToIndex:name.length - suffix.length];
+                changed = YES;
+                break;
+            }
+        }
+    }
+    return name.lowercaseString ?: name;
+}
+
+/// 根点语义分：越靠近「开屏根本不启动 / 立即结束」的分越高。
+/// setupLaunchAd / setupSplash 排最前，其次展示、请求、启动流程、倒计时、结束。
+static NSInteger FLEXingAdLaunchRootScore(NSString *selector, FLEXingRuleAction action) {
+    NSString *lower = FLEXingLower(selector);
+    NSInteger score = 0;
+    if ([lower containsString:@"setuplaunch"] || [lower containsString:@"setupsplash"] ||
+        [lower containsString:@"launchad"] || [lower containsString:@"splash"]) {
+        score += 100;
+    }
+    if ([lower containsString:@"show"] || [lower containsString:@"present"] ||
+        [lower containsString:@"display"]) {
+        score += 80;
+    }
+    if ([lower containsString:@"load"] || [lower containsString:@"request"] ||
+        [lower containsString:@"preload"] || [lower containsString:@"fetch"] ||
+        [lower containsString:@"prepare"]) {
+        score += 70;
+    }
+    if ([lower containsString:@"start"] || [lower containsString:@"boot"] ||
+        [lower containsString:@"coldstart"]) {
+        score += 60;
+    }
+    if (FLEXingSelectorLooksLikeCountdownControl(selector)) score += 90;
+    if ([lower containsString:@"finish"] || [lower containsString:@"dismiss"] ||
+        [lower containsString:@"close"] || [lower containsString:@"end"] ||
+        [lower containsString:@"complete"]) {
+        score += 40;
+    }
+    if (action == FLEXingRuleActionSkip) score += 12;
+    else if (action == FLEXingRuleActionReturnValue) score += 10;
+    else if (action == FLEXingRuleActionSetArgument) score += 8;
+    return score;
+}
+
 @implementation FLEXingAdControlHeuristics
 
 + (BOOL)classNameLooksLikeAdRelated:(NSString *)className {
@@ -181,6 +268,10 @@ static char FLEXingFirstArgumentType(NSString *encoding) {
         return FLEXingAdControlRoleDataModel;
     }
     return FLEXingAdControlRoleGenericContainer;
+}
+
++ (NSString *)classNameFamilyKey:(NSString *)className {
+    return FLEXingAdFamilyKey(className);
 }
 
 + (NSInteger)authorityForRole:(FLEXingAdControlRole)role {
@@ -493,10 +584,8 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
 + (NSArray<FLEXingAdControlSuggestion *> *)suggestionsForClass:(Class)cls
                                                       maxCount:(NSUInteger)maxCount {
     if (!cls || maxCount == 0) return @[];
-    const char *image = class_getImageName(cls);
-    if (image && (strstr(image, "/System/Library/") || strstr(image, "/usr/lib"))) {
-        return @[];
-    }
+    // 只分析目标 App 自身镜像：系统框架里的 Splash / Welcome 控制器不是它的广告。
+    if (!FLEXingAdClassInMainBundle(cls)) return @[];
     NSString *className = NSStringFromClass(cls);
     if (![self classNameLooksLikeAdRelated:className]) return @[];
     // 开屏类多留两条：请求 / 预加载、展示、倒计时、剩余时间经常同时存在，
@@ -572,11 +661,8 @@ static BOOL FLEXingSelectorLooksLikeDataArrayGetter(NSString *selector) {
 + (NSArray<FLEXingAdControlSuggestion *> *)dataFilterSuggestionsForClass:(Class)cls
                                                                 maxCount:(NSUInteger)maxCount {
     if (!cls || maxCount == 0) return @[];
-
-    const char *image = class_getImageName(cls);
-    if (image && (strstr(image, "/System/Library/") || strstr(image, "/usr/lib"))) {
-        return @[];
-    }
+    // 系统框架不是目标 App 的广告；与 suggestionsForClass 保持同一收缩口径。
+    if (!FLEXingAdClassInMainBundle(cls)) return @[];
     NSString *className = NSStringFromClass(cls);
     if (className.length == 0) return @[];
     if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"] ||
@@ -691,11 +777,8 @@ static BOOL FLEXingInsertionSelectorIsSystemStructural(NSString *selector) {
 + (NSArray<FLEXingAdControlSuggestion *> *)insertionSuggestionsForClass:(Class)cls
                                                                 maxCount:(NSUInteger)maxCount {
     if (!cls || maxCount == 0) return @[];
-
-    const char *image = class_getImageName(cls);
-    if (image && (strstr(image, "/System/Library/") || strstr(image, "/usr/lib"))) {
-        return @[];
-    }
+    // 系统框架不是目标 App 的广告；与 suggestionsForClass 保持同一收缩口径。
+    if (!FLEXingAdClassInMainBundle(cls)) return @[];
     NSString *className = NSStringFromClass(cls);
     if (className.length == 0) return @[];
     if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"] ||
@@ -806,6 +889,8 @@ static BOOL FLEXingInsertionSelectorIsSystemStructural(NSString *selector) {
                 [className hasPrefix:@"FlexPatch"]) {
                 continue;
             }
+            // 系统框架类即使名字里有 Splash / Launch，也不是目标 App 的开屏广告。
+            if (!FLEXingAdClassInMainBundle(cls)) continue;
             if (![self classNameLooksLikeAdRelated:className]) continue;
             if ([seenClass containsObject:className]) continue;
             [seenClass addObject:className];
@@ -856,6 +941,120 @@ static BOOL FLEXingInsertionSelectorIsSystemStructural(NSString *selector) {
         return [all subarrayWithRange:NSMakeRange(0, limit)];
     }
     return all;
+}
+
+/// 把一批候选按「家族去重 + 根点语义」排成启动链路。
+/// 种子类 / 种子家族额外加权：屏上真实出现的开屏类优先级最高。
+static NSArray<FLEXingAdControlSuggestion *> *FLEXingAdRankLaunchChain(
+    NSArray<FLEXingAdControlSuggestion *> *suggestions,
+    NSSet<NSString *> *seeds,
+    NSSet<NSString *> *seedFamilies,
+    NSUInteger limit) {
+    if (limit == 0 || suggestions.count == 0) return @[];
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *bestByFamily =
+        [NSMutableDictionary dictionary];
+    for (FLEXingAdControlSuggestion *s in suggestions) {
+        if (s.className.length == 0 || s.selector.length == 0) continue;
+        NSString *family = FLEXingAdFamilyKey(s.className);
+        if (family.length == 0) family = s.className.lowercaseString;
+        BOOL seeded = [seeds containsObject:s.className] ||
+                      (family.length > 0 && [seedFamilies containsObject:family]);
+        NSInteger score = FLEXingAdLaunchRootScore(s.selector, s.action);
+        score += MIN(MAX(s.authority, 0), 100) / 10;
+        if (seeded) score += 1000;
+        NSDictionary *existing = bestByFamily[family];
+        if (existing && [existing[@"score"] integerValue] >= score) continue;
+        bestByFamily[family] = @{@"score": @(score), @"suggestion": s};
+    }
+
+    NSArray<NSDictionary<NSString *, id> *> *ranked = [bestByFamily.allValues
+        sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSInteger sa = [a[@"score"] integerValue];
+            NSInteger sb = [b[@"score"] integerValue];
+            if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
+            FLEXingAdControlSuggestion *x = a[@"suggestion"];
+            FLEXingAdControlSuggestion *y = b[@"suggestion"];
+            return [x.className compare:y.className];
+        }];
+
+    NSMutableArray<FLEXingAdControlSuggestion *> *out = [NSMutableArray array];
+    for (NSDictionary *row in ranked) {
+        FLEXingAdControlSuggestion *s = row[@"suggestion"];
+        if (s) [out addObject:s];
+        if (out.count >= limit) break;
+    }
+    return out;
+}
+
+static NSSet<NSString *> *FLEXingAdSeedFamilies(NSSet<NSString *> *seeds) {
+    NSMutableSet<NSString *> *families = [NSMutableSet set];
+    for (NSString *seed in seeds) {
+        NSString *family = FLEXingAdFamilyKey(seed);
+        if (family.length > 0) [families addObject:family];
+    }
+    return families;
+}
+
+/// 从已有候选里收敛启动链路（探索页用：全局扫描结果已经拿到，不重复扫类表）。
++ (NSArray<FLEXingAdControlSuggestion *> *)launchChainFromSuggestions:(NSArray<FLEXingAdControlSuggestion *> *)suggestions
+                                                          seedClasses:(NSArray<NSString *> *)seedClasses
+                                                                limit:(NSUInteger)limit {
+    NSSet<NSString *> *seeds = [NSSet setWithArray:seedClasses ?: @[]];
+    return FLEXingAdRankLaunchChain(suggestions ?: @[], seeds,
+                                    FLEXingAdSeedFamilies(seeds), limit);
+}
+
+/// 启动广告链路收敛：一个开屏实例通常有十几个同名族类（AdView / Button / Cache /
+/// Download / Config / Controller…），但真正决定「广告出现 / 结束」的开关只有 1~3 个。
+/// 这里按家族去重，再按根点语义排序，只输出最有决定性的 limit 条。
++ (NSArray<FLEXingAdControlSuggestion *> *)launchChainSuggestionsWithSeedClasses:(NSArray<NSString *> *)seedClasses
+                                                                           limit:(NSUInteger)limit {
+    if (limit == 0) return @[];
+    NSSet<NSString *> *seeds = [NSSet setWithArray:seedClasses ?: @[]];
+    // 同一家族的种子（XHLaunchAdImageView → xhlaunchad）也要视为命中：
+    // 屏上看到的是族里的视图类，真正决定开关的往往是同族的 XHLaunchAd。
+    NSSet<NSString *> *seedFamilies = FLEXingAdSeedFamilies(seeds);
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    if (!classes) return @[];
+
+    NSMutableArray<FLEXingAdControlSuggestion *> *all = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenClass = [NSMutableSet set];
+
+    for (unsigned int i = 0; i < classCount; i++) {
+        @autoreleasepool {
+            Class cls = classes[i];
+            if (!cls) continue;
+            if (!FLEXingAdClassInMainBundle(cls)) continue;
+            NSString *className = NSStringFromClass(cls);
+            if (className.length == 0) continue;
+            if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"FHS"] ||
+                [className hasPrefix:@"FlexPatch"]) {
+                continue;
+            }
+            if ([seenClass containsObject:className]) continue;
+            [seenClass addObject:className];
+
+            NSString *family = FLEXingAdFamilyKey(className);
+            BOOL seeded = [seeds containsObject:className] ||
+                          (family.length > 0 && [seedFamilies containsObject:family]);
+            BOOL launchNamed = FLEXingClassNameLooksLikeLaunch(className);
+            if (!launchNamed && !seeded) continue;
+            // 非种子类还必须是广告相关类：避免 SNBLaunchModule / SNBStartupTool
+            // 这类「启动流程但非广告」的业务类混进来。
+            if (!seeded && ![self classNameLooksLikeAdRelated:className]) continue;
+
+            // 开屏类多留几条：setup / load / show / 倒计时 / 结束经常同时存在，
+            // 每类只取前几条容易把真正起决定作用的 setupLaunchAd 截掉。
+            [all addObjectsFromArray:[self suggestionsForClass:cls maxCount:12]];
+        }
+    }
+    free(classes);
+    return FLEXingAdRankLaunchChain(all, seeds, seedFamilies, limit);
+}
+
++ (NSArray<FLEXingAdControlSuggestion *> *)launchChainSuggestionsWithLimit:(NSUInteger)limit {
+    return [self launchChainSuggestionsWithSeedClasses:nil limit:limit];
 }
 
 + (FLEXingRule *)draftRuleFromSuggestion:(FLEXingAdControlSuggestion *)suggestion

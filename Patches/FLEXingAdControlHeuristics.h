@@ -53,6 +53,9 @@ typedef NS_ENUM(NSInteger, FLEXingAdControlRole) {
 + (BOOL)classNameLooksLikePageController:(NSString *)className;
 + (FLEXingAdControlRole)roleForClassName:(NSString *)className;
 + (NSInteger)authorityForRole:(FLEXingAdControlRole)role;
+/// 家族键：XHLaunchAd / XHLaunchAdButton / XHLaunchAdCache → xhlaunchad。
+/// 用于把「同一个广告实例的不同层」合并成一条候选。
++ (NSString *)classNameFamilyKey:(NSString *)className;
 + (NSString *)roleDisplayName:(FLEXingAdControlRole)role;
 + (NSString *)scopeTextForRole:(FLEXingAdControlRole)role;
 + (NSString *)explanationForRole:(FLEXingAdControlRole)role;
@@ -65,6 +68,19 @@ typedef NS_ENUM(NSInteger, FLEXingAdControlRole) {
                                                       maxCount:(NSUInteger)maxCount;
 /// 全局扫描：遍历 App 自身镜像里的广告相关类，按权威度降序返回建议。
 + (NSArray<FLEXingAdControlSuggestion *> *)scanGlobalControlSuggestionsWithLimit:(NSUInteger)limit;
+
+/// 启动广告链路：只扫描当前 App 自身镜像里的开屏 / 启动广告类，按「家族去重 +
+/// 根点语义」排序，输出最可能让开屏「不启动 / 提前结束」的方法控制点。
+/// seedClasses 传当前屏上开屏视图的类 / 宿主 VC 类时优先排序；可为 nil。
+/// 返回条数 ≤ limit（建议 3）：一个开屏真正起决定作用的开关通常只有 1~3 个，
+/// 其余同类子视图 / 缓存 / 下载类全部折叠，不再逐条列出。
++ (NSArray<FLEXingAdControlSuggestion *> *)launchChainSuggestionsWithSeedClasses:(nullable NSArray<NSString *> *)seedClasses
+                                                                           limit:(NSUInteger)limit;
++ (NSArray<FLEXingAdControlSuggestion *> *)launchChainSuggestionsWithLimit:(NSUInteger)limit;
+/// 从已有候选（全局扫描 / 当前屏结束点）里收敛启动链路，不重复扫类表。
++ (NSArray<FLEXingAdControlSuggestion *> *)launchChainFromSuggestions:(NSArray<FLEXingAdControlSuggestion *> *)suggestions
+                                                          seedClasses:(nullable NSArray<NSString *> *)seedClasses
+                                                                limit:(NSUInteger)limit;
 
 /// 信息流专用：即使类名不含广告词，只要它是数据源 / 页面 / 模型，
 /// 也为其返回数组的 getter 生成「过滤广告条目」建议（行数减少，不留空行）。

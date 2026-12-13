@@ -14,6 +14,8 @@
 #import "FLEXingRuleModel.h"
 #import "FLEXingAdCaseStore.h"
 #import "FLEXingAdSDKPresets.h"
+#import "FLEXingAdControlHeuristics.h"
+#import "FLEXingLaunchLifecycleAnalyzer.h"
 #import "FLEXingSmartReport.h"
 #import "Shared/FLEXingConfig.h"
 #import "Shared/FLEXingAppConfig.h"
@@ -411,6 +413,49 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
 /// 不调用 class_getInstanceMethod —— 后台/构造期那样做会触发 +initialize 抢跑。
 - (NSArray<NSDictionary<NSString *, id> *> *)_discoverColdStepsForBundle:(NSString *)bundleID {
     NSMutableArray *steps = [NSMutableArray array];
+
+    // 先取「启动广告链路」根点：自研 / 独立开屏库（如雪球 XHLaunchAd）不在 SDK 指纹表里，
+    // 旧版冷候选只看已知 SDK，导致这类 App 的自动验证永远试不到关键开关（setupLaunchAd）。
+    // 链路候选已按家族去重 + 根点语义排序，最多 3 条，与冷通道预算一致。
+    // 广告还在屏上时把它的类 / 宿主 VC 作为种子，优先命中同一个开屏族。
+    NSMutableArray<NSString *> *chainSeeds = [NSMutableArray array];
+    UIView *chainAnchor = [FLEXingAdProbeOracle adAnchor];
+    if (chainAnchor) {
+        NSString *anchorClass = NSStringFromClass(chainAnchor.class);
+        if (anchorClass.length > 0) [chainSeeds addObject:anchorClass];
+        NSString *controlClass =
+            [FLEXingLaunchLifecycleAnalyzer controlObjectClassNameForView:chainAnchor];
+        if (controlClass.length > 0) [chainSeeds addObject:controlClass];
+    }
+    NSArray<FLEXingAdControlSuggestion *> *chain =
+        [FLEXingAdControlHeuristics launchChainSuggestionsWithSeedClasses:chainSeeds
+                                                                   limit:kFLEXingAdProbeMaxColdSteps];
+    for (FLEXingAdControlSuggestion *s in chain) {
+        if (steps.count >= (NSUInteger)kFLEXingAdProbeMaxColdSteps) break;
+        if (s.className.length == 0 || s.selector.length == 0) continue;
+        NSInteger kind = -1;
+        if (s.action == FLEXingRuleActionSkip) {
+            kind = FLEXingAdProbeKindSkipMethod;
+        } else if (s.action == FLEXingRuleActionReturnValue &&
+                   s.valueType == FLEXingRuleValueTypeNull) {
+            kind = FLEXingAdProbeKindReturnNil;
+        } else if (s.action == FLEXingRuleActionSetArgument &&
+                   s.valueType == FLEXingRuleValueTypeBoolean) {
+            kind = FLEXingAdProbeKindBoolFlip;
+        }
+        if (kind < 0) continue;
+        [steps addObject:@{
+            @"kind": @(kind),
+            @"hot": @NO,
+            @"title": [NSString stringWithFormat:@"%@·%@", FLEXingAdProbeKindName(kind), s.className],
+            @"detail": [NSString stringWithFormat:@"%@ %@%@（启动链路根点）",
+                        s.className, s.isClassMethod ? @"+" : @"-", s.selector],
+            @"cls": s.className,
+            @"sel": s.selector,
+            @"isClass": @(s.isClassMethod),
+        }];
+    }
+
     NSArray<FLEXingSDKPresence *> *presences = [FLEXingAdSDKPresets detectPresencesForBundle:bundleID];
     NSMutableArray<NSString *> *showClasses = [NSMutableArray array];
     NSMutableArray<NSString *> *loadClasses = [NSMutableArray array];
@@ -458,6 +503,9 @@ static UIControl *FLEXingAdProbeFindSkipControl(UIView *anchor) {
         NSArray *parts = [pair componentsSeparatedByString:@"|"];
         if (parts.count != 2) return;
         NSString *cls = parts[0], *sel = parts[1];
+        for (NSDictionary *existing in steps) {
+            if ([existing[@"cls"] isEqual:cls] && [existing[@"sel"] isEqual:sel]) return;
+        }
         [steps addObject:@{
             @"kind": @(kind),
             @"hot": @NO,
