@@ -1252,8 +1252,7 @@ NSString *FLEXingAdStrategyRankShortName(FLEXingAdStrategyRank rank) {
 }
 
 // ─── 条件模块自检（P3a §7）───────────────────────────────────────────────────
-// 纯模型层，不需要注入、不需要目标 App：Manager「设置 → 数据与诊断」与
-// 注入侧「转发引擎自检」都调这一份。
+// 纯模型层，不需要注入、不需要目标 App：Manager「设置 → 数据与诊断 → 命中条件自检」直接调用。
 
 @interface FLEXingConditionSelfTestObject : NSObject
 @property (nonatomic) BOOL isAd;

@@ -10,6 +10,8 @@
 #import <unistd.h>
 #import <string.h>
 #import <errno.h>
+#import <stdlib.h>
+#import <sys/stat.h>
 #import <mach/mach_time.h>
 
 // ─── 进程启动计时（冷启动窗口判定）──────────────────────────────────────────
@@ -54,8 +56,6 @@ static NSString * const FLEXingAutoShowKey = @"AutoShow";
 static NSString * const FLEXingAdjustmentsKey = @"Adjustments";
 static NSString * const FLEXingUpdatedKey = @"Updated";
 static NSString * const FLEX4BetaGlobalAutoShowKey = @"GlobalAutoShow";
-static NSString * const FLEX4BetaForceOpenApplicationsKey = @"ForceOpenApplications";
-static NSString * const FLEX4BetaForceOpenLaunchLogsKey = @"ForceOpenLaunchLogs";
 
 NSString *FLEXingPreferencesPath(void) {
     // Must stay ROOT_PATH_NS-based: a hardcoded /var/mobile path is only valid on
@@ -128,6 +128,51 @@ static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
     return formatter;
 }
 
+// 追加写之前检查文件大小：trace 只追加不裁剪会无限增长，长期使用后诊断页读取变慢。
+// 超过 512KB 时保留最后 200KB，避免丢掉最近的启动现场。
+static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
+    if (!fsPath) return;
+    struct stat st;
+    if (stat(fsPath, &st) != 0) return;
+    const off_t maxSize = 512 * 1024;
+    const off_t keepSize = 200 * 1024;
+    if (st.st_size <= maxSize) return;
+
+    off_t start = st.st_size > keepSize ? st.st_size - keepSize : 0;
+    int readFD = open(fsPath, O_RDONLY);
+    if (readFD < 0) return;
+    if (lseek(readFD, start, SEEK_SET) == (off_t)-1) {
+        close(readFD);
+        return;
+    }
+    size_t remaining = (size_t)(st.st_size - start);
+    char *buffer = malloc(remaining > 0 ? remaining : 1);
+    if (!buffer) {
+        close(readFD);
+        return;
+    }
+    size_t total = 0;
+    while (total < remaining) {
+        ssize_t n = read(readFD, buffer + total, remaining - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(readFD);
+    if (total > 0) {
+        int writeFD = open(fsPath, O_WRONLY | O_TRUNC, 0666);
+        if (writeFD >= 0) {
+            size_t offset = 0;
+            while (offset < total) {
+                ssize_t n = write(writeFD, buffer + offset, total - offset);
+                if (n <= 0) break;
+                offset += (size_t)n;
+            }
+            close(writeFD);
+        }
+    }
+    free(buffer);
+}
+
 // 返回是否真的写成功；失败原因（errno）由调用方按需记录，绝不再静默吞掉。
 static BOOL FLEXingAppendLaunchTraceLine(NSString *path, NSString *line, int *outErrno) {
     if (outErrno) *outErrno = 0;
@@ -140,6 +185,7 @@ static BOOL FLEXingAppendLaunchTraceLine(NSString *path, NSString *line, int *ou
         if (outErrno) *outErrno = EINVAL;
         return NO;
     }
+    FLEXingTrimLaunchTraceIfNeeded(fsPath);
     int fd = open(fsPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) {
         if (outErrno) *outErrno = errno;
@@ -433,216 +479,6 @@ BOOL FLEX4BetaGlobalAutoShowEnabled(void) {
     NSDictionary *preferences = FLEXingLoadPreferences();
     NSNumber *enabled = preferences[FLEX4BetaGlobalAutoShowKey];
     return [enabled respondsToSelector:@selector(boolValue)] ? enabled.boolValue : YES;
-}
-
-NSArray<NSString *> *FLEX4BetaForceOpenBundleIdentifiers(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSArray *bundleIdentifiers = preferences[FLEX4BetaForceOpenApplicationsKey];
-    if (![bundleIdentifiers isKindOfClass:NSArray.class]) {
-        return @[];
-    }
-
-    NSMutableArray<NSString *> *validBundleIdentifiers = [NSMutableArray array];
-    for (id value in bundleIdentifiers) {
-        if ([value isKindOfClass:NSString.class] && [(NSString *)value length] > 0) {
-            [validBundleIdentifiers addObject:value];
-        }
-    }
-    return validBundleIdentifiers;
-}
-
-BOOL FLEX4BetaIsForceOpenBundle(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) {
-        return NO;
-    }
-    return [FLEX4BetaForceOpenBundleIdentifiers() containsObject:bundleIdentifier];
-}
-
-BOOL FLEX4BetaSetForceOpenBundle(NSString *bundleIdentifier, BOOL enabled) {
-    if (bundleIdentifier.length == 0) {
-        return NO;
-    }
-
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
-    NSMutableArray<NSString *> *forceOpenApplications = [preferences[FLEX4BetaForceOpenApplicationsKey] mutableCopy];
-    if (!forceOpenApplications) {
-        forceOpenApplications = [NSMutableArray array];
-    }
-
-    if (enabled) {
-        if (![forceOpenApplications containsObject:bundleIdentifier]) {
-            [forceOpenApplications addObject:bundleIdentifier];
-        }
-
-        NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy];
-        if (!applications) {
-            applications = [NSMutableDictionary dictionary];
-        }
-
-        NSDictionary *existingSettings = [applications[bundleIdentifier] isKindOfClass:NSDictionary.class] ? applications[bundleIdentifier] : @{};
-        // 1.7.30：只合并 FLEX 面板相关的键，绝不再整块替换。
-        // 旧实现直接赋一个全新字典，等于把这个 App 的 PatchesEnabled / HookEngine /
-        // ExplorerLoadTrigger / 占位自愈与备用跳过覆盖全部静默擦掉 —— 表现就是
-        // 「我明明关了它的补丁开关，Force Open 一次又自己开了」。
-        NSMutableDictionary *settings = [existingSettings mutableCopy] ?: [NSMutableDictionary dictionary];
-        settings[FLEXingEnabledKey] = @YES;
-        settings[FLEXingAutoShowKey] = @YES;
-        NSString *adjustments = [existingSettings[FLEXingAdjustmentsKey] isKindOfClass:NSString.class]
-            ? existingSettings[FLEXingAdjustmentsKey] : @"";
-        settings[FLEXingAdjustmentsKey] = adjustments.length ? adjustments : @"Force Open";
-        settings[FLEXingUpdatedKey] = @([[NSDate date] timeIntervalSince1970]);
-        applications[bundleIdentifier] = settings;
-        preferences[FLEXingApplicationsKey] = applications;
-    } else {
-        [forceOpenApplications removeObject:bundleIdentifier];
-    }
-
-    preferences[FLEX4BetaForceOpenApplicationsKey] = forceOpenApplications;
-
-    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-
-    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (saved) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
-    }
-    return saved;
-}
-
-static NSString *FLEX4BetaLogSafeString(id value) {
-    if ([value isKindOfClass:NSString.class]) {
-        return (NSString *)value;
-    }
-    if ([value respondsToSelector:@selector(description)]) {
-        return [value description] ?: @"";
-    }
-    return @"";
-}
-
-static NSArray<NSDictionary *> *FLEX4BetaValidLogEntries(id logs) {
-    if (![logs isKindOfClass:NSArray.class]) {
-        return @[];
-    }
-    NSMutableArray<NSDictionary *> *validLogs = [NSMutableArray array];
-    for (id entry in logs) {
-        if ([entry isKindOfClass:NSDictionary.class]) {
-            [validLogs addObject:entry];
-        }
-    }
-    return validLogs;
-}
-
-// ─── Force Open 启动日志（1.7.31：注入侧只写本进程容器）──────────────────────
-// 以前注入进程把日志 read-modify-write 进共享偏好 plist：
-//   · 沙盒 App 里写必然失败（被静默吞掉），日志永远空；
-//   · SpringBoard 这类非沙盒进程里写成功，却与 Manager 并发改同一个文件 → 丢更新，
-//     而且 key 名 FLEX4BetaForceOpenLaunchLogsKey 与 Applications 平级，Manager 一保存
-//     设置就把日志整块覆盖掉；
-//   · 每写一条还 post 一次 FLEXingPreferencesChangedNotification，让**所有**注入进程
-//     同时热重载规则 —— 一条诊断日志触发全系统重装钩子。
-// 日志只在写入它的那个进程里被查看（FLEX 面板 → Force Open Logs），所以落到本进程
-// 容器（沙盒内一定可写，与启动 trace 同一思路）最合适，也不再需要发通知。
-static NSString * const FLEX4BetaForceOpenLogContainerFileName =
-    @"com.github.devnoname120.flexing.forceopen.launchlog.plist";
-
-#ifndef FLEXING_MANAGER_APP
-static NSString *FLEX4BetaForceOpenLogContainerPath(void) {
-    NSString *home = NSHomeDirectory();
-    if (home.length == 0) return nil;
-    return [[[home stringByAppendingPathComponent:@"Library"]
-             stringByAppendingPathComponent:@"Preferences"]
-            stringByAppendingPathComponent:FLEX4BetaForceOpenLogContainerFileName];
-}
-#endif
-
-NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void) {
-#ifdef FLEXING_MANAGER_APP
-    return FLEX4BetaValidLogEntries(FLEXingLoadPreferences()[FLEX4BetaForceOpenLaunchLogsKey]);
-#else
-    NSDictionary *container = [NSDictionary dictionaryWithContentsOfFile:FLEX4BetaForceOpenLogContainerPath()];
-    return FLEX4BetaValidLogEntries(container[FLEX4BetaForceOpenLaunchLogsKey]);
-#endif
-}
-
-BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail) {
-    NSDictionary *entry = @{
-        @"Time": @([[NSDate date] timeIntervalSince1970]),
-        @"Bundle": FLEX4BetaLogSafeString(bundleIdentifier),
-        @"App": FLEX4BetaLogSafeString(appName),
-        @"Event": FLEX4BetaLogSafeString(event),
-        @"Detail": FLEX4BetaLogSafeString(detail)
-    };
-
-#ifdef FLEXING_MANAGER_APP
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
-    NSMutableArray<NSDictionary *> *logs = [preferences[FLEX4BetaForceOpenLaunchLogsKey] mutableCopy];
-    if (!logs) {
-        logs = [NSMutableArray array];
-    }
-    [logs insertObject:entry atIndex:0];
-    while (logs.count > 120) {
-        [logs removeLastObject];
-    }
-    preferences[FLEX4BetaForceOpenLaunchLogsKey] = logs;
-
-    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-
-    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (saved) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
-    }
-    return saved;
-#else
-    // 注入侧：只写本进程容器，不碰共享 plist、不发 Darwin 通知。
-    NSString *path = FLEX4BetaForceOpenLogContainerPath();
-    if (path.length == 0) return NO;
-    NSMutableDictionary *container = [[NSMutableDictionary dictionaryWithContentsOfFile:path] mutableCopy]
-        ?: [NSMutableDictionary dictionary];
-    NSMutableArray<NSDictionary *> *logs = [container[FLEX4BetaForceOpenLaunchLogsKey] mutableCopy];
-    if (!logs) {
-        logs = [NSMutableArray array];
-    }
-    [logs insertObject:entry atIndex:0];
-    while (logs.count > 120) {
-        [logs removeLastObject];
-    }
-    container[FLEX4BetaForceOpenLaunchLogsKey] = logs;
-
-    NSString *directory = path.stringByDeletingLastPathComponent;
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-    BOOL saved = [container writeToFile:path atomically:YES];
-    if (!saved) {
-        NSLog(@"[FLEXing] force-open launch log write failed: %@", path);
-    }
-    return saved;
-#endif
-}
-
-BOOL FLEX4BetaClearForceOpenLaunchLogs(void) {
-#ifdef FLEXING_MANAGER_APP
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
-    [preferences removeObjectForKey:FLEX4BetaForceOpenLaunchLogsKey];
-
-    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-
-    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (saved) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
-    }
-    return saved;
-#else
-    NSString *path = FLEX4BetaForceOpenLogContainerPath();
-    if (path.length == 0) return NO;
-    NSError *error = nil;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return YES;
-    BOOL removed = [[NSFileManager defaultManager] removeItemAtPath:path error:&error];
-    if (!removed) {
-        NSLog(@"[FLEXing] force-open launch log clear failed: %@ (%@)", path, error.localizedDescription);
-    }
-    return removed;
-#endif
 }
 
 NSString *FLEXingAdjustmentsForBundle(NSString *bundleIdentifier) {

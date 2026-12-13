@@ -8,8 +8,6 @@
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
-#import "FLEXingAdFamilyMemoryViewController.h"
-#import "../Shared/FLEXingAdMemory.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingHitStats.h"
@@ -42,8 +40,20 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
-/// L1 消息转发兜底（按 App，默认关闭）
-@property (nonatomic, strong) UISwitch *forwardFallbackSwitch;
+/// 规则行的固定高度：避免动态行高在长列表滚动时反复做自适应布局。
+@property (nonatomic, assign) CGFloat ruleRowHeight;
+/// 本次进入页面时读取的命中统计；为空表示尚未加载。
+@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, id> *> *hitStatsByBundle;
+@property (nonatomic, assign) BOOL loadingHitStats;
+/// 启动区配置缓存：cellForRow 里逐个读共享 plist 会在快速滚动时产生大量磁盘 IO。
+@property (nonatomic, assign) FLEXingHookEngine cachedHookEngine;
+@property (nonatomic, assign) FLEXingExplorerLoadTrigger cachedLoadTrigger;
+@property (nonatomic, copy) NSNumber *cachedAdSkipOverride;
+@property (nonatomic, assign) BOOL cachedAdSkipGlobalOn;
+@property (nonatomic, assign) BOOL cachedAdSkipEffectiveOn;
+@property (nonatomic, copy) NSNumber *cachedHealOverride;
+@property (nonatomic, assign) BOOL cachedHealGlobalOn;
+@property (nonatomic, assign) BOOL cachedHealEffectiveOn;
 /// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
 /// 让每次滚动都重扫。清除后主动重算。
 @property (nonatomic, copy) NSString *adSkipLearnedSummary;
@@ -141,22 +151,13 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
     [self updateStateControlAppearance];
-    // 每次进入页面重读：目标 App 刚成功跳过后回到独立 App 应立刻显示「已学习」。
-    // 首次进入时 cellForRow 会直接读这个属性，不必 reload；之后返回本页才刷新那一行，
-    // 避免 tableView 尚未 reloadData 时 reloadRows 抛异常。
-    BOOL hadSummary = self.adSkipLearnedSummary.length > 0;
-    self.adSkipLearnedSummary = FLEXingAdSkipLearnedPointSummary(bundleIdentifier);
-    if (hadSummary && self.isViewLoaded) {
-        [self.tableView reloadRowsAtIndexPaths:
-            @[[NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch]]
-                              withRowAnimation:UITableViewRowAnimationNone];
-    }
+    // 学习摘要 / 命中统计都要扫目标 App 容器，放后台算，避免进入页面时卡顿。
+    [self loadAdSkipLearnedSummaryAsync];
+    [self refreshLaunchSettingsCache];
 
-    // 从规则详情返回，或在目标 App 里新建规则后进入本页：先导入再刷新。
-    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
-    if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
-        [store reloadFromDisk];
-    }
+    // 容器规则导入已由 AppDelegate 的 Darwin 通知统一处理，这里只回读共享文件。
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    self.hitStatsByBundle = nil;
     [self reloadRules];
 }
 
@@ -223,42 +224,58 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     [self saveCurrentSettings];
 }
 
+/// 启动区所有配置只在页面出现 / 修改时读一次，cellForRow 不再访问磁盘。
+- (void)refreshLaunchSettingsCache {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleID.length == 0) return;
+
+    self.cachedHookEngine = FLEXingGetHookEngine(bundleID);
+    self.cachedLoadTrigger = FLEXingGetExplorerLoadTrigger(bundleID);
+
+    self.cachedAdSkipOverride = FLEXingGetAdSkipFallbackOverride(bundleID);
+    self.cachedAdSkipGlobalOn = FLEXingGetAdSkipFallbackEnabled();
+    self.cachedAdSkipEffectiveOn = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
+
+    self.cachedHealOverride = FLEXingGetPlaceholderHealOverride(bundleID);
+    self.cachedHealGlobalOn = FLEXingGetPlaceholderHealEnabled();
+    self.cachedHealEffectiveOn = FLEXingIsPlaceholderHealEnabledForBundle(bundleID);
+}
+
 - (void)adSkipFallbackSwitchChanged:(UISwitch *)sender {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
     FLEXingSaveAdSkipFallbackOverride(bundleID, sender.isOn);
+    [self refreshLaunchSettingsCache];
 }
 
 - (void)placeholderHealSwitchChanged:(UISwitch *)sender {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
     FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
+    [self refreshLaunchSettingsCache];
 }
 
-- (void)forwardFallbackSwitchChanged:(UISwitch *)sender {
+/// 读取「已学习的跳过位置」摘要会扫描全部 App 容器，必须放后台，避免进入页面卡顿。
+- (void)loadAdSkipLearnedSummaryAsync {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
-    if (!sender.isOn) {
-        FLEXingSaveForwardFallbackEnabled(bundleID, NO);
-        return;
-    }
-    // 打开前确认一次：这是改 Hook 引擎调用链的实验功能
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"开启消息转发兜底？"
-        message:@"普通 Hook 装不上的方法（超过 2 个参数、指针 / 结构体参数、指针 / 结构体返回，以及普通 Hook 拼不出的改参数 / 条件组合）会改走消息转发，"
-                @"支持「跳过」「改返回值」「调用后覆盖」「改参数」，可带条件拦截。\n\n"
-                @"· 只接管这个 App 自己的类，系统类不接管\n"
-                @"· 比普通 Hook 慢，调用过于频繁或连续出错会自动停用\n"
-                @"· 建议先在目标 App 的 FLEX 菜单里跑「FlexPatch — 转发引擎自检」，全部通过再开\n\n"
-                @"开启后重启目标 App 生效。"
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-        [sender setOn:NO animated:YES];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"开启" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        FLEXingSaveForwardFallbackEnabled(bundleID, YES);
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *summary = FLEXingAdSkipLearnedPointSummary(bundleID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if ([strongSelf.adSkipLearnedSummary isEqualToString:summary]) return;
+            strongSelf.adSkipLearnedSummary = summary;
+            if (!strongSelf.isViewLoaded) return;
+            NSIndexPath *indexPath =
+                [NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch];
+            if (![strongSelf.tableView cellForRowAtIndexPath:indexPath]) return;
+            [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath]
+                                        withRowAnimation:UITableViewRowAnimationNone];
+        });
+    });
 }
 
 - (void)confirmClearLearnedPoint {
@@ -339,7 +356,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (NSArray<UIAction *> *)hookEngineActions {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    FLEXingHookEngine current = FLEXingGetHookEngine(bundleID);
+    FLEXingHookEngine current = self.cachedHookEngine;
     NSMutableArray<UIAction *> *actions = [NSMutableArray array];
     for (NSInteger index = 0; index <= 2; index++) {
         FLEXingHookEngine engine = (FLEXingHookEngine)index;
@@ -348,6 +365,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                                           identifier:nil
                                              handler:^(UIAction *selected) {
             FLEXingSaveHookEngine(bundleID, engine);
+            [self refreshLaunchSettingsCache];
             [self.tableView reloadData];
         }];
         if (current == engine) action.state = UIMenuElementStateOn;
@@ -358,7 +376,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (NSArray<UIAction *> *)loadTriggerActions {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    FLEXingExplorerLoadTrigger current = FLEXingGetExplorerLoadTrigger(bundleID);
+    FLEXingExplorerLoadTrigger current = self.cachedLoadTrigger;
     NSArray<NSNumber *> *options = @[@(FLEXingExplorerLoadTriggerWindowReady),
                                      @(FLEXingExplorerLoadTriggerGesture)];
     NSMutableArray<UIAction *> *actions = [NSMutableArray array];
@@ -369,6 +387,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                                           identifier:nil
                                              handler:^(UIAction *selected) {
             FLEXingSaveExplorerLoadTrigger(bundleID, trigger);
+            [self refreshLaunchSettingsCache];
             [self.tableView reloadData];
         }];
         if (current == trigger) action.state = UIMenuElementStateOn;
@@ -390,8 +409,28 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     for (FLEXingRule *rule in localRules) if (!rule.pinned) [ordered addObject:rule];
     self.rules = ordered;
 
-    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats =
-        [FLEXingHitStats loadStatsForBundle:bundleID];
+    if (self.ruleRowHeight <= 0) {
+        UIFont *titleFont = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        UIFont *detailFont = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        self.ruleRowHeight = ceil(titleFont.lineHeight + detailFont.lineHeight * 2 + 22.0);
+    }
+
+    [self applyHitStatsIfAvailable];
+    [self.tableView reloadData];
+    if (self.tableView.isEditing) {
+        if (self.rules.count == 0) {
+            [self exitSelectMode];
+        } else {
+            [self updateBatchButtonsState];
+        }
+    }
+    [self loadHitStatsIfNeeded];
+}
+
+/// 把已读到的命中统计回填到规则上；没有统计时保持「本次未命中」的隐藏口径。
+- (void)applyHitStatsIfAvailable {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats = self.hitStatsByBundle[bundleID];
     for (FLEXingRule *rule in self.rules) {
         NSDictionary *entry = stats[rule.ruleUUID];
         if (!entry) {
@@ -410,15 +449,42 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
             rule.lastHitTime = [entry[@"last"] doubleValue];
         }
     }
+}
 
-    [self.tableView reloadData];
-    if (self.tableView.isEditing) {
-        if (self.rules.count == 0) {
-            [self exitSelectMode];
-        } else {
-            [self updateBatchButtonsState];
-        }
-    }
+/// 命中统计跨进程读取要扫全部 App 容器，放后台；读完后只刷新可见规则行。
+- (void)loadHitStatsIfNeeded {
+    if (self.hitStatsByBundle || self.loadingHitStats) return;
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleID.length == 0) return;
+
+    self.loadingHitStats = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats =
+            [FLEXingHitStats loadStatsForBundle:bundleID] ?: @{};
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.loadingHitStats = NO;
+            NSString *current = strongSelf.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+            if (![current isEqualToString:bundleID]) return;
+            strongSelf.hitStatsByBundle = stats;
+            [strongSelf applyHitStatsIfAvailable];
+
+            // 只刷新当前可见的规则行，避免整表重载打断用户滚动。
+            NSMutableArray<NSIndexPath *> *visibleRulePaths = [NSMutableArray array];
+            for (UITableViewCell *cell in strongSelf.tableView.visibleCells) {
+                NSIndexPath *indexPath = [strongSelf.tableView indexPathForCell:cell];
+                if (indexPath.section != FLEXingAppSettingsSectionRules) continue;
+                if (indexPath.row >= (NSInteger)strongSelf.rules.count) continue;
+                [visibleRulePaths addObject:indexPath];
+            }
+            if (visibleRulePaths.count > 0) {
+                [strongSelf.tableView reloadRowsAtIndexPaths:visibleRulePaths
+                                            withRowAnimation:UITableViewRowAnimationNone];
+            }
+        });
+    });
 }
 
 - (FLEXingRule *)ruleForUUID:(NSString *)uuid {
@@ -684,8 +750,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch: {
             // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈
-            // 5 广告类族记忆（自学习结果 + 撤销入口）/ 6 消息转发兜底
-            return 7;
+            return 5;
         }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -708,12 +773,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == FLEXingAppSettingsSectionControl) {
-        return @"关闭：不加载 FLEX 面板；开启：面板随 App 加载，三指长按屏幕约 0.5 秒呼出；自动打开：进入 App 即自动显示面板。\n\n无论 FLEX 状态如何，已启用的去广告规则都会继续生效。";
-    }
-    if (section == FLEXingAppSettingsSectionLaunch) {
-        return @"备用跳过默认跟随「设置 → 启动广告备用跳过」总开关；在此按 App 单独覆盖。开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描；确认跳过后会记住按钮坐标，下次启动在广告刚出现时按记忆抢跑点击一次，识别通道仍全程兜底，成功后自动校准。下方「清除本 App 跳过位置」用于按钮位置彻底变动时重置。不落盘为常驻规则。";
-    }
+    if (section == FLEXingAppSettingsSectionLaunch) return nil;
     if (section == FLEXingAppSettingsSectionRules) {
         return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。开关直接启用或停用规则，所有规则都可以编辑、删除和置顶。";
     }
@@ -759,77 +819,51 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
 
     if (indexPath.section == FLEXingAppSettingsSectionLaunch) {
-        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
         if (indexPath.row == 0) {
             cell.textLabel.text = @"Hook 引擎策略";
-            cell.accessoryView = [self dropdownButtonWithTitle:FLEXingHookEngineShortName(FLEXingGetHookEngine(bundleID))
+            cell.accessoryView = [self dropdownButtonWithTitle:FLEXingHookEngineShortName(self.cachedHookEngine)
                                                        actions:[self hookEngineActions]];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"FLEX UI 加载时机";
-            cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetExplorerLoadTrigger(bundleID))
+            cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(self.cachedLoadTrigger)
                                                        actions:[self loadTriggerActions]];
         } else if (indexPath.row == 2) {
-            NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleID);
             cell.textLabel.text = @"启动广告备用跳过";
-            cell.detailTextLabel.text = override
-                ? [NSString stringWithFormat:@"本 App 覆盖：%@（点开关切换；跟随全局可在探索页里选）",
-                   override.boolValue ? @"开启" : @"关闭"]
+            cell.detailTextLabel.text = self.cachedAdSkipOverride
+                ? [NSString stringWithFormat:@"本 App 覆盖：%@",
+                   self.cachedAdSkipOverride.boolValue ? @"开启" : @"关闭"]
                 : [NSString stringWithFormat:@"跟随全局默认：%@",
-                   FLEXingGetAdSkipFallbackEnabled() ? @"开启" : @"关闭"];
-            cell.detailTextLabel.numberOfLines = 2;
+                   self.cachedAdSkipGlobalOn ? @"开启" : @"关闭"];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             if (!self.adSkipFallbackSwitch) {
                 self.adSkipFallbackSwitch = [[UISwitch alloc] init];
                 [self.adSkipFallbackSwitch addTarget:self
                                               action:@selector(adSkipFallbackSwitchChanged:)
                                     forControlEvents:UIControlEventValueChanged];
             }
-            self.adSkipFallbackSwitch.on = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
+            self.adSkipFallbackSwitch.on = self.cachedAdSkipEffectiveOn;
             cell.accessoryView = self.adSkipFallbackSwitch;
         } else if (indexPath.row == 3) {
             cell.textLabel.text = @"清除本 App 跳过位置";
-            cell.detailTextLabel.text = self.adSkipLearnedSummary
-                ?: FLEXingAdSkipLearnedPointSummary(bundleID);
-            cell.detailTextLabel.numberOfLines = 2;
+            cell.detailTextLabel.text = self.adSkipLearnedSummary ?: @"读取中…";
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 4) {
-            NSNumber *healOverride = FLEXingGetPlaceholderHealOverride(bundleID);
             cell.textLabel.text = @"列表占位自愈";
-            cell.detailTextLabel.text = healOverride
-                ? [NSString stringWithFormat:@"本 App 覆盖：%@（广告藏起来后的空白行自动在尺寸层收掉）",
-                   healOverride.boolValue ? @"开启" : @"关闭"]
-                : [NSString stringWithFormat:@"跟随全局默认：%@（自动收掉「整行什么都看不到却仍占高度」的空白）",
-                   FLEXingGetPlaceholderHealEnabled() ? @"开启" : @"关闭"];
-            cell.detailTextLabel.numberOfLines = 2;
+            cell.detailTextLabel.text = self.cachedHealOverride
+                ? [NSString stringWithFormat:@"本 App 覆盖：%@",
+                   self.cachedHealOverride.boolValue ? @"开启" : @"关闭"]
+                : [NSString stringWithFormat:@"跟随全局默认：%@",
+                   self.cachedHealGlobalOn ? @"开启" : @"关闭"];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             if (!self.placeholderHealSwitch) {
                 self.placeholderHealSwitch = [[UISwitch alloc] init];
                 [self.placeholderHealSwitch addTarget:self
                                                action:@selector(placeholderHealSwitchChanged:)
                                      forControlEvents:UIControlEventValueChanged];
             }
-            self.placeholderHealSwitch.on = FLEXingIsPlaceholderHealEnabledForBundle(bundleID);
+            self.placeholderHealSwitch.on = self.cachedHealEffectiveOn;
             cell.accessoryView = self.placeholderHealSwitch;
-        } else if (indexPath.row == 5) {
-            cell.textLabel.text = @"广告类族记忆";
-            cell.detailTextLabel.text = FLEXingAdMemorySummary(bundleID);
-            cell.detailTextLabel.numberOfLines = 2;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 6) {
-            BOOL forwardOn = FLEXingIsForwardFallbackEnabledForBundle(bundleID);
-            cell.textLabel.text = @"消息转发兜底（实验）";
-            cell.detailTextLabel.text = forwardOn
-                ? @"已开启：普通 Hook 装不上的规则改走消息转发（跳过 / 改返回值 / 调用后覆盖 / 改参数，可带条件，较慢）。重启目标 App 生效"
-                : @"默认关闭。开启后，超过 2 个参数 / 指针 / 结构体签名的方法也能装规则";
-            cell.detailTextLabel.numberOfLines = 2;
-            if (!self.forwardFallbackSwitch) {
-                self.forwardFallbackSwitch = [[UISwitch alloc] init];
-                [self.forwardFallbackSwitch addTarget:self
-                                               action:@selector(forwardFallbackSwitchChanged:)
-                                     forControlEvents:UIControlEventValueChanged];
-            }
-            self.forwardFallbackSwitch.on = forwardOn;
-            cell.accessoryView = self.forwardFallbackSwitch;
         }
         return cell;
     }
@@ -846,30 +880,38 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
         NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
                              rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
+        NSString *className = rule.className ?: @"?";
+        // 有具体 selector 时显示「类名.selector」；没有则退回类名。
+        NSString *target = (rule.layer == FLEXingRuleLayerL1 && rule.selector.length > 0)
+            ? [NSString stringWithFormat:@"%@.%@", className, rule.selector]
+            : className;
         NSString *baseName = rule.name.length > 0 ? rule.name :
-            [NSString stringWithFormat:@"[%@] %@", layerTag, rule.selector ?: rule.className ?: @"未命名"];
-        cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
-                               FLEXingRuleValueTypeShortName(rule.valueType), baseName];
+            [NSString stringWithFormat:@"[%@] %@", layerTag, target];
+        // 第一行名称；第二行值类型 + 具体 selector；第三行动作（及命中 / 条件 / 状态）。
+        cell.textLabel.text = baseName;
 
         NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
-        NSMutableArray<NSString *> *detailParts = [NSMutableArray array];
-        // 命中统计放最前：单行副标题很长时也不会被截断。
+        NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
+                                FLEXingRuleValueTypeShortName(rule.valueType), target];
+        NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
+        if (rule.pinned) [thirdParts addObject:@"置顶"];
+        [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];
         if (rule.enabled && rule.hitCount >= 0) {
             NSString *hitText = rule.hitCount > 0
                 ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
                    (long)rule.hitCount, [FLEXingHitStats ageTextForLastHit:rule.lastHitTime]]
                 : @"本次未命中";
-            [detailParts addObject:hitText];
+            [thirdParts addObject:hitText];
         }
-        [detailParts addObject:layerTag];
-        [detailParts addObject:status];
         // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
         NSString *conditionsText = rule.conditionsSummaryText;
         if (conditionsText.length > 0) {
-            [detailParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
+            [thirdParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
         }
-        if (rule.pinned) [detailParts insertObject:@"置顶" atIndex:0];
-        cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
+        [thirdParts addObject:layerTag];
+        if (status.length > 0) [thirdParts addObject:status];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@",
+                                     secondLine, [thirdParts componentsJoinedByString:@" · "]];
         cell.detailTextLabel.numberOfLines = 2;
 
         // 颜色：置顶=橙色；其余按装载状态着色。
@@ -898,7 +940,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.accessoryView = nil;
             return cell;
         }
-        FLEXingAppRuleSwitch *toggle = [[FLEXingAppRuleSwitch alloc] init];
+        FLEXingAppRuleSwitch *toggle =
+            [cell.accessoryView isKindOfClass:FLEXingAppRuleSwitch.class]
+                ? (FLEXingAppRuleSwitch *)cell.accessoryView
+                : [[FLEXingAppRuleSwitch alloc] init];
+        [toggle removeTarget:self action:@selector(ruleSwitchChanged:)
+            forControlEvents:UIControlEventValueChanged];
         toggle.ruleUUID = rule.ruleUUID;
         toggle.on = rule.enabled;
         [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -953,17 +1000,18 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 2) {
+        [self showAlertWithTitle:@"启动广告备用跳过"
+                         message:@"默认跟随全局总开关，可在此按 App 单独覆盖。\n\n开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描；确认跳过后会记住按钮坐标，下次启动在广告刚出现时按记忆抢跑点击一次，识别通道仍全程兜底，成功后自动校准。\n\n不落盘为常驻规则。"];
+        return;
+    }
     if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 3) {
         [self confirmClearLearnedPoint];
         return;
     }
-    if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 5) {
-        NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-        NSString *appName = self.applicationInfo[FLEXingAppNameKey] ?: bundleID;
-        FLEXingAdFamilyMemoryViewController *vc =
-            [[FLEXingAdFamilyMemoryViewController alloc] initWithBundleIdentifier:bundleID
-                                                                          appName:appName];
-        [self.navigationController pushViewController:vc animated:YES];
+    if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 4) {
+        [self showAlertWithTitle:@"列表占位自愈"
+                         message:@"默认跟随全局总开关。开启后，广告被隐藏后剩下的空白行会自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原。\n\n关闭后只隐藏广告本身，不再回收它占用的空白。"];
         return;
     }
     if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) return;
@@ -1032,7 +1080,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == FLEXingAppSettingsSectionNotes) {
         return 180.0;
     }
-    return UITableViewAutomaticDimension;
+    if (indexPath.section == FLEXingAppSettingsSectionRules) {
+        // 固定行高：避免长规则列表在滚动时反复做自适应布局（卡顿的主要来源）。
+        return self.ruleRowHeight > 0 ? self.ruleRowHeight : 72.0;
+    }
+    return 44.0;
 }
 
 @end

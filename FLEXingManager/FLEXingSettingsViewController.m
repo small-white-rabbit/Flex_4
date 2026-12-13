@@ -5,6 +5,7 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingUsageViewController.h"
+#import "FLEXingAdMemoryCenterViewController.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
@@ -25,10 +26,12 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 // 「tweak 根本没进进程」和「进来了但在某一步 return」。
 
 @interface FLEXingInjectionDiagnosticsViewController : UIViewController
+- (NSString *)buildTraceText;
 @end
 
 @implementation FLEXingInjectionDiagnosticsViewController {
     UITextView *_textView;
+    BOOL _loadingTrace;
 }
 
 + (NSString *)summaryForRawTrace:(NSString *)raw {
@@ -117,6 +120,25 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 }
 
 - (void)reloadTrace {
+    if (_loadingTrace) return;
+    _loadingTrace = YES;
+    _textView.text = @"正在读取诊断信息…";
+
+    // trace 可能多到几百 KB，读取、路径探针和文本拼装全部放后台，避免卡住转场。
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *text = [weakSelf buildTraceText];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_loadingTrace = NO;
+            strongSelf->_textView.text = text;
+        });
+    });
+}
+
+/// 后台线程调用：只做文件读取和纯字符串拼装，不碰 UI。
+- (NSString *)buildTraceText {
     NSString *raw = FLEXingLaunchTraceContents();
     NSMutableString *text = [NSMutableString string];
     [text appendString:@"=== 判定方法 ===\n"];
@@ -135,7 +157,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     [text appendString:raw.length ? raw : @"（日志文件为空或不可读）\n"];
     [text appendFormat:@"\n=== 日志位置 ===\n%@\n", FLEXingLaunchTracePath()];
     [text appendString:@"/tmp/com.github.devnoname120.flexing.launchtrace.log\n"];
-    _textView.text = text;
+    return text;
 }
 
 - (void)copyTrace {
@@ -151,181 +173,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 @end
 
-#pragma mark - 路径诊断页
-// 没有 Xcode/Console 时的替代方案：
-//   · 本页展示 manager 自己的路径解析结果；
-//   · 并读取各目标 App 容器里注入侧写下的 diag.txt，还原「FLEX 菜单保存到了哪」。
-// 页面提供「复制全文」，方便直接贴出来排查。
-
-@interface FLEXingDiagnosticsViewController : UIViewController
-@end
-
-@implementation FLEXingDiagnosticsViewController {
-    UITextView *_textView;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"路径诊断";
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
-
-    self.navigationItem.rightBarButtonItems = @[
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-                                                      target:self action:@selector(reloadReport)],
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"]
-                                        style:UIBarButtonItemStylePlain
-                                       target:self action:@selector(promptClearDiagnostics)],
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
-                                                      target:self action:@selector(shareReport)],
-    ];
-
-    _textView = [[UITextView alloc] initWithFrame:self.view.bounds];
-    _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _textView.editable = NO;
-    _textView.alwaysBounceVertical = YES;
-    _textView.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
-    _textView.textContainerInset = UIEdgeInsetsMake(12, 12, 24, 12);
-    [self.view addSubview:_textView];
-
-    [self reloadReport];
-}
-
-- (NSString *)buildReport {
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-
-    [lines addObject:@"########## 本 App（FLEXingManager） ##########"];
-    [lines addObject:[FLEXingRuleStore diagnosticReport]];
-
-    // 写测试：确认 manager 到底能把共享文件写在哪条路径。
-    [lines addObject:@""];
-    [lines addObject:@"########## 共享路径写测试 ##########"];
-    [lines addObject:[FLEXingRuleStore writeTestReport]];
-
-    // 容器里的规则文件逐个读取 + 解析：区分「读不到」和「解析不出」。
-    [lines addObject:@""];
-    NSArray<NSDictionary<NSString *, id> *> *probes = [FLEXingRuleStore probeContainerRuleFiles];
-    [lines addObject:[NSString stringWithFormat:@"########## 容器规则文件自检（%lu 份） ##########",
-                      (unsigned long)probes.count]];
-    if (probes.count == 0) {
-        [lines addObject:@"没有找到任何容器规则文件。"];
-    } else {
-        for (NSDictionary *probe in probes) {
-            [lines addObject:@""];
-            [lines addObject:[NSString stringWithFormat:@"--- %@ ---", probe[@"path"]]];
-            [lines addObject:[NSString stringWithFormat:@"大小：%@ bytes", probe[@"bytes"] ?: @"?"]];
-            if (probe[@"stat"]) {
-                [lines addObject:[NSString stringWithFormat:@"属性：%@", probe[@"stat"]]];
-            }
-            if (probe[@"error"]) {
-                [lines addObject:[NSString stringWithFormat:@"错误：%@", probe[@"error"]]];
-            }
-            if (probe[@"total"]) {
-                [lines addObject:[NSString stringWithFormat:@"JSON 条数：%@ · 成功解析：%@",
-                                  probe[@"total"], probe[@"parsed"] ?: @"0"]];
-            }
-            if (probe[@"snippet"]) {
-                [lines addObject:@"文件开头："];
-                [lines addObject:probe[@"snippet"]];
-            }
-        }
-    }
-
-    // 实际执行一次导入，显示导入结果（会顺带修正内存状态）。
-    [lines addObject:@""];
-    NSDictionary<NSString *, id> *importReport = [FLEXingRuleStore importRulesFromApplicationContainersDetailed];
-    [lines addObject:@"########## 导入执行结果 ##########"];
-    [lines addObject:[NSString stringWithFormat:@"检查容器：%@ 个", importReport[@"containers"] ?: @"0"]];
-    [lines addObject:[NSString stringWithFormat:@"找到规则文件：%@ 份", importReport[@"files"] ?: @"0"]];
-    [lines addObject:[NSString stringWithFormat:@"导入规则：%@ 条", importReport[@"imported"] ?: @"0"]];
-    [lines addObject:[NSString stringWithFormat:@"写入共享文件：%@", importReport[@"persisted"] ?: @"未写（无新增）"]];
-    NSArray<NSString *> *readFailures = importReport[@"readFailures"];
-    if ([readFailures isKindOfClass:NSArray.class] && readFailures.count > 0) {
-        [lines addObject:@""];
-        [lines addObject:[NSString stringWithFormat:@"读取失败：%@ 份（升级 tweak 后在目标 App 里再保存一次规则即可修复）",
-                          @(readFailures.count)]];
-        for (NSString *failure in readFailures) {
-            [lines addObject:failure];
-        }
-    }
-    [lines addObject:[NSString stringWithFormat:@"导入后内存规则数：%lu 条",
-                      (unsigned long)[[FLEXingRuleStore sharedStore] allLocalRules].count]];
-
-    NSArray<NSDictionary<NSString *, id> *> *containerDiagnostics =
-        [FLEXingRuleStore collectContainerDiagnostics];
-
-    [lines addObject:@""];
-    [lines addObject:[NSString stringWithFormat:@"########## 目标 App 容器诊断（找到 %lu 份） ##########",
-                      (unsigned long)containerDiagnostics.count]];
-
-    if (containerDiagnostics.count == 0) {
-        [lines addObject:@"未找到 com.roothide.flexpatch.diag.txt。"];
-        [lines addObject:@"说明：这份文件由注入侧在保存规则时写入；若上面的自检已找到规则文件，"];
-        [lines addObject:@"则目标 App 内的 FLEXing tweak 可能还是旧版本（需重新安装 deb 并重启 App）。"];
-    } else {
-        for (NSDictionary *item in containerDiagnostics) {
-            [lines addObject:@""];
-            [lines addObject:[NSString stringWithFormat:@"--- %@ ---", item[@"path"]]];
-            [lines addObject:[NSString stringWithFormat:@"修改时间：%@", item[@"modified"]]];
-            [lines addObject:item[@"content"] ?: @""];
-        }
-    }
-
-    return [lines componentsJoinedByString:@"\n"];
-}
-
-- (void)reloadReport {
-    _textView.text = [self buildReport];
-}
-
-- (void)promptClearDiagnostics {
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"清理诊断文件"
-                         message:@"诊断文件会持续追加。可以只清理，也可以清理后重建一份当前路径报告。"
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"清理全部诊断文件"
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
-        NSUInteger removed = [FLEXingRuleStore clearAllDiagnosticFiles];
-        [self reloadReport];
-        [self showClearResult:[NSString stringWithFormat:@"已删除 %lu 份诊断文件。", (unsigned long)removed]];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"清理并重建当前报告"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [FLEXingRuleStore rebuildDiagnosticFile];
-        [self reloadReport];
-        [self showClearResult:@"已清理旧文件，并生成一份新的路径报告。"];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-
-    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.count > 1
-        ? self.navigationItem.rightBarButtonItems[1]
-        : self.navigationItem.rightBarButtonItem;
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)showClearResult:(NSString *)message {
-    FLEXingShowNotice(@"完成", message);
-}
-
-- (void)shareReport {
-    NSString *text = _textView.text ?: @"";
-    if (text.length == 0) {
-        FLEXingShowNotice(@"没有可分享的内容", @"报告还没生成，请先刷新。");
-        return;
-    }
-    FLEXingPresentShareMenu(self, self.view, @[text], text, @"注入诊断报告", nil);
-}
-
-@end
-
 #pragma mark - 命中条件自检（P3a）
 
 // 纯模型层自检：不需要注入、不需要目标 App，直接验证「旧口径等价 / 比较方式 /
-// 序列化往返与降级哨兵 / 校验文案」。注入侧同一份报告在「转发引擎自检」末尾也能看到。
+// 序列化往返与降级哨兵 / 校验文案」。同一份报告在命中条件自检里也能看到。
 
 @interface FLEXingConditionSelfTestViewController : UIViewController
 @end
@@ -378,7 +229,6 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
-@property (nonatomic, strong) UISwitch *diagnosticsSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -395,11 +245,18 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 }
 
 - (void)reloadData {
-    // 与测试台同一套同步路径：先导入目标 App 沙盒里的规则，再回读磁盘。
-    if ([FLEXingRuleStore importRulesFromApplicationContainers] == 0) {
-        [[FLEXingRuleStore sharedStore] reloadFromDisk];
-    }
+    // 容器规则导入已由 AppDelegate 的 Darwin 通知统一处理，这里只回读共享文件。
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
     [self.tableView reloadData];
+}
+
+/// 长说明不再占用副标题，点击行时用弹窗完整展示。
+- (void)showRowInfoWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - Helpers
@@ -480,16 +337,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     FLEXingSavePlaceholderHealEnabled(sender.isOn);
 }
 
-- (void)diagnosticsSwitchChanged:(UISwitch *)sender {
-    // 1.7.32（审查 F1-4）：注入诊断 trace 总开关。走共享 plist + Darwin 通知；
-    // 各被注入进程内有缓存，下次冷启动生效（沙盒 App 读不到共享偏好时按默认开）。
-    FLEXingSetDiagnosticsEnabled(sender.isOn);
-}
-
 - (void)confirmClearLearnedPoints {
     NSUInteger count = FLEXingAdSkipLearnedPointCount();
     NSString *message = [NSString stringWithFormat:
-        @"当前记录了 %lu 个 App 的跳过按钮坐标。\n\n%@\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
+        @"位置记忆 = 记忆抢跑 + 识别保底 + 成功自动校准：只有确认成功后才记录跳过按钮坐标，下次冷启动在广告刚出现时按记忆先点一次，识别通道仍全程兜底。\n\n当前记录了 %lu 个 App 的跳过按钮坐标。\n\n%@\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
         (unsigned long)count, FLEXingAdSkipLearnedPointDiagnostics(nil)];
     __weak typeof(self) weakSelf = self;
     FLEXingShowConfirm(@"清除已学习的跳过位置", message, @"清除", @"取消", YES, ^{
@@ -580,36 +431,17 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)importFromApplications {
-    NSDictionary *report = [FLEXingRuleStore importRulesFromApplicationContainersDetailed];
-    NSUInteger containers = [report[@"containers"] unsignedIntegerValue];
-    NSUInteger files = [report[@"files"] unsignedIntegerValue];
-    NSUInteger imported = [report[@"imported"] unsignedIntegerValue];
-
-    NSString *message = [NSString stringWithFormat:@"检查 %lu 个应用容器，找到 %lu 份规则文件，导入 %lu 条。",
-                         (unsigned long)containers, (unsigned long)files, (unsigned long)imported];
-    NSArray<NSString *> *readFailures = report[@"readFailures"];
-    if ([readFailures isKindOfClass:NSArray.class] && readFailures.count > 0) {
-        message = [message stringByAppendingFormat:@"\n\n%@ 份规则文件读取失败（权限）：\n%@",
-                   @(readFailures.count), [readFailures componentsJoinedByString:@"\n"]];
-        message = [message stringByAppendingString:@"\n\n请升级目标 App 内的 tweak 并在其中重新保存一次规则，再回到这里导入。"];
-    } else if (imported == 0) {
-        message = [message stringByAppendingString:@"\n\n若为 0：请先在目标 App 内的 FLEX 菜单里新建一条规则，再回到这里重试。"];
-    }
-    [self showAlert:@"导入结果" message:message];
-    [self.tableView reloadData];
-}
-
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case 0: return @"默认规则";
-        case 1: return @"应用列表";
-        case 2: return @"数据与诊断";
-        case 3: return @"关于";
+        case 1: return @"记忆";
+        case 2: return @"应用列表";
+        case 3: return @"数据与诊断";
+        case 4: return @"关于";
         default: return nil;
     }
 }
@@ -617,9 +449,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
-        case 1: return 3;
-        case 2: return 9;   // 1.7.32 新增「注入诊断 trace」；P3a 追加「命中条件自检」
-        case 3: return 3;
+        case 1: return 1;
+        case 2: return 3;
+        case 3: return 5;   // 本地规则文件 / 偏好设置文件 / 规则检查 / 命中条件自检 / 注入诊断
+        case 4: return 3;
         default: return 0;
     }
 }
@@ -651,8 +484,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                                                        actions:[self loadTriggerActions]];
         } else if (indexPath.row == 2) {
             cell.textLabel.text = @"启动广告备用跳过";
-            cell.detailTextLabel.text = @"默认关：识别即隐藏；开：冷启动 10 秒内即时拦截跳过文字/控件 + 0.3 秒兜底扫描，并记住跳过按钮坐标供下次抢跑（识别成功后自动校准）";
-            cell.detailTextLabel.numberOfLines = 2;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             if (!self.adSkipFallbackSwitch) {
                 self.adSkipFallbackSwitch = [[UISwitch alloc] init];
                 [self.adSkipFallbackSwitch addTarget:self
@@ -663,14 +495,11 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
             cell.accessoryView = self.adSkipFallbackSwitch;
         } else if (indexPath.row == 3) {
             cell.textLabel.text = @"清除已学习的跳过位置";
-            cell.detailTextLabel.text = @"点击可查看已学习的 App 数量并清除 · 识别成功会自动校准；按钮位置彻底变了再清，下次冷启动重新学习";
-            cell.detailTextLabel.numberOfLines = 2;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 4) {
             cell.textLabel.text = @"列表占位自愈";
-            cell.detailTextLabel.text = @"默认开：广告被隐藏后剩下的空白行，自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原";
-            cell.detailTextLabel.numberOfLines = 3;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             if (!self.placeholderHealSwitch) {
                 self.placeholderHealSwitch = [[UISwitch alloc] init];
                 [self.placeholderHealSwitch addTarget:self
@@ -684,6 +513,15 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     }
 
     if (indexPath.section == 1) {
+        cell.textLabel.text = @"广告类族记忆";
+        cell.detailTextLabel.text = @"统一查看 / 管理各 App 学到的广告类与白名单";
+        cell.textLabel.textColor = UIColor.systemBlueColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        return cell;
+    }
+
+    if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"显示系统应用";
             if (!self.systemAppsSwitch) {
@@ -710,68 +548,35 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         return cell;
     }
 
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         switch (indexPath.row) {
-            case 0: {
-                NSUInteger localCount = [[FLEXingRuleStore sharedStore] allLocalRules].count;
-                cell.textLabel.text = @"规则数量";
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"本地 %lu 条", (unsigned long)localCount];
-                break;
-            }
-            case 1:
-                cell.textLabel.text = @"从目标 App 导入";
-                cell.detailTextLabel.text = @"扫描目标 App 沙盒，同步其新建规则";
-                cell.textLabel.textColor = UIColor.systemBlueColor;
-                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-                break;
-            case 2:
-                cell.textLabel.text = @"路径诊断";
-                cell.detailTextLabel.text = @"查看规则实际落盘位置";
-                cell.textLabel.textColor = UIColor.systemBlueColor;
-                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-                break;
-            case 3:
+            case 0:
                 cell.textLabel.text = @"本地规则文件";
                 cell.detailTextLabel.text = [FLEXingRuleStore localRulesPath];
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
-            case 4:
+            case 1:
                 cell.textLabel.text = @"偏好设置文件";
                 cell.detailTextLabel.text = FLEXingPreferencesPath();
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
-            case 5:
-                cell.textLabel.text = @"注入诊断";
-                cell.detailTextLabel.text = @"查看 tweak 是否进入目标 App、在哪一步退出";
-                cell.textLabel.textColor = UIColor.systemBlueColor;
-                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-                break;
-            case 6:
+            case 2:
                 cell.textLabel.text = @"规则检查";
                 cell.detailTextLabel.text = @"看每条规则命中后广告是不是真的消失了 · 空白 / 无效优先显示";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
-            case 7: {
-                // 1.7.32（审查 F1-4）：注入诊断 trace 总开关
-                cell.textLabel.text = @"注入诊断 trace";
-                cell.detailTextLabel.text = @"关闭后不再往各 App 容器写启动 trace（默认开）";
-                if (!self.diagnosticsSwitch) {
-                    self.diagnosticsSwitch = [[UISwitch alloc] init];
-                    [self.diagnosticsSwitch addTarget:self
-                                               action:@selector(diagnosticsSwitchChanged:)
-                                     forControlEvents:UIControlEventValueChanged];
-                }
-                self.diagnosticsSwitch.on = FLEXingDiagnosticsEnabled();
-                cell.accessoryView = self.diagnosticsSwitch;
-                break;
-            }
-            case 8:
+            case 3:
                 cell.textLabel.text = @"命中条件自检";
                 cell.detailTextLabel.text = @"验证多条件读写的兼容性与比较方式 · 不需要注入";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
+            case 4:
+                cell.textLabel.text = @"注入诊断";
+                cell.detailTextLabel.text = @"查看 tweak 是否进入目标 App、在哪一步退出";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -805,41 +610,50 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
     if (indexPath.section == 0) {
-        if (indexPath.row == 3) [self confirmClearLearnedPoints];
+        if (indexPath.row == 2) {
+            [self showRowInfoWithTitle:@"启动广告备用跳过"
+                               message:@"默认关闭。开启后，冷启动 10 秒内跳过文字 / 控件一出现就即时拦截，并有每 0.3 秒一次的兜底扫描；确认跳过后会记住按钮坐标，下次启动在广告刚出现时按记忆抢跑点击一次，识别通道仍全程兜底，成功后自动校准。\n\n该功能不落盘为常驻规则，单独开启也能工作。"];
+        } else if (indexPath.row == 3) {
+            [self confirmClearLearnedPoints];
+        } else if (indexPath.row == 4) {
+            [self showRowInfoWithTitle:@"列表占位自愈"
+                               message:@"默认开启。广告被隐藏后剩下的空白行，会自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原。\n\n关闭后只隐藏广告本身，不再回收它占用的空白。"];
+        }
         return;
     }
 
     if (indexPath.section == 1) {
+        [self.navigationController pushViewController:[[FLEXingAdMemoryCenterViewController alloc] init]
+                                             animated:YES];
+        return;
+    }
+
+    if (indexPath.section == 2) {
         if (indexPath.row == 1) [self promptToAddApplication];
         else if (indexPath.row == 2) [self confirmDisableAllApplications];
         return;
     }
 
-    if (indexPath.section == 2) {
-        if (indexPath.row == 1) [self importFromApplications];
+    if (indexPath.section == 3) {
+        if (indexPath.row == 0) [self copyPath:[FLEXingRuleStore localRulesPath]];
+        else if (indexPath.row == 1) [self copyPath:FLEXingPreferencesPath()];
         else if (indexPath.row == 2) {
-            [self.navigationController pushViewController:[[FLEXingDiagnosticsViewController alloc] init]
-                                                 animated:YES];
-        }
-        else if (indexPath.row == 3) [self copyPath:[FLEXingRuleStore localRulesPath]];
-        else if (indexPath.row == 4) [self copyPath:FLEXingPreferencesPath()];
-        else if (indexPath.row == 5) {
-            [self.navigationController pushViewController:[[FLEXingInjectionDiagnosticsViewController alloc] init]
-                                                 animated:YES];
-        }
-        else if (indexPath.row == 6) {
             [self.navigationController pushViewController:
                 [[FLEXingRuleAuditViewController alloc] initWithBundleIdentifier:nil]
+                                             animated:YES];
+        }
+        else if (indexPath.row == 3) {
+            [self.navigationController pushViewController:[[FLEXingConditionSelfTestViewController alloc] init]
                                                  animated:YES];
         }
-        else if (indexPath.row == 8) {
-            [self.navigationController pushViewController:[[FLEXingConditionSelfTestViewController alloc] init]
+        else if (indexPath.row == 4) {
+            [self.navigationController pushViewController:[[FLEXingInjectionDiagnosticsViewController alloc] init]
                                                  animated:YES];
         }
         return;
     }
 
-    if (indexPath.section == 3) {
+    if (indexPath.section == 4) {
         if (indexPath.row == 1) [self openGitHubRepository];
         else if (indexPath.row == 2) {
             [self.navigationController pushViewController:[[FLEXingUsageViewController alloc] init]

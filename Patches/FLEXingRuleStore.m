@@ -326,6 +326,16 @@ static NSString * const FLEXingContainerRulesRelativePath =
     // 合并前快照：用于判断容器里的规则是否真的带来了变化。
     NSArray<FLEXingRule *> *before = [merged copy];
 
+    // 按 UUID / 去重键建索引，避免每导入一条都线性扫一遍 merged（规则多时 O(n²)）。
+    NSMutableDictionary<NSString *, NSNumber *> *uuidIndex = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *dedupIndex = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < merged.count; i++) {
+        FLEXingRule *r = merged[i];
+        if (r.ruleUUID.length > 0) uuidIndex[r.ruleUUID] = @(i);
+        NSString *dedupKey = [r deduplicationKey];
+        if (dedupKey.length > 0 && !dedupIndex[dedupKey]) dedupIndex[dedupKey] = @(i);
+    }
+
     NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
     NSMutableArray<NSString *> *readFailures = [NSMutableArray array];
     NSUInteger foundFiles = 0;
@@ -356,34 +366,41 @@ static NSString * const FLEXingContainerRulesRelativePath =
             // 批量添加多个 UIButton）去重键相同，会互相覆盖，表现为“规则添加
             // 多了以后有些条目在列表里消失”。UUID 才是规则的身份标识。
             NSUInteger index = NSNotFound;
+            NSNumber *indexNumber = nil;
             if (rule.ruleUUID.length > 0) {
-                for (NSUInteger i = 0; i < merged.count; i++) {
-                    if ([merged[i].ruleUUID isEqualToString:rule.ruleUUID]) {
-                        index = i;
-                        break;
-                    }
-                }
+                indexNumber = uuidIndex[rule.ruleUUID];
             } else {
                 // 极旧数据没有 UUID：退回去重键，避免每轮导入重复追加同一目标。
-                for (NSUInteger i = 0; i < merged.count; i++) {
-                    if ([[merged[i] deduplicationKey] isEqualToString:[rule deduplicationKey]]) {
-                        index = i;
-                        break;
-                    }
-                }
+                indexNumber = dedupIndex[[rule deduplicationKey]];
             }
+            if (indexNumber) index = indexNumber.unsignedIntegerValue;
             if (index != NSNotFound) {
                 // 同一 UUID 以注入端版本为准，但保留共享列表里的 UUID，
                 // 避免同步后规则“换 id”导致目标 App 侧重复安装。
-                NSDictionary *beforeDict = [merged[index] toDictionary];
-                NSString *keptUUID = merged[index].ruleUUID;
+                FLEXingRule *oldRule = merged[index];
+                NSDictionary *beforeDict = [oldRule toDictionary];
+                NSString *oldDedupKey = [oldRule deduplicationKey];
+                NSString *keptUUID = oldRule.ruleUUID;
                 rule.ruleUUID = keptUUID;
                 merged[index] = rule;
+
+                if (keptUUID.length > 0) uuidIndex[keptUUID] = @(index);
+                NSString *newDedupKey = [rule deduplicationKey];
+                if (newDedupKey.length > 0) dedupIndex[newDedupKey] = @(index);
+                if (oldDedupKey.length > 0 &&
+                    ![oldDedupKey isEqualToString:newDedupKey] &&
+                    [dedupIndex[oldDedupKey] unsignedIntegerValue] == index) {
+                    [dedupIndex removeObjectForKey:oldDedupKey];
+                }
                 if (![beforeDict isEqualToDictionary:[rule toDictionary]]) {
                     importedCount++;
                 }
             } else {
+                NSUInteger newIndex = merged.count;
                 [merged addObject:rule];
+                if (rule.ruleUUID.length > 0) uuidIndex[rule.ruleUUID] = @(newIndex);
+                NSString *dedupKey = [rule deduplicationKey];
+                if (dedupKey.length > 0 && !dedupIndex[dedupKey]) dedupIndex[dedupKey] = @(newIndex);
                 importedCount++;
             }
         }
@@ -450,6 +467,29 @@ static NSString * const FLEXingContainerRulesRelativePath =
     return report;
 #else
     return @{@"containers": @0, @"files": @0, @"imported": @0};
+#endif
+}
+
++ (void)syncRulesInBackgroundWithCompletion:(void (^)(NSUInteger))completion {
+#ifdef FLEXING_MANAGER_APP
+    static dispatch_queue_t syncQueue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        syncQueue = dispatch_queue_create("com.roothide.flexpatch.rule-sync", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(syncQueue, ^{
+        NSUInteger imported = [self importRulesFromApplicationContainers];
+        if (imported == 0) {
+            [[self sharedStore] reloadFromDisk];
+        }
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(imported);
+            });
+        }
+    });
+#else
+    if (completion) completion(0);
 #endif
 }
 
@@ -1695,8 +1735,17 @@ static NSString * const kFLEXingHistoryEventDeleted = @"deleted";
 
 - (BOOL)hasEnabledRulesForBundle:(NSString *)bundleID {
     if (bundleID.length == 0) return NO;
-    // mergedSnapshotForBundle 已过滤 !enabled 并按 layer 排序，这里只关心有无。
-    return [self mergedSnapshotForBundle:bundleID].rules.count > 0;
+    // 只判断有无，不构建、不排序完整快照：命中第一条即可返回。
+    [_lock lock];
+    BOOL has = NO;
+    for (FLEXingRule *rule in _localRules) {
+        if (rule.enabled && [rule.bundleIdentifier isEqualToString:bundleID]) {
+            has = YES;
+            break;
+        }
+    }
+    [_lock unlock];
+    return has;
 }
 
 // ─── Flex3 patches.plist 导入 ────────────────────────────────────────────────

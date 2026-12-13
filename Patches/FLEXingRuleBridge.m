@@ -23,7 +23,6 @@
 #import "FLEXingAICaptureViewController.h"
 #import "FLEXingAdDiagnostics.h"
 #import "FLEXingRuleAudit.h"
-#import "FLEXingForwardEngine.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -987,17 +986,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 导出AI分析包」（旧 API）");
     }
 
-    // 消息转发兜底自检（2026-12-13，P0）：只在用户点进来、再点「运行」时才跑；
-    // 只用运行时临时造的测试类，不碰 App 自己的类。转发必须在注入进程里验证，所以入口放 FLEX 面板。
-    if ([flexManager respondsToSelector:newSel]) {
-        typedef UIViewController * (^FLEXViewControllerBlock)(void);
-        FLEXViewControllerBlock forwardTestBlock = ^UIViewController * {
-            return FLEXingForwardSelfTestViewController();
-        };
-        ((void(*)(id,SEL,NSString*,FLEXViewControllerBlock))
-         [flexManager methodForSelector:newSel])(flexManager, newSel, @"FlexPatch — 转发引擎自检", forwardTestBlock);
-        NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 转发引擎自检」");
-    }
+    // 消息转发兜底自检入口已移除：转发能力仍由规则引擎内部使用，不再在 FLEX 菜单暴露自检页。
 
     // 第四个并列入口：识别诊断。只装判定证据（几 KB），
     // 用来回答「为什么这条广告没被判出来」，不再是几十 MB 的完整分析树。
@@ -1062,22 +1051,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         ((void(*)(id,SEL,id))[flexManager methodForSelector:skipSel])(flexManager, skipSel, predicate);
     }
 
-    // ── 第二个 globals 入口："从当前前台视图创建规则" ──────────────────────────
-    // FLEX 没有暴露视图选中事件回调，使用公开 API 注册操作入口：
-    // 用户在 FLEX 中浏览完视图后，切到 Globals 点击此条目，
-    // 自动抓取当前 keyWindow 最顶层的非 FLEX 视图作为目标。
-    SEL viewRuleSel = NSSelectorFromString(@"registerGlobalEntryWithName:action:");
-    if ([flexManager respondsToSelector:viewRuleSel]) {
-        typedef void (^FLEXActionBlock)(__kindof UITableViewController *host);
-        __weak typeof(self) weakSelf = self;
-        FLEXActionBlock viewAction = ^(__kindof UITableViewController *host) {
-            [weakSelf _presentDraftFromTopViewViaHost:host];
-        };
-        ((void(*)(id,SEL,NSString*,FLEXActionBlock))
-         [flexManager methodForSelector:viewRuleSel])(flexManager, viewRuleSel,
-             @"FlexPatch — 对当前视图创建规则", viewAction);
-        NSLog(@"[FlexPatch] 已注册「对当前视图创建规则」入口");
-    }
+    // ── 「从当前前台视图创建规则」入口已移除 ──────────────────────────────────
 }
 
 // ─── 入口1 快捷版：选中视图 → 一步添加规则 ───────────────────────────────────
@@ -2146,58 +2120,6 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     [self _showAlert:[NSString stringWithFormat:
         @"已清空并停用 %lu 条网页广告规则，CSS 注入已关闭。\n规则条目仍在规则列表里，可手动删除或重新启用。\n域名拦截不受影响。\n当前页面可能需要刷新才会恢复被隐藏的元素。",
         (unsigned long)count] host:host];
-}
-
-// ─── 辅助：从最顶层非FLEX视图生成L2草稿并弹出编辑器 ─────────────────────────
-
-- (void)_presentDraftFromTopViewViaHost:(__kindof UITableViewController *)host {
-    // 找 keyWindow 最顶层的非 FLEX / 非 FlexPatch 视图
-    UIWindow *keyWindow = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow) { keyWindow = w; break; }
-    }
-    if (!keyWindow) {
-        [self _showAlert:@"无法获取 keyWindow" host:host]; return;
-    }
-
-    UIView *target = [self _topNonFLEXViewInView:keyWindow];
-    if (!target) {
-        [self _showAlert:@"未找到合适的目标视图" host:host]; return;
-    }
-
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    FLEXingRule *draft = [self draftL2RuleFromView:target bundleID:bundleID];
-
-    // 弹出规则详情编辑器（isNew=YES，让用户确认后保存）
-    FLEXingRuleDetailController *detail = [[FLEXingRuleDetailController alloc]
-        initWithRule:draft bundleID:bundleID isNew:YES];
-    detail.onSaved = ^(FLEXingRule *rule) {
-        [[FLEXingRuleInstaller sharedInstaller] reloadRules];
-    };
-    if (host.navigationController) {
-        [host.navigationController pushViewController:detail animated:YES];
-    } else {
-        FLEXingNavigationController *nav = [[FLEXingNavigationController alloc]
-            initWithRootViewController:detail];
-        [(UIViewController *)host presentViewController:nav animated:YES completion:nil];
-    }
-}
-
-- (UIView *)_topNonFLEXViewInView:(UIView *)view {
-    // 深度优先，返回最深的非 FLEX 叶子视图
-    for (UIView *sub in view.subviews.reverseObjectEnumerator) {
-        NSString *cls = NSStringFromClass([sub class]);
-        if ([cls hasPrefix:@"FLEX"] || [cls hasPrefix:@"FLEXing"] || [cls hasPrefix:@"FlexPatch"]) {
-            continue;
-        }
-        UIView *deeper = [self _topNonFLEXViewInView:sub];
-        if (deeper) return deeper;
-    }
-    NSString *selfCls = NSStringFromClass([view class]);
-    if ([selfCls hasPrefix:@"FLEX"] || [selfCls hasPrefix:@"FLEXing"] || [selfCls hasPrefix:@"FlexPatch"]) {
-        return nil;
-    }
-    return view;
 }
 
 // 从 action sheet / alert 的回调里直接 present 会撞上转场中间态：控制器还在

@@ -12,6 +12,7 @@
 #import "../Shared/FLEXingUIStyle.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingConfig.h"
+#import "../Shared/FLEXingShareCenter.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
@@ -174,6 +175,9 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, strong) FLEXingAppWheelView *appWheel;
 @property (nonatomic, copy) NSArray<FLEXingAppWheelItem *> *wheelItems;
 @property (nonatomic, copy) NSString *selectedBundleID;
+/// 本次运行期间出现过规则的 App：规则被全部删空后仍保留在滚轮里，
+/// 等管理 App 下次冷启动时自然消失（用户要求不要立刻从测试台消失）。
+@property (nonatomic, strong) NSMutableSet<NSString *> *sessionRetainedBundleIDs;
 @property (nonatomic, strong) UILabel *summaryLabel;
 /// bundleID → 规则内容指纹（见 FLEXingRuleChangeFingerprint）。
 /// 每次 reloadRules 重算并与上一轮比对：哪个 App 的指纹变了，就把滚轮切过去。
@@ -218,6 +222,11 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
 /// bundleID → (ruleUUID → 命中快照)，跨进程从各 App 容器读取。
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
+/// 命中统计 / 容器导入都跨进程扫文件，统一放后台，避免进页面或切前台卡顿。
+@property (nonatomic, assign) BOOL loadingHitStats;
+@property (nonatomic, assign) NSTimeInterval lastHitStatsLoadTime;
+@property (nonatomic, assign) BOOL importingContainerRules;
+@property (nonatomic, assign) NSTimeInterval lastContainerImportTime;
 
 - (void)setupHeaderView;
 - (void)toggleSortDescending;
@@ -227,6 +236,10 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 - (void)toggleFlexQuickControlHidden;
 - (void)rebuildWheel;
 - (void)wheelDidSelectIndex:(NSInteger)index;
+- (void)reloadRulesFromStore;
+- (void)applyInstallStatusesFromStats;
+- (void)scheduleContainerImportIfNeeded;
+- (void)scheduleHitStatsLoadIfNeeded;
 /// 切到指定 App 但保留当前关键词：用于「搜索命中在其它 App」时的跳转。
 - (void)switchToBundleKeepingQuery:(NSString *)bundleID;
 - (UIImage *)wheelIconForBundle:(NSString *)bundleID displayName:(NSString *)name;
@@ -247,6 +260,7 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
     self.iconCache = [NSMutableDictionary dictionary];
     self.placeholderIconCache = [NSMutableDictionary dictionary];
     self.loadingIconBundleIDs = [NSMutableSet set];
+    self.sessionRetainedBundleIDs = [NSMutableSet set];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64;
@@ -867,10 +881,32 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 /// 滚轮只包含「有规则的 App」，顺序按规则首次出现的顺序；
 /// 默认选中最后一条规则所属的 App（即最近添加规则的 App）。
 - (void)rebuildWheel {
-    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
-    // 滚轮覆盖所有「有规则的 App」，按规则首次出现的顺序排列。
+    // 保持上一轮滚轮顺序：规则被删空的 App 仍然留在原位，新 App 追加到末尾。
+    NSMutableSet<NSString *> *ruleBundles = [NSMutableSet set];
+    NSMutableArray<NSString *> *ruleOrder = [NSMutableArray array];
     for (FLEXingRule *rule in self.allRules) {
         NSString *bundleID = rule.bundleIdentifier ?: @"";
+        if (bundleID.length > 0 && ![ruleBundles containsObject:bundleID]) {
+            [ruleBundles addObject:bundleID];
+            [ruleOrder addObject:bundleID];
+        }
+    }
+
+    NSMutableSet<NSString *> *candidates = [NSMutableSet setWithSet:ruleBundles];
+    [candidates addObjectsFromArray:self.sessionRetainedBundleIDs.allObjects];
+
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    for (FLEXingAppWheelItem *item in self.wheelItems) {
+        NSString *bundleID = item.bundleIdentifier ?: @"";
+        if (bundleID.length == 0) continue;
+        if (![candidates containsObject:bundleID]) continue;
+        if ([ordered containsObject:bundleID]) continue;
+        [ordered addObject:bundleID];
+    }
+    for (NSString *bundleID in ruleOrder) {
+        if (![ordered containsObject:bundleID]) [ordered addObject:bundleID];
+    }
+    for (NSString *bundleID in self.sessionRetainedBundleIDs) {
         if (bundleID.length > 0 && ![ordered containsObject:bundleID]) [ordered addObject:bundleID];
     }
 
@@ -1010,22 +1046,35 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)reloadRules {
-    // 目标 App 的 FLEX 面板只能把规则写进它自己的沙盒，这里拉回共享列表统一管理。
-    // 导入内部以磁盘上的最新共享文件为基底：写共享成功则更新磁盘与内存，失败也保留
-    // 在内存里，保证这一屏立刻能看到；导入 0 条时再重载，以拾取其它进程的修改。
-    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
-    NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
-    if (imported > 0) {
-        NSLog(@"[FlexPatch] 已导入 %lu 条在目标 App 内新建的规则", (unsigned long)imported);
-    } else {
-        [store reloadFromDisk];
-    }
+    // 先用内存数据立即刷新，容器导入与命中统计全部转到后台，避免进页面卡顿。
+    [self reloadRulesFromStore];
+    [self scheduleContainerImportIfNeeded];
+}
 
+- (void)reloadRulesFromStore {
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
     self.allRules = [store allLocalRules] ?: @[];
-    self.hitStatsByBundle = [FLEXingHitStats loadAllStats];
-    // 注入侧回写的装载状态（hits.json 里的 status）回填到内存规则上，
-    // 列表才能显示「类未加载 / 方法不存在 / 签名不支持」，不用进目标 App 查。
-    // installStatus 是运行时诊断字段，不参与规则变更比较，回填不会触发「规则已变化」。
+    // 本次运行见过规则的 App 全部记住：规则删空后滚轮仍保留入口，
+    // 直到管理 App 下次冷启动才按「只显示有规则的 App」重新收敛。
+    if (!self.sessionRetainedBundleIDs) self.sessionRetainedBundleIDs = [NSMutableSet set];
+    for (FLEXingRule *rule in self.allRules) {
+        if (rule.bundleIdentifier.length > 0) {
+            [self.sessionRetainedBundleIDs addObject:rule.bundleIdentifier];
+        }
+    }
+    [self applyInstallStatusesFromStats];
+    // 必须在 rebuildWheel 之前判定：自动切换要改 selectedBundleID，
+    // 滚轮随后按它定位索引，否则会先按旧选中项渲染再跳，出现一次闪动。
+    [self detectRuleChangesAndAutoSelect];
+    [self rebuildWheel];
+    [self rebuildSections];
+    [self scheduleHitStatsLoadIfNeeded];
+}
+
+/// 注入侧回写的装载状态（hits.json 里的 status）回填到内存规则上。
+/// 只读当前缓存的统计，不做任何 IO。
+- (void)applyInstallStatusesFromStats {
+    if (self.hitStatsByBundle.count == 0) return;
     for (FLEXingRule *rule in self.allRules) {
         NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
         NSString *status = [hitEntry isKindOfClass:[NSDictionary class]] ? hitEntry[@"status"] : nil;
@@ -1033,11 +1082,53 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             rule.installStatus = status;
         }
     }
-    // 必须在 rebuildWheel 之前判定：自动切换要改 selectedBundleID，
-    // 滚轮随后按它定位索引，否则会先按旧选中项渲染再跳，出现一次闪动。
-    [self detectRuleChangesAndAutoSelect];
-    [self rebuildWheel];
-    [self rebuildSections];
+}
+
+/// 目标 App 的 FLEX 面板只能把规则写进它自己的沙盒，这里在后台拉回共享列表。
+- (void)scheduleContainerImportIfNeeded {
+    if (self.importingContainerRules) return;
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (self.lastContainerImportTime > 0 && now - self.lastContainerImportTime < 3.0) return;
+    self.importingContainerRules = YES;
+
+    __weak typeof(self) weakSelf = self;
+    [FLEXingRuleStore syncRulesInBackgroundWithCompletion:^(NSUInteger imported) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.importingContainerRules = NO;
+        strongSelf.lastContainerImportTime = CFAbsoluteTimeGetCurrent();
+        if (imported > 0) {
+            NSLog(@"[FlexPatch] 已导入 %lu 条在目标 App 内新建的规则", (unsigned long)imported);
+        }
+        [strongSelf reloadRulesFromStore];
+    }];
+}
+
+/// 命中统计要扫全部 App 容器，后台读取；2 秒内重复触发直接复用上次结果。
+- (void)scheduleHitStatsLoadIfNeeded {
+    if (self.loadingHitStats) return;
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (self.lastHitStatsLoadTime > 0 && now - self.lastHitStatsLoadTime < 2.0) return;
+    self.loadingHitStats = YES;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSDictionary *stats = [FLEXingHitStats loadAllStats] ?: @{};
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.loadingHitStats = NO;
+            strongSelf.lastHitStatsLoadTime = CFAbsoluteTimeGetCurrent();
+            strongSelf.hitStatsByBundle = stats;
+            [strongSelf applyInstallStatusesFromStats];
+            // 只刷新可见行，避免整表重载打断滚动。
+            NSArray<NSIndexPath *> *visibleRows = strongSelf.tableView.indexPathsForVisibleRows;
+            if (visibleRows.count > 0) {
+                [strongSelf.tableView reloadRowsAtIndexPaths:visibleRows
+                                            withRowAnimation:UITableViewRowAnimationNone];
+            }
+        });
+    });
 }
 
 /// 实时探知「哪个 App 的规则变动过」并自动把滚轮切到该 App。
@@ -1115,7 +1206,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)rulesDidSync:(NSNotification *)notification {
-    [self requestReload];
+    // AppDelegate 已在后台完成容器导入，这里只重读内存即可，避免重复扫容器。
+    [self reloadRulesFromStore];
 }
 
 - (void)rebuildSections {
@@ -1439,6 +1531,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         header.bundleID = nil;
         NSString *title = [self hasActiveFilter] ? @"当前 App 内没有匹配的规则" : @"当前规则";
         NSString *detail = nil;
+        // 规则被全部删空但 App 仍按本次会话保留：分组头继续显示该 App 名称，
+        // 避免用户以为 App 凭空消失。
+        if (![self hasActiveFilter] && self.selectedBundleID.length > 0) {
+            title = [self displayNameForBundle:self.selectedBundleID];
+            detail = @"0 条规则";
+        }
         if ([self hasActiveFilter] && self.crossAppHits.count > 0) {
             title = @"当前 App 内没有匹配，其它 App 有命中";
             detail = [NSString stringWithFormat:@"%lu 个应用 · 点行切换",
@@ -1522,6 +1620,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [weakSelf setAllRulesEnabled:NO forBundleID:bundleID];
     }];
 
+    UIAction *exportRules = [UIAction
+        actionWithTitle:@"导出该应用规则"
+                  image:[UIImage systemImageNamed:@"square.and.arrow.up"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf exportRulesForBundleID:bundleID appName:appName];
+    }];
+
     UIAction *deleteAll = [UIAction
         actionWithTitle:@"删除该应用全部规则"
                   image:[UIImage systemImageNamed:@"trash"]
@@ -1532,7 +1638,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     deleteAll.attributes = UIMenuElementAttributesDestructive;
 
     header.flexMenuButton.menu = [UIMenu menuWithTitle:appName
-                                              children:@[toggle, reverseOrder, enableAll, disableAll, deleteAll]];
+                                              children:@[toggle, reverseOrder, enableAll, disableAll, exportRules, deleteAll]];
 }
 
 /// 分组头「…」菜单：一次性启用 / 关闭该应用的全部规则，并合并落盘一次。
@@ -1587,6 +1693,59 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     [self exitSelectMode];
     [self reloadRules];
+}
+
+#pragma mark - 导出单个应用的规则
+
+- (NSString *)exportFileSlugForAppName:(NSString *)appName bundleID:(NSString *)bundleID {
+    NSString *raw = appName.length > 0 ? appName : (bundleID.length > 0 ? bundleID : @"App");
+    NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|\r\n\t "];
+    NSString *slug = [[raw componentsSeparatedByCharactersInSet:invalid] componentsJoinedByString:@"-"];
+    while ([slug containsString:@"--"]) {
+        slug = [slug stringByReplacingOccurrencesOfString:@"--" withString:@"-"];
+    }
+    slug = [slug stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"-."]];
+    if (slug.length > 40) slug = [slug substringToIndex:40];
+    return slug.length > 0 ? slug : @"App";
+}
+
+/// 分组头「…」→「导出该应用规则」：直接生成 JSON 并调起分享面板，快速分享给他人。
+- (void)exportRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {
+    NSArray<FLEXingRule *> *rules =
+        [[FLEXingRuleStore sharedStore] displayRulesForBundle:bundleID] ?: @[];
+    if (rules.count == 0) {
+        [self showAlert:@"没有规则" message:@"该应用当前没有可导出的规则。"];
+        return;
+    }
+
+    NSMutableArray *dictionaries = [NSMutableArray arrayWithCapacity:rules.count];
+    for (FLEXingRule *rule in rules) {
+        [dictionaries addObject:[rule toDictionary]];
+    }
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dictionaries
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:&error];
+    if (!data) {
+        [self showAlert:@"导出失败" message:error.localizedDescription ?: @"规则序列化失败。"];
+        return;
+    }
+
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"yyyyMMdd-HHmm";
+    NSString *stamp = [formatter stringFromDate:[NSDate date]];
+    NSString *fileName = [NSString stringWithFormat:@"FLEXingRules-%@-%@.json",
+                          [self exportFileSlugForAppName:appName bundleID:bundleID], stamp];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
+    if (![data writeToFile:path atomically:YES]) {
+        [self showAlert:@"导出失败" message:@"无法写入临时文件。"];
+        return;
+    }
+
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    FLEXingPresentShareMenu(self, self.view, @[fileURL], nil, @"导出应用规则", ^{
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    });
 }
 
 /// 分组头右侧的“…”是 UIControl，不能让整行的点击手势抢走它的触摸
@@ -1695,11 +1854,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
 
-    NSString *target = rule.layer == FLEXingRuleLayerL1
-        ? [NSString stringWithFormat:@"%@.%@", rule.className ?: @"?", rule.selector ?: @"?"]
-        : (rule.className ?: @"?");
+    NSString *className = rule.className ?: @"?";
+    // 有具体 selector 时显示「类名.selector」；没有则退回类名。
+    NSString *target = (rule.layer == FLEXingRuleLayerL1 && rule.selector.length > 0)
+        ? [NSString stringWithFormat:@"%@.%@", className, rule.selector]
+        : className;
 
-    // 标题只保留目标/自定义名称，值类型和动作放到副标题，减少首行噪音。
+    // 第一行名称；第二行值类型 + 具体 selector；第三行动作（及命中 / 条件 / 状态）。
     cell.textLabel.text = rule.name.length > 0 ? rule.name : target;
     cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     cell.textLabel.numberOfLines = 1;
@@ -1724,13 +1885,15 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     BOOL waiting = rule.enabled &&
         ([failure isEqualToString:@"classNotFound"] || [failure isEqualToString:@"queued"]);
 
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    [parts addObject:[NSString stringWithFormat:@"(%@) %@",
-                      FLEXingRuleValueTypeShortName(rule.valueType),
-                      FLEXingRuleActionDisplayName(rule.action)]];
-    if (rule.name.length > 0) [parts addObject:target];
+    // 第二行固定为「值类型 · 具体 selector」，不再和命中 / 条件混在同一行。
+    NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
+                            FLEXingRuleValueTypeShortName(rule.valueType), target];
 
-    // 命中统计 / 条件放在最前面：类名、方法名很长时单行副标题会把末尾截掉。
+    NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
+    if (rule.pinned) [thirdParts addObject:@"置顶"];
+    [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];
+
+    // 命中统计 / 条件 / 安装状态放在动作同一行，长内容由第二行承担。
     NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
     if (rule.enabled && [hitEntry isKindOfClass:[NSDictionary class]] &&
         ![hitEntry[@"statusOnly"] boolValue]) {   // statusOnly = 没装上，只有状态没有命中
@@ -1740,19 +1903,18 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                (long)hits,
                [FLEXingHitStats ageTextForLastHit:[hitEntry[@"last"] doubleValue]]]
             : @"本次未命中";
-        [parts addObject:hitText];
+        [thirdParts addObject:hitText];
     }
     // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
     NSString *conditionsText = rule.conditionsSummaryText;
     if (conditionsText.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
+        [thirdParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
     }
-    if (rule.pinned) [parts insertObject:@"置顶" atIndex:0];
+    [thirdParts addObject:FLEXingRuleLayerShortName(rule.layer)];
+    if (statusText.length > 0) [thirdParts addObject:statusText];
 
-    [parts addObject:FLEXingRuleLayerShortName(rule.layer)];
-    if (statusText.length > 0) [parts addObject:statusText];
-
-    cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@",
+                                 secondLine, [thirdParts componentsJoinedByString:@" · "]];
     cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor
         : (waiting ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor);

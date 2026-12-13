@@ -68,12 +68,6 @@ NSDictionary *FLEXingSettingsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingIsBundleEnabled(NSString *bundleIdentifier);
 BOOL FLEXingShouldAutoShowBundle(NSString *bundleIdentifier);
 BOOL FLEX4BetaGlobalAutoShowEnabled(void);
-NSArray<NSString *> *FLEX4BetaForceOpenBundleIdentifiers(void);
-BOOL FLEX4BetaIsForceOpenBundle(NSString *bundleIdentifier);
-BOOL FLEX4BetaSetForceOpenBundle(NSString *bundleIdentifier, BOOL enabled);
-NSArray<NSDictionary *> *FLEX4BetaForceOpenLaunchLogs(void);
-BOOL FLEX4BetaAppendForceOpenLaunchLog(NSString *bundleIdentifier, NSString *appName, NSString *event, NSString *detail);
-BOOL FLEX4BetaClearForceOpenLaunchLogs(void);
 NSString *FLEXingAdjustmentsForBundle(NSString *bundleIdentifier);
 BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL autoShow, NSString *adjustments);
 

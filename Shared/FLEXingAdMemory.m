@@ -403,6 +403,60 @@ BOOL FLEXingAdMemoryClearForBundle(NSString *bundleIdentifier) {
     return ok;
 }
 
+NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *FLEXingAdMemoryAllBundleSummaries(void) {
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *ads = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *not = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *exports = [NSMutableDictionary dictionary];
+
+    for (NSString *path in FLEXingAdMemoryPaths()) {
+        NSDictionary *all = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![all isKindOfClass:NSDictionary.class]) continue;
+
+        for (NSString *bundleID in all) {
+            if (![bundleID isKindOfClass:NSString.class] || bundleID.length == 0) continue;
+            NSDictionary *record = all[bundleID];
+            if (![record isKindOfClass:NSDictionary.class]) continue;
+
+            NSDictionary *recordAds = record[kAdMemoryAdsKey];
+            if ([recordAds isKindOfClass:NSDictionary.class] && recordAds.count > 0) {
+                NSMutableSet *set = ads[bundleID] ?: [NSMutableSet set];
+                [set addObjectsFromArray:recordAds.allKeys];
+                ads[bundleID] = set;
+            }
+
+            NSDictionary *recordNot = record[kAdMemoryNotKey];
+            if ([recordNot isKindOfClass:NSDictionary.class] && recordNot.count > 0) {
+                NSMutableSet *set = not[bundleID] ?: [NSMutableSet set];
+                [set addObjectsFromArray:recordNot.allKeys];
+                not[bundleID] = set;
+            }
+
+            NSDictionary *recordExports = record[kAdMemoryExportsKey];
+            if ([recordExports isKindOfClass:NSDictionary.class] && recordExports.count > 0) {
+                NSMutableSet *set = exports[bundleID] ?: [NSMutableSet set];
+                [set addObjectsFromArray:recordExports.allKeys];
+                exports[bundleID] = set;
+            }
+        }
+    }
+
+    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+    [bundles addObjectsFromArray:ads.allKeys];
+    [bundles addObjectsFromArray:not.allKeys];
+    [bundles addObjectsFromArray:exports.allKeys];
+
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *result =
+        [NSMutableDictionary dictionaryWithCapacity:bundles.count];
+    for (NSString *bundleID in bundles) {
+        result[bundleID] = @{
+            @"ads": @(ads[bundleID].count),
+            @"not": @(not[bundleID].count),
+            @"exports": @(exports[bundleID].count),
+        };
+    }
+    return result;
+}
+
 NSString *FLEXingAdMemorySummary(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return @"未学习";
     NSUInteger confirmed = FLEXingAdMemoryConfirmedClasses(bundleIdentifier).count;

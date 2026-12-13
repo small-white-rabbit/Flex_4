@@ -205,7 +205,9 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
-    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"RuleCell"];
+    // 规则行改为三行（名称 / 值类型+selector / 动作），需要自适应行高。
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 76;
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ConfigCell"];
 
     // 下拉刷新：目标 App 里跑完一轮后，手动拉一下就能刷新命中统计。
@@ -329,7 +331,11 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     }
 
     // ── section 1：规则列表（原逻辑）────────────────────────────────────────
-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"RuleCell" forIndexPath:indexPath];
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"RuleCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"RuleCell"];
+    }
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessoryView = nil;
 
@@ -345,32 +351,44 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
                          rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
 
+    NSString *className = rule.className ?: @"?";
+    // 有具体 selector 时显示「类名.selector」；没有则退回类名。
+    NSString *target = (rule.layer == FLEXingRuleLayerL1 && rule.selector.length > 0)
+        ? [NSString stringWithFormat:@"%@.%@", className, rule.selector]
+        : className;
     NSString *baseName = rule.name.length > 0 ? rule.name :
-        [NSString stringWithFormat:@"[%@] %@", layerTag, rule.selector ?: rule.className ?: @"未命名"];
-    cell.textLabel.text = [NSString stringWithFormat:@"(%@)%@",
-                           FLEXingRuleValueTypeShortName(rule.valueType), baseName];
+        [NSString stringWithFormat:@"[%@] %@", layerTag, target];
+    // 第一行名称；第二行值类型 + 具体 selector；第三行动作（及命中 / 条件 / 状态）。
+    cell.textLabel.text = baseName;
+    cell.textLabel.numberOfLines = 1;
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
 
     // 状态显示（统一走文案映射，避免这里显示 installed、别处显示已安装）
     NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
-    NSMutableArray<NSString *> *detailParts = [NSMutableArray array];
-    // 命中统计放最前面：单行副标题很长时也不会被截断。
+    NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
+                            FLEXingRuleValueTypeShortName(rule.valueType), target];
+    NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
+    if (rule.pinned) [thirdParts addObject:@"置顶"];
+    [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];
     if (rule.enabled && rule.hitCount >= 0) {
         NSString *hitText = rule.hitCount > 0
             ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
                (long)rule.hitCount, FLEXingHitAgeText(rule.lastHitTime)]
             : @"本次未命中";
-        [detailParts addObject:hitText];
+        [thirdParts addObject:hitText];
     }
-    [detailParts addObject:layerTag];
-    [detailParts addObject:status];
     // 带条件的规则在列表里标出来，避免"没生效"时还要进详情看原因。
     // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
     NSString *conditionsText = rule.conditionsSummaryText;
     if (conditionsText.length > 0) {
-        [detailParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
+        [thirdParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
     }
-    if (rule.pinned) [detailParts insertObject:@"置顶" atIndex:0];
-    cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
+    [thirdParts addObject:layerTag];
+    if (status.length > 0) [thirdParts addObject:status];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@",
+                                 secondLine, [thirdParts componentsJoinedByString:@" · "]];
+    cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    cell.detailTextLabel.numberOfLines = 2;
 
     // 颜色：置顶橙色 + 浅橙底；已安装正常色，禁用灰，错误红
     if (rule.pinned && rule.enabled) {

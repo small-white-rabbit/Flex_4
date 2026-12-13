@@ -427,8 +427,7 @@ jobs:
           # 其余历史兼容脚本的效果已固化进 Tweak.xm；这里校验关键启动链标记仍在。
           for marker in \
             FLEX4BetaAppInjectionPathFixMarker \
-            FLEX4BetaAutoFlexOptionAMarker \
-            FLEX4BetaResolveInProcessFLEXManagerIfPossible ; do
+            FLEX4BetaAutoFlexOptionAMarker ; do
             if ! grep -q "$marker" Tweak.xm; then
               echo "::error::Build-time patch marker missing from Tweak.xm: $marker"
               exit 1

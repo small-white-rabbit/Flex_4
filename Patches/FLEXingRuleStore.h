@@ -165,6 +165,10 @@ FOUNDATION_EXPORT NSString *FLEXingRuleMethodIndexKey(NSString * _Nullable class
 /// 导入共享列表（按去重键合并），导入成功后删除沙盒副本。返回导入条数。
 + (NSUInteger)importRulesFromApplicationContainers;
 
+/// 后台串行导入容器规则，避免主线程扫描所有 App 容器。
+/// 导入为 0 时回读磁盘以拾取其它进程直接写入共享文件的改动；completion 回到主线程。
++ (void)syncRulesInBackgroundWithCompletion:(void (^ _Nullable)(NSUInteger imported))completion;
+
 /// 所有目标 App 容器里的规则文件路径（manager 侧扫描命中统计/诊断时复用）。
 + (NSArray<NSString *> *)applicationContainerRulePaths;
 

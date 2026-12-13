@@ -141,6 +141,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
 	FLEXingManager/FLEXingAdFamilyMemoryViewController.m \
+	FLEXingManager/FLEXingAdMemoryCenterViewController.m \
 	FLEXingManager/FLEXingUsageViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \

@@ -640,6 +640,10 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<FLEXingReclaimTarget *> *> *archivedTargets;
 /// 延迟规则（L2/L3，待视图出现时匹配）
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *deferredRules;
+/// className → 该类的延迟规则桶：视图入窗时只取自己类别的规则，避免每视图全量遍历。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *deferredRulesByClass;
+/// 已注册延迟规则的 UUID，O(1) 去重。
+@property (nonatomic, strong) NSMutableSet<NSString *> *deferredRuleUUIDs;
 /// 视图规则命中统计（ruleUUID → 次数 / CFD 时间戳），与 L1 一起用于跨进程展示。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *ruleHitCounts;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *ruleLastHitTimes;
@@ -692,6 +696,8 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     self = [super init];
     _archivedTargets = [NSMutableDictionary dictionary];
     _deferredRules   = [NSMutableArray array];
+    _deferredRulesByClass = [NSMutableDictionary dictionary];
+    _deferredRuleUUIDs = [NSMutableSet set];
     _ruleHitCounts   = [NSMutableDictionary dictionary];
     _ruleLastHitTimes = [NSMutableDictionary dictionary];
     _lock            = [NSLock new];
@@ -1381,27 +1387,56 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 // ─── 延迟规则注册 ─────────────────────────────────────────────────────────────
 
 - (void)registerDeferredRule:(FLEXingRule *)rule {
+    NSString *uuid = rule.ruleUUID ?: @"";
     [_lock lock];
-    // 以 ruleUUID 去重
-    for (FLEXingRule *r in _deferredRules) {
-        if ([r.ruleUUID isEqualToString:rule.ruleUUID]) {
-            [_lock unlock];
-            return;
-        }
+    // 以 ruleUUID 去重（O(1)），避免规则多时每次注册都线性扫数组。
+    if (uuid.length > 0 && [_deferredRuleUUIDs containsObject:uuid]) {
+        [_lock unlock];
+        return;
     }
     [_deferredRules addObject:rule];
+    if (uuid.length > 0) [_deferredRuleUUIDs addObject:uuid];
+    NSString *className = rule.className;
+    if (className.length > 0) {
+        NSMutableArray<FLEXingRule *> *bucket = _deferredRulesByClass[className];
+        if (!bucket) {
+            bucket = [NSMutableArray array];
+            _deferredRulesByClass[className] = bucket;
+        }
+        [bucket addObject:rule];
+    }
     [_lock unlock];
 }
 
 - (void)unregisterDeferredRule:(FLEXingRule *)rule {
+    NSString *uuid = rule.ruleUUID ?: @"";
     [_lock lock];
-    [_deferredRules filterUsingPredicate:[NSPredicate predicateWithFormat:@"ruleUUID != %@", rule.ruleUUID]];
+    if (uuid.length > 0) {
+        for (NSInteger i = (NSInteger)_deferredRules.count - 1; i >= 0; i--) {
+            if ([_deferredRules[(NSUInteger)i].ruleUUID isEqualToString:uuid]) {
+                [_deferredRules removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+        [_deferredRuleUUIDs removeObject:uuid];
+    }
+    NSString *className = rule.className;
+    NSMutableArray<FLEXingRule *> *bucket = className.length > 0 ? _deferredRulesByClass[className] : nil;
+    if (bucket) {
+        for (NSInteger i = (NSInteger)bucket.count - 1; i >= 0; i--) {
+            if ([bucket[(NSUInteger)i].ruleUUID isEqualToString:uuid]) {
+                [bucket removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+        if (bucket.count == 0) [_deferredRulesByClass removeObjectForKey:className];
+    }
     [_lock unlock];
 }
 
 - (void)unregisterAllDeferredRules {
     [_lock lock];
     [_deferredRules removeAllObjects];
+    [_deferredRulesByClass removeAllObjects];
+    [_deferredRuleUUIDs removeAllObjects];
     [_lock unlock];
 }
 
@@ -1463,13 +1498,14 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 - (void)applyDeferredRulesToView:(UIView *)view {
     if (!view) return;
 
-    [_lock lock];
-    NSArray<FLEXingRule *> *rules = [_deferredRules copy];
-    [_lock unlock];
-    if (rules.count == 0) return;
-
     NSString *className = NSStringFromClass(view.class);
     if (className.length == 0) return;
+
+    // 按 className 取桶：每个视图只遍历自己类别的规则，而不是全部 L2/L3 规则。
+    [_lock lock];
+    NSArray<FLEXingRule *> *rules = [_deferredRulesByClass[className] copy];
+    [_lock unlock];
+    if (rules.count == 0) return;
 
     NSMutableSet<NSString *> *appliedUUIDs = objc_getAssociatedObject(view, kFLEXingAppliedRuleUUIDsKey);
 

@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
-[![Version](https://img.shields.io/badge/version-2.2.0-green)](control)
+[![Version](https://img.shields.io/badge/version-2.3.0-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
@@ -59,7 +59,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - 内置 FLEX4（基于 [FLEXTool/FLEX](https://github.com/FLEXTool/FLEX)），按 App 决定是否加载，支持窗口就绪 / 首次手势两种 UI 加载时机。
 - 三指长按屏幕约 0.5 秒呼出 FLEX 面板；也可以配置为进入 App 自动打开。
 - 可直接在 FLEX 面板中查看视图层级、选取元素、创建规则；视图树选中高亮与快照空窗口崩溃修复由构建期补丁提供。
-- FLEX Globals 里并列注册五个入口：`FlexPatch 规则`、`FlexPatch — 导出AI分析包`、`FlexPatch — 对当前视图创建规则`、`FlexPatch — 识别诊断`、`FlexPatch — 规则检查`；FLEX 底部工具栏新增 `ads` 按钮进入全局广告探索。
+- FLEX Globals 里并列注册四个入口：`FlexPatch 规则`、`FlexPatch — 导出AI分析包`、`FlexPatch — 识别诊断`、`FlexPatch — 规则检查`；FLEX 底部工具栏新增 `ads` 按钮进入全局广告探索。
 - **统一外观（与宿主 App 解耦）**：FLEX 是注入进目标 App 的，宿主进程里的 `UIAppearance` 全局设置（`UILabel` 字体、`UIBarButtonItem` 前景色、全局 `tintColor`、透明导航栏 appearance）会把 FLEX 面板里的文字换成 App 的自定义字体，甚至让「全选 / 批量 / 全部 / 添加所选」这类按钮变成透明。现在这些按钮统一为固定系统字体（普通 15 medium / Done 15 semibold）+ 统一色板（与 `FLEXColor` 一致的系统蓝 / labelColor），并显式写死 normal / highlighted / disabled 等全状态 `titleTextAttributes`；导航栏与工具栏使用独立的 iOS 13+ `UINavigationBarAppearance` / `UIToolbarAppearance`（明确不透明底色），FLEX 窗口内文本再做字体族归一与透明色兜底，宿主 App 自身的 UI 一律不改动。实现集中在 `Shared/FLEXingUIStyle.h`（纯 `static inline` 头文件，零编译单元 / 零链接符号）；新增按钮时调用 `FLEXingStyleBarButtonItem(item, nil)`，新增页面时在 `viewDidLoad` / `viewWillAppear` 调用 `FLEXingApplyUniformAppearance(self)`。
 - **提示与二次确认**：`Shared/FLEXingNoticePanel`（`FLEXingShowNotice` / `FLEXingShowConfirm`）用自绘不透明卡片 + 独立 `UIWindowLevelAlert + 100` 窗口，绕开「系统 `UIAlertController` 在 FLEX 透明窗口上只剩几个字」和「广告 SDK 悬浮窗层级更高盖住弹窗」两个问题；需要输入框的场景仍用系统 alert。
 
@@ -76,7 +76,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **全局广告探索（ads）**：一次性扫描全部窗口的视图树，按 14 维组权重评分，只把高置信项列入清单，一键清扫并落盘为按 App 隔离的持久规则；详见 [全局广告探索](#全局广告探索)。
 - **启动 / 插屏备用跳过**：默认关闭的可选开关，冷启动 10 秒窗口内以事件钩子 + 有界扫描识别并触发跳过控件，成功后记住坐标供下次抢跑；详见 [启动广告备用跳过与位置记忆](#启动广告备用跳过与位置记忆)。
 - **信息流广告**：广告标记 getter 覆盖（`isAd` / `isAdvertisement` / `isPromoted` 等）、数据层广告数组过滤（`FilterAdItems`，Swift 模型不支持 KVC 时按模型类名兜底）、共用 Cell 场景只坍陷 `contentView` 而不写 `hidden` / `alpha`，避免复用带走状态。
-- **广告类族记忆（自学习 + 可撤销）**：自动判定一定会有判歪的时候，尤其是数据层删条目这种重动作，所以这套判定不是单向的。插件把「已经证实是广告的类」写在**目标 App 自己的容器**里（`Library/Preferences/…admemory.plist`，注入进程写自己的容器，不碰共享配置）：来源只有两类——类名硬证据（数据层确实剔掉过广告条目）、或你在这页手动标记。**批量测试时加的规则不算证据**（那类规则常常连作用都不确定，拿它扩宽自动判定会把误判固化成长期结论）。下次同一个广告位换样式子类（大图 / 竖图 / 视频 / 图集 / 各渠道变体）时，**按类族（父链）直接命中**，不再依赖类名词表。反向的白名单优先级最高：单 App 设置「Hook 与加载 → 广告类族记忆」里可以把任何一族标为「这不是广告」，之后视图层与数据层都不再碰它，撤销即时生效、可再撤销。
+- **广告类族记忆（自学习 + 可撤销）**：自动判定一定会有判歪的时候，尤其是数据层删条目这种重动作，所以这套判定不是单向的。插件把「已经证实是广告的类」写在**目标 App 自己的容器**里（`Library/Preferences/…admemory.plist`，注入进程写自己的容器，不碰共享配置）：来源只有两类——类名硬证据（数据层确实剔掉过广告条目）、或你在这页手动标记。**批量测试时加的规则不算证据**（那类规则常常连作用都不确定，拿它扩宽自动判定会把误判固化成长期结论）。下次同一个广告位换样式子类（大图 / 竖图 / 视频 / 图集 / 各渠道变体）时，**按类族（父链）直接命中**，不再依赖类名词表。反向的白名单优先级最高：设置「记忆 → 广告类族记忆」里可以把任何一族标为「这不是广告」，之后视图层与数据层都不再碰它，撤销即时生效、可再撤销。
 - **识别诊断（几 KB 的判定证据）**：广告漏判时不用再导几十 MB 的分析包。FLEX → Globals →「FlexPatch — 识别诊断」会把这次运行的三件事打成一份小 JSON：哪些类被当成广告处理了（含祖先链）、数据出口接管了几个 / 剔掉几条 / 出口有没有「接管了却一条没剔」、以及**类名不含广告语义却被规则藏掉的类**（词表缺口最强的线索）。整份报告只有判定证据、不含完整视图树。
 - **规则检查（命中 ≠ 有效）**：规则列表里的「命中 N 次」只说明钩子匹配上了，不代表广告真的消失。这一页在每次视图层命中后 0.6 秒回看一眼那个视图，给出三种结论：**有效**（看不见了、也没留空白）、**空白**（藏住了但列表行还占着高度——`hidden` 只影响绘制，行高由 delegate / layout 决定）、**无效**（命中后仍看得见，多半被列表复用重新显示）。判为空白 / 无效时会再等 2.4 秒复查一次，占位自愈把行收掉就改判有效，不会把已经修好的报成问题。只观察、不改视图；问题优先排序，点进去能看到这条规则到底做了什么、藏掉的是不是广告类。批量加过一堆说不清作用的规则时，用它把「真的在干活」和「什么都没改变」分开。FLEX 全局菜单第 5 个入口，管理 App「设置 → 数据与诊断 → 规则检查」可跨 App 看落盘结果。有两处判定会让结论反过来，现已修正：宿主行从视图**自身**开始找（`隐藏 XXCell` 这类规则原本会被误报「有效」，实际留着整行空白）；复查时若 cell 已复用成别的 indexPath，按「未判定」记，不再把复用后的可见当成「规则无效」。管理 App 的「清除」现在会真正删掉目标 App 容器里的落盘文件。
 - **信息流广告数据层过滤**：比隐藏更彻底的一层——直接把「喂给列表的数组」里的广告条目剔掉，列表根本不会为它建行（也就没有空白占位、没有隐藏后被复用的时序问题）。不认具体 App 的类名，启动时在后台枚举运行时类，接管几类「返回数组」的列表数据出口：`IGListBindingSectionController` 的 `sectionController:viewModelsForObject:`（item 级）、`IGListAdapterDataSource` 的 `objectsForListAdapter:`（section 级）、以及业务列表适配器的 `generate*ListViewData:`（虎扑 `HPADBaseRowViewModelAdapter`）。判据只认硬证据：驼峰边界上的 `AD` 整词（`HCMainListADViewModel` / `GDTNativeAd`）与广告 SDK 前缀（`HCAD` / `GDT` / `BUAD` / `CSJ` / `Pangle` / `Noah` / `Sigmob` …），**刻意不用 `recommend` / `banner` / `sponsor` 这类宽松词**——那一层是「选锚点」，判错只影响一条规则；这里删对象，判宽了会把正常推荐条目整屏删光。返回非数组（或数组里没有广告）一律原样返回，保持对象身份。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
@@ -118,11 +118,11 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
   **跨语言符号链接**：`.m`（C 链接）与 `.xm`（C++ 链接）跨编译单元引用自由函数时，声明与定义需要 `extern "C"` 包裹，否则名字修饰不一致导致 undefined symbols。已对 `FLEXingShowNotice` / `FLEXingShowConfirm`、`FLEXingSetPatchRulesActive`、`FLEXingFLEXUIDidBecomeAvailable`、`FLEXingInstallStatusBarEntryHooksOnce` 等跨语言引用统一处理，写法与 `FLEXingConfig.h` / `FLEXingAppConfig.h` 一致；`FLEXingProcessIdentity.h` 全是 `static inline`（不产生外部符号）。
 
-  **采集页与诊断的几处修正**：采集页进度定时器用 `timerWithTimeInterval:`（不自动入 RunLoop）只手动加一次 CommonModes，避免 default 与滚动 tracking 下每周期触发两次让「已用时」走得飞快、20 秒上限提前命中。海报拦截 `shouldSuppressViewController` 装在 `UIViewController` 上、每次 present 都判，改用 `class_getName` 的 C 字符串做大小写不敏感子串匹配（类名是纯 ASCII），热路径零分配。启动诊断 trace 有总开关 `FLEXingDiagnosticsEnabled`（默认开、进程内缓存、运行中切换下次冷启动生效；沙盒 App 读不到共享偏好时按默认开），关闭时 `FLEXingTraceLaunch` 零 IO 直接返回，设置页「数据与诊断」末尾有对应开关。
+  **采集页与诊断的几处修正**：采集页进度定时器用 `timerWithTimeInterval:`（不自动入 RunLoop）只手动加一次 CommonModes，避免 default 与滚动 tracking 下每周期触发两次让「已用时」走得飞快、20 秒上限提前命中。海报拦截 `shouldSuppressViewController` 装在 `UIViewController` 上、每次 present 都判，改用 `class_getName` 的 C 字符串做大小写不敏感子串匹配（类名是纯 ASCII），热路径零分配。启动诊断 trace 默认开启，管理 App「设置 → 数据与诊断 → 注入诊断」可查看、复制和清空。
 
   **注入范围、Hook 写法与越狱兼容**：`Tweak.xm` / `SpringBoard.xm` 的 `%hook` 全部收进 `%group`，`%ctor` 第一条语句判分享进程并直接返回，其余钩子只在通过准入门禁后由幂等的 `…HooksOnce` 函数 `%init`（重复 `%init` 会让 `%orig` 指向自身而无限递归），FLEX 延迟载入路径也走这些入口。WKWebView init 替换放在 `+initialize` 之后的 `armHooksIfAllowed`，进程范围（`.appex` / `PlugIns` / `.xpc` / 未授权 bundle）由 `Shared/FLEXingProcessIdentity.h` 统一判定，注入侧与管理侧共用语义。热重载与停机全部回主线程：规则重载后台只读盘 + 分类、主线程翻转钩子，`FLEXingPullPosterGuard` / `FLEXingPlaceholderHealer` / `FLEXingViewEngine` 的 stop / 还原钩子自动切主线程；钩子入口把原始 IMP 读进局部变量再调用，持久规则查表放进 `_lock`。注入进程绝不 read-modify-write 共享偏好：启动日志、元素选取消费、启动守卫状态都写本进程容器 `~/Library/Preferences/`，安全模式带 10 分钟自动过期（`safeModeEnteredAt`），避免沙盒里首次写失败被当成反复崩溃锁死。Hook 写法上，`OBJC_ASSOCIATION_ASSIGN` 裸挂视图改弱引用盒，`object_getIvar` 解引用改 KVC + `@try`，给类装方法先 `class_addMethod` 再替换、绝不改到父类，广告 SDK 预设校验用 `class_copyMethodList` 沿父链比对（不触发 `+initialize`），dyld 新镜像回调去抖 0.3 秒、挂起规则不设重试上限。越狱兼容上，`postinst` 优先 `uicache -p /Applications/FLEXingManager.app` 精确注册（失败才回退 `-a`），`lsd` / `SpringBoard` 用 SIGTERM 而非 `-9`，探测 `JBROOT`、每步失败原因打到 stderr；`Makefile` 打包前核对 `control` 的 `Architecture` 与 scheme 一致。
 
-  **准入判据与 F6 护栏**：`Force Open` 不当补丁授权，补丁只走 `Applications` 条目；`Force Open` 过又没动过开关的 App 仍走 `Enabled` 兜底被准入。trace 的 `settings` 带 `admitReason=`（`granted:PatchesEnabled` / `denied:Enabled=NO` …），首页只列已准入的 App。F6 自愈在冷启动与热重载两条路径都改成有启用规则才启动、规则清空即 stop 并还原尺寸钩子，模块内部还有自己的规则闸（`_bundleHasEnabledRules`，启动时判一次、每 3s 复查）。判据上，加载中豁免（子树有 `UIActivityIndicatorView` / `UIRefreshControl`、正在运行的图层动画、或类名带 skeleton/shimmer/loading/placeholder 的行）一律放行 —— 这类「整行看不到内容」是内容还没到，收掉它会让分页阈值与插入记账错位；单容器坍陷上限 12 行；表格空更新在拖动 / 惯性期延后到停稳后重试，避免搅乱 UIKit 批量更新事务。诊断新增 `ruleGate`（`passed` / `stops`）与 `guards`（`loadingSkips` / `rowLimitHits` / `maxConfirmedRowsPerContainer`）。
+  **准入判据与 F6 护栏**：补丁只走 `Applications` 条目；历史 Force Open 勾选写入的 `Enabled` 仍走兜底准入。trace 的 `settings` 带 `admitReason=`（`granted:PatchesEnabled` / `denied:Enabled=NO` …），首页只列已准入的 App。F6 自愈在冷启动与热重载两条路径都改成有启用规则才启动、规则清空即 stop 并还原尺寸钩子，模块内部还有自己的规则闸（`_bundleHasEnabledRules`，启动时判一次、每 3s 复查）。判据上，加载中豁免（子树有 `UIActivityIndicatorView` / `UIRefreshControl`、正在运行的图层动画、或类名带 skeleton/shimmer/loading/placeholder 的行）一律放行 —— 这类「整行看不到内容」是内容还没到，收掉它会让分页阈值与插入记账错位；单容器坍陷上限 12 行；表格空更新在拖动 / 惯性期延后到停稳后重试，避免搅乱 UIKit 批量更新事务。诊断新增 `ruleGate`（`passed` / `stops`）与 `guards`（`loadingSkips` / `rowLimitHits` / `maxConfirmedRowsPerContainer`）。
 
   **统一停机与恢复路径**：撤销授权、安全模式、全部卸载三条路径共用一份 `_teardownAllModules` 清单（卸 L1/L2/L3、关网络层、停自愈 / 兜底隐藏 / 数据层过滤 / 海报拦截 / 命中统计、清 onViewAppear 队列）；安全模式先判先退、一个模块都不启动，热重载也判安全模式。视图层只做 `hidden`、被藏出来的高度只有 F6 会收，两者同门槛启动、同门槛停止、模块内部各有规则闸（`FLEXingRuleStore hasEnabledRulesForBundle:` 统一口径）。F6 的 stop / 卸载后要把收掉的行「长回去」，统一走 `_requestInvalidate:`（保证主线程 + 容器在窗口上，表格空更新滚动中延后 + `@try`），不从后台串行队列直接 `beginUpdates/endUpdates`／`invalidateLayout`。网页广告钩子的进程范围加闸：`.appex` / `PlugIns` / `Extensions` / `.xpc` / 未授权 bundle 一概不装。`flexpatchRulesActive` 按「授权 + 非安全模式 + 确有启用规则」三条件计算，并通过 weak 回调 `FLEXingSetPatchRulesActive(BOOL)` 在热重载 / 卸载时同步翻转。
 
@@ -130,7 +130,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
   **不做通用整页跳过（铁律）**：判断「这一页是广告页」只能靠 App 私有方法名 / getter 词表 / 广告类名猜（F6 能通用是因为它完全不认广告、不认 App，只判 UIKit 结构），整页广告两轮实测都没修好。更严重的是后台串行队列遍历 `objc_getClassList` 并逐类调 `class_getInstanceMethod` 会触发 `resolveInstanceMethod:` / `+initialize`，导致启动期 `EXC_BAD_ACCESS` 与 `dispatch_once` 互等的 watchdog 超时；该模块已彻底删除，只保留纯采集、无 hook 的 `fullPageAdSlots` 诊断及其「结构性留白」结论。**铁律**：后台线程绝不对全类表调 `class_getInstanceMethod`；安全替代是 `objc_getClassList` 只取类指针 + 字符串过滤 + `class_copyMethodList` 比对方法名。可行的只有两条不通用方向：针对具体 App 的页序列做定向数据层剔除，或停用「隐藏该整页广告视图」的规则让广告正常渲染（拿不掉页槽位时，显示广告至少比翻到整页空白好）；插件不自动停用或改写任何旧规则。
 
-  **显式准入（规则侧 opt-in）**：`FLEXingIsPatchesEnabled` 对 `Applications` 里没有条目的 bundle 不再默认返回 `YES` —— 否则每个被注入的 UIKit 进程都会跑完整规则安装链（后台全类表扫描、hook、通知监听），哪怕用户从没勾选过它、也没有任何规则，这正是崩溃能波及多个 App 的根本放大器。`FLEXingIsBundleAdmittedForPatches` 的判据：`ForceOpen` 例外 → `Applications` 无条目 = 拒绝 → 显式 `PatchesEnabled` 优先 → 否则看应用加载勾选 `Enabled` → 都没有则拒绝。`%ctor` 的 `currentBundleAllowsPatches`、`installForCurrentBundle`、`_performReloadRules`、`_flushOnViewAppearQueue`、`FLEXingPullPosterGuard` 五处统一改用它；未授权 App 在 `%ctor` 走 `skip.disabled` 直接 return，连 libFLEX 都不 dlopen。兼容上，管理 App 启动与首页刷新各做一次 `FLEXingRegisterBundlesForPatches` 迁移，把「有规则但 `Applications` 无条目」的 bundle 补登记为 `{Enabled:NO, AutoShow:NO, PatchesEnabled:YES}`（只补不覆盖、不改变 FLEX 面板行为），保证升级后旧规则不失效。勾选 = 用户显式授权；取消勾选会同时关掉 `PatchesEnabled`（无规则分支）彻底停用。首页右侧开关是「规则开关」，与应用加载页的 FLEX 面板开关是两回事。
+  **显式准入（规则侧 opt-in）**：`FLEXingIsPatchesEnabled` 对 `Applications` 里没有条目的 bundle 不再默认返回 `YES` —— 否则每个被注入的 UIKit 进程都会跑完整规则安装链（后台全类表扫描、hook、通知监听），哪怕用户从没勾选过它、也没有任何规则，这正是崩溃能波及多个 App 的根本放大器。`FLEXingIsBundleAdmittedForPatches` 的判据：`Applications` 无条目 = 拒绝 → 显式 `PatchesEnabled` 优先 → 否则看应用加载勾选 `Enabled` → 都没有则拒绝。`%ctor` 的 `currentBundleAllowsPatches`、`installForCurrentBundle`、`_performReloadRules`、`_flushOnViewAppearQueue`、`FLEXingPullPosterGuard` 五处统一改用它；未授权 App 在 `%ctor` 走 `skip.disabled` 直接 return，连 libFLEX 都不 dlopen。兼容上，管理 App 启动与首页刷新各做一次 `FLEXingRegisterBundlesForPatches` 迁移，把「有规则但 `Applications` 无条目」的 bundle 补登记为 `{Enabled:NO, AutoShow:NO, PatchesEnabled:YES}`（只补不覆盖、不改变 FLEX 面板行为），保证升级后旧规则不失效。勾选 = 用户显式授权；取消勾选会同时关掉 `PatchesEnabled`（无规则分支）彻底停用。首页右侧开关是「规则开关」，与应用加载页的 FLEX 面板开关是两回事。
 
 - **下拉海报广告拦截**：下拉刷新越过阈值后弹出的全屏海报广告（虎扑推荐页 `HCADManager.HCPullPosterADV2ViewController`，自带「摇一摇」跳转）会被直接拦掉——刷新保留，广告不展示。两层拦截：类级把 `showFromViewWithSourceView:` 变成空实现，另有 `presentViewController:animated:completion:` 兜底，类还没加载也拦得住；拦下后调用广告自己的 `closeClosure`，让下拉头 / 刷新态正常复原。跟随「去广告 / Hook 规则」总开关，关掉补丁就不拦。
 - **网页广告**：WKWebView DOM 坐标探测生成精确 CSS 选择器 + document-start UserScript / evaluate 双路径隐藏；**进程启动 3 秒内绝不调用 `evaluateJavaScript:`**（已验证的崩溃防护）。域名拦截动作与自定义域名设置入口已下线，只为兼容旧规则保留枚举与 API，不再注册任何拦截；详见 [网页广告](#网页广告)。
@@ -168,7 +168,7 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 - **应用设置**：FLEX 状态、自动打开 FLEX、Hook 引擎策略、FLEX UI 加载时机、单 App 备用跳过开关与「清除本 App 跳过位置」、单 App 列表占位自愈开关、该应用全部规则、备注；右上角「+」直接启动目标 App。
 - **测试台**：顶部 App 图标滚轮只列出有规则的 App，首次进入停在最后一条规则所属的 App；**正中间的图标才是选中项**，App 多时首尾相接循环滚动，少时整组居中对称平铺；再点一次已选中的图标直接启动该 App。此后按**规则内容指纹**实时感知「哪个 App 的规则刚变过」并自动切过去（无论变动来自本页、应用设置页、导入还是目标 App 内新建），概况行会说明「已自动切到本 App」几秒；搜索中 / 多选编辑中不抢焦点。滚轮下方有可收起的 FLEX 快速开关（与首页的 FLEX 状态共用配置）。下方的规则列表只显示该 App 的规则，默认展开；导航栏搜索框常驻且只在当前选中 App 的规则内检索，切换 App 会清空关键词——**当前 App 0 命中但其它 App 有命中时**，空态会直接列出那些 App，点一行就切过去且保留当前关键词。每个 App 分组头右侧的「…」菜单可**收纳该组 / 倒序显示规则 / 删除该 App 全部规则**：倒序时非置顶规则按添加倒序排列（最新加的排最前，置顶仍固定最上），带勾选态且自动记忆，下次进入沿用。左滑规则可**创建副本或删除**，置顶也在左滑菜单里（置顶行浅橙底），长按复制规则 JSON。多选沿用 iOS 原生交互（两指拖动 / 编辑态沿勾选框滑选）。
 - **导入导出**：从剪贴板 / 文件 / Flex3 补丁 plist / 目标 App 沙盒 / **分享收件箱**导入，导出为文件或复制 JSON 到剪贴板；导出后可走系统分享面板或「存储到文件」，见 [分享](#分享share-extension-与三通道导出)。
-- **设置**：默认规则（Hook 引擎、FLEX UI 加载时机、启动广告备用跳过、清除已学习的跳过位置、列表占位自愈）、应用列表、数据与诊断（规则数量、从目标 App 导入、路径诊断、本地规则 / 偏好文件路径、注入诊断、**规则检查**、**注入诊断 trace 总开关**）、关于（版本、GitHub、使用说明）。
+- **设置**：默认规则（Hook 引擎、FLEX UI 加载时机、启动广告备用跳过、清除已学习的跳过位置、列表占位自愈）、记忆（广告类族记忆）、应用列表、数据与诊断（本地规则 / 偏好文件路径、**规则检查**、**命中条件自检**、**注入诊断**）、关于（版本、GitHub、使用说明）。
 
 ---
 
@@ -178,7 +178,6 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 | --- | --- | --- |
 | `FlexPatch 规则` | FLEX → Globals | 当前 App 的规则编辑器 |
 | `FlexPatch — 导出AI分析包` | FLEX → Globals（与规则入口并列） | 导出分析树 / 导入 AI 规则 |
-| `FlexPatch — 对当前视图创建规则` | FLEX → Globals | 抓取前台视图直接起草规则 |
 | `FlexPatch — 识别诊断` | FLEX → Globals | 几 KB 的判定证据（漏判排查） |
 | `FlexPatch — 规则检查` | FLEX → Globals | 看每条规则命中后广告是否真的消失 |
 | `ads` | FLEX 底部工具栏（views 之后） | 全局广告探索 |
@@ -216,7 +215,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 | | `FinishCountdown` / `ActivateControl` / `InvokeAdFinish` / `DisableInteraction` / `RemoveFromSuperview` | 启动广告跳过、禁误触、摘视图，职责不重叠 |
 | | `ReturnValue` / `SetArgument` / `CallOrigThenOverride` | 方法层基础能力 |
 
-**兼容第一**：插件不会自动停用、改写或删除任何旧规则；规则检查页给这些行标「⚠ 旧动作」，点开有取舍建议，识别诊断包的 `modules.ruleAudit.supersededActions` 会逐条列出。想清理就自己停用/删除。快捷菜单「对当前视图创建规则」的「隐藏 + 回收第 N 层占位」组合已降级为「旧版（不推荐）」入口，默认只提交一条 `Hidden`，不再批量制造冗余的 L3 规则。
+**兼容第一**：插件不会自动停用、改写或删除任何旧规则；规则检查页给这些行标「⚠ 旧动作」，点开有取舍建议，识别诊断包的 `modules.ruleAudit.supersededActions` 会逐条列出。想清理就自己停用/删除。
 
 > `FLEXingRuleActionBlockAdHosts`（域名拦截）与自定义域名名单入口已下线：installer 每次都传空名单 + NO，保留 API 只为兼容旧规则 / 旧配置。**不要再向用户承诺域名拦截可用。**
 
@@ -492,7 +491,7 @@ Flex_4/
 已由 `tools/flex-snapshot-nil-fix.patch` 在构建期修复；请确认使用最新构建，且 CI 的「Verify build-time patches were applied」步骤通过。
 
 **如何排查规则保存位置？**
-打开「FLEXing → 设置 → 数据与诊断 → 路径诊断」，可查看共享路径写测试、各容器规则文件自检、从目标 App 容器导入结果，并清理或重建诊断文件。
+打开「FLEXing → 设置 → 数据与诊断」，可查看本地规则文件路径、偏好设置文件路径，并在「注入诊断」里确认 tweak 是否进入目标 App、卡在哪一步。
 
 ---
 

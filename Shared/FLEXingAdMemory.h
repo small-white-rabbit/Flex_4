@@ -52,6 +52,10 @@ NSDictionary<NSString *, NSNumber *> *FLEXingAdMemoryRejectedClasses(NSString *b
 /// 清除本 App 的全部记忆（确认 + 白名单 + 出口），下次重新学。
 BOOL FLEXingAdMemoryClearForBundle(NSString *bundleIdentifier);
 
+/// 一次扫描汇总所有 App 的记忆条数：bundleID -> @{ @"ads": N, @"not": M, @"exports": K }。
+/// 供设置页「广告记忆」总览使用，避免按 App 逐个调用时反复枚举全部容器。
+NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *FLEXingAdMemoryAllBundleSummaries(void);
+
 /// 设置页一行文案：「已学 N 个类 / 已排除 M 个」。
 NSString *FLEXingAdMemorySummary(NSString *bundleIdentifier);
 

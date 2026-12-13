@@ -20,23 +20,17 @@ static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
                                                CFStringRef name,
                                                const void *object,
                                                CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSUInteger imported = [FLEXingRuleStore importRulesFromApplicationContainers];
-        if (imported == 0) {
-            // 目标 App 直接写到了共享文件时没有可导入的容器副本，重新读盘即可。
-            [[FLEXingRuleStore sharedStore] reloadFromDisk];
-        }
-        // 无论来源是容器还是共享文件，都让当前页面重新取数。
-        // 导入为 0 时不会写文件，因此不会形成通知回环。
+    // 容器扫描放到串行后台队列，完成后再回主线程通知页面刷新，避免切前台卡住。
+    [FLEXingRuleStore syncRulesInBackgroundWithCompletion:^(NSUInteger imported) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(),
                                              (__bridge CFStringRef)FLEXingManagerRulesDidSyncNotification,
                                              NULL, NULL, YES);
-    });
+    }];
 }
 
 // 未捕获异常的落盘：管理 App 里「分享面板点『更多』闪退」这类现场，系统只会给一段
-// 崩溃日志，用户很难捞。这里把异常名 / reason / 前几帧调用栈写进注入诊断同一条 trace，
-// 下次复现后直接打开「设置 → 注入诊断」就能看到原因。
+// 崩溃日志，用户很难捞。这里把异常名 / reason / 前几帧调用栈写进启动 trace，
+// 便于后续排查。
 static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
     NSArray<NSString *> *symbols = exception.callStackSymbols ?: @[];
     NSUInteger frameLimit = MIN(symbols.count, (NSUInteger)12);
@@ -83,22 +77,32 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
     [FLEXingRuleStore prepareSharedRuleStorage];
 
     // 启动即 dump，便于和注入侧日志对比定位规则落点。
-    [FLEXingRuleStore importRulesFromApplicationContainers];
-    [FLEXingRuleStore diagnosticDump];
+    // 容器导入与诊断 dump 都可能扫全部 App 容器，放到首帧之后的后台执行，避免拖慢启动。
+    void (^registerRuleBundles)(void) = ^{
+        NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
+        NSMutableArray<NSString *> *ruleBundles = [NSMutableArray array];
+        for (FLEXingRule *rule in localRules) {
+            NSString *bundleID = rule.bundleIdentifier ?: @"";
+            if (bundleID.length && ![ruleBundles containsObject:bundleID]) {
+                [ruleBundles addObject:bundleID];
+            }
+        }
+        FLEXingRegisterBundlesForPatches(ruleBundles);
+    };
 
     // 1.7.28：注入侧从「默认放行」改成「必须显式授权」。这里做一次性兼容迁移，
     // 把「有规则但 Applications 里没有条目」的 App 补登记为显式授权，
     // 保证升级后用户已有的规则不会突然失效。只补不覆盖，首页另有兜底。
-    // 必须在用户没打开 Manager 直接开目标 App 的场景下也生效，故放在启动时。
-    NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
-    NSMutableArray<NSString *> *ruleBundles = [NSMutableArray array];
-    for (FLEXingRule *rule in localRules) {
-        NSString *bundleID = rule.bundleIdentifier ?: @"";
-        if (bundleID.length && ![ruleBundles containsObject:bundleID]) {
-            [ruleBundles addObject:bundleID];
-        }
-    }
-    FLEXingRegisterBundlesForPatches(ruleBundles);
+    registerRuleBundles();
+    [FLEXingRuleStore syncRulesInBackgroundWithCompletion:^(NSUInteger imported) {
+        if (imported > 0) registerRuleBundles();
+        CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(),
+                                             (__bridge CFStringRef)FLEXingManagerRulesDidSyncNotification,
+                                             NULL, NULL, YES);
+    }];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [FLEXingRuleStore diagnosticDump];
+    });
 
     // 应用枚举要遍历多个 bundle 目录，首次较慢。启动后在后台预热缓存，
     // 用户点「+」进入应用列表时通常已可直接命中，不再等待扫描。

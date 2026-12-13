@@ -152,8 +152,8 @@ BOOL FLEXingIsBundleAdmittedForPatches(NSString *bundleIdentifier) {
     // 在 Force Open 列表里点过一次的 App 就永久准入 —— 用户之后把「去广告
     // 规则」开关关掉，它照样注入运行。实测中国移动就是在这个状态下（开关关闭、
     // 零规则）跑起了列表占位自愈，滚两下就崩。
-    // 注意 FLEX4BetaSetForceOpenBundle(YES) 本身会写入 Enabled=YES，所以
-    // 「Force Open 过、但没动过开关」的 App 仍会走下面的 Enabled 兜底被准入。
+    // 注意：历史 Force Open 勾选会写入 Enabled=YES，所以升级前勾选过、但没动过
+    // 开关的 App 仍会走下面的 Enabled 兜底被准入。
     NSDictionary *app = _appDict(bundleIdentifier);
     // ─── 1.7.28：注入进程默认完全惰性 ───────────────────────────────────
     // 旧逻辑的问题：FLEXingIsPatchesEnabled 对「Applications 里没有条目」的

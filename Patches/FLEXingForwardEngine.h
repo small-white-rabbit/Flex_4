@@ -80,12 +80,6 @@ BOOL FLEXingForwardEngineUninstall(Class lookupClass, SEL sel, BOOL isClassMetho
 /// 诊断：记录总数 / 生效 / 停用 / 已接管 forwardInvocation: 的类数，以及逐条明细。
 NSDictionary<NSString *, id> *FLEXingForwardEngineDiagnostics(void);
 
-/// 自检（设计 §7）：只用运行时临时造的测试类，不碰 App 自己的任何类。返回逐项 ✅/❌ 文本。
-NSString *FLEXingForwardEngineRunSelfTest(void);
-
-/// FLEX 全局菜单「FlexPatch — 转发引擎自检」用的页面（点「运行」才跑自检）。
-UIViewController *FLEXingForwardSelfTestViewController(void);
-
 #ifdef __cplusplus
 }
 #endif
