@@ -27,6 +27,13 @@ ifneq ($(wildcard $(FLEX_SNAPSHOT_FIX_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 3D 层级页：超宽视图截图超过 Metal 纹理上限（16384px）导致 SceneKit 断言闪退，
+# 截图倍率按最长边 4096px 收敛；同时把该页工具栏「…」菜单汉化。
+FLEX_SNAPSHOT_TEXTURE_PATCH := $(CURDIR)/tools/flex-snapshot-texture-i18n.patch
+ifneq ($(wildcard $(FLEX_SNAPSHOT_TEXTURE_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SNAPSHOT_TEXTURE_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SNAPSHOT_TEXTURE_PATCH) >/dev/null 2>&1 || true)
+endif
+
 # 全局广告探索入口：在 FLEX 底部工具栏 views 后插入「ads」按钮（第六个 item，
 # 重新均分宽度），点击后桥接注入侧的 FLEXingGlobalAdScoutController。
 FLEX_GLOBAL_AD_PATCH := $(CURDIR)/tools/flex-global-ad-scout.patch

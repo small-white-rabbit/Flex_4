@@ -1,0 +1,70 @@
+diff --git a/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m b/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
+index da0981b..df2c532 100644
+--- a/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
++++ b/Classes/ViewHierarchy/SnapshotExplorer/FHSView.m
+@@ -87,6 +87,20 @@
+ 
+ @implementation FHSView (Snapshotting)
+ 
++/// Metal 纹理单边上限是 16384px。层级 3D 页会把截图直接当 SceneKit 材质贴图，
++/// 超宽 / 超长的视图（长图、横向 banner、超宽容器）按原尺寸截图会超过上限，
++/// 触发 MTLTextureDescriptor「width greater than the maximum allowed size」断言闪退。
++/// 这里按上限反推倍率，把最长边限制在 4096px：画质足够，内存也留足余量。
++static CGFloat FHSClampedSnapshotScale(CGSize size) {
++    static const CGFloat kMaxPixelSide = 4096.0;
++    CGFloat screenScale = UIScreen.mainScreen.scale;
++    CGFloat maxSide = MAX(size.width, size.height);
++    if (maxSide <= 0) {
++        return screenScale;
++    }
++    return MIN(screenScale, kMaxPixelSide / maxSide);
++}
++
+ + (UIImage *)drawView:(UIView *)view {
+     if (CGRectIsEmpty(view.bounds)) {
+         return [UIImage new];
+@@ -99,7 +113,7 @@
+     CGSize minsize = CGSizeMake(MAX(size.width, minUnit), MAX(size.height, minUnit));
+     CGRect minBounds = CGRectMake(0, 0, minsize.width, minsize.height);
+ 
+-    UIGraphicsBeginImageContextWithOptions(minsize, NO, 0);
++    UIGraphicsBeginImageContextWithOptions(minsize, NO, FHSClampedSnapshotScale(minsize));
+     [view drawViewHierarchyInRect:minBounds afterScreenUpdates:YES];
+     UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+     UIGraphicsEndImageContext();
+diff --git a/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m b/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m
+index d28adbc..2b7f065 100644
+--- a/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m
++++ b/Classes/ViewHierarchy/SnapshotExplorer/FHSViewController.m
+@@ -224,10 +224,10 @@ BOOL const kFHSViewControllerExcludeFLEXWindows = YES;
+ - (void)didPressOptionsButton:(UIBarButtonItem *)sender {
+     [FLEXAlert makeSheet:^(FLEXAlert *make) {
+         if (self.selectedView) {
+-            make.button(@"Hide selected view").handler(^(NSArray<NSString *> *strings) {
++            make.button(@"隐藏选中视图").handler(^(NSArray<NSString *> *strings) {
+                 [self.snapshotView hideView:[self snapshotForView:self.selectedView]];
+             });
+-            make.button(@"Hide headers for views like this").handler(^(NSArray<NSString *> *strings) {
++            make.button(@"隐藏同类视图的标题").handler(^(NSArray<NSString *> *strings) {
+                 Class cls = [self.selectedView class];
+                 if (![self.forceHideHeaders containsObject:cls]) {
+                     [self.forceHideHeaders addObject:[self.selectedView class]];
+@@ -235,14 +235,14 @@ BOOL const kFHSViewControllerExcludeFLEXWindows = YES;
+                 }
+             });
+         }
+-        make.title(@"Options");
+-        make.button(@"Toggle headers").handler(^(NSArray<NSString *> *strings) {
++        make.title(@"选项");
++        make.button(@"显示/隐藏标题").handler(^(NSArray<NSString *> *strings) {
+             [self.snapshotView toggleShowHeaders];
+         });
+-        make.button(@"Toggle outlines").handler(^(NSArray<NSString *> *strings) {
++        make.button(@"显示/隐藏边框").handler(^(NSArray<NSString *> *strings) {
+             [self.snapshotView toggleShowBorders];
+         });
+-        make.button(@"Cancel").cancelStyle();
++        make.button(@"取消").cancelStyle();
+     } showFrom:self source:sender];
+ }
+ 
