@@ -1285,7 +1285,7 @@ static id (^FLEXingConditionArgs(NSArray *values))(NSUInteger index) {
 
 NSString *FLEXingRuleConditionSelfTestReport(void) {
     NSMutableString *out = [NSMutableString string];
-    NSUInteger pass = 0, fail = 0;
+    __block NSUInteger pass = 0, fail = 0;
     void (^check)(BOOL, NSString *) = ^(BOOL ok, NSString *title) {
         if (ok) pass++; else fail++;
         [out appendFormat:@"%@ %@\n", ok ? @"✅" : @"❌", title];
