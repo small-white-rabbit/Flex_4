@@ -6,16 +6,24 @@
 //  注入侧每 2 秒把 FLEXingUnitEngine 的内存快照写到自己的容器，
 //  管理 App 在规则列表里读取并展示。
 //
+//  2026-12-13：同一份快照里追加每条规则的装载状态（status），没有命中记录的规则
+//  以 statusOnly 条目出现，管理 App 据此显示「类未加载 / 方法不存在 / 签名不支持」。
+//
 
 #import "FLEXingHitReporter.h"
 #import "FLEXingHitStats.h"
 #import "FLEXingUnitEngine.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingRuleModel.h"
 #import <UIKit/UIKit.h>
 
 static NSString *gFLEXingHitBundleID;
 static NSString *gFLEXingHitFingerprint;
 static dispatch_source_t gFLEXingHitTimer;
+/// 装载状态登记：ruleUUID → 规则对象（引擎改的就是这些对象的 installStatus）
+static NSMutableDictionary<NSString *, FLEXingRule *> *gFLEXingTrackedRules;
+/// onViewAppear 排队、尚未交给引擎的规则 UUID
+static NSMutableSet<NSString *> *gFLEXingQueuedRuleUUIDs;
 
 @implementation FLEXingHitReporter
 
@@ -24,6 +32,51 @@ static dispatch_source_t gFLEXingHitTimer;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [NSLock new]; });
     return lock;
+}
+
++ (void)trackInstalledRules:(NSArray<FLEXingRule *> *)installed
+                queuedRules:(NSArray<FLEXingRule *> *)queued
+                    replace:(BOOL)replace {
+    NSLock *lock = [self reporterLock];
+    [lock lock];
+    if (!gFLEXingTrackedRules) gFLEXingTrackedRules = [NSMutableDictionary dictionary];
+    if (!gFLEXingQueuedRuleUUIDs) gFLEXingQueuedRuleUUIDs = [NSMutableSet set];
+    if (replace) {
+        [gFLEXingTrackedRules removeAllObjects];
+        [gFLEXingQueuedRuleUUIDs removeAllObjects];
+    }
+    for (FLEXingRule *rule in installed) {
+        if (rule.ruleUUID.length == 0) continue;
+        gFLEXingTrackedRules[rule.ruleUUID] = rule;
+        [gFLEXingQueuedRuleUUIDs removeObject:rule.ruleUUID];   // 排队规则补装后转正
+    }
+    for (FLEXingRule *rule in queued) {
+        if (rule.ruleUUID.length == 0) continue;
+        gFLEXingTrackedRules[rule.ruleUUID] = rule;
+        [gFLEXingQueuedRuleUUIDs addObject:rule.ruleUUID];
+    }
+    gFLEXingHitFingerprint = nil;   // 状态集合变了，下一次 flush 必须重写
+    [lock unlock];
+}
+
+/// 当前登记规则的装载状态：ruleUUID → status 字符串（空状态不输出）。
++ (NSDictionary<NSString *, NSString *> *)_statusSnapshot {
+    NSLock *lock = [self reporterLock];
+    [lock lock];
+    NSDictionary<NSString *, FLEXingRule *> *tracked = [gFLEXingTrackedRules copy];
+    NSSet<NSString *> *queued = [gFLEXingQueuedRuleUUIDs copy];
+    [lock unlock];
+
+    NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary dictionary];
+    for (NSString *uuid in tracked) {
+        FLEXingRule *rule = tracked[uuid];
+        NSString *status = rule.installStatus;
+        if (status.length == 0 && [queued containsObject:uuid]) status = @"queued";
+        if (!rule.enabled) status = @"disabled";
+        if (status.length == 0) continue;
+        result[uuid] = [status copy];
+    }
+    return result;
 }
 
 + (void)startForBundle:(NSString *)bundleID {
@@ -95,10 +148,25 @@ static dispatch_source_t gFLEXingHitTimer;
         snapshot[uuid] = @{@"count": @(count), @"last": @(last)};
     }
 
+    // 装载状态并入同一份快照：有命中记录的追加 status；没有的以 statusOnly 条目出现
+    // （管理 App 看到 statusOnly 就不显示「本次未命中」，只显示状态）。
+    NSDictionary<NSString *, NSString *> *statuses = [self _statusSnapshot];
+    for (NSString *uuid in statuses) {
+        NSMutableDictionary *entry = [snapshot[uuid] mutableCopy];
+        if (!entry) {
+            entry = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"count": @0, @"last": @0, @"statusOnly": @YES,
+            }];
+        }
+        entry[@"status"] = statuses[uuid];
+        snapshot[uuid] = entry;
+    }
+
     NSMutableString *fingerprint = [NSMutableString string];
     for (NSString *uuid in [snapshot.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSDictionary *entry = snapshot[uuid];
-        [fingerprint appendFormat:@"%@:%@:%@;", uuid, entry[@"count"], entry[@"last"]];
+        [fingerprint appendFormat:@"%@:%@:%@:%@;", uuid, entry[@"count"], entry[@"last"],
+                                  entry[@"status"] ?: @""];
     }
     if (lastFingerprint && [fingerprint isEqualToString:lastFingerprint]) return;
 
@@ -126,6 +194,8 @@ static dispatch_source_t gFLEXingHitTimer;
     NSString *bundleID = gFLEXingHitBundleID;
     gFLEXingHitBundleID = nil;
     gFLEXingHitFingerprint = nil;
+    [gFLEXingTrackedRules removeAllObjects];
+    [gFLEXingQueuedRuleUUIDs removeAllObjects];
     [lock unlock];
 
     if (bundleID.length > 0) {

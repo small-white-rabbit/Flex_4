@@ -184,6 +184,87 @@ BOOL FLEXingRuleTypeEncodingIsCGRect(NSString * _Nullable encoding);
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 @end
 
+// ─── 多条件命中（P3a，2026-12-13）──────────────────────────────────────────
+// 设计：docs/FLEXing_MultiCondition_Design.md
+// 存储兼容：schemaVersion 保持 1。能无损表示成旧格式（1 条、自动主体、为真 / 为假 / 等于）时
+// 只写旧字段 conditionKeyPath / conditionValue；否则写 conditions，并把旧字段写成降级哨兵
+// FLEXingRuleConditionsSentinelKeyPath —— 旧版本只认旧字段，KVC 取哨兵必然取不到，
+// 规则在旧版本里一律「不生效」，绝不会变成「无条件生效」。
+
+typedef NS_ENUM(NSInteger, FLEXingConditionSubject) {
+    FLEXingConditionSubjectAuto = 0,      // 旧语义：先 self，取不到再第 1 个对象参数
+    FLEXingConditionSubjectSelf,          // self（类方法时是类对象）
+    FLEXingConditionSubjectArgument,      // 第 argumentIndex 个参数（从 1 起）
+};
+
+typedef NS_ENUM(NSInteger, FLEXingConditionComparison) {
+    FLEXingConditionCompareTruthy = 0,    // 为真
+    FLEXingConditionCompareFalsy,         // 为假
+    FLEXingConditionCompareEquals,        // 等于（转字符串精确比较，与旧口径一致：@1 等于 "1"）
+    FLEXingConditionCompareNotEquals,     // 不等于
+    FLEXingConditionCompareContains,      // 包含（不区分大小写）
+    FLEXingConditionCompareHasPrefix,     // 开头是（不区分大小写）
+    FLEXingConditionCompareHasSuffix,     // 结尾是（不区分大小写）
+    FLEXingConditionCompareGreater,       // 大于（只比数字）
+    FLEXingConditionCompareGreaterOrEqual,
+    FLEXingConditionCompareLess,
+    FLEXingConditionCompareLessOrEqual,
+    FLEXingConditionCompareIsNil,         // 为空（nil / NSNull）
+    FLEXingConditionCompareNotNil,        // 非空
+    FLEXingConditionCompareKindOfClass,   // 类型是（isKindOfClass:，value 填类名）
+};
+
+/// 旧字段降级哨兵（见上方说明）。
+extern NSString * const FLEXingRuleConditionsSentinelKeyPath;
+/// 一条规则最多 8 条命中条件。
+extern const NSUInteger FLEXingRuleMaxConditions;
+
+@interface FLEXingRuleCondition : NSObject <NSCopying>
+@property (nonatomic) FLEXingConditionSubject subject;
+/// subject = Argument 时有效，从 1 起。
+@property (nonatomic) NSInteger argumentIndex;
+/// 属性路径；空 = 直接比较主体本身（参数常用）。自动主体必须填。
+@property (nonatomic, copy, nullable) NSString *keyPath;
+@property (nonatomic) FLEXingConditionComparison comparison;
+@property (nonatomic, copy, nullable) NSString *value;
+
++ (instancetype)conditionWithSubject:(FLEXingConditionSubject)subject
+                       argumentIndex:(NSInteger)argumentIndex
+                             keyPath:(nullable NSString *)keyPath
+                          comparison:(FLEXingConditionComparison)comparison
+                               value:(nullable NSString *)value;
++ (nullable instancetype)fromDictionary:(NSDictionary *)dict;
+- (NSDictionary *)toDictionary;
+/// 例：「self.isAd 为真」「参数 #2 包含 “vip”」
+- (NSString *)summaryText;
+/// 这种比较方式要不要填值。
+- (BOOL)needsValue;
+/// 结合方法 typeEncoding 校验（参数号、结构体参数、非对象参数取属性、数字比较…）；nil = 合法。
+- (nullable NSString *)validationErrorForTypeEncoding:(nullable NSString *)encoding;
+@end
+
+FOUNDATION_EXPORT NSString *FLEXingConditionComparisonDisplayName(FLEXingConditionComparison comparison);
+
+/// 统一求值。conditions 为空 → YES。
+/// target：self；autoFallbackObject：自动主体在 self 上取不到时回退的对象（第 1 个参数且是对象时才传）；
+/// argumentAt(i)：第 i 个参数装箱后的值（从 1 起，越界返回 nil）。任何异常都按「这一条不满足」处理。
+FOUNDATION_EXPORT BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> * _Nullable conditions,
+                                                 BOOL matchAny,
+                                                 id _Nullable target,
+                                                 id _Nullable autoFallbackObject,
+                                                 id _Nullable (^ _Nullable argumentAt)(NSUInteger index));
+
+/// 条件模块自检（纯模型层：旧口径等价、比较方式、序列化往返与降级、校验文案）。返回逐项 ✅ / ❌ 文本。
+FOUNDATION_EXPORT NSString *FLEXingRuleConditionSelfTestReport(void);
+
+/// 旧口径求值（P3a 之前唯一的条件实现）。自动主体（Auto）逐字走这里，
+/// 自检也用它做 12 组输入的对照，保证「合成条件」与旧行为一字不差。勿改语义。
+/// keyPath 为空 → YES；self 取不到再试第 1 个对象参数；取不到即不命中。
+FOUNDATION_EXPORT BOOL FLEXingEvaluateLegacyCondition(NSString * _Nullable keyPath,
+                                                      NSString * _Nullable expected,
+                                                      id _Nullable target,
+                                                      id _Nullable firstObjectArgument);
+
 // ─── 主规则模型 ─────────────────────────────────────────────────────────────
 
 @interface FLEXingRule : NSObject <NSCopying>
@@ -237,6 +318,21 @@ BOOL FLEXingRuleTypeEncodingIsCGRect(NSString * _Nullable encoding);
 @property (nonatomic, copy, nullable) NSString *conditionKeyPath;
 /// 条件期望值（字符串比较，支持 yes/no/true/false）；留空表示"仅要求为真"。
 @property (nonatomic, copy, nullable) NSString *conditionValue;
+/// P3a：多条件命中。非空时优先于上面两个旧字段（读入时旧字段已清空）；空时由旧字段合成。
+@property (nonatomic, copy, nullable) NSArray<FLEXingRuleCondition *> *conditions;
+/// NO = 全部满足（默认），YES = 任一满足。
+@property (nonatomic) BOOL conditionsMatchAny;
+/// 实际生效的条件：conditions 非空用它，否则由旧字段合成（自动主体，语义与旧求值逐字一致）。
+@property (nonatomic, readonly) NSArray<FLEXingRuleCondition *> *effectiveConditions;
+@property (nonatomic, readonly) BOOL hasConditions;
+/// 多条件数据在旧版本里被保存丢失：只剩降级哨兵。这种规则不应安装。
+@property (nonatomic, readonly) BOOL conditionsLostInOldVersion;
+/// 列表摘要：1 条显示 summary，多条显示「N 个条件（全部满足）：…」。无条件返回 nil。
+@property (nonatomic, readonly, nullable) NSString *conditionsSummaryText;
+/// 只校验显式 conditions（旧字段合成的不校验，保持旧行为）；nil = 合法。
+@property (nonatomic, readonly, nullable) NSString *conditionsValidationError;
+/// 有条件需要看第 2 个以后的参数：普通 Hook 拼不出，只能走消息转发兜底。
+@property (nonatomic, readonly) BOOL conditionsNeedForwarding;
 @property (nonatomic, strong, nullable) NSArray<FLEXingReclaimTarget *> *reclaimTargets; // L3
 
 // 生效控制

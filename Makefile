@@ -69,6 +69,7 @@ $(TWEAK_NAME)_FILES = Tweak.xm SpringBoard.xm Shared/FLEXingConfig.m \
 	Patches/FLEXingFeedAdHider.m \
 	Patches/FLEXingFeedAdDataFilter.m \
 	Patches/FLEXingHookRegistry.m \
+	Patches/FLEXingForwardEngine.m \
 	Patches/FLEXingLaunchAdTerminator.m \
 	Patches/FLEXingPageAdSlotTakeover.m \
 	Patches/FLEXingAdDiagnostics.m \

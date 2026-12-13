@@ -364,11 +364,10 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     [detailParts addObject:layerTag];
     [detailParts addObject:status];
     // 带条件的规则在列表里标出来，避免"没生效"时还要进详情看原因。
-    if (rule.conditionKeyPath.length > 0) {
-        NSString *condition = rule.conditionValue.length > 0
-            ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
-            : rule.conditionKeyPath;
-        [detailParts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+    // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
+    NSString *conditionsText = rule.conditionsSummaryText;
+    if (conditionsText.length > 0) {
+        [detailParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
     }
     if (rule.pinned) [detailParts insertObject:@"置顶" atIndex:0];
     cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
@@ -704,15 +703,26 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
                         : (invokeFinish ? @"(必填，如 enterApp)" : @"(未设置)");
                     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 } else if (supportsCondition && row == conditionBase) {
-                    cell.textLabel.text = @"条件字段（KVC）";
-                    cell.detailTextLabel.text = _rule.conditionKeyPath.length > 0
-                        ? _rule.conditionKeyPath : @"无条件（留空）";
-                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                    // P3a：多条件规则的旧字段已被清空，这里只显示摘要；
+                    // 真正的条件分区（增删 / 主体 / 比较方式）在 P3b。
+                    NSString *conditionsText = _rule.conditionsSummaryText;
+                    if (_rule.conditions.count > 0 || _rule.conditionsLostInOldVersion) {
+                        cell.textLabel.text = _rule.conditionsLostInOldVersion ? @"命中条件（已丢失）" : @"命中条件";
+                        cell.detailTextLabel.text = conditionsText ?: @"(多条件)";
+                        cell.detailTextLabel.numberOfLines = 2;
+                        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                    } else {
+                        cell.textLabel.text = @"条件字段（KVC）";
+                        cell.detailTextLabel.text = _rule.conditionKeyPath.length > 0
+                            ? _rule.conditionKeyPath : @"无条件（留空）";
+                        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                    }
                 } else if (supportsCondition && row == conditionBase + 1) {
                     cell.textLabel.text = @"条件期望值";
                     cell.detailTextLabel.text = _rule.conditionValue.length > 0
                         ? _rule.conditionValue : @"仅要求为真";
-                    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                    cell.selectionStyle = (_rule.conditions.count > 0 || _rule.conditionsLostInOldVersion)
+                        ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
                 }
             }
             break;
@@ -878,6 +888,22 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         }
 
         // 条件拦截：self / 第 1 个对象参数上的 KVC 字段
+        if (supportsCondition && (row == conditionBase || row == conditionBase + 1) &&
+            (_rule.conditions.count > 0 || _rule.conditionsLostInOldVersion)) {
+            // P3a：多条件不能在旧的两个文本行里改（会把 conditions 悄悄改回旧格式）；
+            // 「条件在旧版本里丢失」的规则也不能靠清空文本框恢复 —— 那样会变成无条件生效。
+            // 条件分区（P3b）上线前，这里只读。
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:(_rule.conditionsLostInOldVersion ? @"命中条件在旧版本里丢失了"
+                                                                          : @"这条规则有多个命中条件")
+                                 message:[NSString stringWithFormat:@"%@\n\n多条件的增删与比较方式要在「命中条件」分区里改，"
+                                          @"分区界面还在做（P3b）。现在可以直接导入 / 编辑规则 JSON 调整。",
+                                          _rule.conditionsSummaryText ?: @""]
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
         if (supportsCondition && row == conditionBase) {
             [self _promptEditText:@"条件字段（KVC，留空=无条件）"
                           current:_rule.conditionKeyPath

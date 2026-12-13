@@ -228,7 +228,8 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
         ],
         @"optionalFields": @[
             @"note", @"selector", @"typeEncoding", @"value", @"ancestorSignature", @"windowClass", @"preciseTargeting",
-            @"siblingIndexTargeting", @"adFilterKeys", @"conditionKeyPath", @"conditionValue", @"pinned"
+            @"siblingIndexTargeting", @"adFilterKeys", @"conditionKeyPath", @"conditionValue", @"pinned",
+            @"conditions", @"conditionsMatchAny"
         ],
         @"actionLayers": @{
             @"L1": @[@0, @1, @2, @3, @13, @14, @16, @17, @18],

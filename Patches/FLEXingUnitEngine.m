@@ -10,6 +10,8 @@
 #import "FLEXingTypeEncoding.h"
 #import "FLEXingElementPriors.h"
 #import "FLEXingViewEngine.h"
+#import "FLEXingForwardEngine.h"
+#import "../Shared/FLEXingAppConfig.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -41,6 +43,10 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 @property (nonatomic)         IMP       originalIMP;
 @property (nonatomic, strong) FLEXingUnitIMPHolder *impHolder;
 @property (nonatomic, assign) NSInteger hitCount;
+/// 2026-12-13：YES = 经 FLEXingForwardEngine（消息转发兜底）安装，卸载必须走转发引擎 +
+/// HookRegistry，不能直接 method_setImplementation（否则仲裁链错位）。
+@property (nonatomic)         BOOL      isForward;
+@property (nonatomic, copy, nullable) NSString *forwardOwner;
 @end
 
 @implementation FLEXingUnitRecord
@@ -69,8 +75,8 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 @property (nonatomic, assign) NSTimeInterval lastHitTime;
 @end
 
-// 条件拦截求值（定义在文件后部，供 _conditionalIMPForActionIMP: 提前引用）
-static BOOL FLEXingEvaluateRuleCondition(NSString *keyPath, NSString *expected, id self, id arg1);
+// 条件拦截求值统一在 FLEXingRuleModel（FLEXingEvaluateConditions / FLEXingEvaluateLegacyCondition）。
+// P3a 之前这里有一份 static 的 FLEXingEvaluateRuleCondition，已迁入模型层并保留为「自动」主体实现。
 
 @implementation FLEXingUnitIMPHolder
 @end
@@ -128,6 +134,40 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     [FLEXingCumulativeHitsLock() unlock];
 }
 
+// 安装期冻结的条件求值器（P3a）：
+//   · 条件数组 copy 一次，热路径不再构造条件对象；
+//   · 只有条件真用到了「参数」时才在调用期生成取参 block（typed 路径只有第 1 个对象参数）。
+@interface FLEXingUnitConditionEvaluator : NSObject
+@property (nonatomic, copy, nullable) NSArray<FLEXingRuleCondition *> *conditions;
+@property (nonatomic) BOOL matchAny;
+@property (nonatomic) BOOL usesArguments;
+- (BOOL)matchesTarget:(id _Nullable)target firstObjectArgument:(id _Nullable)argument;
+@end
+
+@implementation FLEXingUnitConditionEvaluator
+
++ (nullable instancetype)evaluatorForRule:(FLEXingRule *)rule {
+    NSArray<FLEXingRuleCondition *> *conditions = rule.hasConditions ? [rule.effectiveConditions copy] : nil;
+    if (conditions.count == 0) return nil;
+    FLEXingUnitConditionEvaluator *evaluator = [FLEXingUnitConditionEvaluator new];
+    evaluator.conditions = conditions;
+    evaluator.matchAny = rule.conditionsMatchAny;
+    for (FLEXingRuleCondition *condition in conditions) {
+        if (condition.subject == FLEXingConditionSubjectArgument) { evaluator.usesArguments = YES; break; }
+    }
+    return evaluator;
+}
+
+- (BOOL)matchesTarget:(id)target firstObjectArgument:(id)argument {
+    if (!self.usesArguments) {
+        return FLEXingEvaluateConditions(self.conditions, self.matchAny, target, argument, nil);
+    }
+    return FLEXingEvaluateConditions(self.conditions, self.matchAny, target, argument,
+                                     ^id(NSUInteger index) { return index == 1 ? argument : nil; });
+}
+
+@end
+
 // ─── FLEXingUnitEngine ────────────────────────────────────────────────────────
 
 @class FLEXingUnitIMPHolder;
@@ -177,7 +217,91 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 @implementation FLEXingLearnSpec
 @end
 
+// ─── 消息转发兜底资格（P0–P2） ─────────────────────────────────────────────────
+
+/// nil = 转发能接这条规则；否则返回原因。enabledOut 带回本 App 是否开了「消息转发兜底」。
+/// 读开关会读偏好文件，只在 typed 路径装不上时才调用。
+static NSString *FLEXingForwardIneligibleReason(FLEXingRule *rule, BOOL *enabledOut) {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: rule.bundleIdentifier ?: @"";
+    BOOL enabled = FLEXingIsForwardFallbackEnabledForBundle(bundleID);
+    if (enabledOut) *enabledOut = enabled;
+    return [FLEXingTypeEncoding forwardUnsupportedReasonForTypeEncoding:rule.typeEncoding
+                                                                 action:rule.action
+                                                              valueType:(rule.action == FLEXingRuleActionSkip ? -1 : rule.valueType)
+                                                                  value:rule.value
+                                                          argumentIndex:rule.argumentIndex];
+}
+
+static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
+    if (!enabled && !forwardReason) return @"（可在应用设置里开启「消息转发兜底」后重试）";
+    if (enabled && forwardReason) return [NSString stringWithFormat:@"；转发兜底也接不了：%@", forwardReason];
+    return @"";
+}
+
 @implementation FLEXingUnitEngine
+
+// ─── 消息转发兜底安装（调用方持有 _lock，返回后由调用方解锁） ─────────────────────
+
+- (FLEXingUnitInstallResult)_installForwardLockedForRule:(FLEXingRule *)rule
+                                             lookupClass:(Class)lookupClass
+                                                     sel:(SEL)sel
+                                                  method:(Method)method
+                                                    iKey:(NSString *)iKey
+                                             typedReason:(NSString *)typedReason {
+    FLEXingUnitIMPHolder *impHolder = [FLEXingUnitIMPHolder new];
+    FLEXingCumulativeSeedHolder(rule.ruleUUID, impHolder);
+    NSString *owner = [@"unit-forward:" stringByAppendingString:rule.ruleUUID ?: iKey];
+    FLEXingRule *ruleRef = rule;
+    IMP previousIMP = NULL;
+    FLEXingForwardAction forwardAction =
+        rule.action == FLEXingRuleActionReturnValue          ? FLEXingForwardActionReturnValue :
+        rule.action == FLEXingRuleActionCallOrigThenOverride ? FLEXingForwardActionCallOrigThenOverride :
+        rule.action == FLEXingRuleActionSetArgument          ? FLEXingForwardActionSetArgument :
+                                                               FLEXingForwardActionSkip;
+    // 条件拦截（P3a）：条件数组在安装期冻结，热路径不分配条件对象；
+    // 参数值由转发引擎按需装箱（只取条件真正用到的参数）。
+    // 第 1 个对象参数单独传，是为了保留旧「自动」主体「self 取不到再试第 1 个对象参数」的口径。
+    NSArray<FLEXingRuleCondition *> *conditions = rule.hasConditions ? [rule.effectiveConditions copy] : nil;
+    BOOL matchAny = rule.conditionsMatchAny;
+    BOOL (^condition)(id, id, id (^)(NSUInteger)) = nil;
+    if (conditions.count > 0) {
+        condition = ^BOOL(id target, id firstObjectArgument, id (^argumentAt)(NSUInteger)) {
+            return FLEXingEvaluateConditions(conditions, matchAny, target, firstObjectArgument, argumentAt);
+        };
+    }
+    NSString *forwardError = FLEXingForwardEngineInstall(
+        lookupClass, sel, rule.isClassMethod, method, forwardAction, rule.valueType, rule.value,
+        rule.argumentIndex, condition, owner, YES,
+        ^{ FLEXingTickHit(impHolder); },
+        ^(NSString *reason) {
+            ruleRef.installStatus = [NSString stringWithFormat:@"已自动停用：%@", reason];
+        },
+        &previousIMP);
+    if (forwardError) {
+        rule.installStatus = [NSString stringWithFormat:@"不支持：%@（转发兜底：%@）", typedReason, forwardError];
+        return FLEXingUnitInstallResultUnsupportedSignature;
+    }
+
+    FLEXingUnitRecord *record = [FLEXingUnitRecord new];
+    record.ruleUUID       = rule.ruleUUID;
+    record.idempotentKey  = iKey;
+    record.className      = rule.className;
+    record.selector       = rule.selector;
+    record.isClassMethod  = rule.isClassMethod;
+    record.originalIMP    = previousIMP;
+    record.impHolder      = impHolder;
+    record.hitCount       = 0;
+    record.isForward      = YES;
+    record.forwardOwner   = owner;
+    _installed[iKey]      = record;
+    _byUUID[rule.ruleUUID] = record;
+
+    rule.installStatus = @"installedForward";
+    NSLog(@"[FlexPatch] ✓ 已安装 L1 规则（消息转发兜底）：%@%@ → %@（action=%ld%@）",
+          rule.isClassMethod ? @"+" : @"-", rule.selector, rule.className, (long)forwardAction,
+          conditions.count > 0 ? [NSString stringWithFormat:@"，%lu 个条件", (unsigned long)conditions.count] : @"");
+    return FLEXingUnitInstallResultSuccess;
+}
 
 + (instancetype)sharedEngine {
     static FLEXingUnitEngine *e;
@@ -211,6 +335,19 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     if (!rule.enabled) return FLEXingUnitInstallResultDisabled;
     if (rule.layer != FLEXingRuleLayerL1) return FLEXingUnitInstallResultDisabled; // 非 L1 交给 ViewEngine
 
+    // P3a 准入（与 FLEXingRule.validationError 同源，安装路径也自己判一次）：
+    //   · 多条件在旧版本里被保存丢失 → 绝不允许退化成「无条件生效」；
+    //   · 条件本身不合法（参数号越界 / 结构体参数 / 缺值…）→ 拒绝，而不是装了永远不命中。
+    if (rule.conditionsLostInOldVersion) {
+        rule.installStatus = @"不支持：多条件在旧版本里被保存丢失，请重新设置命中条件";
+        return FLEXingUnitInstallResultUnsupportedSignature;
+    }
+    NSString *conditionError = rule.conditionsValidationError;
+    if (conditionError) {
+        rule.installStatus = [NSString stringWithFormat:@"不支持：%@", conditionError];
+        return FLEXingUnitInstallResultUnsupportedSignature;
+    }
+
     // ABI 验证检查
     if (!rule.abiValidated) {
         rule.installStatus = @"unvalidated";
@@ -219,17 +356,57 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 
     // 签名白名单检查
     NSString *unsupported = [FLEXingUnitEngine unsupportedReasonForTypeEncoding:rule.typeEncoding];
-    if (unsupported) {
-        rule.installStatus = [NSString stringWithFormat:@"不支持：%@", unsupported];
-        return FLEXingUnitInstallResultUnsupportedSignature;
+    // 2026-12-13（消息转发兜底 P0–P2）：阶段1不支持、但转发能接的签名，在本 App 开启
+    // 「消息转发兜底」时改走 FLEXingForwardEngine（跳过 / 改返回值 / 原方法后改返回值 / 改参数，
+    // 可叠加条件拦截）。typed IMP 从来没实现过「原方法后改返回值」（以前会报 Hook 失败），开关开着时也交给转发。
+    // 开关默认关闭：关闭时这里和以前完全一样，直接按不支持返回。
+    BOOL viaForward = NO;
+    if (!unsupported && rule.action == FLEXingRuleActionCallOrigThenOverride) {
+        unsupported = @"普通 Hook 不支持「原方法后改返回值」";
     }
-    // Class/CGRect 是新增的 ABI 敏感类型：条件拦截包装器只覆盖 void/id/BOOL/整型，
+    if (unsupported) {
+        BOOL forwardEnabled = NO;
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
+        if (forwardEnabled && !forwardReason) {
+            viaForward = YES;
+        } else {
+            rule.installStatus = [NSString stringWithFormat:@"不支持：%@%@", unsupported,
+                                  FLEXingForwardHint(forwardEnabled, forwardReason)];
+            return FLEXingUnitInstallResultUnsupportedSignature;
+        }
+    }
+    // Class/CGRect 是新增的 ABI 敏感类型：typed 条件包装器只覆盖 void/id/BOOL/整型，
     // 明确拒绝而不是静默生成一个装不上的规则。
+    // P2/P3a：开了消息转发兜底且转发能接时放行，后面 typed 拼不出条件包装时会自动改走转发。
     if ((rule.valueType == FLEXingRuleValueTypeClass ||
          rule.valueType == FLEXingRuleValueTypeCGRect) &&
-        rule.conditionKeyPath.length > 0) {
-        rule.installStatus = @"不支持：Class/CGRect 规则不支持条件拦截";
-        return FLEXingUnitInstallResultUnsupportedSignature;
+        rule.hasConditions && !viaForward) {
+        BOOL forwardEnabled = NO;
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
+        if (!(forwardEnabled && !forwardReason)) {
+            rule.installStatus = [NSString stringWithFormat:@"不支持：Class/CGRect 规则不支持条件拦截%@",
+                                  FLEXingForwardHint(forwardEnabled, forwardReason)];
+            return FLEXingUnitInstallResultUnsupportedSignature;
+        }
+    }
+    // P3a：条件要看第 2 个以后的参数、或第 1 个参数不是对象 —— typed 包装拿不到参数，
+    // 只能走消息转发（开关没开就明确告诉用户去开）。
+    // 只对「转发引擎真的支持的动作」这么做：FilterAdItems / SkipAdInsertion / AutoClean 这类
+    // 自带条件逻辑的动作若改走转发，会被 FLEXingFwdRuleActionFor 折成「跳过」，语义完全变了。
+    BOOL forwardHandlesAction = rule.action == FLEXingRuleActionSkip ||
+                                rule.action == FLEXingRuleActionReturnValue ||
+                                rule.action == FLEXingRuleActionCallOrigThenOverride ||
+                                rule.action == FLEXingRuleActionSetArgument;
+    if (!viaForward && forwardHandlesAction && rule.hasConditions && rule.conditionsNeedForwarding) {
+        BOOL forwardEnabled = NO;
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
+        if (forwardEnabled && !forwardReason) {
+            viaForward = YES;
+        } else {
+            rule.installStatus = [NSString stringWithFormat:@"不支持：条件要看第 2 个以后的参数或非对象参数%@",
+                                  FLEXingForwardHint(forwardEnabled, forwardReason)];
+            return FLEXingUnitInstallResultUnsupportedSignature;
+        }
     }
 
     NSString *iKey = idempotentKey(rule.className, rule.selector, rule.isClassMethod);
@@ -297,13 +474,34 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
         }
     }
 
+    // ── 消息转发兜底分支（viaForward 只可能在本 App 开了开关、签名与动作都能转发时为 YES）──
+    if (viaForward) {
+        FLEXingUnitInstallResult result = [self _installForwardLockedForRule:rule lookupClass:lookupClass
+                                                                         sel:sel method:method iKey:iKey
+                                                                typedReason:(unsupported ?: @"条件要看第 2 个以后的参数或非对象参数")];
+        [_lock unlock];
+        return result;
+    }
+
     // 生成替换 IMP
     FLEXingUnitIMPHolder *impHolder = [FLEXingUnitIMPHolder new];
     // 热重载后沿用本次运行之前的命中数，避免列表误报"未命中"。
     FLEXingCumulativeSeedHolder(rule.ruleUUID, impHolder);
     IMP newIMP = [self _makeIMPForRule:rule method:method holder:impHolder];
     if (!newIMP) {
-        rule.installStatus = @"hookFailed";
+        // P2：签名在白名单内，但 typed 引擎拼不出这种形态（改参数只支持 1~2 个 BOOL / 对象参数，
+        // 条件拦截只支持 0~1 个对象参数）。开关开着、转发能接时改走转发，否则说明原因。
+        BOOL forwardEnabled = NO;
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
+        if (forwardEnabled && !forwardReason) {
+            FLEXingUnitInstallResult result = [self _installForwardLockedForRule:rule lookupClass:lookupClass
+                                                                             sel:sel method:method iKey:iKey
+                                                                    typedReason:@"普通 Hook 拼不出这种参数组合"];
+            [_lock unlock];
+            return result;
+        }
+        rule.installStatus = [NSString stringWithFormat:@"Hook 失败：普通 Hook 拼不出这种参数 / 条件组合%@",
+                              FLEXingForwardHint(forwardEnabled, forwardReason)];
         [_lock unlock];
         return FLEXingUnitInstallResultHookFailed;
     }
@@ -356,7 +554,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     // 修改参数后调用原实现（Flex3 补丁最常用的形式之一）。
     if (action == FLEXingRuleActionSetArgument) {
         IMP imp = [self _makeSetArgumentIMPForRule:rule method:method holder:holder];
-        if (imp && rule.conditionKeyPath.length > 0) {
+        if (imp && rule.hasConditions) {
             imp = [self _conditionalIMPForActionIMP:imp rule:rule method:method holder:holder];
         }
         return imp;
@@ -496,8 +694,8 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 
     free(retType);
 
-    // 条件拦截：满足 KVC 条件才执行动作，否则回退原实现。
-    if (imp && rule.conditionKeyPath.length > 0) {
+    // 条件拦截：命中条件成立才执行动作，否则回退原实现。
+    if (imp && rule.hasConditions) {
         imp = [self _conditionalIMPForActionIMP:imp rule:rule method:method holder:holder];
     }
     return imp;
@@ -505,6 +703,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 
 // 为"无条件动作 IMP"套一层条件判断。支持 0 参数与"第 1 个参数是对象"两种形态，
 // 返回值支持 void / id / BOOL / 整型；其他签名直接放弃安装，避免 ABI 不匹配。
+// 需要看第 2 个以后参数的条件在 installRule: 里已经改走消息转发，不会走到这里。
 - (IMP)_conditionalIMPForActionIMP:(IMP)actionIMP
                              rule:(FLEXingRule *)rule
                            method:(Method)method
@@ -525,14 +724,14 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     }
 
     SEL sel = NSSelectorFromString(rule.selector);
-    NSString *keyPath = [rule.conditionKeyPath copy];
-    NSString *expected = [rule.conditionValue copy];
+    FLEXingUnitConditionEvaluator *evaluator = [FLEXingUnitConditionEvaluator evaluatorForRule:rule];
+    if (!evaluator) return nil;
 
     if (userArgCount == 0) {
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self) {
                 IMP orig = holder.imp;
-                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                if ([evaluator matchesTarget:self firstObjectArgument:nil]) {
                     ((void (*)(id, SEL))actionIMP)(self, sel);
                 } else if (orig) {
                     ((void (*)(id, SEL))orig)(self, sel);
@@ -542,7 +741,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
         if (rt == '@') {
             return imp_implementationWithBlock(^id(__unsafe_unretained id self) {
                 IMP orig = holder.imp;
-                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                if ([evaluator matchesTarget:self firstObjectArgument:nil]) {
                     return ((id (*)(id, SEL))actionIMP)(self, sel);
                 }
                 return orig ? ((id (*)(id, SEL))orig)(self, sel) : nil;
@@ -551,7 +750,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
         if (rt == 'B' || rt == 'c') {
             return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self) {
                 IMP orig = holder.imp;
-                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                if ([evaluator matchesTarget:self firstObjectArgument:nil]) {
                     return ((BOOL (*)(id, SEL))actionIMP)(self, sel);
                 }
                 return orig ? ((BOOL (*)(id, SEL))orig)(self, sel) : NO;
@@ -561,7 +760,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
             rt == 'Q' || rt == 's') {
             return imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self) {
                 IMP orig = holder.imp;
-                if (FLEXingEvaluateRuleCondition(keyPath, expected, self, nil)) {
+                if ([evaluator matchesTarget:self firstObjectArgument:nil]) {
                     return ((NSInteger (*)(id, SEL))actionIMP)(self, sel);
                 }
                 return orig ? ((NSInteger (*)(id, SEL))orig)(self, sel) : 0;
@@ -574,7 +773,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     if (rt == 'v') {
         return imp_implementationWithBlock(^(__unsafe_unretained id self, id arg1) {
             IMP orig = holder.imp;
-            if (FLEXingEvaluateRuleCondition(keyPath, expected, self, arg1)) {
+            if ([evaluator matchesTarget:self firstObjectArgument:arg1]) {
                 ((void (*)(id, SEL, id))actionIMP)(self, sel, arg1);
             } else if (orig) {
                 ((void (*)(id, SEL, id))orig)(self, sel, arg1);
@@ -584,7 +783,7 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     if (rt == '@') {
         return imp_implementationWithBlock(^id(__unsafe_unretained id self, id arg1) {
             IMP orig = holder.imp;
-            if (FLEXingEvaluateRuleCondition(keyPath, expected, self, arg1)) {
+            if ([evaluator matchesTarget:self firstObjectArgument:arg1]) {
                 return ((id (*)(id, SEL, id))actionIMP)(self, sel, arg1);
             }
             return orig ? ((id (*)(id, SEL, id))orig)(self, sel, arg1) : nil;
@@ -593,10 +792,20 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
     if (rt == 'B' || rt == 'c') {
         return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id arg1) {
             IMP orig = holder.imp;
-            if (FLEXingEvaluateRuleCondition(keyPath, expected, self, arg1)) {
+            if ([evaluator matchesTarget:self firstObjectArgument:arg1]) {
                 return ((BOOL (*)(id, SEL, id))actionIMP)(self, sel, arg1);
             }
             return orig ? ((BOOL (*)(id, SEL, id))orig)(self, sel, arg1) : NO;
+        });
+    }
+    if (rt == 'i' || rt == 'l' || rt == 'q' || rt == 'I' || rt == 'L' ||
+        rt == 'Q' || rt == 's') {
+        return imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self, id arg1) {
+            IMP orig = holder.imp;
+            if ([evaluator matchesTarget:self firstObjectArgument:arg1]) {
+                return ((NSInteger (*)(id, SEL, id))actionIMP)(self, sel, arg1);
+            }
+            return orig ? ((NSInteger (*)(id, SEL, id))orig)(self, sel, arg1) : 0;
         });
     }
     return nil;
@@ -748,53 +957,8 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
 // 对 self（取不到时回退第 1 个对象参数）做 KVC 取值，满足条件才执行动作；
 // 不满足就调用原实现，保持 App 原本行为。
 
-static BOOL FLEXingConditionTruthy(id value) {
-    if (!value || [value isKindOfClass:[NSNull class]]) return NO;
-    if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
-    if ([value isKindOfClass:[NSString class]]) {
-        NSString *lower = [(NSString *)value lowercaseString];
-        return lower.length > 0 && ![lower isEqualToString:@"0"] &&
-               ![lower isEqualToString:@"false"] && ![lower isEqualToString:@"no"];
-    }
-    return YES;
-}
-
-static BOOL FLEXingEvaluateRuleCondition(NSString *keyPath, NSString *expected, id self, id arg1) {
-    if (keyPath.length == 0) return YES;
-
-    BOOL evaluated = NO;
-    id value = nil;
-    @try {
-        value = [self valueForKeyPath:keyPath];
-        evaluated = YES;
-    } @catch (__unused NSException *exception) {
-        evaluated = NO;
-    }
-    // cell 的 setModel: 场景：self 上没有该字段，条件写在传入的 model 上。
-    if (!evaluated && arg1) {
-        @try {
-            value = [arg1 valueForKeyPath:keyPath];
-            evaluated = YES;
-        } @catch (__unused NSException *exception) {
-            evaluated = NO;
-        }
-    }
-    // 字段不存在或 Swift 模型不支持 KVC：视为不命中，调用原实现更安全。
-    if (!evaluated) return NO;
-
-    if (expected.length == 0) return FLEXingConditionTruthy(value);
-
-    NSString *lower = expected.lowercaseString;
-    if ([lower isEqualToString:@"yes"] || [lower isEqualToString:@"true"]) {
-        return FLEXingConditionTruthy(value);
-    }
-    if ([lower isEqualToString:@"no"] || [lower isEqualToString:@"false"] ||
-        [lower isEqualToString:@"nil"] || [lower isEqualToString:@"null"]) {
-        return !FLEXingConditionTruthy(value);
-    }
-    NSString *actual = [value isKindOfClass:[NSString class]] ? value : [value description];
-    return [actual isEqualToString:expected];
-}
+// P3a：条件求值统一到 FLEXingRuleModel 的 FLEXingEvaluateConditions；旧口径（自动主体、
+// 为真 / 为假 / 等于）逐字保留在 FLEXingEvaluateLegacyCondition 里。
 
 // ─── AutoCleanAdSubviews：布局后清扫广告子视图 ───────────────────────────────
 // 不依赖模型字段：hook 容器的 layoutSubviews / didMoveToSuperview，调用原实现后
@@ -1624,6 +1788,22 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         return YES; // 未安装，视为成功
     }
 
+    // 消息转发兜底装的：经转发引擎 + HookRegistry 还原（记录本身只标停用，途中调用仍走原实现）
+    if (record.isForward) {
+        Class targetClass = objc_getClass(record.className.UTF8String);
+        if (targetClass && record.forwardOwner.length > 0) {
+            Class lookupClass = record.isClassMethod ? object_getClass(targetClass) : targetClass;
+            FLEXingForwardEngineUninstall(lookupClass, NSSelectorFromString(record.selector),
+                                          record.isClassMethod, record.forwardOwner);
+        }
+        [_installed removeObjectForKey:iKey];
+        [_byUUID removeObjectForKey:rule.ruleUUID];
+        rule.installStatus = nil;
+        [_lock unlock];
+        if (needsReboot) *needsReboot = NO;
+        return YES;
+    }
+
     if (record.originalIMP) {
         Class targetClass = objc_getClass(rule.className.UTF8String);
         if (targetClass) {
@@ -1653,6 +1833,16 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     // 不再反解 idempotentKey（见 FLEXingUnitRecord）。
     for (NSString *iKey in _installed.allKeys) {
         FLEXingUnitRecord *record = _installed[iKey];
+        if (record.isForward) {
+            // 消息转发兜底：必须经转发引擎 + HookRegistry 还原，不能直接写回 IMP
+            Class c = objc_getClass(record.className.UTF8String);
+            if (c && record.selector.length > 0 && record.forwardOwner.length > 0) {
+                FLEXingForwardEngineUninstall(record.isClassMethod ? object_getClass(c) : c,
+                                              NSSelectorFromString(record.selector),
+                                              record.isClassMethod, record.forwardOwner);
+            }
+            continue;
+        }
         if (record.originalIMP && record.className.length > 0 && record.selector.length > 0) {
             Class c = objc_getClass(record.className.UTF8String);
             if (c) {

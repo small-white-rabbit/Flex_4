@@ -1902,4 +1902,46 @@ static FLEXingRuleValueType FLEXingFlex3ValueType(NSDictionary *override,
     return result;
 }
 
+// ─── 已建规则索引 ────────────────────────────────────────────────────────
+
+NSString *FLEXingRuleMethodIndexKey(NSString *className, NSString *selector, BOOL isClassMethod) {
+    return [NSString stringWithFormat:@"%@#%@#%d",
+            className ?: @"", selector ?: @"", isClassMethod ? 1 : 0];
+}
+
+/// 本地 + 订阅里属于该 bundle 的规则（只读内存快照）。
+- (NSArray<FLEXingRule *> *)_allRulesForIndexInBundle:(NSString *)bundleID {
+    [_lock lock];
+    NSArray<FLEXingRule *> *local = [_localRules copy];
+    NSArray<FLEXingRule *> *subscribed = [_subscribedRules copy];
+    [_lock unlock];
+    NSMutableArray<FLEXingRule *> *result = [NSMutableArray array];
+    for (FLEXingRule *r in local) {
+        if (bundleID.length == 0 || [r.bundleIdentifier isEqualToString:bundleID]) [result addObject:r];
+    }
+    for (FLEXingRule *r in subscribed) {
+        if (bundleID.length == 0 || [r.bundleIdentifier isEqualToString:bundleID]) [result addObject:r];
+    }
+    return result;
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)methodRuleCountsForBundle:(NSString *)bundleID {
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    for (FLEXingRule *r in [self _allRulesForIndexInBundle:bundleID]) {
+        if (r.layer != FLEXingRuleLayerL1 || r.className.length == 0 || r.selector.length == 0) continue;
+        NSString *key = FLEXingRuleMethodIndexKey(r.className, r.selector, r.isClassMethod);
+        counts[key] = @(counts[key].integerValue + 1);
+    }
+    return counts;
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)classRuleCountsForBundle:(NSString *)bundleID {
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    for (FLEXingRule *r in [self _allRulesForIndexInBundle:bundleID]) {
+        if (r.className.length == 0) continue;
+        counts[r.className] = @(counts[r.className].integerValue + 1);
+    }
+    return counts;
+}
+
 @end

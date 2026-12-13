@@ -10,6 +10,20 @@
 
 static NSString * const kFLEXingHitFileName = @"com.roothide.flexpatch.hits.json";
 
+/// 合并读取时重建条目：保留命中数，同时带上注入侧回写的装载状态（status / statusOnly）。
+static NSDictionary<NSString *, id> *FLEXingHitEntryFrom(NSDictionary *entry,
+                                                         NSInteger count,
+                                                         NSTimeInterval last) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"count": @(count), @"last": @(last),
+    }];
+    id status = entry[@"status"];
+    if ([status isKindOfClass:[NSString class]] && [status length] > 0) result[@"status"] = status;
+    id statusOnly = entry[@"statusOnly"];
+    if ([statusOnly respondsToSelector:@selector(boolValue)] && [statusOnly boolValue]) result[@"statusOnly"] = @YES;
+    return result;
+}
+
 @implementation FLEXingHitStats
 
 + (NSString *)processLocalPath {
@@ -99,7 +113,7 @@ static NSString * const kFLEXingHitFileName = @"com.roothide.flexpatch.hits.json
                 count > [existing[@"count"] integerValue] ||
                 (count == [existing[@"count"] integerValue] &&
                  last > [existing[@"last"] doubleValue])) {
-                merged[uuid] = @{@"count": @(count), @"last": @(last)};
+                merged[uuid] = FLEXingHitEntryFrom(entry, count, last);
             }
         }
     }
@@ -147,7 +161,7 @@ static NSString * const kFLEXingHitFileName = @"com.roothide.flexpatch.hits.json
                 count > [existing[@"count"] integerValue] ||
                 (count == [existing[@"count"] integerValue] &&
                  last > [existing[@"last"] doubleValue])) {
-                bucket[uuid] = @{@"count": @(count), @"last": @(last)};
+                bucket[uuid] = FLEXingHitEntryFrom(entry, count, last);
             }
         }
     }

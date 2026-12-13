@@ -23,6 +23,7 @@
 #import "FLEXingAICaptureViewController.h"
 #import "FLEXingAdDiagnostics.h"
 #import "FLEXingRuleAudit.h"
+#import "FLEXingForwardEngine.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -984,6 +985,18 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         ((void(*)(id,SEL,NSString*,FLEXActionBlock))
          [flexManager methodForSelector:oldSel])(flexManager, oldSel, @"FlexPatch — 导出AI分析包", aiAction);
         NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 导出AI分析包」（旧 API）");
+    }
+
+    // 消息转发兜底自检（2026-12-13，P0）：只在用户点进来、再点「运行」时才跑；
+    // 只用运行时临时造的测试类，不碰 App 自己的类。转发必须在注入进程里验证，所以入口放 FLEX 面板。
+    if ([flexManager respondsToSelector:newSel]) {
+        typedef UIViewController * (^FLEXViewControllerBlock)(void);
+        FLEXViewControllerBlock forwardTestBlock = ^UIViewController * {
+            return FLEXingForwardSelfTestViewController();
+        };
+        ((void(*)(id,SEL,NSString*,FLEXViewControllerBlock))
+         [flexManager methodForSelector:newSel])(flexManager, newSel, @"FlexPatch — 转发引擎自检", forwardTestBlock);
+        NSLog(@"[FlexPatch] 已注册全局菜单「FlexPatch — 转发引擎自检」");
     }
 
     // 第四个并列入口：识别诊断。只装判定证据（几 KB），

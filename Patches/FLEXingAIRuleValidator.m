@@ -309,8 +309,27 @@ static NSDictionary *FLEXingAIMatchingView(NSArray<NSDictionary *> *nodes,
             rule.verificationResult = FLEXingAdVerificationResultNotRun;
             rule.value = [raw[@"value"] isKindOfClass:NSString.class] || [raw[@"value"] isKindOfClass:NSNumber.class] ? [raw[@"value"] description] : @"";
             rule.adFilterKeys = FLEXingAIStringValue(raw, @"adFilterKeys");
-            rule.conditionKeyPath = FLEXingAIStringValue(raw, @"conditionKeyPath");
-            rule.conditionValue = FLEXingAIStringValue(raw, @"conditionValue");
+            // P3a：读到 conditions 就必须原样保留，否则一次保存就会被序列化白名单丢掉。
+            NSArray *rawConditions = [raw[@"conditions"] isKindOfClass:NSArray.class] ? raw[@"conditions"] : nil;
+            if (rawConditions.count > 0) {
+                NSMutableArray<FLEXingRuleCondition *> *conditions = [NSMutableArray array];
+                for (id item in rawConditions) {
+                    FLEXingRuleCondition *condition = [FLEXingRuleCondition fromDictionary:item];
+                    if (condition) [conditions addObject:condition];
+                }
+                if (conditions.count != rawConditions.count) {
+                    [rejected addObject:@{@"index": @(index + 1), @"clientRuleId": clientID,
+                                          @"reason": @"conditions 里有无法解析的命中条件"}];
+                    continue;
+                }
+                rule.conditions = conditions;
+                rule.conditionsMatchAny = [raw[@"conditionsMatchAny"] boolValue];
+                rule.conditionKeyPath = nil;
+                rule.conditionValue = nil;
+            } else {
+                rule.conditionKeyPath = FLEXingAIStringValue(raw, @"conditionKeyPath");
+                rule.conditionValue = FLEXingAIStringValue(raw, @"conditionValue");
+            }
             rule.pinned = [raw[@"pinned"] boolValue];
 
             NSArray *validPhases = @[FLEXingRuleInstallPhaseConstructor, FLEXingRuleInstallPhaseOnClassLoad, FLEXingRuleInstallPhaseOnViewAppear];

@@ -382,6 +382,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [NSString stringWithFormat:@"count=%lu", (unsigned long)adHostRules.count]);
     [self _applyNetworkAdBlockRules:adHostRules];
     FLEXingTraceLaunch(@"install.network.done", @"ok");
+    // 装载状态回写（借鉴 appfix 注入状态页）：登记规则对象，落盘时读它们当下的 installStatus。
+    [FLEXingHitReporter trackInstalledRules:[l1Rules arrayByAddingObjectsFromArray:l2l3Rules]
+                                queuedRules:onViewAppearRules
+                                    replace:YES];
     [FLEXingHitReporter startForBundle:bundleID];
     NSInteger l1Success = 0, l1Failed = 0;
     for (NSNumber *res in l1Results.allValues) {
@@ -601,6 +605,9 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
     [self _applyNetworkAdBlockRules:adHostRules];
+    [FLEXingHitReporter trackInstalledRules:[(l1Rules ?: @[]) arrayByAddingObjectsFromArray:(l2l3Rules ?: @[])]
+                                queuedRules:onViewAppearRules
+                                    replace:YES];
     [FLEXingHitReporter startForBundle:bundleID];
 
     FLEXingViewEngine *viewEngine = [FLEXingViewEngine sharedEngine];
@@ -860,6 +867,10 @@ static void _flexpatch_rules_changed(CFNotificationCenterRef center, void *obser
     for (FLEXingRule *r in l2l3) {
         [viewEngine registerDeferredRule:r];
     }
+    // 排队规则补装：从「等页面出现」转为正式登记（追加，不清空冷启动那批）
+    [FLEXingHitReporter trackInstalledRules:[l1 arrayByAddingObjectsFromArray:l2l3]
+                                queuedRules:nil
+                                    replace:NO];
     [self applyRulesToVisibleViewTree];
     NSLog(@"[FlexPatch] 顶层窗口已出现，补装 %lu 条 onViewAppear 规则", (unsigned long)pending.count);
 }

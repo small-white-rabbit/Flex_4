@@ -1006,6 +1006,16 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     self.allRules = [store allLocalRules] ?: @[];
     self.hitStatsByBundle = [FLEXingHitStats loadAllStats];
+    // 注入侧回写的装载状态（hits.json 里的 status）回填到内存规则上，
+    // 列表才能显示「类未加载 / 方法不存在 / 签名不支持」，不用进目标 App 查。
+    // installStatus 是运行时诊断字段，不参与规则变更比较，回填不会触发「规则已变化」。
+    for (FLEXingRule *rule in self.allRules) {
+        NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
+        NSString *status = [hitEntry isKindOfClass:[NSDictionary class]] ? hitEntry[@"status"] : nil;
+        if ([status isKindOfClass:[NSString class]] && status.length > 0) {
+            rule.installStatus = status;
+        }
+    }
     // 必须在 rebuildWheel 之前判定：自动切换要改 selectedBundleID，
     // 滚轮随后按它定位索引，否则会先按旧选中项渲染再跳，出现一次闪动。
     [self detectRuleChangesAndAutoSelect];
@@ -1637,7 +1647,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSString *failure = rule.installStatus ?: @"";
     NSString *statusText = [self _installStatusTextForRule:rule];
     BOOL failed = [failure containsString:@"失败"] || [failure containsString:@"不支持"] || [failure containsString:@"不一致"]
-        || [failure isEqualToString:@"signatureMismatch"];
+        || [failure isEqualToString:@"signatureMismatch"]
+        || [failure isEqualToString:@"methodNotFound"] || [failure isEqualToString:@"hookFailed"]
+        || [failure hasPrefix:@"已自动停用"];   // 消息转发兜底熔断
+    // 借鉴 appfix 三态：等待（类未加载 / 等页面出现）用橙色，和「装不上」的红色区分
+    BOOL waiting = rule.enabled &&
+        ([failure isEqualToString:@"classNotFound"] || [failure isEqualToString:@"queued"]);
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     [parts addObject:[NSString stringWithFormat:@"(%@) %@",
@@ -1647,7 +1662,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     // 命中统计 / 条件放在最前面：类名、方法名很长时单行副标题会把末尾截掉。
     NSDictionary *hitEntry = self.hitStatsByBundle[rule.bundleIdentifier][rule.ruleUUID];
-    if (rule.enabled && [hitEntry isKindOfClass:[NSDictionary class]]) {
+    if (rule.enabled && [hitEntry isKindOfClass:[NSDictionary class]] &&
+        ![hitEntry[@"statusOnly"] boolValue]) {   // statusOnly = 没装上，只有状态没有命中
         NSInteger hits = [hitEntry[@"count"] integerValue];
         NSString *hitText = hits > 0
             ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
@@ -1656,11 +1672,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             : @"本次未命中";
         [parts addObject:hitText];
     }
-    if (rule.conditionKeyPath.length > 0) {
-        NSString *condition = rule.conditionValue.length > 0
-            ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
-            : rule.conditionKeyPath;
-        [parts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+    // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
+    NSString *conditionsText = rule.conditionsSummaryText;
+    if (conditionsText.length > 0) {
+        [parts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
     }
     if (rule.pinned) [parts insertObject:@"置顶" atIndex:0];
 
@@ -1669,7 +1684,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+    cell.detailTextLabel.textColor = failed ? UIColor.systemRedColor
+        : (waiting ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor);
     cell.detailTextLabel.numberOfLines = 2;
 
     FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];

@@ -42,6 +42,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, copy) NSArray<FLEXingRule *> *rules;
 @property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
 @property (nonatomic, strong) UISwitch *placeholderHealSwitch;
+/// L1 消息转发兜底（按 App，默认关闭）
+@property (nonatomic, strong) UISwitch *forwardFallbackSwitch;
 /// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
 /// 让每次滚动都重扫。清除后主动重算。
 @property (nonatomic, copy) NSString *adSkipLearnedSummary;
@@ -233,6 +235,32 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
 }
 
+- (void)forwardFallbackSwitchChanged:(UISwitch *)sender {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    if (bundleID.length == 0) return;
+    if (!sender.isOn) {
+        FLEXingSaveForwardFallbackEnabled(bundleID, NO);
+        return;
+    }
+    // 打开前确认一次：这是改 Hook 引擎调用链的实验功能
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"开启消息转发兜底？"
+        message:@"普通 Hook 装不上的方法（超过 2 个参数、指针 / 结构体参数、指针 / 结构体返回，以及普通 Hook 拼不出的改参数 / 条件组合）会改走消息转发，"
+                @"支持「跳过」「改返回值」「调用后覆盖」「改参数」，可带条件拦截。\n\n"
+                @"· 只接管这个 App 自己的类，系统类不接管\n"
+                @"· 比普通 Hook 慢，调用过于频繁或连续出错会自动停用\n"
+                @"· 建议先在目标 App 的 FLEX 菜单里跑「FlexPatch — 转发引擎自检」，全部通过再开\n\n"
+                @"开启后重启目标 App 生效。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        [sender setOn:NO animated:YES];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"开启" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FLEXingSaveForwardFallbackEnabled(bundleID, YES);
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)confirmClearLearnedPoint {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
@@ -370,8 +398,16 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
             rule.lastHitTime = 0;
             continue;
         }
-        rule.hitCount = [entry[@"count"] integerValue];
-        rule.lastHitTime = [entry[@"last"] doubleValue];
+        // 注入侧回写的装载状态（已安装 / 类未加载 / 方法不存在 / 签名不支持…）
+        NSString *status = entry[@"status"];
+        if ([status isKindOfClass:[NSString class]] && status.length > 0) rule.installStatus = status;
+        if ([entry[@"statusOnly"] boolValue]) {
+            rule.hitCount = -1;   // 只有状态、没有命中记录（没装上）：不显示「本次未命中」
+            rule.lastHitTime = 0;
+        } else {
+            rule.hitCount = [entry[@"count"] integerValue];
+            rule.lastHitTime = [entry[@"last"] doubleValue];
+        }
     }
 
     [self.tableView reloadData];
@@ -644,8 +680,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch: {
             // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈
-            // 5 广告类族记忆（自学习结果 + 撤销入口）
-            return 6;
+            // 5 广告类族记忆（自学习结果 + 撤销入口）/ 6 消息转发兜底
+            return 7;
         }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -771,6 +807,21 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             cell.detailTextLabel.numberOfLines = 2;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 6) {
+            BOOL forwardOn = FLEXingIsForwardFallbackEnabledForBundle(bundleID);
+            cell.textLabel.text = @"消息转发兜底（实验）";
+            cell.detailTextLabel.text = forwardOn
+                ? @"已开启：普通 Hook 装不上的规则改走消息转发（跳过 / 改返回值 / 调用后覆盖 / 改参数，可带条件，较慢）。重启目标 App 生效"
+                : @"默认关闭。开启后，超过 2 个参数 / 指针 / 结构体签名的方法也能装规则";
+            cell.detailTextLabel.numberOfLines = 2;
+            if (!self.forwardFallbackSwitch) {
+                self.forwardFallbackSwitch = [[UISwitch alloc] init];
+                [self.forwardFallbackSwitch addTarget:self
+                                               action:@selector(forwardFallbackSwitchChanged:)
+                                     forControlEvents:UIControlEventValueChanged];
+            }
+            self.forwardFallbackSwitch.on = forwardOn;
+            cell.accessoryView = self.forwardFallbackSwitch;
         }
         return cell;
     }
@@ -804,11 +855,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         }
         [detailParts addObject:layerTag];
         [detailParts addObject:status];
-        if (rule.conditionKeyPath.length > 0) {
-            NSString *condition = rule.conditionValue.length > 0
-                ? [NSString stringWithFormat:@"%@=%@", rule.conditionKeyPath, rule.conditionValue]
-                : rule.conditionKeyPath;
-            [detailParts addObject:[NSString stringWithFormat:@"条件 %@", condition]];
+        // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
+        NSString *conditionsText = rule.conditionsSummaryText;
+        if (conditionsText.length > 0) {
+            [detailParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
         }
         if (rule.pinned) [detailParts insertObject:@"置顶" atIndex:0];
         cell.detailTextLabel.text = [detailParts componentsJoinedByString:@" · "];
@@ -817,12 +867,18 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         // 颜色：置顶橙色 + 浅橙底；已安装正常色，禁用灰，错误红。
         if (rule.pinned && rule.enabled) {
             cell.textLabel.textColor = UIColor.systemOrangeColor;
-        } else if ([rule.installStatus isEqualToString:@"installed"]) {
+        } else if ([rule.installStatus hasPrefix:@"installed"]) {   // installed / installedForward
             cell.textLabel.textColor = UIColor.labelColor;
         } else if (!rule.enabled) {
             cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] || [status containsString:@"不一致"]) {
+        } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] ||
+                   [status containsString:@"不一致"] || [status containsString:@"不存在"] ||
+                   [status containsString:@"自动停用"]) {
             cell.textLabel.textColor = UIColor.systemRedColor;
+        } else if ([rule.installStatus isEqualToString:@"classNotFound"] ||
+                   [rule.installStatus isEqualToString:@"queued"]) {
+            // 借鉴 appfix 三态：绿 已装上 / 橙 等待（类未加载、等页面出现）/ 红 装不上
+            cell.textLabel.textColor = UIColor.systemOrangeColor;
         }
         cell.backgroundColor = rule.pinned
             ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]

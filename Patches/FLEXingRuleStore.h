@@ -136,7 +136,21 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 否则任何一条新的调用路径都会绕开它。
 - (BOOL)hasEnabledRulesForBundle:(NSString *)bundleID;
 
-// ─── 重载 ─────────────────────────────────────────────────────────────────────
+// ─── 已建规则索引（方法 / 类列表的「✎ 已建 N 条」标记） ────────────────────
+
+/// 方法索引 key：「类名#selector#0/1」（1 = 类方法）。方法列表、批量去重统一用它。
+FOUNDATION_EXPORT NSString *FLEXingRuleMethodIndexKey(NSString * _Nullable className,
+                                                      NSString * _Nullable selector,
+                                                      BOOL isClassMethod);
+
+/// 该 bundle 下（本地 + 订阅）L1 规则按方法计数：FLEXingRuleMethodIndexKey → 条数。
+/// 停用的规则也计入（避免重复建），只读内存，不碰磁盘。
+- (NSDictionary<NSString *, NSNumber *> *)methodRuleCountsForBundle:(NSString *)bundleID;
+
+/// 该 bundle 下（本地 + 订阅）全部规则按类名计数：类名 → 条数（含 L2/L3 视图规则）。
+- (NSDictionary<NSString *, NSNumber *> *)classRuleCountsForBundle:(NSString *)bundleID;
+
+// ─── 重载 ──────────────────────────────────────────────────────────────────
 
 /// 从磁盘重新加载规则（本地 + 订阅缓存），更新内存状态
 /// 收到 Darwin 通知时由 FLEXingRuleInstaller 调用

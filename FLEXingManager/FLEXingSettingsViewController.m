@@ -5,6 +5,7 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingUsageViewController.h"
+#import "../Patches/FLEXingRuleModel.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
@@ -321,6 +322,56 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
 
 @end
 
+#pragma mark - 命中条件自检（P3a）
+
+// 纯模型层自检：不需要注入、不需要目标 App，直接验证「旧口径等价 / 比较方式 /
+// 序列化往返与降级哨兵 / 校验文案」。注入侧同一份报告在「转发引擎自检」末尾也能看到。
+
+@interface FLEXingConditionSelfTestViewController : UIViewController
+@end
+
+@implementation FLEXingConditionSelfTestViewController {
+    UITextView *_textView;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"命中条件自检";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                      target:self action:@selector(reloadReport)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                                                      target:self action:@selector(shareReport)],
+    ];
+
+    _textView = [[UITextView alloc] initWithFrame:self.view.bounds];
+    _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _textView.editable = NO;
+    _textView.alwaysBounceVertical = YES;
+    _textView.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
+    _textView.textContainerInset = UIEdgeInsetsMake(12, 12, 24, 12);
+    [self.view addSubview:_textView];
+
+    [self reloadReport];
+}
+
+- (void)reloadReport {
+    _textView.text = FLEXingRuleConditionSelfTestReport();
+}
+
+- (void)shareReport {
+    NSString *text = _textView.text ?: @"";
+    if (text.length == 0) {
+        FLEXingShowNotice(@"没有可分享的内容", @"报告还没生成，请先刷新。");
+        return;
+    }
+    FLEXingPresentShareMenu(self, self.view, @[text], text, @"命中条件自检", nil);
+}
+
+@end
+
 #pragma mark - 设置页
 
 @interface FLEXingSettingsViewController ()
@@ -567,7 +618,7 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
     switch (section) {
         case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
         case 1: return 3;
-        case 2: return 8;   // 1.7.32：末尾新增「注入诊断 trace」开关行
+        case 2: return 9;   // 1.7.32 新增「注入诊断 trace」；P3a 追加「命中条件自检」
         case 3: return 3;
         default: return 0;
     }
@@ -720,6 +771,13 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
                 cell.accessoryView = self.diagnosticsSwitch;
                 break;
             }
+            case 8:
+                cell.textLabel.text = @"命中条件自检";
+                cell.detailTextLabel.text = @"验证多条件读写的兼容性与比较方式 · 不需要注入";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
             default:
                 break;
         }
@@ -774,6 +832,10 @@ static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
         else if (indexPath.row == 6) {
             [self.navigationController pushViewController:
                 [[FLEXingRuleAuditViewController alloc] initWithBundleIdentifier:nil]
+                                                 animated:YES];
+        }
+        else if (indexPath.row == 8) {
+            [self.navigationController pushViewController:[[FLEXingConditionSelfTestViewController alloc] init]
                                                  animated:YES];
         }
         return;

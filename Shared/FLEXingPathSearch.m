@@ -148,6 +148,11 @@
     add(rule.typeEncoding);
     add(rule.adFilterKeys);
     add(rule.conditionKeyPath);
+    // P3a：多条件的属性路径与比较值也要能搜到（旧字段合成的条件同样收录，add 会去重）。
+    for (FLEXingRuleCondition *condition in rule.effectiveConditions) {
+        add(condition.keyPath);
+        add(condition.value);
+    }
     add(FLEXingRuleActionDisplayName(rule.action));
     add(FLEXingRuleLayerShortName(rule.layer));
     add(rule.bundleIdentifier);

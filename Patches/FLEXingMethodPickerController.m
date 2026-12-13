@@ -139,6 +139,160 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     return all;
 }
 
+// ─── 方法 / 类行装饰（色点 + ✎ 已建 + ★ 关键开关） ─────────────────────────
+// 借鉴 appfix：左侧圆点颜色 = 返回类型（绿 BOOL / 蓝 整数 / 青 小数 / 紫 对象 / 灰 void /
+// 橙 指针 / 红 结构体），一眼就能在长列表里挑出 BOOL 开关；FLEX_4 额外叠加命名启发式，
+// 命中 vip / pro / ad 等关键词的开关类方法换成星标，真正表达「可能是关键方法」。
+
+static NSString * const kFLEXingPickerLegendText =
+    @"★ 星标 = 名字像会员 / 广告开关（vip、pro、ad、splash…），优先看这些\n"
+    @"✎ = 这个方法 / 类已经建过规则；方法列表右上角漏斗可只看某一类返回值";
+
+// ─── 行排版（2026-12-13 布局优化） ──────────────────────────────────────────
+// · 标题用等宽字体：selector / 类名里的冒号、大小写对齐，扫读更快；长名字中间截断，
+//   保留开头（类前缀 / is/should）和结尾（参数段）这两段最有信息量的部分。
+// · 副标题拆成「标签 → 类型 → 编码」三段并分别着色：★ 橙、✎ 蓝、⚠ 红，类型文字用色点同色，
+//   原始 typeEncoding 退到三级灰的等宽小字；最多两行，不再把关键信息挤到行尾被截掉。
+
+static void FLEXingPickerAppend(NSMutableAttributedString *s, NSString *text,
+                                UIFont *font, UIColor *color) {
+    if (text.length == 0) return;
+    [s appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: font, NSForegroundColorAttributeName: color,
+    }]];
+}
+
+/// 复用行先恢复默认排版，避免占位行继承上一行的等宽字体 / 富文本。
+static void FLEXingPickerResetCellTypography(UITableViewCell *cell) {
+    cell.imageView.image = nil;
+    cell.textLabel.font = FLEXingUIBodyFont();
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    cell.detailTextLabel.attributedText = nil;
+    cell.detailTextLabel.font = FLEXingUICaptionFont();
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+}
+
+/// 统一装饰一个方法行。builtCount = 已建规则条数。
+static void FLEXingPickerDecorateMethodCell(UITableViewCell *cell,
+                                            _FLEXingMethodEntry *entry,
+                                            NSUInteger builtCount,
+                                            BOOL showScopePrefix) {
+    FLEXingReturnGroup group = [FLEXingTypeEncoding returnGroupForTypeEncoding:entry.typeEncoding];
+    UIColor *groupColor = [FLEXingTypeEncoding colorForReturnGroup:group];
+    NSString *keyHint = [FLEXingTypeEncoding keyMethodHintForSelector:entry.selectorName
+                                                         typeEncoding:entry.typeEncoding];
+    cell.imageView.image = keyHint ? [FLEXingTypeEncoding keyMethodDotImage]
+                                   : [FLEXingTypeEncoding returnGroupDotImage];
+    cell.imageView.tintColor = groupColor;
+
+    // 标题：等宽、中间截断；关键开关加粗一档
+    cell.textLabel.font = [UIFont monospacedSystemFontOfSize:14
+                                                      weight:keyHint ? UIFontWeightSemibold : UIFontWeightRegular];
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    cell.textLabel.numberOfLines = 1;
+    NSString *scope = showScopePrefix ? (entry.isClassMethod ? @"+ " : @"- ") : @"";
+    cell.textLabel.text = [NSString stringWithFormat:@"%@%@%@",
+                           builtCount > 0 ? @"✎ " : @"", scope, entry.selectorName ?: @""];
+
+    NSString *readable = [FLEXingTypeEncoding readableDescriptionForTypeEncoding:entry.typeEncoding];
+    NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:entry.typeEncoding];
+
+    // 副标题：标签 → 类型（色点同色）→ 原始编码（三级灰等宽）
+    UIFont *tagFont  = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    UIFont *typeFont = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    UIFont *monoFont = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    NSMutableAttributedString *detail = [NSMutableAttributedString new];
+    if (keyHint) {
+        FLEXingPickerAppend(detail, [NSString stringWithFormat:@"★ 疑似关键·%@  ", keyHint],
+                            tagFont, UIColor.systemOrangeColor);
+    }
+    if (builtCount > 0) {
+        FLEXingPickerAppend(detail, [NSString stringWithFormat:@"✎ 已建 %lu 条  ", (unsigned long)builtCount],
+                            tagFont, UIColor.systemBlueColor);
+    }
+    if (unsupported) {
+        // 转发兜底能接的签名用黄色「⚑」标出：在应用设置开启「消息转发兜底」后可装「跳过」规则
+        BOOL forwardable = [FLEXingTypeEncoding forwardUnsupportedReasonForTypeEncoding:entry.typeEncoding
+                                                                                action:FLEXingRuleActionSkip] == nil;
+        if (forwardable) {
+            FLEXingPickerAppend(detail, @"⚑ 需转发兜底（较慢）  ", tagFont, UIColor.systemYellowColor);
+        } else {
+            FLEXingPickerAppend(detail, @"⚠ 签名暂不支持  ", tagFont, UIColor.systemRedColor);
+        }
+    }
+    FLEXingPickerAppend(detail, readable, typeFont,
+                        unsupported ? UIColor.secondaryLabelColor : groupColor);
+    FLEXingPickerAppend(detail, [NSString stringWithFormat:@"  %@", entry.typeEncoding ?: @""],
+                        monoFont, UIColor.tertiaryLabelColor);
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    cell.detailTextLabel.attributedText = detail;
+
+    if (unsupported) {
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+    } else if (builtCount > 0) {
+        cell.textLabel.textColor = UIColor.systemBlueColor;
+    } else {
+        cell.textLabel.textColor = UIColor.labelColor;
+    }
+}
+
+/// 统一装饰一个类行：已建规则的类加 ✎ + 蓝字，副标题写已建条数。
+static void FLEXingPickerDecorateClassCell(UITableViewCell *cell,
+                                           NSString *className,
+                                           NSUInteger builtCount,
+                                           NSString * _Nullable extraDetail) {
+    cell.imageView.image = nil;
+    cell.textLabel.font = [UIFont monospacedSystemFontOfSize:14
+                                                      weight:builtCount > 0 ? UIFontWeightMedium : UIFontWeightRegular];
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    cell.textLabel.text = builtCount > 0 ? [@"✎ " stringByAppendingString:className ?: @""]
+                                         : className;
+    cell.textLabel.textColor = builtCount > 0 ? UIColor.systemBlueColor : UIColor.labelColor;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (builtCount > 0) [parts addObject:[NSString stringWithFormat:@"已建 %lu 条规则", (unsigned long)builtCount]];
+    if (extraDetail.length > 0) [parts addObject:extraDetail];
+    cell.detailTextLabel.attributedText = nil;
+    cell.detailTextLabel.font = FLEXingUICaptionFont();
+    cell.detailTextLabel.textColor = builtCount > 0 ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
+    cell.detailTextLabel.text = parts.count > 0 ? [parts componentsJoinedByString:@" · "] : nil;
+}
+
+/// 列表底部图例：第一行用同色圆点直接画出 7 种返回类型，比纯文字说明好认。
+static UIView *FLEXingPickerLegendFooter(CGFloat width) {
+    UILabel *label = [[UILabel alloc] init];
+    label.numberOfLines = 0;
+    NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+    para.lineSpacing = 3;
+    NSMutableAttributedString *text = [NSMutableAttributedString new];
+    UIFont *font = FLEXingUICaptionFont();
+    NSArray<NSNumber *> *groups = @[@(FLEXingReturnGroupBool), @(FLEXingReturnGroupInteger),
+                                    @(FLEXingReturnGroupFloat), @(FLEXingReturnGroupObject),
+                                    @(FLEXingReturnGroupVoid), @(FLEXingReturnGroupPointer),
+                                    @(FLEXingReturnGroupStruct)];
+    for (NSNumber *g in groups) {
+        FLEXingPickerAppend(text, @"● ", font, [FLEXingTypeEncoding colorForReturnGroup:g.integerValue]);
+        FLEXingPickerAppend(text, [NSString stringWithFormat:@"%@   ",
+                                   [FLEXingTypeEncoding titleForReturnGroup:g.integerValue]],
+                            font, UIColor.secondaryLabelColor);
+    }
+    FLEXingPickerAppend(text, [@"\n" stringByAppendingString:kFLEXingPickerLegendText],
+                        font, UIColor.secondaryLabelColor);
+    [text addAttribute:NSParagraphStyleAttributeName value:para range:NSMakeRange(0, text.length)];
+    label.attributedText = text;
+    CGFloat textWidth = MAX(width - 32, 100);
+    CGSize size = [label sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)];
+    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, ceil(size.height) + 28)];
+    // 顶部一条细分隔线，把图例和最后一行列表分开
+    UIView *hairline = [[UIView alloc] initWithFrame:CGRectMake(16, 0, width - 32, 1.0 / UIScreen.mainScreen.scale)];
+    hairline.backgroundColor = UIColor.separatorColor;
+    hairline.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [container addSubview:hairline];
+    label.frame = CGRectMake(16, 14, textWidth, ceil(size.height));
+    [container addSubview:label];
+    return container;
+}
+
 // ─── FLEXingMethodPickerController（类 / 方法搜索页）──────────────────────────
 
 @interface FLEXingMethodPickerController () <UISearchResultsUpdating, UISearchBarDelegate>
@@ -157,6 +311,9 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 @property (nonatomic, strong) UIBarButtonItem *batchItem;
 @property (nonatomic, strong) UIBarButtonItem *exitBatchItem;
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
+// 已建规则索引：方法 key（FLEXingRuleMethodIndexKey）/ 类名 → 条数
+@property (nonatomic, copy)   NSDictionary<NSString *, NSNumber *> *methodRuleCounts;
+@property (nonatomic, copy)   NSDictionary<NSString *, NSNumber *> *classRuleCounts;
 @end
 
 @implementation FLEXingMethodPickerController
@@ -176,6 +333,9 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 
     self.title = @"选择类 / 方法";
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    // 方法行副标题最多两行：交给自适应行高，避免固定 44pt 把第二行裁掉
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 56;
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"ClassCell"];
     // 批量选择用 iOS 13+ 原生编辑多选（勾选框 + 两指拖选），不挂自定义手势。
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
@@ -218,6 +378,36 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 
     // 异步加载类列表（objc_copyClassList 在大型 App 里有几千个类，放后台）
     [self _loadClassesAsync];
+    [self _reloadRuleIndex];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 从下一级页面新建规则后返回：刷新「✎ 已建」标记
+    [self _reloadRuleIndex];
+    [self.tableView reloadData];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat width = self.tableView.bounds.size.width;
+    if (width <= 0) return;
+    UIView *footer = self.tableView.tableFooterView;
+    // 只在宽度变化时重建，避免 tableFooterView 赋值触发的布局死循环
+    if (footer && fabs(footer.bounds.size.width - width) < 0.5) return;
+    self.tableView.tableFooterView = FLEXingPickerLegendFooter(width);
+}
+
+- (void)_reloadRuleIndex {
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    self.methodRuleCounts = [store methodRuleCountsForBundle:_bundleID];
+    self.classRuleCounts  = [store classRuleCountsForBundle:_bundleID];
+}
+
+- (NSUInteger)_builtCountForEntry:(_FLEXingMethodEntry *)entry {
+    NSString *className = entry.ownerClass ? [NSString stringWithUTF8String:class_getName(entry.ownerClass)] : @"";
+    return [self.methodRuleCounts[FLEXingRuleMethodIndexKey(className, entry.selectorName, entry.isClassMethod)]
+            unsignedIntegerValue];
 }
 
 - (void)_cancel {
@@ -289,10 +479,16 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     NSMutableArray<FLEXingRule *> *rules = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSUInteger skipped = 0;
+    NSUInteger alreadyBuilt = 0;
 
     for (NSIndexPath *indexPath in [selectedRows sortedArrayUsingSelector:@selector(compare:)]) {
         _FLEXingMethodEntry *entry = [self _entryAtIndexPath:indexPath];
         if (!entry) continue;
+        // 借鉴 appfix：本来就有规则的方法直接跳过，避免批量时重复建出一堆同目标规则。
+        if ([self _builtCountForEntry:entry] > 0) {
+            alreadyBuilt++;
+            continue;
+        }
 
         // 与快速确认页一致：ABI 敏感签名装不上，直接跳过，不产生「保存成功但装不上」的规则。
         FLEXingRuleValueType valueType = FLEXingRuleValueTypeForTypeEncoding(entry.typeEncoding);
@@ -317,7 +513,10 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     if (rules.count == 0) {
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:@"没有可添加的方法"
-            message:@"所选方法签名暂不支持生成规则。"
+            message:alreadyBuilt > 0
+                ? [NSString stringWithFormat:@"所选方法里 %lu 个已经建过规则，其余签名暂不支持生成规则。",
+                   (unsigned long)alreadyBuilt]
+                : @"所选方法签名暂不支持生成规则。"
             preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
@@ -346,13 +545,20 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     UIViewController *presenter = self.presentingViewController;
     NSUInteger addedCount = rules.count;
     [self dismissViewControllerAnimated:YES completion:^{
-        if (skipped == 0 || !presenter || presenter.presentedViewController ||
+        if ((skipped == 0 && alreadyBuilt == 0) || !presenter || presenter.presentedViewController ||
             presenter.view.window == nil) return;
         // 关闭后再提示跳过的条数，避免在转场中间态弹窗。
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        [lines addObject:[NSString stringWithFormat:@"已添加 %lu 条规则", (unsigned long)addedCount]];
+        if (alreadyBuilt > 0) {
+            [lines addObject:[NSString stringWithFormat:@"%lu 个方法本来就有规则，已跳过", (unsigned long)alreadyBuilt]];
+        }
+        if (skipped > 0) {
+            [lines addObject:[NSString stringWithFormat:@"%lu 条签名不支持，已跳过", (unsigned long)skipped]];
+        }
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:@"部分方法已跳过"
-            message:[NSString stringWithFormat:@"已添加 %lu 条规则，%lu 条签名不支持已跳过。",
-                     (unsigned long)addedCount, (unsigned long)skipped]
+            message:[lines componentsJoinedByString:@"\n"]
             preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [presenter presentViewController:alert animated:YES completion:nil];
@@ -558,6 +764,7 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     cell.detailTextLabel.numberOfLines = 1;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    FLEXingPickerResetCellTypography(cell);   // 复用行可能残留上一行的色点 / 等宽字体 / 富文本
 
     // ── 占位行 ───────────────────────────────────────────────────────────────
     if ((!self.treeMode && self.allClasses.count == 0) ||
@@ -577,7 +784,8 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     // ── 空查询：类名列表 ─────────────────────────────────────────────────────
     if (!self.treeMode) {
         NSString *name = self.allClasses[(NSUInteger)ip.row];
-        cell.textLabel.text = name;
+        FLEXingPickerDecorateClassCell(cell, name,
+            [self.classRuleCounts[name] unsignedIntegerValue], nil);
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -588,26 +796,16 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     if (row.isMethodRow) {
         _FLEXingMethodEntry *entry = row.method;
         cell.indentationLevel = 1;
-        cell.textLabel.text = [NSString stringWithFormat:@"%@ %@",
-                               entry.isClassMethod ? @"+" : @"-", entry.selectorName];
-
-        NSString *readable = [FLEXingTypeEncoding readableDescriptionForTypeEncoding:entry.typeEncoding];
-        NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:entry.typeEncoding];
-        if (unsupported) {
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"⚠ %@  %@", readable, entry.typeEncoding];
-            cell.textLabel.textColor = UIColor.secondaryLabelColor;
-        } else {
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  %@", readable, entry.typeEncoding];
-        }
+        FLEXingPickerDecorateMethodCell(cell, entry, [self _builtCountForEntry:entry], YES);
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
 
-    cell.textLabel.text = row.className;
+    NSUInteger classBuilt = [self.classRuleCounts[row.className] unsignedIntegerValue];
     if (row.methodCount > 0) {
         // 有匹配方法：右侧用 ▾ / ▸ 表示展开态，点击行切换展开，不跳页。
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 个匹配方法",
-                                     (long)row.methodCount];
+        FLEXingPickerDecorateClassCell(cell, row.className, classBuilt,
+            [NSString stringWithFormat:@"%ld 个匹配方法", (long)row.methodCount]);
         UILabel *chevron = [[UILabel alloc] init];
         chevron.text = row.expanded ? @"▾" : @"▸";
         chevron.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
@@ -615,6 +813,7 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
         [chevron sizeToFit];
         cell.accessoryView = chevron;
     } else {
+        FLEXingPickerDecorateClassCell(cell, row.className, classBuilt, nil);
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
     return cell;
@@ -756,6 +955,11 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 @property (nonatomic, strong) UIPanGestureRecognizer *selectionPanRecognizer;
 @property (nonatomic, assign) NSInteger lastDragRow;
 @property (nonatomic, assign) BOOL dragSelectState;
+// 借鉴 appfix：返回类型色点 + 漏斗筛选 + 已建规则标记
+@property (nonatomic, copy)   NSDictionary<NSString *, NSNumber *> *methodRuleCounts;
+/// -1 = 全部；否则为 FLEXingReturnGroup
+@property (nonatomic, assign) NSInteger filterGroup;
+@property (nonatomic, strong) UIBarButtonItem *filterItem;
 - (void)_showBatchAlert:(NSString *)message;
 @end
 
@@ -765,6 +969,7 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     self = [super initWithStyle:UITableViewStylePlain];
     _targetClass = cls;
     _bundleID    = bundleID ?: @"";
+    _filterGroup = -1;
     return self;
 }
 
@@ -773,6 +978,8 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
 
     self.title = [NSString stringWithFormat:@"%s", class_getName(_targetClass)];
     self.tableView.backgroundColor = UIColor.systemBackgroundColor;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 56;
     // 不用 registerClass，直接在 cellForRow 里创建 Subtitle 样式的 cell
 
     self.selectionTapRecognizer = [[UITapGestureRecognizer alloc]
@@ -824,8 +1031,14 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
         self.selectButton = [[UIBarButtonItem alloc]
             initWithTitle:@"选择" style:UIBarButtonItemStylePlain
                    target:self action:@selector(_enterSelectMode)];
-        self.navigationItem.rightBarButtonItem = self.selectButton;
     }
+    // 漏斗：按返回类型只看某一类方法（菜单在 _refreshFilterMenu 里按当前计数重建）
+    self.filterItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"line.3.horizontal.decrease.circle"]
+                style:UIBarButtonItemStylePlain
+               target:nil action:nil];
+    self.filterItem.accessibilityLabel = @"按返回类型筛选";
+    self.navigationItem.rightBarButtonItems = [self _normalRightBarItems];
     self.doneButton = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                              target:self action:@selector(_exitSelectMode)];
@@ -845,8 +1058,107 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     FLEXingStyleBarButtonItem(self.doneButton, nil);
     FLEXingStyleBarButtonItem(self.addButton, nil);
     FLEXingStyleBarButtonItem(self.selectAllNavButton, nil);
+    FLEXingStyleBarButtonItem(self.filterItem, nil);
     FLEXingApplyUniformAppearance(self);
+    [self _reloadRuleIndex];
     [self _reloadMethods];
+}
+
+// ─── 色点 / 漏斗 / 已建标记 ──────────────────────────────────────────────────
+
+- (NSArray<UIBarButtonItem *> *)_normalRightBarItems {
+    NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray array];
+    // rightBarButtonItems 从右往左排：「选择」在最右，漏斗在它左边
+    if (self.bridgeAvailable && self.selectButton) [items addObject:self.selectButton];
+    if (self.filterItem) [items addObject:self.filterItem];
+    return items;
+}
+
+- (void)_reloadRuleIndex {
+    self.methodRuleCounts = [[FLEXingRuleStore sharedStore] methodRuleCountsForBundle:_bundleID];
+}
+
+- (NSUInteger)_builtCountForEntry:(_FLEXingMethodEntry *)entry {
+    NSString *className = [NSString stringWithUTF8String:class_getName(_targetClass)];
+    return [self.methodRuleCounts[FLEXingRuleMethodIndexKey(className, entry.selectorName, entry.isClassMethod)]
+            unsignedIntegerValue];
+}
+
+/// 按当前段（实例 / 类）的全部方法统计各返回类型数量，重建漏斗菜单。
+- (void)_refreshFilterMenu {
+    NSInteger counts[16] = {0};
+    for (_FLEXingMethodEntry *e in _allMethods) {
+        NSInteger g = [FLEXingTypeEncoding returnGroupForTypeEncoding:e.typeEncoding];
+        if (g >= 0 && g < FLEXingReturnGroupCount) counts[g]++;
+    }
+
+    __weak typeof(self) weak = self;
+    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+    UIAction *all = [UIAction actionWithTitle:[NSString stringWithFormat:@"全部（%lu）", (unsigned long)_allMethods.count]
+                                        image:nil identifier:nil
+                                      handler:^(__kindof UIAction *action) {
+        weak.filterGroup = -1;
+        [weak _applyFilters];
+    }];
+    all.state = self.filterGroup < 0 ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [actions addObject:all];
+
+    // 显示顺序：最常改的 BOOL / 整数 / 小数在前
+    NSArray<NSNumber *> *order = @[@(FLEXingReturnGroupBool), @(FLEXingReturnGroupInteger),
+                                   @(FLEXingReturnGroupFloat), @(FLEXingReturnGroupObject),
+                                   @(FLEXingReturnGroupVoid), @(FLEXingReturnGroupPointer),
+                                   @(FLEXingReturnGroupStruct), @(FLEXingReturnGroupUnknown)];
+    UIImage *dot = [FLEXingTypeEncoding returnGroupDotImage];
+    for (NSNumber *n in order) {
+        NSInteger g = n.integerValue;
+        if (counts[g] == 0) continue;
+        UIImage *icon = [dot imageWithTintColor:[FLEXingTypeEncoding colorForReturnGroup:g]
+                                  renderingMode:UIImageRenderingModeAlwaysOriginal];
+        UIAction *action = [UIAction actionWithTitle:[NSString stringWithFormat:@"%@（%ld）",
+                                                      [FLEXingTypeEncoding titleForReturnGroup:g], (long)counts[g]]
+                                               image:icon identifier:nil
+                                             handler:^(__kindof UIAction *a) {
+            weak.filterGroup = g;
+            [weak _applyFilters];
+        }];
+        action.state = self.filterGroup == g ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    self.filterItem.menu = [UIMenu menuWithTitle:@"按返回类型筛选" children:actions];
+    self.filterItem.image = [UIImage systemImageNamed:self.filterGroup < 0
+        ? @"line.3.horizontal.decrease.circle" : @"line.3.horizontal.decrease.circle.fill"];
+}
+
+/// 搜索关键词 + 返回类型两道过滤；数据或条件变化后统一走这里。
+- (void)_applyFilters {
+    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:_searchController.searchBar.text];
+    NSString *owner = NSStringFromClass(_targetClass) ?: @"";
+    NSMutableArray<_FLEXingMethodEntry *> *filtered = [NSMutableArray array];
+    for (_FLEXingMethodEntry *entry in _allMethods) {
+        if (self.filterGroup >= 0 &&
+            [FLEXingTypeEncoding returnGroupForTypeEncoding:entry.typeEncoding] != self.filterGroup) continue;
+        // 一级类名 → 二级方法名：例如 "ad load" 命中 AdManager 里的 loadXxx。
+        if (tokens.count > 0 &&
+            ![FLEXingPathSearch matchesTokens:tokens levels:@[owner, entry.selectorName ?: @""]]) continue;
+        [filtered addObject:entry];
+    }
+    _filteredMethods = filtered;
+    // 过滤后行号变化，旧 indexPath 不再指向原方法，必须清空。
+    [self.selectedIndexPaths removeAllObjects];
+    self.allSelected = NO;
+    self.selectAllNavButton.title = @"全选";
+    [self _refreshFilterMenu];
+    [self.tableView reloadData];
+    if (self.selecting) [self _updateAddButton];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat width = self.tableView.bounds.size.width;
+    if (width <= 0) return;
+    UIView *footer = self.tableView.tableFooterView;
+    if (footer && fabs(footer.bounds.size.width - width) < 0.5) return;
+    self.tableView.tableFooterView = FLEXingPickerLegendFooter(width);
 }
 
 // 手势挂在 navigationController.view 上，离开页面时必须关掉，避免返回后
@@ -856,6 +1168,9 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     self.selectionTapRecognizer.enabled = self.selecting;
     self.selectionPanRecognizer.enabled = self.selecting;
     FLEXingApplyUniformAppearance(self);
+    // 从确认页保存规则后返回：刷新「✎ 已建」标记
+    [self _reloadRuleIndex];
+    [self.tableView reloadData];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -898,8 +1213,7 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
     self.selectAllNavButton.title = @"全选";
 
     self.navigationItem.leftBarButtonItem = nil;
-    self.navigationItem.rightBarButtonItems = nil;
-    self.navigationItem.rightBarButtonItem = self.bridgeAvailable ? self.selectButton : nil;
+    self.navigationItem.rightBarButtonItems = [self _normalRightBarItems];
     self.navigationItem.titleView = self.segControl;
     self.title = NSStringFromClass(self.targetClass);
     [self.tableView reloadData];
@@ -927,8 +1241,12 @@ static NSArray<_FLEXingMethodEntry *> *FLEXingPickerMatchingMethods(
         _FLEXingMethodEntry *entry = _filteredMethods[(NSUInteger)indexPath.row];
         BOOL unsupported = [FLEXingTypeEncoding
             unsupportedReasonForTypeEncoding:entry.typeEncoding] != nil;
-        cell.textLabel.textColor = (selected || unsupported)
-            ? UIColor.secondaryLabelColor : UIColor.labelColor;
+        if (selected || unsupported) {
+            cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            cell.textLabel.textColor = [self _builtCountForEntry:entry] > 0
+                ? UIColor.systemBlueColor : UIColor.labelColor;
+        }
     }
 }
 
@@ -1143,39 +1461,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
 
     _allMethods      = [entries copy];
-    _filteredMethods = _allMethods;
-    // 数据换了，旧 indexPath 全部失效，必须清空选择。
-    [self.selectedIndexPaths removeAllObjects];
-    self.allSelected = NO;
-    self.selectAllNavButton.title = @"全选";
-    [self.tableView reloadData];
-    if (self.selecting) [self _updateAddButton];
+    // 换段后上一段的类型筛选可能没有对应方法，回到「全部」避免空表。
+    self.filterGroup = -1;
+    // 数据换了，旧 indexPath 全部失效：_applyFilters 内会清空选择并刷新。
+    [self _applyFilters];
 }
 
 // ─── UISearchResultsUpdating ──────────────────────────────────────────────────
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc {
-    NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:sc.searchBar.text];
-    if (tokens.count == 0) {
-        _filteredMethods = _allMethods;
-    } else {
-        // 一级类名 → 二级方法名：例如 "ad load" 命中 AdManager 里的 loadXxx。
-        NSString *owner = NSStringFromClass(_targetClass) ?: @"";
-        NSMutableArray<_FLEXingMethodEntry *> *filtered = [NSMutableArray array];
-        for (_FLEXingMethodEntry *entry in _allMethods) {
-            if ([FLEXingPathSearch matchesTokens:tokens
-                                         levels:@[owner, entry.selectorName ?: @""]]) {
-                [filtered addObject:entry];
-            }
-        }
-        _filteredMethods = filtered;
-    }
-    // 过滤后行号变化，旧 indexPath 不再指向原方法，必须清空。
-    [self.selectedIndexPaths removeAllObjects];
-    self.allSelected = NO;
-    self.selectAllNavButton.title = @"全选";
-    [self.tableView reloadData];
-    if (self.selecting) [self _updateAddButton];
+    // 关键词与返回类型筛选合并处理（见 _applyFilters）
+    [self _applyFilters];
 }
 
 // ─── UITableViewDataSource / Delegate ────────────────────────────────────────
@@ -1193,28 +1489,23 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     cell.textLabel.numberOfLines = 1;
     cell.detailTextLabel.numberOfLines = 1;
+    FLEXingPickerResetCellTypography(cell);   // 复用行可能残留上一行的色点 / 等宽字体 / 富文本
 
     if (_filteredMethods.count == 0) {
-        cell.textLabel.text = @"无方法";
+        cell.textLabel.text = self.filterGroup >= 0
+            ? [NSString stringWithFormat:@"没有返回「%@」的方法",
+               [FLEXingTypeEncoding titleForReturnGroup:self.filterGroup]]
+            : @"无方法";
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
 
     _FLEXingMethodEntry *e = _filteredMethods[(NSUInteger)ip.row];
-    cell.textLabel.text = e.selectorName;
-    cell.textLabel.textColor = UIColor.labelColor;
-
-    // typeEncoding：显示在 detailTextLabel，加可读描述
-    NSString *readable = [FLEXingTypeEncoding readableDescriptionForTypeEncoding:e.typeEncoding];
-    // 检查阶段1支持情况
+    // 色点（返回类型）+ ★ 关键开关 + ✎ 已建 + 可读签名，统一由装饰函数处理
+    FLEXingPickerDecorateMethodCell(cell, e, [self _builtCountForEntry:e], NO);
     NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:e.typeEncoding];
-    if (unsupported) {
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"⚠ %@  %@", readable, e.typeEncoding];
-        cell.textLabel.textColor = UIColor.secondaryLabelColor;
-    } else {
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  %@", readable, e.typeEncoding];
-    }
     // 选择态由 selectedIndexPaths 驱动；非选择态才显示右侧箭头。
     BOOL rowSelected = [self.selectedIndexPaths containsObject:ip];
     if (self.selecting) {
