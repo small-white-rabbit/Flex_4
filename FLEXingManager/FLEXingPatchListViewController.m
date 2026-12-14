@@ -1684,7 +1684,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
 
     UIAction *deleteAll = [UIAction
-        actionWithTitle:@"删除该应用全部规则"
+        actionWithTitle:@"删除该应用未置顶规则"
                   image:[UIImage systemImageNamed:@"trash"]
              identifier:nil
                 handler:^(UIAction *action) {
@@ -1717,16 +1717,26 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)confirmDeleteAllRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {
     NSMutableArray<NSString *> *uuids = [NSMutableArray array];
+    NSUInteger pinnedCount = 0;
     for (FLEXingRule *rule in self.allRules) {
         if (![rule.bundleIdentifier isEqualToString:bundleID]) continue;
+        if (rule.pinned) {
+            pinnedCount += 1;
+            continue;
+        }
         if (rule.ruleUUID.length > 0) [uuids addObject:rule.ruleUUID];
     }
-    if (uuids.count == 0) return;
+    if (uuids.count == 0) {
+        if (pinnedCount > 0) {
+            [self showAlert:@"没有可删除的规则" message:@"该应用当前只有置顶规则，已全部保留。"];
+        }
+        return;
+    }
 
-    NSString *message = [NSString stringWithFormat:@"将删除「%@」下的 %lu 条规则，此操作不可恢复。",
-                         appName ?: bundleID, (unsigned long)uuids.count];
+    NSString *message = [NSString stringWithFormat:@"将删除「%@」下的 %lu 条未置顶规则，保留 %lu 条置顶规则。此操作不可恢复。",
+                         appName ?: bundleID, (unsigned long)uuids.count, (unsigned long)pinnedCount];
     __weak typeof(self) weakSelf = self;
-    FLEXingShowConfirm(@"删除该应用全部规则", message, @"删除", @"取消", YES, ^{
+    FLEXingShowConfirm(@"删除该应用未置顶规则", message, @"删除", @"取消", YES, ^{
         [weakSelf deleteAllRulesWithUUIDs:uuids bundleID:bundleID];
     });
 }
@@ -1739,8 +1749,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
 
-    // 该应用已无规则，顺带清掉收纳状态，避免以后同 bundle 新规则被误收起
-    if ([self.collapsedBundleIDs containsObject:bundleID]) {
+    // 仅在该应用已无规则时清掉收纳状态；置顶规则仍存在时保留用户的收纳选择。
+    BOOL hasRemainingRules = [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID].count > 0;
+    if (!hasRemainingRules && [self.collapsedBundleIDs containsObject:bundleID]) {
         [self.collapsedBundleIDs removeObject:bundleID];
         [[NSUserDefaults standardUserDefaults] setObject:self.collapsedBundleIDs.allObjects
                                                   forKey:FLEXingCollapsedSectionsKey];
