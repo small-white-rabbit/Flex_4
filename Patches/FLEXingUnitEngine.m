@@ -818,6 +818,15 @@ static BOOL FLEXingBoolArgumentValue(FLEXingRule *rule) {
     return [rule.value integerValue] != 0;
 }
 
+/// 整数参数的字面量：BOOL 语义的 YES/NO 折算成 1/0，其余按十进制解析。
+static long long FLEXingIntegerArgumentValue(FLEXingRule *rule) {
+    if (rule.valueType == FLEXingRuleValueTypeBoolean) return FLEXingBoolArgumentValue(rule) ? 1 : 0;
+    NSString *lower = rule.value.lowercaseString;
+    if ([lower isEqualToString:@"yes"] || [lower isEqualToString:@"true"]) return 1;
+    if ([lower isEqualToString:@"no"] || [lower isEqualToString:@"false"]) return 0;
+    return rule.value.longLongValue;
+}
+
 static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
     NSString *value = rule.value;
     if (value.length == 0) return nil;
@@ -897,6 +906,46 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
                     IMP orig = holder.imp;
                     if (!orig) return nil;
                     return ((id (*)(id, SEL, id))orig)(self, sel, value);
+                });
+            }
+            return nil;
+        }
+
+        // 整数参数：如 -setAdType: 的 v24@0:8q16（配置类方法最常见的形态）。
+        // arm64 的整型参数一律走通用寄存器，按 long long 声明只是不用 p1，不影响调用约定。
+        if (t1 == 'q' || t1 == 'l' || t1 == 'Q' || t1 == 'L' ||
+            t1 == 'i' || t1 == 'I' || t1 == 's' || t1 == 'S') {
+            long long value = FLEXingIntegerArgumentValue(rule);
+            if (rt == 'v') {
+                return imp_implementationWithBlock(^(__unsafe_unretained id self, long long p1) {
+                    FLEXingTickHit(holder);
+                    IMP orig = holder.imp;
+                    if (orig) ((void (*)(id, SEL, long long))orig)(self, sel, value);
+                });
+            }
+            if (rt == 'B' || rt == 'c') {
+                return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, long long p1) {
+                    FLEXingTickHit(holder);
+                    IMP orig = holder.imp;
+                    if (!orig) return NO;
+                    return ((BOOL (*)(id, SEL, long long))orig)(self, sel, value);
+                });
+            }
+            if (rt == '@') {
+                return imp_implementationWithBlock(^id(__unsafe_unretained id self, long long p1) {
+                    FLEXingTickHit(holder);
+                    IMP orig = holder.imp;
+                    if (!orig) return nil;
+                    return ((id (*)(id, SEL, long long))orig)(self, sel, value);
+                });
+            }
+            if (rt == 'i' || rt == 'l' || rt == 'q' || rt == 'I' || rt == 'L' ||
+                rt == 'Q' || rt == 's' || rt == 'S') {
+                return imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self, long long p1) {
+                    FLEXingTickHit(holder);
+                    IMP orig = holder.imp;
+                    if (!orig) return 0;
+                    return ((NSInteger (*)(id, SEL, long long))orig)(self, sel, value);
                 });
             }
             return nil;
