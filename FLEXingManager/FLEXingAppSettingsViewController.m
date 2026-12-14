@@ -5,6 +5,7 @@
 
 #import "FLEXingAppSettingsViewController.h"
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
@@ -15,6 +16,30 @@
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
+
+/// 目标 App 当前版本（LSApplicationProxy 私有接口）。取不到返回 nil：
+/// 这种情况整页不标「版本待复核」，避免把「读不到版本」误判成「App 已升级」。
+static NSString *FLEXingTargetAppShortVersion(NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) return nil;
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    SEL proxySelector = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    if (!proxyClass || ![proxyClass respondsToSelector:proxySelector]) return nil;
+    id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, proxySelector, bundleIdentifier);
+    if (!proxy) return nil;
+    SEL versionSelector = NSSelectorFromString(@"shortVersionString");
+    if (![proxy respondsToSelector:versionSelector]) return nil;
+    id version = ((id (*)(id, SEL))objc_msgSend)(proxy, versionSelector);
+    if ([version isKindOfClass:NSString.class] && [version length] > 0) return version;
+    // 兜底：部分系统版本 shortVersionString 为空，直接读目标 App 的 Info.plist。
+    SEL urlSelector = NSSelectorFromString(@"bundleURL");
+    if (![proxy respondsToSelector:urlSelector]) return nil;
+    NSURL *bundleURL = ((id (*)(id, SEL))objc_msgSend)(proxy, urlSelector);
+    if (![bundleURL isKindOfClass:NSURL.class]) return nil;
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
+                          [bundleURL URLByAppendingPathComponent:@"Info.plist"]];
+    NSString *fallback = info[@"CFBundleShortVersionString"];
+    return [fallback isKindOfClass:NSString.class] && fallback.length > 0 ? fallback : nil;
+}
 
 // 分区顺序：基本控制 → Hook/加载 → 规则 → 备注。
 // Hook 引擎与加载时机决定规则如何生效，所以放在规则列表上方。
@@ -46,6 +71,11 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 /// 本次进入页面时读取的命中统计；为空表示尚未加载。
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, id> *> *hitStatsByBundle;
 @property (nonatomic, assign) BOOL loadingHitStats;
+/// 目标 App 当前版本；每次刷新规则列表时重新读取（取不到为 nil）。
+@property (nonatomic, copy) NSString *targetAppVersion;
+/// 需要人工复核的规则 UUID：创建版本与当前 App 版本不一致，或规则自带待复核标记。
+/// 只影响列表展示，绝不改规则启停 / 安装状态。
+@property (nonatomic, copy) NSSet<NSString *> *versionReviewRuleIDs;
 /// 启动区配置缓存：cellForRow 里逐个读共享 plist 会在快速滚动时产生大量磁盘 IO。
 @property (nonatomic, assign) FLEXingHookEngine cachedHookEngine;
 @property (nonatomic, assign) FLEXingExplorerLoadTrigger cachedLoadTrigger;
@@ -410,6 +440,20 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     for (FLEXingRule *rule in localRules) if (!rule.pinned) [ordered addObject:rule];
     self.rules = ordered;
 
+    // 版本健康度：规则创建时的 App 版本与当前版本不一致时只标「待复核」。
+    // 铁律：不自动停用、不改安装状态；读不到当前版本时不标（避免误判）。
+    self.targetAppVersion = FLEXingTargetAppShortVersion(bundleID);
+    NSMutableSet<NSString *> *reviewIDs = [NSMutableSet set];
+    if (self.targetAppVersion.length > 0) {
+        for (FLEXingRule *rule in localRules) {
+            if (rule.ruleUUID.length == 0) continue;
+            BOOL versionMismatch = rule.appVersionCreated.length > 0 &&
+                ![rule.appVersionCreated isEqualToString:self.targetAppVersion];
+            if (versionMismatch || rule.needsVersionReview) [reviewIDs addObject:rule.ruleUUID];
+        }
+    }
+    self.versionReviewRuleIDs = reviewIDs;
+
     if (self.ruleRowHeight <= 0) {
         // 三行固定高度：名称 / 目标（单行滚动）/ 动作与命中。
         self.ruleRowHeight = [FLEXingRuleDisplayCell rowHeight];
@@ -772,6 +816,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         case FLEXingAppSettingsSectionLaunch:  return @"Hook 与加载";
         case FLEXingAppSettingsSectionRules: {
             if (self.rules.count == 0) return @"规则";
+            if (self.versionReviewRuleIDs.count > 0) {
+                return [NSString stringWithFormat:@"规则（本地 %lu 条 · 版本待复核 %lu 条）",
+                        (unsigned long)self.rules.count,
+                        (unsigned long)self.versionReviewRuleIDs.count];
+            }
             return [NSString stringWithFormat:@"规则（本地 %lu 条）",
                     (unsigned long)self.rules.count];
         }
@@ -783,7 +832,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FLEXingAppSettingsSectionLaunch) return nil;
     if (section == FLEXingAppSettingsSectionRules) {
-        return @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。开关直接启用或停用规则，所有规则都可以编辑、删除和置顶。";
+        NSString *base = @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。开关直接启用或停用规则，所有规则都可以编辑、删除和置顶。";
+        if (self.versionReviewRuleIDs.count > 0) {
+            base = [base stringByAppendingString:@"\n「版本待复核」= 规则创建时的 App 版本与当前不同，仅提示复核，不会自动停用。"];
+        }
+        return base;
     }
     return nil;
 }
@@ -910,6 +963,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
                                 FLEXingRuleValueTypeShortName(displayType), target];
         NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
+        // 版本待复核放最前：规则腐烂时最重要的信息不能被长尾裁掉。
+        BOOL versionReview = [self.versionReviewRuleIDs containsObject:rule.ruleUUID];
+        if (versionReview) [thirdParts addObject:@"版本待复核"];
         if (rule.pinned) [thirdParts addObject:@"置顶"];
         [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];
         if (rule.enabled && rule.hitCount >= 0) {
@@ -928,6 +984,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         if (status.length > 0) [thirdParts addObject:status];
         [ruleCell setTargetText:secondLine];
         ruleCell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
+        ruleCell.actionLabel.textColor = versionReview
+            ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
 
         // 颜色：置顶=橙色；其余按装载状态着色。
         if (rule.pinned && rule.enabled) {
