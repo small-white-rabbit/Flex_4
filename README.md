@@ -1,18 +1,157 @@
-# FlexPatch（Flex_4）
+# FlexPatch
 
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
-[![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#环境要求)
+[![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#requirements)
 [![Version](https://img.shields.io/badge/version-2.3.10-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
-FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一个独立的图形化管理 App `FLEXing`。
+**FLEX4 UI inspection × Flex3-style runtime method hooks × ad blocking — a jailbroken iOS tweak with its own manager app.**
+**FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告 —— 越狱 iOS 插件 + 独立管理 App。**
 
-项目由两部分组成：注入到目标进程的越狱插件（tweak）和独立的管理 App。你可以按 App 启用 FLEX 面板、查看视图层级、选取元素、创建并管理 Hook / 隐藏 / 去广告规则，也可以在管理 App 里批量维护规则、查看命中统计、导入导出规则。
+[English](#english) · [中文简介](#中文简介) · [详细文档](#详细文档中文)
+
+---
+
+## English
+
+### What it is
+
+FlexPatch is a jailbreak tweak for iOS 15 and later. It injects into a target app only when you authorise it, and gives you three capabilities in one place:
+
+1. **FLEX4 inspection** — the full FLEX debugger (view hierarchy, element picker, globals) inside the app you are debugging.
+2. **Flex3-style runtime rules** — skip methods, override return values, rewrite arguments, hide views, filter ad arrays, collapse blank rows.
+3. **An ad-blocking pipeline** — a scored global ad scout, launch-ad fallback skipping, feed-ad filtering at the data layer, and a placeholder healer that reclaims the empty rows ads leave behind.
+
+Two products ship in one `.deb`: the injected tweak (`Tweak.xm`, `SpringBoard.xm`, `Patches/`, `Shared/`) and the standalone manager app **FLEXing** (home · test bench · import/export · settings), plus a share extension.
+
+### Who it is for
+
+Reverse engineers and app developers who need to inspect UI they own or are authorised to debug, and who want repeatable, file-backed rules instead of one-off debugging hacks.
+
+### Highlights
+
+| Area | What you get |
+| --- | --- |
+| FLEX integration | Three-finger long press (~0.5 s) to open, optional auto-show, four `FlexPatch` entries in FLEX Globals plus an `ads` button in the FLEX toolbar. Panel text, tint and bar appearance are normalised so the host app's `UIAppearance` cannot make the panel unreadable. |
+| Rule engine | **21 actions across 3 layers** — method (skip / return value / set argument / call-orig-then-override), view (hide / alpha / disable interaction / remove / countdown to zero / activate skip control / collapse `contentView`), data (ad-array filtering / subview sweep / persistent hidden / WKWebView CSS hiding). Legacy layout actions are kept for compatibility only. |
+| Conditions | Any rule can be gated on up to **8 conditions** (all-of / any-of): key paths on `self`, or the Nth argument itself or its properties, with equals / contains / prefix / suffix / greater / less / truthy / falsy / empty / non-empty / is-kind-of. |
+| Global ad scout | One pass over every window, **14 weighted dimensions**, thresholds 30 / 60 / 80, optional 45-second deep observation window, one-tap clean-up persisted as per-app rules. |
+| Launch ads | Opt-in fallback that recognises and taps skip controls within the first 10 seconds of a cold start, then remembers the normalised position and pre-fires it next launch — with validation, so a mis-tap is never persisted. |
+| Feed ads | Data-layer filtering removes ad objects before the list builds a row; a view-layer fallback hides ad style subclasses that no rule sampled; the F6 placeholder healer reclaims the leftover height across four sizing channels. |
+| AI analysis bundle | A single tree JSON (schema v3) with view tree, class index, evidence fusion, list structures, data flow, lifecycle diff and full-page ad slots — plus a validated rule round-trip. |
+| Diagnostics | Injection trace, a few-KB identification report, a "hit ≠ effective" rule audit, a hook arbitration registry, and hot-path performance budgets. |
+| Manager app | Per-app switches, rule CRUD / bulk edit, an app-wheel test bench, four import sources, three export channels, a share-extension inbox and per-app ad-family memory. |
+
+### Design invariants
+
+These are enforced by the code, not aspirations:
+
+- **Admission first.** No `Applications` entry means no `dlopen` of libFLEX and no rule installation at all — an unauthorised process runs none of the rule chain.
+- **No UIKit queries inside sizing hooks.** `cellForRowAtIndexPath:` / `visibleCells` there recurse into the main thread; the healer passes a thread-local re-entry gate before anything else.
+- **Never touch reusable cells.** No `hidden` / `alpha` / `userInteractionEnabled` on a reusable cell class; only `contentView` may be collapsed, and only for confirmed ad cells.
+- **No runtime class sweep on background threads.** Discovery uses `objc_getClassList` + `class_copyMethodList`, never `class_getInstanceMethod` over the full class table (it triggers `+initialize` / `resolveInstanceMethod:`).
+- **Rules are never silently disabled or rewritten.** The rule schema stays at version 1, so older clients keep reading files written by newer builds.
+
+### How it works
+
+```text
+FLEXingManager.app ──writes per-app rules──▶  target app container
+        ▲                                              │
+        │  scans containers for traces / rules         ▼
+        └──────────────────────────── FLEXing.dylib (injected on demand)
+                                        ├─ FLEX4 (loaded lazily)
+                                        ├─ L1 method rules / L2 view rules
+                                        ├─ ad scout + data-layer filter
+                                        └─ F6 placeholder healer (sizing layer)
+```
+
+Rules live in each app's own container. The injected process never read-modify-writes shared preferences, so configuration written by the manager app is never clobbered.
+
+### Requirements
+
+- Jailbroken iOS 15.0+ device. Packages build for **roothide** (`iphoneos-arm64e`), **rootless** and **rootful**.
+- [ellekit](https://github.com/evelyneee/ellekit) (Substrate-compatible layer).
+- To build: [Theos](https://github.com/theos/theos) (roothide users: [roothide/theos](https://github.com/roothide/theos)) on macOS with Xcode clang — the roothide package needs the versioned ptrauth arm64e ABI.
+
+### Install
+
+```bash
+apt install ./com.roothide.flexpatch_<version>_iphoneos-arm64e.deb
+```
+
+Respring, open **FLEXing**, add the target app, then **fully quit that app from the app switcher and relaunch it**. A background/foreground cycle does not reload the tweak.
+
+### Build
+
+```bash
+git clone --recursive https://github.com/small-white-rabbit/Flex_4.git
+cd Flex_4
+export THEOS=/opt/theos
+
+make clean package FINALPACKAGE=1                                           # rootless
+make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64  # roothide
+```
+
+The Makefile applies three text patches to the vendored FLEX submodule (batch selection, snapshot nil guard, `ads` toolbar entry) and regenerates `FLEXing.plist` before packaging. If you change either, read the maintenance rules in [从源码构建](#从源码构建) first.
+
+### Repository
+
+The tweak is `Tweak.xm` + `Patches/` (rule engine, ad scout, healer, AI bundle) + `Shared/` (config, path search, share); the app is `FLEXingManager/` and its extension `FLEXingShare/`. 160 source files, about 69k lines (repo name `Flex_4`). FLEX and Reflex are vendored as git submodules.
+
+### Disclaimer & license
+
+For debugging apps you develop or are authorised to test. FlexPatch does not unlock paid tiers, memberships or VIP entitlements and will not be extended to do so. Licensed under **BSD-3-Clause**; third-party licences are in [Licenses](Licenses).
+
+---
+
+## 中文简介
+
+FlexPatch 是面向 iOS 15 及以上越狱设备的插件：**按 App 授权注入**，把三件事放在同一个入口里。
+
+1. **FLEX4 探查** —— 完整的 FLEX 调试器（视图层级、元素选取、Globals），只在你授权的 App 里加载。
+2. **Flex3 式运行时规则** —— 跳过方法、覆盖返回值、改写参数、隐藏视图、过滤广告数组、坍陷空白行。
+3. **去广告链路** —— 全局广告探索打分、启动广告备用跳过、信息流数据层过滤，以及把广告残留空白行收掉的占位自愈。
+
+一个 `.deb` 里有两个产物：注入侧插件（`Tweak.xm`、`SpringBoard.xm`、`Patches/`、`Shared/`）和独立管理 App **FLEXing**（首页 · 测试台 · 导入导出 · 设置），另带一个分享扩展。
+
+### 关键能力
+
+| 分区 | 内容 |
+| --- | --- |
+| FLEX 集成 | 三指长按约 0.5 秒呼出，可配置进入即开；Globals 并列四个 `FlexPatch` 入口，工具栏新增 `ads`。面板字体、tint、导航栏外观统一写死，宿主 App 的 `UIAppearance` 改不动它。 |
+| 规则引擎 | **三层 21 个动作**：方法层（跳过 / 覆盖返回值 / 改参数 / 先调原实现再覆盖）、视图层（隐藏 / 透明 / 禁交互 / 移出视图树 / 倒计时归零 / 触发跳过控件 / 坍陷 `contentView`）、数据层（广告数组过滤 / 子视图清扫 / 持久隐藏 / 网页 CSS 隐藏）。旧布局动作仅兼容保留。 |
+| 命中条件 | 单条规则最多 **8 条条件**（全部满足 / 任一满足），可看 `self` 的键路径，也可看第 N 个参数本身或它的属性：等于 / 包含 / 开头 / 结尾 / 大于 / 小于 / 为真 / 为假 / 为空 / 非空 / 类型是。 |
+| 全局广告探索 | 一次扫描全部窗口，**14 维组权重评分**，分档 30 / 60 / 80，可选 45 秒深度观察窗，一键清扫并落盘为按 App 隔离的持久规则。 |
+| 启动广告 | 默认关闭的备用跳过：冷启动 10 秒窗口内识别并点掉跳过控件，成功后记住归一化坐标供下次抢跑；坐标只有验证成功才落盘，点歪不固化。 |
+| 信息流广告 | 数据层在建行之前就把广告对象剔掉；视图层兜底隐藏规则没采到的样式子类；F6 占位自愈在四条尺寸通道上收回残留行高。 |
+| AI 分析包 | 单个树形 JSON（schema v3）：视图树、类索引、证据融合、列表结构、数据流、生命周期差异、整页广告位，外加校验过的规则回导。 |
+| 诊断 | 注入 trace、几 KB 的识别诊断、「命中 ≠ 有效」的规则检查、钩子仲裁登记表、热路径性能预算。 |
+| 管理 App | 按 App 开关、规则增删改与批量编辑、App 图标滚轮测试台、四种导入来源、三条导出通道、分享收件箱、广告类族记忆。 |
+
+### 五条不妥协的约定
+
+- **先授权再注入**：`Applications` 里没有条目的 App，连 libFLEX 都不 `dlopen`，规则安装链一条都不跑。
+- **尺寸钩子里不碰 UIKit**：`cellForRowAtIndexPath:` / `visibleCells` 在主线程会递归；自愈先过线程内重入闸。
+- **可复用 Cell 绝不写 hidden / alpha / 交互**：只坍陷 `contentView`，且只对已确认的广告 cell。
+- **后台线程不做全类表方法查找**：只用 `objc_getClassList` + `class_copyMethodList` 比对，避免 `+initialize` 抢跑。
+- **规则只增不改**：升级不会自动停用或改写旧规则，schema 恒为 1，旧客户端仍能读新文件。
+
+### 环境与安装
+
+已越狱 iOS 15.0+，依赖 ellekit；构建用 Theos + macOS/Xcode clang。安装后 respring，在 **FLEXing** 里添加目标 App，再**从后台彻底退出该 App** 重新打开（仅切前后台不会重新加载）。
+
+### 许可
+
+BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试自己开发或已获授权的 App，不提供会员 / 付费权益绕过。
+
+---
+
+# 详细文档（中文）
 
 版本号以 [control](control) 为单一来源；**逐版本更新内容随编译产物一起发布在 GitHub Releases**，本文件只描述项目本身。
 
-### 外部情报库：默认空库，用户主动导入
+## 外部情报库：默认空库，用户主动导入
 
 插件源码默认不编译任何第三方 App 专属广告类、selector、开屏规则或数据层过滤规则。需要使用外部情报时，在目标 App 的「全局广告探索」页点击顶部的外部情报提示，选择「从文件导入 JSON / plist」。导入文件会复制到该 App 自己的 `Library/Preferences/flexing.externalrules.plist`，不会自动作用于其它 App。
 
@@ -29,8 +168,10 @@ FlexPatch = **FLEX4 UI 探查 × Flex3 式方法 Hook × 去广告**，附带一
 
 ## 目录
 
-- [功能特性](#功能特性)
+- [English](#english)
+- [中文简介](#中文简介)
 - [外部情报库：默认空库，用户主动导入](#外部情报库默认空库用户主动导入)
+- [功能特性](#功能特性)
 - [注入侧入口地图](#注入侧入口地图)
 - [规则引擎](#规则引擎)
 - [全局广告探索](#全局广告探索)
@@ -305,7 +446,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 **设备**
 
 - 已越狱的 iOS 15.0 及以上设备。
-- 支持 **roothide**（`iphoneos-arm64e`）与 rootless（`iphoneos-arm64`）两种包格式。
+- 支持 **roothide**（`iphoneos-arm64e`）、rootless（`iphoneos-arm64`）与 rootful 三种包格式；三种包各装各的设备，本地 `make` 不带参数只出 rootless 包。
 - 依赖 ellekit 提供的 Substrate 兼容层。
 
 **构建**
@@ -367,11 +508,14 @@ make clean package FINALPACKAGE=1
 # 4. 或构建 roothide 包（必须显式传 scheme，产物 iphoneos-arm64e，装到 roothide 设备用这个）
 make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64
 
-# 注意：两种设备各装各的包：本地 make 不带参数只会出 rootless 包，装到 roothide 设备路径对不上。
+# 5. 或构建 rootful 包（scheme 置空走 Theos 经典布局，产物 iphoneos-arm64）
+make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME= ARCHS=arm64
+
+# 注意：三种设备各装各的包：本地 make 不带参数只会出 rootless 包，装到 roothide 设备路径对不上。
 #   control 里的 `Architecture: iphoneos-arm64` 只是 Theos 占位符，打包时按 scheme 覆盖成
 #   iphoneos-arm64 / iphoneos-arm64e，不要手改它来切换包格式（打包日志会打印 scheme 与最终 Architecture）。
 
-# 5. 模拟器构建（可选）
+# 6. 模拟器构建（可选）
 make clean package SIMULATOR=1
 ```
 
@@ -439,13 +583,14 @@ Flex_4/
 
 ## 持续集成
 
-仓库包含三个 GitHub Actions 工作流：
+仓库包含四个 GitHub Actions 工作流：
 
 | 工作流 | 说明 |
 | --- | --- |
 | `build-roothide-deb.yml` | 构建 `iphoneos-arm64e` roothide 包，校验补丁已应用、App 与 entitlements、遗留设置面板已移除、arm64e ABI |
-| `build-rootless-deb.yml` | 构建 rootless 包 |
-| `build-deb.yml` | 通用 `.deb` 构建 |
+| `build-rootless-deb.yml` | 构建 rootless 包（`THEOS_PACKAGE_SCHEME=rootless`） |
+| `build-rootful-deb.yml` | 构建 rootful 包（`THEOS_PACKAGE_SCHEME=` 置空，走 Theos 经典布局） |
+| `build-all-debs.yml` | 仅手动触发：以可复用工作流依次构建 rootless / roothide / rootful，校验恰好三个 `.deb` 后合并发布同一个 Release |
 
 推送代码或手动触发后会构建并上传 `.deb`，同时生成 `SHA256SUMS`。**roothide 工作流在每次 push 都会自动新建 Release**（tag `roothide-v<版本>-r<run 号>`，`make_latest: true`），手动触发由 `publish_release` 开关控制；artifact 保留 30 天。清理历史构建产物可用 `tools/cleanup-github-builds.sh`（默认 DRY-RUN，`APPLY=1` 才真正删除，需要已登录的 `gh`）。
 
