@@ -370,6 +370,8 @@ FOUNDATION_EXPORT BOOL FLEXingEvaluateLegacyCondition(NSString * _Nullable keyPa
 + (instancetype)newLocalRuleForBundle:(NSString *)bundleID;
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 - (NSDictionary *)toDictionary;
+/// 落盘专用：省略与 fromDictionary 缺省值相同的字段，读回值不变，体积约为完整字典的一半。
+- (NSDictionary *)compactDictionary;
 
 // ─── 去重键 ─────────────────────────────────────────────────────────────────
 

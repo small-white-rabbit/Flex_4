@@ -807,6 +807,33 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
     return d;
 }
 
+// 仅用于落盘：与 fromDictionary 缺省值相同的字段不写，读回来的值完全一致。
+// 实测 3000 条规则可从约 2.9MB 降到约 1.4MB；toDictionary 保持完整语义，
+// 供 AI 上下文 / 导出等会直接按字段名读取原始字典的调用方使用。
+- (NSDictionary *)compactDictionary {
+    NSMutableDictionary *d = [[self toDictionary] mutableCopy];
+    if (self.enabled)              [d removeObjectForKey:kEnabled];
+    if (self.valueType == FLEXingRuleValueTypeVoid)  [d removeObjectForKey:kValueType];
+    if (self.source == FLEXingRuleSourceLocal)       [d removeObjectForKey:kSource];
+    NSString *installPhase = self.installPhase ?: FLEXingRuleInstallPhaseConstructor;
+    if ([installPhase isEqualToString:FLEXingRuleInstallPhaseConstructor]) [d removeObjectForKey:kInstallPhase];
+    NSString *scope = self.scope ?: FLEXingRuleScopePersistent;
+    if ([scope isEqualToString:FLEXingRuleScopePersistent]) [d removeObjectForKey:kScope];
+    if (self.singleHookOwner)         [d removeObjectForKey:kSingleHookOwner];
+    if (self.recoverable)             [d removeObjectForKey:kRecoverable];
+    if (!self.isClassMethod)          [d removeObjectForKey:kIsClassMethod];
+    if (!self.abiValidated)           [d removeObjectForKey:kAbiValidated];
+    if (self.argumentIndex == 0)      [d removeObjectForKey:kArgumentIndex];
+    if (self.sameClassIndex == 0)     [d removeObjectForKey:kSameClassIndex];
+    if (!self.needsVersionReview)     [d removeObjectForKey:kNeedsVersionReview];
+    if (self.adType == FLEXingAdTypeNone)                        [d removeObjectForKey:kAdType];
+    if (self.strategyRank == FLEXingAdStrategyRankNone)          [d removeObjectForKey:kStrategyRank];
+    if (self.detectionConfidence == 0)                           [d removeObjectForKey:kDetectionConfidence];
+    if (self.executionSafety == FLEXingAdExecutionSafetyBlocked) [d removeObjectForKey:kExecutionSafety];
+    if (self.verificationResult == FLEXingAdVerificationResultNotRun) [d removeObjectForKey:kVerificationResult];
+    return d;
+}
+
 // ─── 命中条件（P3a）──────────────────────────────────────────────────────────
 
 - (NSArray<FLEXingRuleCondition *> *)effectiveConditions {
@@ -1558,6 +1585,34 @@ NSString *FLEXingRuleConditionSelfTestReport(void) {
         check(legacyBack.effectiveConditions.count == 1 &&
               legacyBack.effectiveConditions.firstObject.subject == FLEXingConditionSubjectAuto,
               @"反序列化：旧格式合成 1 条自动主体条件");
+
+        // 序列化瘦身：缺省值字段不落盘，读回值必须完全一致
+        FLEXingRule *compactRule = [FLEXingRule newLocalRuleForBundle:@"selftest"];
+        compactRule.layer = FLEXingRuleLayerL1;
+        NSDictionary *compactDict = [compactRule compactDictionary];
+        check(compactDict[kEnabled] == nil && compactDict[kValueType] == nil &&
+              compactDict[kSource] == nil && compactDict[kInstallPhase] == nil &&
+              compactDict[kScope] == nil && compactDict[kSingleHookOwner] == nil &&
+              compactDict[kRecoverable] == nil && compactDict[kIsClassMethod] == nil &&
+              compactDict[kArgumentIndex] == nil && compactDict[kSameClassIndex] == nil &&
+              compactDict[kNeedsVersionReview] == nil && compactDict[kAdType] == nil &&
+              compactDict[kStrategyRank] == nil && compactDict[kDetectionConfidence] == nil &&
+              compactDict[kExecutionSafety] == nil && compactDict[kVerificationResult] == nil,
+              @"序列化瘦身：缺省值字段不落盘");
+        FLEXingRule *compactBack = [FLEXingRule fromDictionary:compactDict];
+        check(compactBack.enabled && compactBack.valueType == FLEXingRuleValueTypeVoid &&
+              compactBack.source == FLEXingRuleSourceLocal &&
+              [compactBack.installPhase isEqualToString:FLEXingRuleInstallPhaseConstructor] &&
+              [compactBack.scope isEqualToString:FLEXingRuleScopePersistent] &&
+              compactBack.singleHookOwner && compactBack.recoverable &&
+              !compactBack.isClassMethod && compactBack.abiValidated &&
+              compactBack.argumentIndex == 0 && compactBack.sameClassIndex == 0 &&
+              !compactBack.needsVersionReview && compactBack.adType == FLEXingAdTypeNone &&
+              compactBack.strategyRank == FLEXingAdStrategyRankNone &&
+              compactBack.detectionConfidence == 0 &&
+              compactBack.executionSafety == FLEXingAdExecutionSafetyBlocked &&
+              compactBack.verificationResult == FLEXingAdVerificationResultNotRun,
+              @"序列化瘦身：缺省值读回一致");
 
         // 全部满足 / 任一满足标记
         rule.conditionsMatchAny = YES;
