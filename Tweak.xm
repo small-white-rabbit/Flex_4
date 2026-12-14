@@ -497,6 +497,8 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
     // Manager 的 bundle id 已在 FLEXingProcessBundleIdentifierLooksUnsafe 里（上面已早退），
     // 这里保留一道兜底：救援控制台必须零注入副作用。
     if (isFLEXingManagerProcess()) {
+        // 1.9.16：启动结论（供管理 App「注入诊断」页按 App 汇总，清晰判断注入成败）。
+        FLEXingTraceLaunch(@"launch.summary", @"已跳过：FLEXing 管理 App 自身进程");
         HBLogInfo(@"FLEXing: Skipping manager app process.");
         return;
     }
@@ -507,6 +509,8 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
             likelyUIProcess ? @"YES" : @"NO", currentBundleIdentifier]);
     if (!likelyUIProcess) {
         FLEXingTraceLaunch(@"skip.non-ui", @"isLikelyUIProcess() returned NO.");
+        // 1.9.16：非 UI 进程（后台服务 / 扩展 / XPC）不装规则，给一句清晰结论。
+        FLEXingTraceLaunch(@"launch.summary", @"已跳过：非 UI 进程（后台服务 / 扩展 / XPC 等）");
         HBLogInfo(@"FLEXing: Skipping non-app process %@.", currentBundleIdentifier.length ? currentBundleIdentifier : NSProcessInfo.processInfo.processName);
         return;
     }
@@ -551,6 +555,8 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
             return;
         }
         FLEXingTraceLaunch(@"skip.disabled", @"Neither FLEX UI nor patches are enabled for this bundle.");
+        // 1.9.16：未启用 → 热重载监听器不会注册，保存规则自然没反应，诊断页直接点明。
+        FLEXingTraceLaunch(@"launch.summary", @"已跳过：该 App 未启用 FLEX 且未启用去广告 / Hook 规则");
         HBLogInfo(@"FLEXing: Disabled for %@. Enable FLEX or patches for this app and restart it.", currentBundleIdentifier);
         return;
     }

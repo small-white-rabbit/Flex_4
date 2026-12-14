@@ -206,6 +206,8 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 /// 入口在分组头「…」菜单的「倒序」项（带勾选态），选择自动记忆，下次沿用。
 @property (nonatomic, assign) BOOL sortDescending;
 @property (nonatomic, assign) NSUInteger reloadGeneration;
+/// 批量启停保存去抖：仅最后一次延迟任务落盘，过期结果不提示。
+@property (nonatomic, assign) NSUInteger bulkToggleGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedBundleIDs;
 /// 上次重建列表时的上下文，用于判断返回列表时是否真的需要 reloadData。
@@ -1696,7 +1698,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                               children:@[toggle, reverseOrder, enableAll, disableAll, exportRules, deleteAll]];
 }
 
-/// 分组头「…」菜单：一次性启用 / 关闭该应用的全部规则，并合并落盘一次。
+/// 分组头「…」菜单：立即刷新启停状态，再在后台一次性合并落盘。
 - (void)setAllRulesEnabled:(BOOL)enabled forBundleID:(NSString *)bundleID {
     NSMutableArray<FLEXingRule *> *targets = [NSMutableArray array];
     for (FLEXingRule *rule in self.allRules) {
@@ -1707,12 +1709,35 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (targets.count == 0) return;
 
-    NSError *error = nil;
-    [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
-    [self reloadRules];
-    if (error) {
-        [self showAlert:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
-    }
+    // 先让开关、分组头生效数和概况行立刻反映本次操作，不等磁盘写入。
+    [self rebuildSections];
+
+    NSUInteger generation = ++self.bulkToggleGeneration;
+    NSArray<FLEXingRule *> *rulesToSave = [targets copy];
+    static dispatch_queue_t saveQueue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        saveQueue = dispatch_queue_create("com.roothide.flexpatch.manager.bulk-toggle-save", DISPATCH_QUEUE_SERIAL);
+    });
+
+    __weak typeof(self) weakSelf = self;
+    // 合并 150ms 内的连续反向切换；已经立即显示的 UI 不受保存延迟影响。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.bulkToggleGeneration) return;
+        dispatch_async(saveQueue, ^{
+            NSError *error = nil;
+            BOOL saved = [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:rulesToSave error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf || generation != strongSelf.bulkToggleGeneration) return;
+                if (!saved || error) {
+                    [strongSelf showAlert:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
+                }
+            });
+        });
+    });
 }
 
 - (void)confirmDeleteAllRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {

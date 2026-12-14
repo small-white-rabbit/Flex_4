@@ -1063,11 +1063,29 @@ static IMP FLEXingHealerFrameOriginal(id obj) {
 /// 1.9.13：如果这个类在跨启动记忆里（上次已经确认是广告表头容器），
 /// 新建的宿主第一次布局时也抢先压平 —— 用户要的「重启 App 也不出现空白」。
 /// 仍然只压「当前不可见」的实例，避免把同类里正在正常显示的 banner 压掉。
+///
+/// 1.9.16：setFrame: 重入闸。钩到「自身不实现 setFrame:、从父类继承」的类时，
+/// FLEXingHealerInstallHook 会用 class_addMethod 把 setFrame: 新加到该类，original
+/// 拿到的是父类（UIScrollView / UIView …）的 IMP；父类 setFrame: 布局时会再向 self
+/// 发送 setFrame:（objc_msgSend），又派发到本钩子 → 无限递归 → 主线程撞 STACK GUARD
+/// （EXC_BAD_ACCESS KERN_PROTECTION_FAILURE），威锋 com.feng.New.WPForumClient 即此崩溃。
+/// 一旦本钩子被嵌套调用，内层直接短路返回 —— 不再执行 original（否则 original 又会重发
+/// setFrame: 递归），也不跑压平判定 / NSStringFromClass，从根上掐断递归。外层 original
+/// 已经把 frame 落地，内层这次重发只是冗余调用，丢弃不影响布局结果。
+static __thread int gHealerFrameHookDepth = 0;
+
 static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
     // 1.9.15：这里拿到的 original 一定非空（FLEXingHealerFrameOriginal 有兜底），
     // 原实现必须在最后无条件调用 —— 只做「要不要压平」的判断，不接管是否落地。
     IMP original = FLEXingHealerFrameOriginal(self);
-    if (original) {
+    if (!original) return;
+
+    // 重入（original 内部又向 self 发了 setFrame:）：直接短路，绝不再执行 original，
+    // 否则 original 会再次重发 setFrame: 把主线程栈打穿。
+    if (gHealerFrameHookDepth > 0) return;
+
+    gHealerFrameHookDepth = 1;
+    @try {
         UIView *view = (UIView *)self;
         if (FLEXingHealerHostShouldStayFlat(view)) {
             if (frame.size.height > 0.5) {
@@ -1093,13 +1111,40 @@ static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
             });
         }
         ((void (*)(id, SEL, CGRect))original)(self, _cmd, frame);
+    } @finally {
+        gHealerFrameHookDepth = 0;
     }
+}
+
+/// 1.9.16：系统容器类沿继承链命中即返回 YES。
+/// UIScrollView / UICollectionView / UITableView 等的 setFrame: 布局时会向 self 重发
+/// setFrame:（objc_msgSend），钩到它们或其子类会立刻无限递归撞栈（威锋崩溃根因）。
+/// 这些类的压平改由巡检定时器从外部置 frame 完成，不靠 setFrame: 钩子即时归零。
+static BOOL FLEXingHealerClassIsSystemContainer(Class cls) {
+    static NSSet<NSString *> *systemClasses = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        systemClasses = [NSSet setWithArray:@[
+            @"UIScrollView", @"UICollectionView", @"UITableView", @"UITextView",
+            @"UIWebView", @"WKWebView", @"UIWindow", @"UINavigationBar",
+            @"UITabBar", @"UIToolbar", @"UISearchBar", @"UIPickerView",
+            @"UIDatePicker", @"UIRefreshControl",
+        ]];
+    });
+    Class cursor = cls;
+    while (cursor) {
+        NSString *name = NSStringFromClass(cursor);
+        if (name.length > 0 && [systemClasses containsObject:name]) return YES;
+        cursor = class_getSuperclass(cursor);
+    }
+    return NO;
 }
 
 /// 给「已经确定要压平」的那个具体类装一次 setFrame: 钩子。
 /// 只对确定的具体类装钩，绝不遍历全类表（见 §8 的后台全类表铁律）。
 static BOOL FLEXingHealerInstallFrameGuard(Class cls) {
     if (!cls || !gHeaderFrameRecords) return NO;
+    if (FLEXingHealerClassIsSystemContainer(cls)) return NO;   // 1.9.16：系统容器装钩必递归崩
     NSNumber *key = @((uintptr_t)cls);
     if (gHeaderFrameRecords[key]) return YES;
     BOOL added = NO;

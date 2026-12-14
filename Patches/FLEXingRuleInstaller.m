@@ -221,6 +221,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 不装规则、不启后台扫描、不注册窗口监听；运行中授权后再靠热重载恢复。
     if (!FLEXingIsBundleAdmittedForPatches(bundleID)) {
         NSLog(@"[FlexPatch] %@ 未在「应用加载」里授权或已关闭规则，跳过全部规则安装", bundleID);
+        // 1.9.16：未授权是「保存规则后热重载没反应」最常见的原因 —— 规则根本没装。
+        //         给一句清晰结论，诊断页一眼就能定位。
+        FLEXingTraceLaunch(@"launch.summary",
+            [NSString stringWithFormat:@"已跳过：未在「应用加载」里授权去广告 / Hook 规则（%@）", bundleID]);
         // 与热重载的撤销分支共用同一份停机清单（含命中统计、海报拦截、自愈），
         // 以前这里只停两个模块，剩下几个要等到重启才自然消失。
         [self _teardownAllModules];
@@ -243,6 +247,9 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     if (guardState == FLEXingLaunchGuardStateSafeMode) {
         NSLog(@"[FlexPatch] 安全模式：已暂停 %@ 的全部规则（可在 FlexPatch 设置中恢复）", bundleID);
+        // 1.9.16：安全模式下规则全停，热重载也不会真正加载规则，诊断页明确标「已暂停」。
+        FLEXingTraceLaunch(@"launch.summary",
+            [NSString stringWithFormat:@"已暂停：安全模式（连续崩溃，已自动暂停 %@ 的全部规则）", bundleID]);
         // 幂等停机：安全模式必须在「什么都不改宿主」的状态下运行。
         [[FLEXingPlaceholderHealer sharedHealer] stop];
         [[FLEXingFeedAdHider sharedHider] stop];
@@ -291,6 +298,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     if (snapshot.rules.count == 0) {
         NSLog(@"[FlexPatch] %@ 无可用规则", bundleID);
+        // 1.9.16：注入本身成功、热重载监听器已注册，只是该 App 暂无启用规则；
+        //         运行中新增规则会热重载生效。诊断页要与「注入失败」区分开。
+        FLEXingTraceLaunch(@"launch.summary",
+            [NSString stringWithFormat:@"注入成功：%@ 暂无启用规则（保存规则后会热重载）", bundleID]);
         // 1.7.30：没有规则时没有任何行该被自愈收掉。除了不启动，还要主动停掉
         // —— 运行中把规则删光时，之前启动的守护会把整个列表的空白行一直收下去。
         [[FLEXingPlaceholderHealer sharedHealer] stop];
@@ -423,6 +434,10 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingLazyLoadController sharedController] startForBundle:bundleID];
 
     // ── 稳定点：2 秒后标记（此时大部分 SDK 已初始化） ────────────────────────────
+    // 1.9.16：正常装完的主结论 —— 管理 App「注入诊断」页按 App 汇总时取这一条。
+    FLEXingTraceLaunch(@"launch.summary",
+        [NSString stringWithFormat:@"注入成功：已加载 %lu 条规则（%@）",
+            (unsigned long)snapshot.rules.count, bundleID]);
     FLEXingTraceLaunch(@"install.done", @"constructor install finished");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
