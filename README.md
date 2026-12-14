@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#requirements)
-[![Version](https://img.shields.io/badge/version-2.3.11-green)](control)
+[![Version](https://img.shields.io/badge/version-2.3.13-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 **FLEX4 UI inspection × Flex3-style runtime method hooks × ad blocking — a jailbroken iOS tweak with its own manager app.**
@@ -209,7 +209,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 - **L1 方法层**：跳过方法、覆盖返回值、修改参数、先调用原实现再覆盖返回值。
 - **L2 视图层**：隐藏、透明、禁用交互、移出视图树、倒计时归零、触发跳过控件、持久隐藏（抗 cell 复用）、坍陷信息流广告 cell 的 `contentView`（F5）。
 - **L3 布局层（旧版，仅兼容保留）**：约束归零、frame 归零、列表行高归零 —— F6 已在尺寸层接管行高，新建规则不要再选，详见[动作复核](#f6-完善后动作还留着哪些1723-复核)。
-- **条件拦截**：通过 `conditionKeyPath` / `conditionValue` 只在指定条件下生效，避免误伤；一条规则可带多条命中条件（最多 8 条，全部满足 / 任一满足），条件可以看 self 的属性、也可以看第 N 个参数本身或它的属性（等于 / 不等于 / 包含 / 开头 / 结尾 / 大于 / 小于 / 为真 / 为假 / 为空 / 非空 / 类型是）。看第 2 个以后参数的条件需要开启「消息转发兜底」；旧版本管理 App 保存过的多条件规则会明确显示「条件丢失」而不是变成无条件生效。
+- **条件拦截**：通过 `conditionKeyPath` / `conditionValue` 只在指定条件下生效，避免误伤；一条规则可带多条命中条件（最多 8 条，全部满足 / 任一满足），条件可以看 self 的属性、也可以看第 N 个参数本身或它的属性（等于 / 不等于 / 包含 / 开头 / 结尾 / 大于 / 小于 / 为真 / 为假 / 为空 / 非空 / 类型是）。看第 2 个以后参数、或第 1 个参数不是对象时，typed 包装拿不到参数，会自动改用转发引擎以兼容模式安装（较慢，无需任何开关）；旧版本管理 App 保存过的多条件规则会明确显示「条件丢失」而不是变成无条件生效。
 - **规则管理**：启用/停用、置顶、搜索筛选、批量删除、批量设置动作、单条详情编辑、安装状态回显。
 
 ### 去广告

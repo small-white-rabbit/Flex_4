@@ -143,14 +143,6 @@ NSNumber * _Nullable FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifie
 BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
 
-// ─── L1 消息转发兜底（2026-12-13，P0）──────────────────────────────────────
-// 阶段1签名白名单装不上的方法（>2 个参数、指针 / 结构体参数、指针 / 结构体返回），
-// 开启后改走 FLEXingForwardEngine（_objc_msgForward + forwardInvocation:）。
-// 只按 App 开关，默认关闭、没有全局总开关：灰度方便，出问题对单个 App 一键回退。
-// 只接管 App 自己镜像里的类，系统类 / SpringBoard 系统组件一律不接管。
-BOOL FLEXingIsForwardFallbackEnabledForBundle(NSString *bundleIdentifier);
-BOOL FLEXingSaveForwardFallbackEnabled(NSString *bundleIdentifier, BOOL enabled);
-
 // ─── 写入函数 ──────────────────────────────────────────────────────────────
 
 BOOL FLEXingSavePatchesEnabled(NSString *bundleIdentifier, BOOL enabled);

@@ -730,21 +730,6 @@ BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled
     return _saveBundleKey(bundleIdentifier, kPlaceholderHeal, @(enabled));
 }
 
-// ─── L1 消息转发兜底（按 App，默认关闭） ─────────────────────────────────────
-
-static NSString * const kForwardFallback = @"ForwardFallbackEnabled";
-
-BOOL FLEXingIsForwardFallbackEnabledForBundle(NSString *bundleIdentifier) {
-    if (bundleIdentifier.length == 0) return NO;
-    id value = _appDict(bundleIdentifier)[kForwardFallback];
-    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
-}
-
-BOOL FLEXingSaveForwardFallbackEnabled(NSString *bundleIdentifier, BOOL enabled) {
-    if (bundleIdentifier.length == 0) return NO;
-    return _saveBundleKey(bundleIdentifier, kForwardFallback, @(enabled));
-}
-
 // ─── 可读描述 ─────────────────────────────────────────────────────────────────
 
 NSString *FLEXingHookEngineName(FLEXingHookEngine engine) {

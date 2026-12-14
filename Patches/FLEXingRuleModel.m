@@ -1192,7 +1192,7 @@ NSArray<NSString *> *FLEXingRulePresetValuesForValueType(FLEXingRuleValueType ty
 NSString *FLEXingRuleInstallStatusDisplayText(NSString *status, BOOL enabled) {
     if (status.length == 0) return enabled ? @"待安装" : @"已禁用";
     if ([status isEqualToString:@"installed"])            return @"已安装";
-    if ([status isEqualToString:@"installedForward"])     return @"已安装（消息转发兜底，较慢）";
+    if ([status isEqualToString:@"installedForward"])     return @"已安装（兼容模式，较慢）";
     // 借鉴 appfix：「等待」和「装不上」要说清原因，用户才知道该等还是该改规则
     if ([status isEqualToString:@"classNotFound"])        return @"类未加载（加载后自动重试）";
     if ([status isEqualToString:@"methodNotFound"])       return @"方法不存在（分类未加载或 App 已更新）";

@@ -211,11 +211,11 @@ static void FLEXingPickerDecorateMethodCell(UITableViewCell *cell,
                             tagFont, UIColor.systemBlueColor);
     }
     if (unsupported) {
-        // 转发兜底能接的签名用黄色「⚑」标出：在应用设置开启「消息转发兜底」后可装「跳过」规则
+        // 转发引擎能接的签名用黄色「⚑」标出：装规则时自动改用兼容模式，无需任何开关。
         BOOL forwardable = [FLEXingTypeEncoding forwardUnsupportedReasonForTypeEncoding:entry.typeEncoding
                                                                                 action:FLEXingRuleActionSkip] == nil;
         if (forwardable) {
-            FLEXingPickerAppend(detail, @"⚑ 需转发兜底（较慢）  ", tagFont, UIColor.systemYellowColor);
+            FLEXingPickerAppend(detail, @"⚑ 兼容模式安装（较慢）  ", tagFont, UIColor.systemYellowColor);
         } else {
             FLEXingPickerAppend(detail, @"⚠ 签名暂不支持  ", tagFont, UIColor.systemRedColor);
         }

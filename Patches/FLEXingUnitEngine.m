@@ -219,12 +219,9 @@ static void FLEXingCumulativeStoreRecords(NSDictionary<NSString *, FLEXingUnitRe
 
 // ─── 消息转发兜底资格（P0–P2） ─────────────────────────────────────────────────
 
-/// nil = 转发能接这条规则；否则返回原因。enabledOut 带回本 App 是否开了「消息转发兜底」。
-/// 读开关会读偏好文件，只在 typed 路径装不上时才调用。
-static NSString *FLEXingForwardIneligibleReason(FLEXingRule *rule, BOOL *enabledOut) {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: rule.bundleIdentifier ?: @"";
-    BOOL enabled = FLEXingIsForwardFallbackEnabledForBundle(bundleID);
-    if (enabledOut) *enabledOut = enabled;
+/// nil = 转发引擎能接这条规则；否则返回原因。
+/// 2026-12-14：不再需要按 App 单独开关，typed 路径拼不出来时一律交给转发引擎兜底。
+static NSString *FLEXingForwardIneligibleReason(FLEXingRule *rule) {
     return [FLEXingTypeEncoding forwardUnsupportedReasonForTypeEncoding:rule.typeEncoding
                                                                  action:rule.action
                                                               valueType:(rule.action == FLEXingRuleActionSkip ? -1 : rule.valueType)
@@ -232,9 +229,8 @@ static NSString *FLEXingForwardIneligibleReason(FLEXingRule *rule, BOOL *enabled
                                                           argumentIndex:rule.argumentIndex];
 }
 
-static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
-    if (!enabled && !forwardReason) return @"（可在应用设置里开启「消息转发兜底」后重试）";
-    if (enabled && forwardReason) return [NSString stringWithFormat:@"；转发兜底也接不了：%@", forwardReason];
+static NSString *FLEXingForwardHint(NSString *forwardReason) {
+    if (forwardReason) return [NSString stringWithFormat:@"；转发引擎也接不了：%@", forwardReason];
     return @"";
 }
 
@@ -278,7 +274,7 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
         },
         &previousIMP);
     if (forwardError) {
-        rule.installStatus = [NSString stringWithFormat:@"不支持：%@（转发兜底：%@）", typedReason, forwardError];
+        rule.installStatus = [NSString stringWithFormat:@"不支持：%@（转发引擎：%@）", typedReason, forwardError];
         return FLEXingUnitInstallResultUnsupportedSignature;
     }
 
@@ -297,7 +293,7 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
     _byUUID[rule.ruleUUID] = record;
 
     rule.installStatus = @"installedForward";
-    NSLog(@"[FlexPatch] ✓ 已安装 L1 规则（消息转发兜底）：%@%@ → %@（action=%ld%@）",
+    NSLog(@"[FlexPatch] ✓ 已安装 L1 规则（转发引擎）：%@%@ → %@（action=%ld%@）",
           rule.isClassMethod ? @"+" : @"-", rule.selector, rule.className, (long)forwardAction,
           conditions.count > 0 ? [NSString stringWithFormat:@"，%lu 个条件", (unsigned long)conditions.count] : @"");
     return FLEXingUnitInstallResultSuccess;
@@ -356,41 +352,38 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
 
     // 签名白名单检查
     NSString *unsupported = [FLEXingUnitEngine unsupportedReasonForTypeEncoding:rule.typeEncoding];
-    // 2026-12-13（消息转发兜底 P0–P2）：阶段1不支持、但转发能接的签名，在本 App 开启
-    // 「消息转发兜底」时改走 FLEXingForwardEngine（跳过 / 改返回值 / 原方法后改返回值 / 改参数，
-    // 可叠加条件拦截）。typed IMP 从来没实现过「原方法后改返回值」（以前会报 Hook 失败），开关开着时也交给转发。
-    // 开关默认关闭：关闭时这里和以前完全一样，直接按不支持返回。
+    // 2026-12-14：阶段1装不上、但转发引擎能接的签名，直接改走 FLEXingForwardEngine
+    // （跳过 / 改返回值 / 原方法后改返回值 / 改参数，可叠加条件拦截），不再需要单独开关。
+    // typed IMP 从来没实现过「原方法后改返回值」，也一并交给转发。
     BOOL viaForward = NO;
     if (!unsupported && rule.action == FLEXingRuleActionCallOrigThenOverride) {
         unsupported = @"普通 Hook 不支持「原方法后改返回值」";
     }
     if (unsupported) {
-        BOOL forwardEnabled = NO;
-        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
-        if (forwardEnabled && !forwardReason) {
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule);
+        if (!forwardReason) {
             viaForward = YES;
         } else {
             rule.installStatus = [NSString stringWithFormat:@"不支持：%@%@", unsupported,
-                                  FLEXingForwardHint(forwardEnabled, forwardReason)];
+                                  FLEXingForwardHint(forwardReason)];
             return FLEXingUnitInstallResultUnsupportedSignature;
         }
     }
     // Class/CGRect 是新增的 ABI 敏感类型：typed 条件包装器只覆盖 void/id/BOOL/整型，
-    // 明确拒绝而不是静默生成一个装不上的规则。
-    // P2/P3a：开了消息转发兜底且转发能接时放行，后面 typed 拼不出条件包装时会自动改走转发。
+    // 带条件时直接交给转发引擎，避免静默生成一个装不上的规则。
     if ((rule.valueType == FLEXingRuleValueTypeClass ||
          rule.valueType == FLEXingRuleValueTypeCGRect) &&
         rule.hasConditions && !viaForward) {
-        BOOL forwardEnabled = NO;
-        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
-        if (!(forwardEnabled && !forwardReason)) {
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule);
+        if (forwardReason) {
             rule.installStatus = [NSString stringWithFormat:@"不支持：Class/CGRect 规则不支持条件拦截%@",
-                                  FLEXingForwardHint(forwardEnabled, forwardReason)];
+                                  FLEXingForwardHint(forwardReason)];
             return FLEXingUnitInstallResultUnsupportedSignature;
         }
+        viaForward = YES;
     }
     // P3a：条件要看第 2 个以后的参数、或第 1 个参数不是对象 —— typed 包装拿不到参数，
-    // 只能走消息转发（开关没开就明确告诉用户去开）。
+    // 只能走消息转发。
     // 只对「转发引擎真的支持的动作」这么做：FilterAdItems / SkipAdInsertion / AutoClean 这类
     // 自带条件逻辑的动作若改走转发，会被 FLEXingFwdRuleActionFor 折成「跳过」，语义完全变了。
     BOOL forwardHandlesAction = rule.action == FLEXingRuleActionSkip ||
@@ -398,13 +391,12 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
                                 rule.action == FLEXingRuleActionCallOrigThenOverride ||
                                 rule.action == FLEXingRuleActionSetArgument;
     if (!viaForward && forwardHandlesAction && rule.hasConditions && rule.conditionsNeedForwarding) {
-        BOOL forwardEnabled = NO;
-        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
-        if (forwardEnabled && !forwardReason) {
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule);
+        if (!forwardReason) {
             viaForward = YES;
         } else {
             rule.installStatus = [NSString stringWithFormat:@"不支持：条件要看第 2 个以后的参数或非对象参数%@",
-                                  FLEXingForwardHint(forwardEnabled, forwardReason)];
+                                  FLEXingForwardHint(forwardReason)];
             return FLEXingUnitInstallResultUnsupportedSignature;
         }
     }
@@ -469,7 +461,7 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
         }
     }
 
-    // ── 消息转发兜底分支（viaForward 只可能在本 App 开了开关、签名与动作都能转发时为 YES）──
+    // ── 消息转发分支（viaForward = 签名 / 动作 / 条件 typed 引擎接不了，但转发引擎能接）──
     if (viaForward) {
         FLEXingUnitInstallResult result = [self _installForwardLockedForRule:rule lookupClass:lookupClass
                                                                          sel:sel method:method iKey:iKey
@@ -484,11 +476,10 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
     FLEXingCumulativeSeedHolder(rule.ruleUUID, impHolder);
     IMP newIMP = [self _makeIMPForRule:rule method:method holder:impHolder];
     if (!newIMP) {
-        // P2：签名在白名单内，但 typed 引擎拼不出这种形态（改参数只支持 1~2 个 BOOL / 对象参数，
-        // 条件拦截只支持 0~1 个对象参数）。开关开着、转发能接时改走转发，否则说明原因。
-        BOOL forwardEnabled = NO;
-        NSString *forwardReason = FLEXingForwardIneligibleReason(rule, &forwardEnabled);
-        if (forwardEnabled && !forwardReason) {
+        // P2：签名在白名单内，但 typed 引擎拼不出这种形态（例如参数组合超出支持矩阵）。
+        // 默认直接改走转发引擎，只有转发也接不了时才报错。
+        NSString *forwardReason = FLEXingForwardIneligibleReason(rule);
+        if (!forwardReason) {
             FLEXingUnitInstallResult result = [self _installForwardLockedForRule:rule lookupClass:lookupClass
                                                                              sel:sel method:method iKey:iKey
                                                                     typedReason:@"普通 Hook 拼不出这种参数组合"];
@@ -496,7 +487,7 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
             return result;
         }
         rule.installStatus = [NSString stringWithFormat:@"Hook 失败：普通 Hook 拼不出这种参数 / 条件组合%@",
-                              FLEXingForwardHint(forwardEnabled, forwardReason)];
+                              FLEXingForwardHint(forwardReason)];
         [_lock unlock];
         return FLEXingUnitInstallResultHookFailed;
     }
@@ -674,10 +665,10 @@ static NSString *FLEXingForwardHint(BOOL enabled, NSString *forwardReason) {
         }
     }
 
-    // ── 整型返回（int/long/long long 及无符号变体）────────────────────────────
+    // ── 整型返回（int/long/long long 及无符号变体，含 unsigned char/short）────────
     else if (retType[0] == 'i' || retType[0] == 'l' || retType[0] == 'q' ||
              retType[0] == 'I' || retType[0] == 'L' || retType[0] == 'Q' ||
-             retType[0] == 's') {
+             retType[0] == 'C' || retType[0] == 's' || retType[0] == 'S') {
         NSInteger intVal = [valStr integerValue];
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self, ...) {
@@ -914,7 +905,8 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
         // 整数参数：如 -setAdType: 的 v24@0:8q16（配置类方法最常见的形态）。
         // arm64 的整型参数一律走通用寄存器，按 long long 声明只是不用 p1，不影响调用约定。
         if (t1 == 'q' || t1 == 'l' || t1 == 'Q' || t1 == 'L' ||
-            t1 == 'i' || t1 == 'I' || t1 == 's' || t1 == 'S') {
+            t1 == 'i' || t1 == 'I' || t1 == 'C' ||
+            t1 == 's' || t1 == 'S') {
             long long value = FLEXingIntegerArgumentValue(rule);
             if (rt == 'v') {
                 return imp_implementationWithBlock(^(__unsafe_unretained id self, long long p1) {
@@ -940,13 +932,70 @@ static id FLEXingObjectArgumentValue(FLEXingRule *rule) {
                 });
             }
             if (rt == 'i' || rt == 'l' || rt == 'q' || rt == 'I' || rt == 'L' ||
-                rt == 'Q' || rt == 's' || rt == 'S') {
+                rt == 'Q' || rt == 'C' || rt == 's' || rt == 'S') {
                 return imp_implementationWithBlock(^NSInteger(__unsafe_unretained id self, long long p1) {
                     FLEXingTickHit(holder);
                     IMP orig = holder.imp;
                     if (!orig) return 0;
                     return ((NSInteger (*)(id, SEL, long long))orig)(self, sel, value);
                 });
+            }
+            return nil;
+        }
+
+        // 浮点参数：-setDuration:(CGFloat) / -setAdHeight:(double) 这类配置方法。
+        // 'f' 走单精度寄存器（s）、'd' 走双精度（d），不能混用，否则传给原实现的值会错。
+        if (t1 == 'f' || t1 == 'd') {
+            if (t1 == 'f') {
+                float value = rule.value.floatValue;
+                if (rt == 'v') {
+                    return imp_implementationWithBlock(^(__unsafe_unretained id self, float p1) {
+                        FLEXingTickHit(holder);
+                        IMP orig = holder.imp;
+                        if (orig) ((void (*)(id, SEL, float))orig)(self, sel, value);
+                    });
+                }
+                if (rt == 'B' || rt == 'c') {
+                    return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, float p1) {
+                        FLEXingTickHit(holder);
+                        IMP orig = holder.imp;
+                        if (!orig) return NO;
+                        return ((BOOL (*)(id, SEL, float))orig)(self, sel, value);
+                    });
+                }
+                if (rt == '@') {
+                    return imp_implementationWithBlock(^id(__unsafe_unretained id self, float p1) {
+                        FLEXingTickHit(holder);
+                        IMP orig = holder.imp;
+                        if (!orig) return nil;
+                        return ((id (*)(id, SEL, float))orig)(self, sel, value);
+                    });
+                }
+            } else {
+                double value = rule.value.doubleValue;
+                if (rt == 'v') {
+                    return imp_implementationWithBlock(^(__unsafe_unretained id self, double p1) {
+                        FLEXingTickHit(holder);
+                        IMP orig = holder.imp;
+                        if (orig) ((void (*)(id, SEL, double))orig)(self, sel, value);
+                    });
+                }
+                if (rt == 'B' || rt == 'c') {
+                    return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, double p1) {
+                        FLEXingTickHit(holder);
+                        IMP orig = holder.imp;
+                        if (!orig) return NO;
+                        return ((BOOL (*)(id, SEL, double))orig)(self, sel, value);
+                    });
+                }
+                if (rt == '@') {
+                    return imp_implementationWithBlock(^id(__unsafe_unretained id self, double p1) {
+                        FLEXingTickHit(holder);
+                        IMP orig = holder.imp;
+                        if (!orig) return nil;
+                        return ((id (*)(id, SEL, double))orig)(self, sel, value);
+                    });
+                }
             }
             return nil;
         }
@@ -1599,7 +1648,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         });
     }
     if (at == 'B' || at == 'c' || at == 'i' || at == 'l' || at == 'q' ||
-        at == 'I' || at == 'L' || at == 'Q') {
+        at == 'I' || at == 'L' || at == 'Q' || at == 's' || at == 'S' || at == 'C') {
         return imp_implementationWithBlock(^id(__unsafe_unretained id self, NSInteger p1) {
             FLEXingTickHit(holder);
             IMP orig = holder.imp;
@@ -1649,7 +1698,8 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         char at = argTypeRaw ? argTypeRaw[0] : '\0';
         free(argTypeRaw);
         BOOL whitelisted = (at == '@' || at == 'B' || at == 'c' || at == 'i' || at == 'l' ||
-                           at == 'q' || at == 'I' || at == 'L' || at == 'Q' || at == 's');
+                           at == 'q' || at == 'I' || at == 'L' || at == 'Q' ||
+                           at == 's' || at == 'S' || at == 'C');
         if (!whitelisted) return nil;
         argTypes[i] = at;
         if (at == '@' && itemArgPosition < 0) itemArgPosition = (NSInteger)i;
@@ -1707,7 +1757,8 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 
     BOOL otherIsBool = (otherType == 'B' || otherType == 'c');
     BOOL otherIsInt  = (otherType == 'i' || otherType == 'l' || otherType == 'q' ||
-                        otherType == 'I' || otherType == 'L' || otherType == 'Q' || otherType == 's');
+                        otherType == 'I' || otherType == 'L' || otherType == 'Q' ||
+                        otherType == 's' || otherType == 'S' || otherType == 'C');
     if (!otherIsBool && !otherIsInt) return nil;
 
     // (id, index)：典型 insertObject:atIndex:

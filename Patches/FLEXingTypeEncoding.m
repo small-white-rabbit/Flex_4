@@ -20,15 +20,18 @@ static BOOL isSupportedReturnType(char c) {
     return (c == 'v' || c == '@' || c == 'B' || c == '#' ||
             c == 'i' || c == 'l' || c == 'q' ||
             c == 'I' || c == 'L' || c == 'Q' ||
-            c == 'c' || c == 's' ||
+            c == 'c' || c == 'C' || c == 's' || c == 'S' ||
             c == 'f' || c == 'd');
 }
 
 static BOOL isSupportedArgType(char c) {
+    // 'f'/'d' 也放行：typed IMP 的 skip / 改返回值不读参数，改参数则由
+    // _makeSetArgumentIMPForRule 按实际类型生成（拼不出时自动改走转发引擎）。
     return (c == '@' || c == 'B' ||
             c == 'i' || c == 'l' || c == 'q' ||
             c == 'I' || c == 'L' || c == 'Q' ||
-            c == 'c' || c == 's' ||
+            c == 'c' || c == 'C' || c == 's' || c == 'S' ||
+            c == 'f' || c == 'd' ||
             c == ':');  // SEL 也允许
 }
 
@@ -96,7 +99,8 @@ static NSUInteger FLEXingAIReturnTypeLength(const char *enc) {
         @"v": @"void", @"@": @"id", @"B": @"BOOL",
         @"i": @"int",  @"l": @"long", @"q": @"long long",
         @"I": @"unsigned int", @"L": @"unsigned long", @"Q": @"unsigned long long",
-        @"c": @"char", @"s": @"short", @":": @"SEL", @"#": @"Class",
+        @"c": @"char", @"C": @"unsigned char", @"s": @"short", @"S": @"unsigned short",
+        @":": @"SEL", @"#": @"Class",
         @"f": @"float", @"d": @"double",
     };
     char ret = encoding.UTF8String[0];
