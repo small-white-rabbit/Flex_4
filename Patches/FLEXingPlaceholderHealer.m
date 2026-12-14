@@ -1628,6 +1628,50 @@ static BOOL FLEXingHealerViewClassLooksLikeAd(Class cls) {
     return verdict;
 }
 
+// ─── 广告标识文案（文本 / 无障碍通道）──────────────────────────────────────
+// 类名被混淆成通用 UIView / 业务中性词时（广告藏在一个看不出语义的容器里），
+// 广告位里唯一稳定的信号是「广告 / 推广 / 赞助」这类短角标文案，以及图片按钮的
+// accessibilityLabel。这里只认短文本 + 固定词：正文里出现「广告」二字不该把
+// 整行判成广告位，所以长度卡在 24 字符内。
+static NSString * const kFLEXingHealerAdMarkerCJKTexts[] = {
+    @"广告", @"赞助", @"推广", @"品牌合作", @"商业推广",
+};
+static NSString * const kFLEXingHealerAdMarkerASCIITexts[] = {
+    @"AD", @"Advertisement", @"Sponsored", @"Promoted", @"Branded",
+};
+
+/// 一个视图自带的短文案：UILabel / UIButton 的可见文字，缺失时退回无障碍标签。
+/// 热路径（每个 cell 每轮最多 32 个节点），只读一个属性并限制长度。
+static NSString *FLEXingHealerShortTextForView(UIView *view) {
+    if (!view) return nil;
+    NSString *text = nil;
+    if ([view isKindOfClass:UILabel.class]) {
+        UILabel *label = (UILabel *)view;
+        text = label.text.length > 0 ? label.text : label.attributedText.string;
+    } else if ([view isKindOfClass:UIButton.class]) {
+        UIButton *button = (UIButton *)view;
+        text = button.currentTitle.length > 0 ? button.currentTitle : button.titleLabel.text;
+    }
+    if (text.length == 0) text = view.accessibilityLabel;
+    return (text.length > 0 && text.length <= 24) ? text : nil;
+}
+
+/// 文案是否命中广告标识。中文词允许包含匹配（角标常见「广告 · 3s」「赞助内容」）；
+/// 英文按整串比较，避免 "Add" / "Adapter" 这类正常词误命中。
+static BOOL FLEXingHealerTextLooksLikeAdMarker(NSString *text) {
+    if (text.length == 0 || text.length > 24) return NO;
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return NO;
+    for (size_t i = 0; i < sizeof(kFLEXingHealerAdMarkerCJKTexts) / sizeof(*kFLEXingHealerAdMarkerCJKTexts); i++) {
+        if ([trimmed containsString:kFLEXingHealerAdMarkerCJKTexts[i]]) return YES;
+    }
+    for (size_t i = 0; i < sizeof(kFLEXingHealerAdMarkerASCIITexts) / sizeof(*kFLEXingHealerAdMarkerASCIITexts); i++) {
+        if ([trimmed caseInsensitiveCompare:kFLEXingHealerAdMarkerASCIITexts[i]] == NSOrderedSame) return YES;
+    }
+    return NO;
+}
+
 /// 1.9.14：**cell 类名本身**就是广告位（…ADBannerCell / …AdCell / …BannerCell）。
 /// 之前的准入只检查 contentView 里有没有「类名像广告的隐藏子视图」；
 /// 雪球 SNBPublicTimelineADBannerCell 把广告藏在 SNBCubeDiscoveryEdtorialView 里，
@@ -1644,15 +1688,21 @@ static inline BOOL FLEXingHealerCellClassNameLooksLikeAd(NSString *className) {
 /// contentView 子树里是否存在「被隐藏 / 全透明的、类名像广告」的子视图。
 /// 这是「这块空白是我们自己藏广告藏出来的」的确定性信号：隐藏动作就发生在几帧前，
 /// 不需要再用 3 轮扫描去确认。打开页面时那块一闪而过的空白，长度基本就等于确认期。
-static BOOL FLEXingHealerContentHasHiddenAdSignal(UIView *view, NSInteger depth, NSInteger *visited) {
+/// 文本通道：类名不可信（通用 UIView / 被混淆）时，「广告 / 推广 / 赞助」角标与
+/// 无障碍标签同样算广告信号。hidden / alpha 不继承，父容器被藏时子 label 自己的
+/// hidden 仍是 NO，所以必须传「继承后的可见性」，否则这类广告永远判不出来。
+static BOOL FLEXingHealerContentHasHiddenAdSignal(UIView *view, NSInteger depth,
+                                                  NSInteger *visited, BOOL hiddenAncestor) {
     if (!view) return NO;
     if (depth > kHealerSubtreeDepth || *visited >= kHealerSubtreeBudget) return NO;
     (*visited)++;
     for (UIView *subview in view.subviews) {
-        if (subview.hidden || subview.alpha <= 0.01) {
+        BOOL hiddenNow = hiddenAncestor || subview.hidden || subview.alpha <= 0.01;
+        if (hiddenNow) {
             if (FLEXingHealerViewClassLooksLikeAd(subview.class)) return YES;
+            if (FLEXingHealerTextLooksLikeAdMarker(FLEXingHealerShortTextForView(subview))) return YES;
         }
-        if (FLEXingHealerContentHasHiddenAdSignal(subview, depth + 1, visited)) return YES;
+        if (FLEXingHealerContentHasHiddenAdSignal(subview, depth + 1, visited, hiddenNow)) return YES;
     }
     return NO;
 }
@@ -1664,7 +1714,7 @@ static BOOL FLEXingHealerCellHasHiddenAdSignal(id cell) {
     UIView *contentView = [(id)view contentView];
     if (!contentView) return NO;
     NSInteger visited = 0;
-    return FLEXingHealerContentHasHiddenAdSignal(contentView, 0, &visited);
+    return FLEXingHealerContentHasHiddenAdSignal(contentView, 0, &visited, NO);
 }
 
 /// contentView 子树里是否存在「当前可见的、类名像广告」的子视图。

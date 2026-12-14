@@ -419,7 +419,9 @@ static BOOL FLEXingConstraintInvolvesOtherLiveView(NSLayoutConstraint *constrain
 //      连它自带的内边距、背景、固定高度一起收掉；
 //   3. 否则归零目标视图自身/父视图上的高度约束；
 //   4. 再补一条 height=0 的必选（优先级 999，可被系统安全打破）约束兜底；
-//   5. 非 Auto Layout 视图直接 frame 高度归零。
+//   5. 容器与父视图之间的 top/bottom 贴边间距一起归零 —— 只压高度时，
+//      父视图仍会按上下内边距撑开，屏幕上留下「广告没了、上下各几 pt 空白」；
+//   6. 非 Auto Layout 视图直接 frame 高度归零。
 // 每一步都受"系统关键容器保护"约束，绝不折叠 cell / scrollView / VC 根视图。
 
 /// 框架关键容器：折叠会破坏列表、导航或页面根布局，一律不动。
@@ -495,6 +497,61 @@ static void FLEXingZeroHeightConstraintsForView(UIView *view) {
             c.constant = 0;
         }
     });
+}
+
+/// 归零「被折叠容器 ↔ 父视图」之间的上下贴边间距。
+/// 只把高度压到 0 时，父视图若仍按 top/bottom 内边距排版，这块空间不会被收掉，
+/// 屏幕上就是「广告没了、上下还各留几 pt」的空白。真正决定留白的是间距约束，
+/// 不是广告视图本身，所以这里和高度一起处理。
+/// 只认两端分别为该容器与其 superview（或其 layoutGuide）的 top / bottom 约束：
+/// 这类约束只属于这一块槽位，不会牵连相邻兄弟节点；原始 constant 一并归档，
+/// 恢复时由 FLEXingRestoreCollapsedConstraints 写回。
+/// 刻意跳过「contentView ↔ Cell」：那是宿主自己管理的贴边约束，表格行高由
+/// F6 占位自愈的尺寸通道负责，不在这里改。父视图自带固定高度时也跳过 ——
+/// 那时留白由父视图自己的高度决定，归零间距收不掉空间，只会让兄弟节点位移。
+static void FLEXingZeroHostSpacingConstraintsForView(UIView *view) {
+    if (!view) return;
+    UIView *host = view.superview;
+    if (!host) return;
+    if ([host isKindOfClass:[UITableViewCell class]] ||
+        [host isKindOfClass:[UICollectionReusableView class]]) return;
+
+    // 父视图自己有固定高度时，这块留白由父视图决定：归零间距既收不掉空间，
+    // 又会让贴着被折叠视图的兄弟节点整体位移。这种情况交给「专用槽位折叠」处理。
+    for (NSLayoutConstraint *c in host.constraints) {
+        if (c.firstItem == host && c.secondItem == nil &&
+            c.firstAttribute == NSLayoutAttributeHeight &&
+            c.relation == NSLayoutRelationEqual && c.constant > 0) return;
+    }
+
+    // 间距约束装在两端视图的公共祖先上，通常就是 host；view 自身持有的也一并检查。
+    for (UIView *holder in @[view, host]) {
+        for (NSLayoutConstraint *c in [holder.constraints copy]) {
+            id first = c.firstItem;
+            id second = c.secondItem;
+            BOOL firstIsView = (first == view);
+            BOOL secondIsView = (second == view);
+            if (!firstIsView && !secondIsView) continue;
+
+            id other = firstIsView ? second : first;
+            BOOL otherIsHost = (other == host);
+            if (!otherIsHost && [other isKindOfClass:[UILayoutGuide class]]) {
+                otherIsHost = ([(UILayoutGuide *)other owningView] == host);
+            }
+            if (!otherIsHost) continue;
+
+            NSLayoutAttribute attribute = firstIsView ? c.firstAttribute : c.secondAttribute;
+            if (attribute != NSLayoutAttributeTop &&
+                attribute != NSLayoutAttributeBottom) continue;
+            if (c.relation != NSLayoutRelationEqual || c.constant == 0) continue;
+
+            if (!objc_getAssociatedObject(c, kFLEXingOriginalConstantKey)) {
+                objc_setAssociatedObject(c, kFLEXingOriginalConstantKey,
+                                         @(c.constant), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            c.constant = 0;
+        }
+    }
 }
 
 /// 为视图追加 height=0 约束；已存在则把 constant 拉回 0。
@@ -599,9 +656,11 @@ static void FLEXingCollapseSpaceForViewDepth(UIView *view, NSInteger depth) {
             container.frame = CGRectMake(frame.origin.x, frame.origin.y, frame.size.width, 0);
         }
     } else {
-        // Auto Layout：先归零已有高度约束，再补一条 height=0 约束压住固有内容高度。
+        // Auto Layout：先归零已有高度约束，再补一条 height=0 约束压住固有内容高度，
+        // 最后收掉容器与父视图之间的上下贴边间距（否则父视图仍会按内边距撑开留白）。
         FLEXingZeroHeightConstraintsForView(container);
         FLEXingInstallZeroHeightConstraint(container);
+        FLEXingZeroHostSpacingConstraintsForView(container);
     }
 
     // 记下实际被压扁的容器，恢复时用它摘约束。弱引用盒子：不延长容器寿命。
