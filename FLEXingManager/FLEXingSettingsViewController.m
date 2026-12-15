@@ -154,13 +154,15 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     if (sessions.count == 0) return @"";
 
     NSMutableString *out = [NSMutableString string];
-    [out appendString:@"每次启动一行。✅=注入成功  ⏸️=已跳过 / 已暂停  ⚠️=注入中断（可能崩溃）。\n"];
-    [out appendString:@"若你打开过某 App 但这里没有它的记录，说明 tweak 根本没进该进程\n"];
-    [out appendString:@"（多半是 roothide 对该 App 关了 tweak 注入，与 FLEX 逻辑无关）。\n\n"];
+    [out appendString:@"✅=注入成功  ⏸️=已跳过 / 已暂停  ⚠️=注入中断（可能崩溃）。\n"];
+    [out appendString:@"打开过但这里没有的 App = tweak 没进该进程（查 roothide 的 tweak 注入开关）。\n\n"];
 
     const NSUInteger kMaxShow = 30;
     NSUInteger shown = 0;
-    for (NSInteger i = (NSInteger)sessions.count - 1; i >= 0 && shown < kMaxShow; i--, shown++) {
+    // 旧版本曾把同一条日志写进多个可写路径，读取时被拼接成重复行；
+    // 这里按「时间 + App + 结论」去重，避免时间线里同一次启动出现多遍。
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSInteger i = (NSInteger)sessions.count - 1; i >= 0 && shown < kMaxShow; i--) {
         NSDictionary *s = sessions[i];
         NSString *time = s[@"time"];
         NSString *bundle = s[@"bundle"];
@@ -186,10 +188,15 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
         NSString *appLabel = [name isEqualToString:bundle]
             ? bundle
             : [NSString stringWithFormat:@"%@（%@）", name, bundle];
-        [out appendFormat:@"%@  %@  %@  ·  %@\n", marker, time, appLabel, conclusion];
+        NSString *dedupKey = [NSString stringWithFormat:@"%@|%@|%@",
+                              time, bundle, summary ?: @""];
+        if ([seen containsObject:dedupKey]) continue;
+        [seen addObject:dedupKey];
+        shown++;
+        [out appendFormat:@"%@ | %@ | %@ %@\n", time, appLabel, marker, conclusion];
     }
     if (sessions.count > kMaxShow) {
-        [out appendFormat:@"\n… 共 %lu 次启动，仅显示最近 %lu 次；完整记录见下方「原始日志」。\n",
+        [out appendFormat:@"\n… 共 %lu 次启动会话，仅显示最近 %lu 次；完整记录见下方「原始日志」。\n",
             (unsigned long)sessions.count, (unsigned long)kMaxShow];
     }
     return out;
@@ -214,7 +221,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     hint.numberOfLines = 0;
     hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     hint.textColor = UIColor.secondaryLabelColor;
-    hint.text = @"先「清空」→ 从后台彻底退出目标 App → 重新打开 → 回本页刷新。若目标 App 没有任何记录，表示 tweak 根本没进进程：先检查 roothide 是否对该 App 关闭了 tweak 注入（与 FLEX 逻辑无关）。";
+    hint.text = @"用法：清空 → 从后台彻底退出目标 App → 重新打开 → 回本页刷新。第一屏「启动记录」就是结论：时间 | App | 注入结果。列表里没有的 App = tweak 没进该进程，去查 roothide 对该 App 的 tweak 注入开关。";
     [self.view addSubview:hint];
 
     UITextView *textView = [[UITextView alloc] initWithFrame:CGRectZero];
@@ -262,28 +269,32 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
 - (NSString *)buildTraceText {
     NSString *raw = FLEXingLaunchTraceContents();
     NSMutableString *text = [NSMutableString string];
-    [text appendString:@"=== 判定方法 ===\n"];
-    [text appendString:@"ctor.reached  = tweak 已被注入器加载进进程（这是最关键的一条）\n"];
+
+    // 1.9.17：结论必须第一屏可见。之前「启动记录」排在几十行路径自检之后，
+    //         用户翻半天仍然只看到原始事件流，等于没有结论。
+    NSString *launchRecords = [FLEXingInjectionDiagnosticsViewController launchRecordsForRawTrace:raw];
+    [text appendString:@"═══ 启动记录（最新在上）═══\n"];
+    [text appendString:@"时间 | App | 注入结果\n"];
+    [text appendString:launchRecords.length
+        ? launchRecords
+        : @"（暂无任何启动记录：tweak 没有进过任何进程，或 trace 落盘失败。\n"
+          @" 先看下方「写入路径自检」，再看 roothide 是否对目标 App 关闭了 tweak 注入。）\n"];
+
+    [text appendString:@"\n─── 判定方法 ───\n"];
+    [text appendString:@"ctor.reached  = tweak 已被注入器加载进进程（最关键的一条）\n"];
     [text appendString:@"skip.*        = %ctor 主动退出，后面写明原因\n"];
-    [text appendString:@"ctor.done     = 走完 %ctor，initialized=YES 才算 FLEX 可用\n"];
-    [text appendString:@"adskip.*      = 备用跳过：config.* / hooks.* / hooktext / scan.* / skiptext / pending / confirmed / watcher.stop\n"];
-    [text appendString:@"adskip.learned.* = 位置记忆：tap（按记录坐标抢跑）/ save（确认成功后记录或校准）/ stale / miss / wait\n"];
-    [text appendString:@"\n=== 写入路径自检（关键：先看这里）===\n"];
-    [text appendString:@"若下面每条都是「可写=NO」，说明是 trace 落盘失败，不是 tweak 没注入；\n"];
-    [text appendString:@"此时请把 errno 一并复制发出来。\n\n"];
+    [text appendString:@"launch.summary = 本次启动的最终结论（上面时间线取的就是它）\n"];
+
+    [text appendString:@"\n─── 按 App 汇总（每个 App 最近 12 条原始事件）───\n"];
+    [text appendString:[FLEXingInjectionDiagnosticsViewController summaryForRawTrace:raw]];
+
+    [text appendString:@"\n─── 写入路径自检（仅排查落盘失败时看）───\n"];
+    [text appendString:@"每条都「可写=NO」= trace 落盘失败，不代表 tweak 没注入；请连同 errno 一起复制。\n\n"];
     [text appendString:FLEXingLaunchTraceWriteTestReport() ?: @"（自检不可用）\n"];
 
-    // 1.9.16：顶部「启动记录」时间线 —— 每次启动一行清晰结论，直接定位热重载无反应的原因；
-    //         下方保留「按 App 汇总」+ 原始日志供深入排查。
-    NSString *launchRecords = [FLEXingInjectionDiagnosticsViewController launchRecordsForRawTrace:raw];
-    [text appendString:@"\n=== 启动记录（按时间倒序，最新在上）===\n"];
-    [text appendString:launchRecords.length ? launchRecords : @"（暂无任何启动记录 —— 先看上方「写入路径自检」）\n"];
-
-    [text appendString:@"\n=== 按 App 汇总（深入排查：每个 App 最近 12 条原始事件）===\n"];
-    [text appendString:[FLEXingInjectionDiagnosticsViewController summaryForRawTrace:raw]];
-    [text appendString:@"\n=== 原始日志 ===\n"];
+    [text appendString:@"\n─── 原始日志 ───\n"];
     [text appendString:raw.length ? raw : @"（日志文件为空或不可读）\n"];
-    [text appendFormat:@"\n=== 日志位置 ===\n%@\n", FLEXingLaunchTracePath()];
+    [text appendFormat:@"\n─── 日志位置 ───\n%@\n", FLEXingLaunchTracePath()];
     [text appendString:@"/tmp/com.github.devnoname120.flexing.launchtrace.log\n"];
     return text;
 }

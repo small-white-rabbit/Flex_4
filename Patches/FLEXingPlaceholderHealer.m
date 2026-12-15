@@ -1069,10 +1069,13 @@ static IMP FLEXingHealerFrameOriginal(id obj) {
 /// 拿到的是父类（UIScrollView / UIView …）的 IMP；父类 setFrame: 布局时会再向 self
 /// 发送 setFrame:（objc_msgSend），又派发到本钩子 → 无限递归 → 主线程撞 STACK GUARD
 /// （EXC_BAD_ACCESS KERN_PROTECTION_FAILURE），威锋 com.feng.New.WPForumClient 即此崩溃。
-/// 一旦本钩子被嵌套调用，内层直接短路返回 —— 不再执行 original（否则 original 又会重发
-/// setFrame: 递归），也不跑压平判定 / NSStringFromClass，从根上掐断递归。外层 original
-/// 已经把 frame 落地，内层这次重发只是冗余调用，丢弃不影响布局结果。
-static __thread int gHealerFrameHookDepth = 0;
+///
+/// 1.9.17：闸必须按对象，不能按线程。之前用的是线程级深度计数：外层对象的 original
+/// 一旦触发 layoutSubviews，布局过程中给**其它子视图**发的 setFrame 也会进本钩子，
+/// 被整批短路 —— 这些子视图的 frame 永远不落地，高度停在 0，表现就是「弹窗背景
+/// 变透明 / 布局塌掉」。只有 `original` 内部再次向**同一个 self** 发 setFrame 才是
+/// 真正的递归；不同对象的嵌套调用必须照常执行。
+static __thread __unsafe_unretained id gHealerFrameHookOwner = nil;
 
 static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
     // 1.9.15：这里拿到的 original 一定非空（FLEXingHealerFrameOriginal 有兜底），
@@ -1080,11 +1083,12 @@ static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
     IMP original = FLEXingHealerFrameOriginal(self);
     if (!original) return;
 
-    // 重入（original 内部又向 self 发了 setFrame:）：直接短路，绝不再执行 original，
-    // 否则 original 会再次重发 setFrame: 把主线程栈打穿。
-    if (gHealerFrameHookDepth > 0) return;
+    // 同一个对象的重发 = 递归（父类实现向 self 重发 setFrame:）：短路。
+    // 外层 original 已经把 frame 落地，内层这次重发是冗余调用。
+    if (gHealerFrameHookOwner == self) return;
 
-    gHealerFrameHookDepth = 1;
+    id previousOwner = gHealerFrameHookOwner;
+    gHealerFrameHookOwner = self;
     @try {
         UIView *view = (UIView *)self;
         if (FLEXingHealerHostShouldStayFlat(view)) {
@@ -1112,7 +1116,7 @@ static void FLEXingHealerGuardedSetFrame(id self, SEL _cmd, CGRect frame) {
         }
         ((void (*)(id, SEL, CGRect))original)(self, _cmd, frame);
     } @finally {
-        gHealerFrameHookDepth = 0;
+        gHealerFrameHookOwner = previousOwner;
     }
 }
 

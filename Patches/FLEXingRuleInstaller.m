@@ -172,6 +172,8 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
 - (void)_flushOnViewAppearQueueIfWindowAlreadyVisible;
 - (void)_windowDidBecomeVisible:(NSNotification *)note;
 - (void)_disableLaunchOnlyRulesForBundle:(NSString *)bundleID fromRules:(NSArray<FLEXingRule *> *)rules;
+/// 启动期补装：重扫因「类延迟注册」而滞留的规则，并补扫已存在的视图树。
+- (void)_rescanDelayedClassRules;
 @end
 
 // 规则热重载专用串行队列：读盘 / 合并快照 / 规则分拣是重活，放在这里；
@@ -434,10 +436,14 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [[FLEXingLazyLoadController sharedController] startForBundle:bundleID];
 
     // ── 稳定点：2 秒后标记（此时大部分 SDK 已初始化） ────────────────────────────
-    // 1.9.16：正常装完的主结论 —— 管理 App「注入诊断」页按 App 汇总时取这一条。
+    // 1.9.17：正常装完的主结论 —— 管理 App「注入诊断」页按 App 汇总时取这一条。
+    // 带上装载明细：规则条数对但 L1 全失败 / L2-L3 为 0 时，一眼能看出不是「没注入」，
+    // 而是「装了但没装上」，避免再猜是不是注入失败。
     FLEXingTraceLaunch(@"launch.summary",
-        [NSString stringWithFormat:@"注入成功：已加载 %lu 条规则（%@）",
-            (unsigned long)snapshot.rules.count, bundleID]);
+        [NSString stringWithFormat:@"注入成功：%lu 条规则（L1 成功 %ld / 未装上 %ld，L2-L3 注册 %lu）",
+            (unsigned long)snapshot.rules.count,
+            (long)l1Success, (long)l1Failed,
+            (unsigned long)l2l3Rules.count]);
     FLEXingTraceLaunch(@"install.done", @"constructor install finished");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -445,7 +451,27 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         [self _disableLaunchOnlyRulesForBundle:bundleID fromRules:snapshot.rules];
         NSLog(@"[FlexPatch] 稳定点已标记：%@", bundleID);
         FLEXingTraceLaunch(@"install.stable", bundleID);
+        // 1.9.18：首屏之后补一次「类延迟加载」重扫。
+        [self _rescanDelayedClassRules];
     });
+
+    // 1.9.18：再兜一次。App 自己 dlopen 的业务库 / Swift 延迟注册的类通常晚于首屏出现，
+    // 而 dyld 的 image 回调只覆盖「新的 image」，覆盖不到「image 已加载、类稍后才注册」。
+    // 这些规则启动时进 UnitEngine 的 pending 队列后就再没人扫 —— 现象就是
+    // 「启动后规则全部无效，直到用户新增一条规则触发热重载（此时类已存在）才整体生效」。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self _rescanDelayedClassRules];
+    });
+}
+
+/// 启动期的补装 + 补扫（幂等，可重复调用）。
+/// - rescanPendingRules：把「启动时类还没注册」而进了 pending 的规则重新装一遍；
+/// - applyRulesToVisibleViewTree：已经在屏幕上的视图不会再触发 didMoveToSuperview，
+///   必须主动扫一遍，否则 L2/L3 规则要等视图重建才生效。
+- (void)_rescanDelayedClassRules {
+    [[FLEXingUnitEngine sharedEngine] rescanPendingRules];
+    [self applyRulesToVisibleViewTree];
 }
 
 // ─── 热重载 ───────────────────────────────────────────────────────────────────

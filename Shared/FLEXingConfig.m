@@ -288,24 +288,24 @@ void FLEXingTraceLaunch(NSString *event, NSString *detail) {
         }
     }
 
-    // 首次（或路径失效后）：全部候选都试，容器路径保证沙盒内可写，其余作为兜底。
-    // 记住第一条成功的；全部失败时把 errno 落到 NSLog，至少系统日志里还有痕迹。
+    // 首次（或路径失效后）：按候选顺序试，第一条写成功就停。
+    // 1.9.17：以前这里会把同一条日志写进**每一个**可写路径，而管理 App 读取时
+    // 又把所有路径的内容拼起来 —— 同一条事件在诊断页重复出现多遍，满屏噪音，
+    // 真正有用的结论被埋掉。一行只落一个文件。
     BOOL anySucceeded = NO;
     for (NSString *path in FLEXingLaunchTraceWritePaths()) {
         int failure = 0;
         if (FLEXingAppendLaunchTraceLine(path, line, &failure)) {
-            if (!anySucceeded) {
-                @synchronized (FLEXingLaunchTraceStateLock()) {
-                    if (gFLEXingLaunchTraceWorkingPath.length == 0) {
-                        gFLEXingLaunchTraceWorkingPath = path;
-                    }
+            @synchronized (FLEXingLaunchTraceStateLock()) {
+                if (gFLEXingLaunchTraceWorkingPath.length == 0) {
+                    gFLEXingLaunchTraceWorkingPath = path;
                 }
             }
             anySucceeded = YES;
-        } else if (!anySucceeded) {
-            NSLog(@"[FLEXing] launch trace write failed: %@ errno=%d (%s) event=%@",
-                  path, failure, strerror(failure), cleanEvent);
+            break;
         }
+        NSLog(@"[FLEXing] launch trace write failed: %@ errno=%d (%s) event=%@",
+              path, failure, strerror(failure), cleanEvent);
     }
     if (!anySucceeded) {
         NSLog(@"[FLEXing] launch trace could not be persisted anywhere. event=%@ detail=%@",

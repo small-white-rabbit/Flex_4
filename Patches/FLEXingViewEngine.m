@@ -1577,7 +1577,18 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
         if (uuid.length == 0) continue;
         if ([appliedUUIDs containsObject:uuid]) continue;
 
-        FLEXingViewApplyResult result = [self applyRule:rule toView:view];
+        // 1.9.17：单条规则异常必须隔离。之前这里没有 @try，一条规则在 applyRule 里
+        // 抛异常（KVC / 约束 / 选择子不存在…）会中断整批，同一视图上后面的规则全部
+        // 不再执行 —— 现象就是「规则整体无效，屏蔽掉某一条后其余突然全部生效」。
+        FLEXingViewApplyResult result = FLEXingViewApplyResultUnsupportedAction;
+        @try {
+            result = [self applyRule:rule toView:view];
+        } @catch (NSException *exception) {
+            FLEXingTraceLaunch(@"rule.apply.failed",
+                [NSString stringWithFormat:@"class=%@ uuid=%@ reason=%@",
+                    className, rule.ruleUUID ?: @"", exception.reason ?: @""]);
+            continue;
+        }
         if (result == FLEXingViewApplyResultSuccess ||
             result == FLEXingViewApplyResultUnrecoverable) {
             if (!appliedUUIDs) {
