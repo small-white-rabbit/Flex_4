@@ -1280,10 +1280,13 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
             runtimeStatus = rule.installStatus;
         }
         if (runtimeStatus.length > 0) {
+            NSString *statusDetail = FLEXingRuleAuditStatusIsInstalled(runtimeStatus)
+                ? @""
+                : [NSString stringWithFormat:@"（%@）",
+                   FLEXingRuleInstallStatusDisplayText(runtimeStatus, rule.enabled)];
             [text appendFormat:@"注入状态：%@%@\n",
                 FLEXingRuleAuditInstallStatusShortText(runtimeStatus, rule.enabled),
-                [FLEXingRuleAuditStatusIsInstalled(runtimeStatus) ? @"" : [NSString stringWithFormat:@"（%@）",
-                    FLEXingRuleInstallStatusDisplayText(runtimeStatus, rule.enabled)]]];
+                statusDetail];
         } else if (hitCount > 0) {
             [text appendString:@"注入状态：已命中（目标 App 已上报命中，但未携带装载状态）\n"];
         } else {
