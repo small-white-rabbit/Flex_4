@@ -39,6 +39,8 @@ BOOL FLEXingAdMemoryConfirmClass(NSString *bundleIdentifier,
 BOOL FLEXingAdMemoryRejectClass(NSString *bundleIdentifier, NSString *className);
 /// 撤销白名单（用户改主意）。
 BOOL FLEXingAdMemoryUnrejectClass(NSString *bundleIdentifier, NSString *className);
+/// 移除单个「已确认是广告」的类（用户纠错）。白名单与数据出口记录不受影响。
+BOOL FLEXingAdMemoryForgetClass(NSString *bundleIdentifier, NSString *className);
 
 /// 记一次「这个数据出口真的剔除过广告条目」，用于诊断与后续聚焦。
 BOOL FLEXingAdMemoryNoteExportSelector(NSString *bundleIdentifier, NSString *selector);

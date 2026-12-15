@@ -100,9 +100,9 @@
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"这些类来自「类名硬证据」（确实剔掉过广告条目）或你手动标记。\n"
+        return @"这些类来自「类名硬证据」（确实剔掉过广告条目）、全局清扫确认或你手动标记。\n"
                @"批量测试用的规则**不会**写进这里 —— 那类规则常常连作用都不确定，拿它当证据会把误判固化。\n"
-               @"下次同族换样式子类时，视图层与数据层都会靠父链直接命中。";
+               @"下次同族换样式子类时，视图层与数据层都会靠父链直接命中；左滑可移除单条。";
     }
     if (section == 1) {
         return @"标为「这不是广告」的类进白名单，优先级最高：任何判据都不会再对它做隐藏或删除。";
@@ -163,6 +163,33 @@
     }
     if (indexPath.section != 0 || self.confirmedNames.count == 0) return;
     [self confirmReject:self.confirmedNames[(NSUInteger)indexPath.row]];
+}
+
+/// 已确认列表支持左滑移除单条：只删这一条，不必把整个 App 的记忆清空。
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != 0 || self.confirmedNames.count == 0) return nil;
+    if (indexPath.row >= (NSInteger)self.confirmedNames.count) return nil;
+
+    NSString *className = self.confirmedNames[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *remove =
+        [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+                                                title:@"移除"
+                                              handler:^(UIContextualAction *action,
+                                                        UIView *sourceView,
+                                                        void (^completionHandler)(BOOL)) {
+        BOOL ok = FLEXingAdMemoryForgetClass(weakSelf.bundleIdentifier, className);
+        [weakSelf reload];
+        completionHandler(ok);
+        if (ok) {
+            FLEXingShowNotice(@"已移除该广告类", @"以后遇到同名类会重新判断；白名单不受影响。");
+        } else {
+            FLEXingShowNotice(@"移除失败",
+                              @"没能写入目标 App 的容器，请确认目标 App 已安装并启动过一次。");
+        }
+    }];
+    return [UISwipeActionsConfiguration configurationWithActions:@[remove]];
 }
 
 #pragma mark - 动作

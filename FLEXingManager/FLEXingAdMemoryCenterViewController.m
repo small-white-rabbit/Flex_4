@@ -143,7 +143,7 @@
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"记忆写在目标 App 自己的容器里：确认是广告的类，下次同族换样式子类时按父链直接命中；标为「这不是广告」的类进入白名单，优先级最高、随时可撤销。\n\n修改后的记忆在目标 App 下次冷启动时生效。";
+    return @"记忆写在目标 App 自己的容器里：全局清扫确认、数据层命中或手动标记的广告类会自动记住，下次同族换样式子类时按父链直接命中；标为「这不是广告」的类进入白名单，优先级最高、随时可撤销。\n\n修改后的记忆在目标 App 下次冷启动时生效。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {

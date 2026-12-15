@@ -656,7 +656,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
 
     if (indexPath.section == 1) {
         cell.textLabel.text = @"广告类族记忆";
-        cell.detailTextLabel.text = @"统一查看 / 管理各 App 学到的广告类与白名单";
+        cell.detailTextLabel.text = @"全局清扫 / 数据层确认的广告类自动记住，可查看与纠错";
         cell.textLabel.textColor = UIColor.systemBlueColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;

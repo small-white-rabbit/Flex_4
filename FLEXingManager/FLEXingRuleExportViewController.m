@@ -2,11 +2,11 @@
 //  FLEXingRuleExportViewController.m
 //  FLEXingManager
 //
-//  规则导出范围选择：默认「全部本地规则」，也可只导出某个 App 的规则。
+//  规则导出范围选择：默认「全部本地规则」，也可只导出指定 App 的规则（支持多选）。
 //
 //  设计要点：
 //  · 默认勾选「全部本地规则」，与原来的「导出全部本地规则（文件）」行为完全一致。
-//  · 切到「仅指定 App」后展开所有「已有规则」的 App，点选一个即可导出该 App 的规则。
+//  · 切到「仅指定 App」后展开所有「已有规则」的 App，可勾选一个或多个，导出所选合集。
 //  · 本页只回传范围，不碰序列化 / 写文件 / 分享，导出格式依然是顶层规则数组。
 //
 
@@ -35,8 +35,8 @@
 @property (nonatomic, copy) NSString *query;
 /// 默认 YES：导出全部本地规则
 @property (nonatomic) BOOL exportAll;
-/// nil = 尚未选择 App；空串是合法的「未知应用」分组，用 nil 区分「未选」
-@property (nonatomic, copy, nullable) NSString *selectedBundleID;
+/// 「仅指定 App」模式下已勾选的 bundleID 集合；空串是合法的「未知应用」分组
+@property (nonatomic, strong) NSMutableSet<NSString *> *selectedBundleIDs;
 @property (nonatomic, strong) UISearchController *searchController;
 
 @end
@@ -52,7 +52,7 @@
         _appNames = @{};
         _query = @"";
         _exportAll = YES;
-        _selectedBundleID = nil;
+        _selectedBundleIDs = [NSMutableSet set];
     }
     return self;
 }
@@ -190,7 +190,7 @@
 
 - (void)setExportAllMode:(BOOL)exportAll {
     self.exportAll = exportAll;
-    self.selectedBundleID = nil;
+    [self.selectedBundleIDs removeAllObjects];
     self.query = @"";
     self.searchController.searchBar.text = @"";
     self.searchController.active = NO;
@@ -203,12 +203,32 @@
     [self refreshState];
 }
 
+/// 已勾选 App 的规则条数之和（按 App 分组里的快照计数）。
+- (NSUInteger)selectedRuleCount {
+    NSUInteger count = 0;
+    for (NSString *bundleID in self.selectedBundleIDs) {
+        count += [self ruleCountForBundle:bundleID];
+    }
+    return count;
+}
+
+/// 按列表展示顺序输出已选 bundleID，保证导出顺序稳定、文件名可预期。
+- (NSArray<NSString *> *)orderedSelectedBundleIDs {
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    for (FLEXingRuleExportAppGroup *group in self.groups) {
+        if ([self.selectedBundleIDs containsObject:group.bundleID]) {
+            [ordered addObject:group.bundleID];
+        }
+    }
+    return ordered;
+}
+
 - (void)refreshState {
     NSUInteger count = 0;
     if (self.exportAll) {
         count = self.allRules.count;
-    } else if (self.selectedBundleID) {
-        count = [self ruleCountForBundle:self.selectedBundleID];
+    } else {
+        count = [self selectedRuleCount];
     }
     self.navigationItem.rightBarButtonItem.enabled = (count > 0);
 
@@ -216,11 +236,11 @@
         self.navigationItem.prompt = [NSString stringWithFormat:@"将导出全部 %lu 条规则",
                                       (unsigned long)self.allRules.count];
     } else if (count > 0) {
-        self.navigationItem.prompt = [NSString stringWithFormat:@"将导出 %@ 的 %lu 条规则",
-                                      [self displayNameForBundle:self.selectedBundleID ?: @""],
+        self.navigationItem.prompt = [NSString stringWithFormat:@"将导出 %lu 个 App 的 %lu 条规则",
+                                      (unsigned long)self.selectedBundleIDs.count,
                                       (unsigned long)count];
     } else {
-        self.navigationItem.prompt = @"点选一个 App 后即可导出";
+        self.navigationItem.prompt = @"点选一个或多个 App 后即可导出";
     }
 }
 
@@ -231,12 +251,18 @@
 }
 
 - (void)exportTapped {
-    if (!self.exportAll && !self.selectedBundleID) return;
-    NSString *bundleID = self.exportAll ? nil : self.selectedBundleID;
-    NSString *appName = self.exportAll ? nil : [self displayNameForBundle:self.selectedBundleID ?: @""];
-    NSUInteger count = self.exportAll ? self.allRules.count : [self ruleCountForBundle:self.selectedBundleID ?: @""];
+    if (self.exportAll) {
+        if (self.allRules.count == 0) return;
+        if (self.onExport) self.onExport(nil, nil, (NSInteger)self.allRules.count);
+        return;
+    }
+    NSArray<NSString *> *bundleIDs = [self orderedSelectedBundleIDs];
+    if (bundleIDs.count == 0) return;
+    NSUInteger count = [self selectedRuleCount];
     if (count == 0) return;
-    if (self.onExport) self.onExport(bundleID, appName, (NSInteger)count);
+    NSString *appName = bundleIDs.count == 1
+        ? [self displayNameForBundle:bundleIDs.firstObject] : nil;
+    if (self.onExport) self.onExport(bundleIDs, appName, (NSInteger)count);
 }
 
 #pragma mark - Table
@@ -253,7 +279,7 @@
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"导出范围";
-    return @"选择 App（仅含已有本地规则的 App）";
+    return @"选择 App（仅含已有本地规则的 App，可多选）";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -262,7 +288,7 @@
                 @"共 %lu 条本地规则，分布在 %lu 个 App。导出内容仍是 JSON 顶层规则数组，与「从文件导入规则」完全兼容，可原样导回。",
                 (unsigned long)self.allRules.count, (unsigned long)self.groups.count];
     }
-    return @"点选一个 App 后即可导出该 App 的规则；文件名会带上 App 名称，全部导出仍使用 FLEXingRules-日期.json。";
+    return @"点选一个或多个 App 即可导出它们的规则合集；只选一个时文件名会带上 App 名称，多选时带上数量。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -286,7 +312,7 @@
             cell.accessoryType = self.exportAll ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
         } else {
             cell.textLabel.text = @"仅指定 App";
-            cell.detailTextLabel.text = @"只导出所选 App 的规则，方便单独分享";
+            cell.detailTextLabel.text = @"勾选一个或多个 App，导出它们的规则合集";
             cell.accessoryType = self.exportAll ? UITableViewCellAccessoryNone : UITableViewCellAccessoryCheckmark;
         }
         return cell;
@@ -304,8 +330,8 @@
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu 条规则 · %@",
                                  (unsigned long)group.ruleCount,
                                  group.bundleID.length > 0 ? group.bundleID : @"未填写 Bundle ID"];
-    BOOL selected = !self.exportAll && self.selectedBundleID &&
-                    [self.selectedBundleID isEqualToString:group.bundleID];
+    BOOL selected = !self.exportAll &&
+                    [self.selectedBundleIDs containsObject:group.bundleID];
     cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
 }
@@ -321,7 +347,12 @@
 
     if (self.filteredGroups.count == 0) return;
     FLEXingRuleExportAppGroup *group = self.filteredGroups[(NSUInteger)indexPath.row];
-    self.selectedBundleID = group.bundleID;
+    // 多选：点一下勾选，再点一下取消。
+    if ([self.selectedBundleIDs containsObject:group.bundleID]) {
+        [self.selectedBundleIDs removeObject:group.bundleID];
+    } else {
+        [self.selectedBundleIDs addObject:group.bundleID];
+    }
     [self.tableView reloadData];
     [self refreshState];
 }

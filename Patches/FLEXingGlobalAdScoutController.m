@@ -64,6 +64,7 @@
 #import "FLEXingLaunchLifecycleAnalyzer.h"
 #import "FLEXingRuleModel.h"
 #import "FLEXingRuleStore.h"
+#import "FLEXingAdMemory.h"
 #import "FLEXingRuleInstaller.h"
 #import "FLEXingRuleBridge.h"
 #import "FLEXingViewEngine.h"
@@ -6279,6 +6280,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
 
     NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    // 本次清扫确认的广告类，稍后写入类族记忆（放后台，避免主线程连续写 plist）。
+    NSMutableArray<NSString *> *confirmedClassNames = [NSMutableArray array];
     NSInteger hiddenCount = 0, skipTriggered = 0, collapsedCount = 0, closeMethodTriggered = 0;
     NSInteger appliedViewCount = 0;
     NSInteger generatedPersistent = 0, generatedCollapse = 0, generatedSkip = 0;
@@ -6375,6 +6378,15 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
         if (group.action == FLEXingScoutActionTemporary ||
             group.action == FLEXingScoutActionDataLayerOnly) continue;
         if (group.conflicted) continue;
+
+        // 广告类族记忆：用户逐条确认执行过的清扫结果，就是「这确实是广告」的可靠证据。
+        // 记进目标 App 自己的容器后，下次冷启动同族换样式子类（类名不带 ad token）
+        // 也能靠父链直接命中，不必再人工分析一遍。仅记当前界面真实出现过的组。
+        if (!group.isStatic && group.className.length > 0 &&
+            (!group.broadHost || group.preciseTarget) &&
+            ![confirmedClassNames containsObject:group.className]) {
+            [confirmedClassNames addObject:group.className];
+        }
         // 启动广告有方法级根除点时不再写类级隐藏规则：隐藏只是盖住画面，
         // 方法控制点（倒计时归零 / 拦截请求）才是「不启动广告」。
         // 判定用链路家族而不是 adType：合并后的代表行可能是被纠正过的启动类型，
@@ -6403,6 +6415,16 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
         if (group.action == FLEXingScoutActionCollapseCell) generatedCollapse++;
         else if (group.action == FLEXingScoutActionSkipControl) generatedSkip++;
         else generatedPersistent++;
+    }
+
+    // 记忆写入放到后台：一次清扫可能确认多个类，逐个写 plist 不该占用主线程。
+    if (confirmedClassNames.count > 0 && bundleID.length > 0) {
+        NSArray<NSString *> *classNames = [confirmedClassNames copy];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+            for (NSString *className in classNames) {
+                FLEXingAdMemoryConfirmClass(bundleID, className, @"scout");
+            }
+        });
     }
 
     // ── 2) 方法/数据类：按学习到的选择器生成 L1 规则 ───────────────────────

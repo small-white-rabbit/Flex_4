@@ -358,6 +358,21 @@ BOOL FLEXingAdMemoryUnrejectClass(NSString *bundleIdentifier, NSString *classNam
     return ok;
 }
 
+BOOL FLEXingAdMemoryForgetClass(NSString *bundleIdentifier, NSString *className) {
+    if (bundleIdentifier.length == 0 || className.length == 0) return NO;
+    NSDictionary *merged = FLEXingAdMemoryMergedRecord(bundleIdentifier);
+    NSDictionary *ads = merged[kAdMemoryAdsKey];
+    if (![ads isKindOfClass:NSDictionary.class] || !ads[className]) return YES;
+
+    NSMutableDictionary *record = [merged mutableCopy];
+    NSMutableDictionary *nextAds = [ads mutableCopy];
+    [nextAds removeObjectForKey:className];
+    record[kAdMemoryAdsKey] = nextAds;
+    BOOL ok = FLEXingAdMemoryWrite(bundleIdentifier, record);
+    if (ok) FLEXingAdMemoryInvalidate(bundleIdentifier);
+    return ok;
+}
+
 BOOL FLEXingAdMemoryNoteExportSelector(NSString *bundleIdentifier, NSString *selector) {
     if (bundleIdentifier.length == 0 || selector.length == 0) return NO;
     NSDictionary *merged = FLEXingAdMemoryMergedRecord(bundleIdentifier);
