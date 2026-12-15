@@ -21,6 +21,11 @@ static NSDictionary<NSString *, id> *FLEXingHitEntryFrom(NSDictionary *entry,
     if ([status isKindOfClass:[NSString class]] && [status length] > 0) result[@"status"] = status;
     id statusOnly = entry[@"statusOnly"];
     if ([statusOnly respondsToSelector:@selector(boolValue)] && [statusOnly boolValue]) result[@"statusOnly"] = @YES;
+    // 动作 / 层级：规则检查页据此识别方法层规则，丢了就没法按效果证据口径展示。
+    id action = entry[@"action"];
+    if ([action isKindOfClass:[NSNumber class]]) result[@"action"] = action;
+    id layer = entry[@"layer"];
+    if ([layer isKindOfClass:[NSNumber class]]) result[@"layer"] = layer;
     return result;
 }
 

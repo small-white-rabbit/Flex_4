@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#requirements)
-[![Version](https://img.shields.io/badge/version-2.3.21-green)](control)
+[![Version](https://img.shields.io/badge/version-2.3.24-green)](control)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 **FLEX4 UI inspection × Flex3-style runtime method hooks × ad blocking — a jailbroken iOS tweak with its own manager app.**
@@ -219,7 +219,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 - **信息流广告**：广告标记 getter 覆盖（`isAd` / `isAdvertisement` / `isPromoted` 等）、数据层广告数组过滤（`FilterAdItems`，Swift 模型不支持 KVC 时按模型类名兜底）、共用 Cell 场景只坍陷 `contentView` 而不写 `hidden` / `alpha`，避免复用带走状态。
 - **广告类族记忆（自学习 + 可撤销）**：自动判定一定会有判歪的时候，尤其是数据层删条目这种重动作，所以这套判定不是单向的。插件把「已经证实是广告的类」写在**目标 App 自己的容器**里（`Library/Preferences/…admemory.plist`，注入进程写自己的容器，不碰共享配置）：来源只有两类——类名硬证据（数据层确实剔掉过广告条目）、或你在这页手动标记。**批量测试时加的规则不算证据**（那类规则常常连作用都不确定，拿它扩宽自动判定会把误判固化成长期结论）。下次同一个广告位换样式子类（大图 / 竖图 / 视频 / 图集 / 各渠道变体）时，**按类族（父链）直接命中**，不再依赖类名词表。反向的白名单优先级最高：设置「记忆 → 广告类族记忆」里可以把任何一族标为「这不是广告」，之后视图层与数据层都不再碰它，撤销即时生效、可再撤销。
 - **识别诊断（几 KB 的判定证据）**：广告漏判时不用再导几十 MB 的分析包。FLEX → Globals →「FlexPatch — 识别诊断」会把这次运行的三件事打成一份小 JSON：哪些类被当成广告处理了（含祖先链）、数据出口接管了几个 / 剔掉几条 / 出口有没有「接管了却一条没剔」、以及**类名不含广告语义却被规则藏掉的类**（词表缺口最强的线索）。整份报告只有判定证据、不含完整视图树。
-- **规则检查（命中 ≠ 有效）**：规则列表里的「命中 N 次」只说明钩子匹配上了，不代表广告真的消失。这一页在每次视图层命中后 0.6 秒回看一眼那个视图，给出三种结论：**有效**（看不见了、也没留空白）、**空白**（藏住了但列表行还占着高度——`hidden` 只影响绘制，行高由 delegate / layout 决定）、**无效**（命中后仍看得见，多半被列表复用重新显示）。判为空白 / 无效时会再等 2.4 秒复查一次，占位自愈把行收掉就改判有效，不会把已经修好的报成问题。只观察、不改视图；问题优先排序，点进去能看到这条规则到底做了什么、藏掉的是不是广告类。批量加过一堆说不清作用的规则时，用它把「真的在干活」和「什么都没改变」分开。FLEX 全局菜单第 5 个入口，管理 App「设置 → 数据与诊断 → 规则检查」可跨 App 看落盘结果。有两处判定会让结论反过来，现已修正：宿主行从视图**自身**开始找（`隐藏 XXCell` 这类规则原本会被误报「有效」，实际留着整行空白）；复查时若 cell 已复用成别的 indexPath，按「未判定」记，不再把复用后的可见当成「规则无效」。管理 App 的「清除」现在会真正删掉目标 App 容器里的落盘文件。
+- **规则检查（命中 ≠ 有效）**：规则列表里的「命中 N 次」只说明钩子匹配上了，不代表广告真的消失。这一页在每次视图层命中后 0.6 秒回看一眼那个视图，给出三种结论：**有效**（看不见了、也没留空白）、**空白**（藏住了但列表行还占着高度——`hidden` 只影响绘制，行高由 delegate / layout 决定）、**无效**（命中后仍看得见，多半被列表复用重新显示）。判为空白 / 无效时会再等 2.4 秒复查一次，占位自愈把行收掉就改判有效，不会把已经修好的报成问题。只观察、不改视图；问题优先排序，点进去能看到这条规则到底做了什么、藏掉的是不是广告类。批量加过一堆说不清作用的规则时，用它把「真的在干活」和「什么都没改变」分开。FLEX 全局菜单第 5 个入口，管理 App「设置 → 数据与诊断 → 规则检查」可跨 App 看落盘结果。**2.3.23 增强**：列表直接合并各 App 容器 hits.json 的 `status`，显示每条规则的注入/装载状态（已安装 / 已装载·待触发 / 待安装 / 类未加载 / 方法不存在 / 签名不符 / 未装上 / 未上报），「全部 App」页以「规则库 ∪ 审计结果 ∪ 命中统计」并集展示（L1 方法规则不再消失）；可见性样本因滚动 / Cell 复用记为「未判定」时不再覆盖已有有效结论；只要命中过就徽标显示绿色「已命中」（方法层 / 非可见性动作命中即生效），概览单独统计「已命中(未采样可见性)」，排序为问题 → 有效 → 已命中 → 未装上 → 未命中 → 未上报。有两处判定会让结论反过来，现已修正：宿主行从视图**自身**开始找（`隐藏 XXCell` 这类规则原本会被误报「有效」，实际留着整行空白）；复查时若 cell 已复用成别的 indexPath，按「未判定」记，不再把复用后的可见当成「规则无效」。管理 App 的「清除」现在会真正删掉目标 App 容器里的落盘文件。**2.3.24 增强（方法层效果证据）**：方法层规则没有「某个视图不见了」的可见性样本，改为用三类证据判定——① 直接效果：`过滤广告条目` 实际移除的条数、`拦截广告插入点` 拦截次数、`自动清扫广告子视图` 清扫个数、`触发已验证的结束/跳过` 是否真的调用了结束方法；② 返回值对照：对 0 参数 BOOL 纯谓词（`is/has/should/can…`）抽样调一次原实现，比较「原返回值」与「规则改写值」是否不同（最多 3 次，不改原流程）；③ 屏幕旁证：命中后 0.6~2.4s 扫描窗口是否仍有可见的广告语义视图。据此方法层规则显示 有效 / 疑似有效（旁证）/ 疑似无效（返回值对照全同、数据层命中却零效果、命中后屏幕仍见广告类视图）/ 仅命中（钩子跑过但无效果证据），概览与排序同步区分；详情页给出逐项证据数字与解释，仍只观察、不改规则。
 - **信息流广告数据层过滤**：比隐藏更彻底的一层——直接把「喂给列表的数组」里的广告条目剔掉，列表根本不会为它建行（也就没有空白占位、没有隐藏后被复用的时序问题）。不认具体 App 的类名，启动时在后台枚举运行时类，接管几类「返回数组」的列表数据出口：`IGListBindingSectionController` 的 `sectionController:viewModelsForObject:`（item 级）、`IGListAdapterDataSource` 的 `objectsForListAdapter:`（section 级）、以及业务列表适配器的 `generate*ListViewData:`（虎扑 `HPADBaseRowViewModelAdapter`）。判据只认硬证据：驼峰边界上的 `AD` 整词（`HCMainListADViewModel` / `GDTNativeAd`）与广告 SDK 前缀（`HCAD` / `GDT` / `BUAD` / `CSJ` / `Pangle` / `Noah` / `Sigmob` …），**刻意不用 `recommend` / `banner` / `sponsor` 这类宽松词**——那一层是「选锚点」，判错只影响一条规则；这里删对象，判宽了会把正常推荐条目整屏删光。返回非数组（或数组里没有广告）一律原样返回，保持对象身份。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
 - **信息流广告视图兜底隐藏**：规则锚点只能覆盖「采样到的那一种广告样式类」，同一广告位换个素材类型（大图 / 竖图 / 图集 / 视频）就换一个子类渲染，规则随之失效——表现为「大多数时候能屏蔽，偶尔又冒出来一个」。本模块不认具体类，启动时在后台枚举运行时类，只挑「类名带广告语义」且不是 Cell 的 `UIView` 子类族根，给 `didMoveToSuperview` 装类级钩子：这类视图一旦进入某个带 `contentView` 的 Cell 子树就 hidden 掉自己，行高由 F6 在尺寸层收掉（内容回来自动还原）。广告 Cell 类一律跳过（共用 Cell 被 `hidden` 后复用到普通行会整行消失，那是 F5 受控坍陷的职责）；全屏广告视图挂不到 Cell 上，不归本模块管。跟随「去广告 / Hook 规则」总开关，零常驻扫描。
 - **列表占位自愈（F6）**：广告藏起来之后那块空白由它在**尺寸层**收掉——不识别广告、也不依赖规则，只看「整行确实什么都看不到却仍占高度」。四条尺寸通道：`preferredLayoutAttributesFittingAttributes:`（collection self-sizing）、`systemLayoutSizeFitting:`（UITableView 自适应行高）、`collectionView:layout:sizeForItemAtIndexPath:`（IGListKit `IGListCollectionViewLayout` / 固定尺寸 FlowLayout 这类**根本不问 cell 要尺寸**的布局）、`tableView:heightForRowAtIndexPath:`（delegate 直接给行高的 UITableView —— 此时 cell 的 self-sizing 完全不参与布局，只装 cell 钩子收不掉，必须接管 delegate）。后两条按列表实例 + indexPath 记账，确认后返回 0 高并主动让布局重排，数据快照变化时逐条验下标，宁可短暂还原也不误收真实内容。**隐藏即收**：规则 / 兜底隐藏亲手藏掉某行内容的瞬间，会直接把这一行登记成「已确认空白」（扫描只看可见 cell，被藏掉的行走完 3 次确认要 1.8s，滚过去就先看到一块空白），下一帧布局高度就归零（表格行也走这条，不再跳过 `UITableViewCell`）。绝不压 `contentView`；连续判空才收紧、内容一出现立刻还原，可重新播放/滚动不闪烁；启动后先按 0.2s 连扫 6 轮压缩首屏空窗；扫描按容器去抖、列表容器带弱引用缓存（不再每 0.6s 重走整棵视图树），重排请求也按列表去抖并延到下一 runloop，避免信息流滚动掉帧。默认开启，总开关在「设置 → 默认规则」，单 App 可在应用设置里覆盖。**整屏单页不碰**：照片浏览器 / 全屏翻页器刚弹出时，图片还在下载，内部 `scrollView` 尺寸为 0，这一行与「空白占位」长得一模一样；一旦被收成 0.01 高，图片加载完也没有机会再长回来（表现为「点开大图，全屏显示一秒后自己消失」）。所以这一行只要「高度接近整屏」或「所在列表是满屏横向翻页器（`pagingEnabled` + 横向 FlowLayout / 只有一屏内容）」就一律放行；cell 子树里带可缩放 `scrollView`（捏合放大）的也放行——空白只代表图片还没下载完。
@@ -294,7 +294,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 
 ### 诊断与稳定性
 
-- **注入诊断**：`%ctor` 在启动链各退出点写 trace，管理 App 扫全部 App 数据容器读取；页面先给「写入路径自检」，再按 `ctor.reached` / `skip.*` / `adskip.*` 判定，避免把「日志写不进去」误判成「tweak 没注入」。
+- **注入诊断**：`%ctor` 在启动链各退出点写 trace，trace 落在各 App 自己的沙盒容器（`Library/Preferences`，兜底容器 `tmp`）；管理 App 通过 LSApplicationWorkspace `dataContainerURL` + 目录扫描枚举全部容器读取（不再只硬编码 `/var/mobile/Containers/Data/Application`，roothide 下也能读到）。页面先给启动记录时间线，再给「写入路径自检」（仅测管理 App 自身路径，探针不再污染 trace 文件）与容器发现计数，按 `ctor.reached` / `skip.*` / `adskip.*` 判定，避免把「日志写不进去」误判成「tweak 没注入」。
 - **路径诊断**：查看规则 / 偏好文件的实际落盘路径、容器规则文件自检、从目标 App 容器导入规则、清理或重建诊断文件。
 - trace、规则、学习坐标都由注入进程写**本进程容器** `Library/Preferences/`，管理 App 扫描全部容器读取；不会 read-modify-write 共享 plist 覆盖管理 App 刚写的配置。
 - 启动窗口统一使用 `FLEXingProcessElapsedSinceLaunch()`（`mach_absolute_time` + constructor 基准），不使用 `NSProcessInfo.systemUptime`（设备开机时长）。
@@ -605,12 +605,14 @@ Flex_4/
 先检查越狱环境是否对该 App **关闭了 tweak 注入**：roothide 的 App 级「tweak 注入」开关一旦把目标 App 勾上（禁用 / 排除），注入器根本不会把任何 tweak 加载进该进程，`dlopen` 都不执行，所以不崩溃、不报错、也没有任何日志。这与 FLEX 面板、规则逻辑、`FLEXing.plist` 的 Filter 都无关，改插件侧配置无法解决，需要在 roothide 里取消对该 App 的勾选，再从后台彻底退出并重新打开 App。
 
 **注入诊断空白 / 没有任何记录？**
-打开「FLEXing → 设置 → 注入诊断」，点「清空」后彻底退出目标 App、重新打开，再回本页刷新。**先看「写入路径自检」**：
+打开「FLEXing → 设置 → 注入诊断」，点「清空」后彻底退出目标 App、重新打开，再回本页刷新。目标 App 的 trace 写在它自己的沙盒容器里，管理 App 通过 LSApplicationWorkspace 枚举容器读取；页面底部「容器发现」会显示候选容器数与已存在的 trace 数：
 
-- 各路径均「可写=NO」= trace 落盘失败（沙盒拒绝写共享目录），不代表 tweak 没进进程；把 errno 一并复制出来；
-- 「可写=YES 却仍无 `ctor.reached`」才考虑注入器层被拒（roothide App 级开关 / 反注入 / `__RESTRICT`）；
+- 「候选容器路径=0」或远小于已安装 App 数 = 管理 App 拿不到容器列表（entitlements 未生效 / 系统 API 异常），不是 tweak 没注入；
+- 候选容器正常但已存在 trace=0，且「写入路径自检」均可写 = 考虑注入器层被拒（roothide App 级开关 / 反注入 / `__RESTRICT`），或该 App 的诊断总开关被关闭；
 - 有 `ctor.reached` 但出现 `skip.*` = tweak 已进进程，按日志里的原因处理（如 `skip.disabled` 表示未在管理 App 启用）；
 - 有 `ctor.done` 且 `initialized=YES` = FLEX 已加载，问题只在三指手势或自动显示。
+
+（「写入路径自检」测的是管理 App 自身进程的路径，仅用于判断落盘能力，不代表目标 App；探针只写临时文件后删除，不会再出现在原始日志里。）
 
 **备用跳过没生效 / 跳过位置显示未学习？**
 确认总开关或单 App 覆盖已打开、从后台彻底退出后冷启动；在注入诊断里看 `adskip.config.*` / `adskip.hooks.*` / `adskip.scan.*` / `adskip.learned.*`。只有**确认广告消失**后才会记录坐标，打偏不会固化；按钮位置彻底变了可在全局设置或单 App 设置里「清除已学习的跳过位置」，下次冷启动重新学习。
@@ -626,8 +628,8 @@ Flex_4/
 **找不到「自定义域名拦截」设置？**
 已下线。域名拦截动作与名单入口不再注册拦截，网页广告改走 WKWebView CSS 选择器隐藏；旧规则 / 旧配置仅为兼容保留。
 
-**规则显示「本次未命中」？**
-确认目标应用已启用、Hook 引擎策略正确、规则条件满足；部分权益/数据由服务端校验，本地改动可能不会生效。
+**规则显示「本次未命中 / 未上报」？**
+先在目标 App 的实际界面里滑动或重新进入对应页面，让规则匹配到目标；再打开规则检查看「注入」状态：`未上报` = 目标 App 本次未运行、tweak 未注入或规则未装载；`类未加载 / 方法不存在 / 签名不符 / 不支持` = 规则装不上，看对应原因修正或停用；`已装载·待触发` = 规则已装上但对应界面还没出现。`仅命中` 表示钩子确实跑过，但不等于有效：方法层规则看效果证据——`有效` = 过滤/拦截/清扫到广告数据、结束方法调用成功或返回值与原实现对照不同；`疑似有效` = 仅屏幕旁证未见广告类视图；`疑似无效` = 返回值与原实现对照全相同 / 数据层动作命中却零效果 / 命中后屏幕仍见广告类视图；`仅命中` = 还没有任何效果证据（继续刷新/滚动让规则作用到广告数据，或改到数据源过滤 / 插入点拦截 / 结束流程上）。也确认目标应用已启用、Hook 引擎策略正确、规则条件满足；部分权益/数据由服务端校验，本地改动可能不会生效。
 
 **提示没有权限写入 Preferences？**
 管理 App 需要 `platform-application` 与 `com.apple.private.security.no-sandbox` 签名。请使用 Release 中的正式包，不要自行重签丢失 entitlements。

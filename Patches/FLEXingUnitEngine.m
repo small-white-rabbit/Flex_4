@@ -11,6 +11,7 @@
 #import "FLEXingElementPriors.h"
 #import "FLEXingViewEngine.h"
 #import "FLEXingForwardEngine.h"
+#import "FLEXingRuleAudit.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -68,22 +69,113 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 
 /// 保存原 IMP 的引用盒子：SetArgument 的替换 IMP 需要"改参数后调用原实现"，
 /// 但原 IMP 要到 MSHookMessageEx 之后才能拿到，所以用盒子延迟注入。
-@interface FLEXingUnitIMPHolder : NSObject
+@interface FLEXingUnitIMPHolder : NSObject {
+@public
+    // 方法层效果证据的采样预算（原子递减，避免热路径每次都进 audit 锁）
+    int32_t _probeBudget;
+    int32_t _screenProbeBudget;
+}
 @property (nonatomic, assign) IMP imp;
 /// 命中统计：hook 被调用一次 +1，用于判断规则是否真的生效
 @property (nonatomic) NSInteger hitCount;
 @property (nonatomic, assign) NSTimeInterval lastHitTime;
+/// 规则 UUID + 元数据（安装后不再变）：命中后写「规则检查」的方法层效果证据用
+@property (nonatomic, copy, nullable) NSString *ruleUUID;
+@property (nonatomic, copy, nullable) NSDictionary *methodMeta;
+/// 0 参数 BOOL 纯谓词（is/has/should…）可以抽样调原实现做返回值对照
+@property (nonatomic) BOOL probeEnabled;
 @end
 
 // 条件拦截求值统一在 FLEXingRuleModel（FLEXingEvaluateConditions / FLEXingEvaluateLegacyCondition）。
 // P3a 之前这里有一份 static 的 FLEXingEvaluateRuleCondition，已迁入模型层并保留为「自动」主体实现。
 
 @implementation FLEXingUnitIMPHolder
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _probeBudget = 3;
+        _screenProbeBudget = 3;
+    }
+    return self;
+}
 @end
 
 static inline void FLEXingTickHit(FLEXingUnitIMPHolder *holder) {
     holder.hitCount += 1;
     holder.lastHitTime = CFAbsoluteTimeGetCurrent();
+    // 方法层命中后抽样做屏幕旁证观察（每条规则最多 3 次）。热路径只多一次
+    // 原子减法；预算用完后只剩普通读取，不再进 audit 锁。
+    if (holder.methodMeta && holder.ruleUUID.length > 0 && holder->_screenProbeBudget > 0) {
+        int32_t left = __sync_fetch_and_sub(&holder->_screenProbeBudget, 1);
+        if (left > 0) {
+            FLEXingRuleAuditScheduleMethodScreenProbe(holder.ruleUUID, holder.methodMeta);
+        }
+    }
+}
+
+static NSDictionary *FLEXingMethodMetaForRule(FLEXingRule *rule) {
+    return @{
+        @"action": @(rule.action),
+        @"layer": @(rule.layer > 0 ? rule.layer : (NSInteger)FLEXingRuleLayerL1),
+        @"className": rule.className ?: @"",
+        @"selector": rule.selector ?: @"",
+        @"name": rule.name ?: @"",
+    };
+}
+
+static void FLEXingNoteMethodEvent(FLEXingUnitIMPHolder *holder, NSString *event,
+                                   NSInteger amount, double origValue, double ruleValue) {
+    if (!holder || holder.ruleUUID.length == 0 || !holder.methodMeta) return;
+    FLEXingRuleAuditNoteMethodEvent(holder.ruleUUID, holder.methodMeta, event,
+                                    amount, origValue, ruleValue);
+}
+
+/// 命中并拦截到一条广告插入：既记命中，也记一条直接效果证据。
+static inline void FLEXingTickBlockedInsertion(FLEXingUnitIMPHolder *holder) {
+    FLEXingTickHit(holder);
+    FLEXingNoteMethodEvent(holder, @"blocked", 1, 0, 0);
+}
+
+/// 纯谓词返回值对照：调一次原实现，看规则改写后的返回值是否真的与原值不同。
+/// 只对 0 参数 BOOL is/has/should… 谓词启用（纯查询、无副作用），每条规则最多 3 次；
+/// 线程局部深度防止原实现内部又调回被 hook 的方法时递归。
+static __thread NSInteger gFLEXingCounterfactualDepth = 0;
+
+static void FLEXingCounterfactualProbeBOOL(FLEXingUnitIMPHolder *holder, id self, SEL sel,
+                                           BOOL ruleValue) {
+    IMP orig = holder ? holder.imp : NULL;
+    if (!orig || gFLEXingCounterfactualDepth > 0 || holder->_probeBudget <= 0) return;
+    int32_t left = __sync_fetch_and_sub(&holder->_probeBudget, 1);
+    if (left <= 0) return;
+
+    BOOL origValue = NO;
+    gFLEXingCounterfactualDepth++;
+    @try {
+        origValue = ((BOOL (*)(id, SEL))orig)(self, sel);
+    } @catch (__unused NSException *exception) {
+        gFLEXingCounterfactualDepth--;
+        return;
+    }
+    gFLEXingCounterfactualDepth--;
+    FLEXingNoteMethodEvent(holder,
+                           origValue != ruleValue ? @"probeChanged" : @"probeSame",
+                           1, origValue ? 1 : 0, ruleValue ? 1 : 0);
+}
+
+static BOOL FLEXingRuleSupportsCounterfactualProbe(FLEXingRule *rule, char retType) {
+    if (retType != 'B' && retType != 'c') return NO;
+    if (rule.action != FLEXingRuleActionSkip && rule.action != FLEXingRuleActionReturnValue) return NO;
+    if ([rule.selector rangeOfString:@":"].location != NSNotFound) return NO;
+    NSString *lower = rule.selector.lowercaseString;
+    static NSArray<NSString *> *prefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        prefixes = @[@"is", @"has", @"should", @"can", @"will", @"needs", @"responds"];
+    });
+    for (NSString *prefix in prefixes) {
+        if ([lower hasPrefix:prefix]) return YES;
+    }
+    return NO;
 }
 
 // ─── 同一次运行内的命中累计 ───────────────────────────────────────────────────
@@ -246,6 +338,8 @@ static NSString *FLEXingForwardHint(NSString *forwardReason) {
                                              typedReason:(NSString *)typedReason {
     FLEXingUnitIMPHolder *impHolder = [FLEXingUnitIMPHolder new];
     FLEXingCumulativeSeedHolder(rule.ruleUUID, impHolder);
+    impHolder.ruleUUID = rule.ruleUUID;
+    impHolder.methodMeta = FLEXingMethodMetaForRule(rule);
     NSString *owner = [@"unit-forward:" stringByAppendingString:rule.ruleUUID ?: iKey];
     FLEXingRule *ruleRef = rule;
     IMP previousIMP = NULL;
@@ -474,6 +568,12 @@ static NSString *FLEXingForwardHint(NSString *forwardReason) {
     FLEXingUnitIMPHolder *impHolder = [FLEXingUnitIMPHolder new];
     // 热重载后沿用本次运行之前的命中数，避免列表误报"未命中"。
     FLEXingCumulativeSeedHolder(rule.ruleUUID, impHolder);
+    impHolder.ruleUUID = rule.ruleUUID;
+    impHolder.methodMeta = FLEXingMethodMetaForRule(rule);
+    char *probeRetType = method_copyReturnType(method);
+    char probeRetChar = probeRetType ? probeRetType[0] : '\0';
+    free(probeRetType);
+    impHolder.probeEnabled = FLEXingRuleSupportsCounterfactualProbe(rule, probeRetChar);
     IMP newIMP = [self _makeIMPForRule:rule method:method holder:impHolder];
     if (!newIMP) {
         // P2：签名在白名单内，但 typed 引擎拼不出这种形态（例如参数组合超出支持矩阵）。
@@ -568,6 +668,7 @@ static NSString *FLEXingForwardHint(NSString *forwardReason) {
 
     FLEXingRuleValueType valType = rule.valueType;
     NSString *valStr = rule.value;
+    SEL sel = NSSelectorFromString(rule.selector);
 
     char *retType = method_copyReturnType(method);
     NSUInteger argCount = method_getNumberOfArguments(method); // 含 self + _cmd
@@ -639,6 +740,8 @@ static NSString *FLEXingForwardHint(NSString *forwardReason) {
         if (action == FLEXingRuleActionSkip || action == FLEXingRuleActionReturnValue) {
             imp = imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, ...) {
                 FLEXingTickHit(holder);
+                // 抽样调一次原实现做返回值对照：原值与规则值不同才证明规则真的改变了判定。
+                if (holder.probeEnabled) FLEXingCounterfactualProbeBOOL(holder, self, sel, boolVal);
                 return boolVal;
             });
         }
@@ -1184,6 +1287,8 @@ static __thread BOOL gFLEXingAutoCleanSweeping = NO;
 
         // 清扫只负责隐藏；占位回收必须等这次布局结束、回到主循环再做，否则会死循环。
         if (matched.count > 0) {
+            // 直接效果证据：这次布局实际清扫了多少个广告类子视图。
+            FLEXingNoteMethodEvent(holder, @"cleaned", (NSInteger)matched.count, 0, 0);
             NSArray<UIView *> *targets = [matched copy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (UIView *v in targets) {
@@ -1623,7 +1728,20 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     // 方案 §5：只有「留空」的规则进入学习型默认；明确写了键的规则行为完全不变。
     BOOL learning = rule.adFilterKeys.length == 0;
     id (^filter)(id) = ^id(id result) {
-        return learning ? FLEXingFilterAdItemsLearning(result, specs) : FLEXingFilterAdItems(result, specs);
+        if (![result isKindOfClass:[NSArray class]]) return result;
+        NSArray *before = (NSArray *)result;
+        id after = learning ? FLEXingFilterAdItemsLearning(result, specs)
+                            : FLEXingFilterAdItems(result, specs);
+        NSInteger removed = (NSInteger)before.count -
+                            (after ? (NSInteger)[(NSArray *)after count] : 0);
+        if (removed > 0) {
+            // 直接效果证据：确实从数据源里移除了广告条目。
+            FLEXingNoteMethodEvent(holder, @"filtered", removed, 0, 0);
+        } else if (before.count > 0) {
+            // 命中但一条也没过滤掉：累计空转样本，用于识别过滤条件匹配不上。
+            FLEXingNoteMethodEvent(holder, @"noEffect", 1, 0, 0);
+        }
+        return after;
     };
 
     if (userArgCount == 0) {
@@ -1714,7 +1832,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1) {
                 if (FLEXingItemLooksLikeAd(p1, specs)) {
-                    FLEXingTickHit(holder);
+                    FLEXingTickBlockedInsertion(holder);
                     return; // 条件跳过：不调用原实现，广告条目不会被插入
                 }
                 IMP orig = holder.imp;
@@ -1723,7 +1841,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         }
         return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1) {
             if (FLEXingItemLooksLikeAd(p1, specs)) {
-                FLEXingTickHit(holder);
+                FLEXingTickBlockedInsertion(holder);
                 return NO; // 插入被拦截，视为"未插入成功"
             }
             IMP orig = holder.imp;
@@ -1741,14 +1859,14 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, id p2) {
                 BOOL looksAd = FLEXingItemLooksLikeAd(p1, specs) || FLEXingItemLooksLikeAd(p2, specs);
-                if (looksAd) { FLEXingTickHit(holder); return; }
+                if (looksAd) { FLEXingTickBlockedInsertion(holder); return; }
                 IMP orig = holder.imp;
                 if (orig) ((void (*)(id, SEL, id, id))orig)(self, sel, p1, p2);
             });
         }
         return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, id p2) {
             BOOL looksAd = FLEXingItemLooksLikeAd(p1, specs) || FLEXingItemLooksLikeAd(p2, specs);
-            if (looksAd) { FLEXingTickHit(holder); return NO; }
+            if (looksAd) { FLEXingTickBlockedInsertion(holder); return NO; }
             IMP orig = holder.imp;
             if (!orig) return NO;
             return ((BOOL (*)(id, SEL, id, id))orig)(self, sel, p1, p2);
@@ -1765,13 +1883,13 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     if (itemFirst && otherIsInt) {
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, NSInteger p2) {
-                if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return; }
+                if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickBlockedInsertion(holder); return; }
                 IMP orig = holder.imp;
                 if (orig) ((void (*)(id, SEL, id, NSInteger))orig)(self, sel, p1, p2);
             });
         }
         return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, NSInteger p2) {
-            if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return NO; }
+            if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickBlockedInsertion(holder); return NO; }
             IMP orig = holder.imp;
             if (!orig) return NO;
             return ((BOOL (*)(id, SEL, id, NSInteger))orig)(self, sel, p1, p2);
@@ -1781,13 +1899,13 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     if (!itemFirst && otherIsInt) {
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self, NSInteger p1, id p2) {
-                if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return; }
+                if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickBlockedInsertion(holder); return; }
                 IMP orig = holder.imp;
                 if (orig) ((void (*)(id, SEL, NSInteger, id))orig)(self, sel, p1, p2);
             });
         }
         return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, NSInteger p1, id p2) {
-            if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return NO; }
+            if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickBlockedInsertion(holder); return NO; }
             IMP orig = holder.imp;
             if (!orig) return NO;
             return ((BOOL (*)(id, SEL, NSInteger, id))orig)(self, sel, p1, p2);
@@ -1797,13 +1915,13 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     if (itemFirst && otherIsBool) {
         if (rt == 'v') {
             return imp_implementationWithBlock(^(__unsafe_unretained id self, id p1, BOOL p2) {
-                if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return; }
+                if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickBlockedInsertion(holder); return; }
                 IMP orig = holder.imp;
                 if (orig) ((void (*)(id, SEL, id, BOOL))orig)(self, sel, p1, p2);
             });
         }
         return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, id p1, BOOL p2) {
-            if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickHit(holder); return NO; }
+            if (FLEXingItemLooksLikeAd(p1, specs)) { FLEXingTickBlockedInsertion(holder); return NO; }
             IMP orig = holder.imp;
             if (!orig) return NO;
             return ((BOOL (*)(id, SEL, id, BOOL))orig)(self, sel, p1, p2);
@@ -1812,13 +1930,13 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
     // (BOOL, id)
     if (rt == 'v') {
         return imp_implementationWithBlock(^(__unsafe_unretained id self, BOOL p1, id p2) {
-            if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return; }
+            if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickBlockedInsertion(holder); return; }
             IMP orig = holder.imp;
             if (orig) ((void (*)(id, SEL, BOOL, id))orig)(self, sel, p1, p2);
         });
     }
     return imp_implementationWithBlock(^BOOL(__unsafe_unretained id self, BOOL p1, id p2) {
-        if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickHit(holder); return NO; }
+        if (FLEXingItemLooksLikeAd(p2, specs)) { FLEXingTickBlockedInsertion(holder); return NO; }
         IMP orig = holder.imp;
         if (!orig) return NO;
         return ((BOOL (*)(id, SEL, BOOL, id))orig)(self, sel, p1, p2);
@@ -1860,7 +1978,14 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         // FinishCountdown（L2）的调用方式保持一致。
         if ([self respondsToSelector:finishSel]) {
             IMP finishImp = [self methodForSelector:finishSel];
-            if (finishImp) ((void (*)(id, SEL))finishImp)(self, finishSel);
+            if (finishImp) {
+                ((void (*)(id, SEL))finishImp)(self, finishSel);
+                FLEXingNoteMethodEvent(holder, @"finished", 1, 0, 0);
+            } else {
+                FLEXingNoteMethodEvent(holder, @"finishMissing", 1, 0, 0);
+            }
+        } else {
+            FLEXingNoteMethodEvent(holder, @"finishMissing", 1, 0, 0);
         }
     });
 }

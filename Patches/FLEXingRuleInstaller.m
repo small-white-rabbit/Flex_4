@@ -396,7 +396,9 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     [self _applyNetworkAdBlockRules:adHostRules];
     FLEXingTraceLaunch(@"install.network.done", @"ok");
     // 装载状态回写（借鉴 appfix 注入状态页）：登记规则对象，落盘时读它们当下的 installStatus。
-    [FLEXingHitReporter trackInstalledRules:[l1Rules arrayByAddingObjectsFromArray:l2l3Rules]
+    // 网页层规则（HideWebAd / BlockAdHosts）也登记：状态由 _applyNetworkAdBlockRules 写入。
+    [FLEXingHitReporter trackInstalledRules:[l1Rules arrayByAddingObjectsFromArray:
+        [l2l3Rules arrayByAddingObjectsFromArray:adHostRules]]
                                 queuedRules:onViewAppearRules
                                     replace:YES];
     [FLEXingHitReporter startForBundle:bundleID];
@@ -646,7 +648,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     }
     [[FLEXingUnitEngine sharedEngine] installRules:l1Rules];
     [self _applyNetworkAdBlockRules:adHostRules];
-    [FLEXingHitReporter trackInstalledRules:[(l1Rules ?: @[]) arrayByAddingObjectsFromArray:(l2l3Rules ?: @[])]
+    [FLEXingHitReporter trackInstalledRules:[(l1Rules ?: @[]) arrayByAddingObjectsFromArray:
+        [(l2l3Rules ?: @[]) arrayByAddingObjectsFromArray:(adHostRules ?: @[])]]
                                 queuedRules:onViewAppearRules
                                     replace:YES];
     [FLEXingHitReporter startForBundle:bundleID];
@@ -775,8 +778,15 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
 
     for (FLEXingRule *rule in rules) {
         if (!rule.enabled) continue;
+        if (rule.action == FLEXingRuleActionBlockAdHosts) {
+            rule.installStatus = @"域拦截已下线（仅兼容旧规则）";
+            continue;
+        }
         if (rule.action != FLEXingRuleActionHideWebAd) continue;
-        if (rule.adFilterKeys.length == 0) continue;
+        if (rule.adFilterKeys.length == 0) {
+            rule.installStatus = @"未填写 CSS 选择器";
+            continue;
+        }
         NSArray<NSString *> *parts = [rule.adFilterKeys componentsSeparatedByString:@","];
         for (NSString *part in parts) {
             NSString *item = [part stringByTrimmingCharactersInSet:
@@ -784,6 +794,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
             if (item.length == 0) continue;
             [selectors addObject:item];
         }
+        rule.installStatus = @"installed";
     }
 
     FLEXingTraceLaunch(@"install.network.selectors",

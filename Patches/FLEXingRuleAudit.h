@@ -45,8 +45,50 @@ extern NSString * const FLEXingRuleAuditVerdictKeyOffscreen;
 
 /// 结论的中文短名：「有效」「空白」「无效」「未判定」。
 NSString *FLEXingRuleAuditVerdictDisplayName(NSString * _Nullable verdictKey);
+/// 方法层（L1）效果判定：命中只证明钩子跑过，不等于有效。
+///   Effective         = 直接证据：过滤/拦截/清扫到广告数据、成功触发结束方法、或返回值与原实现不同
+///   ProbableEffective = 仅屏幕旁证：命中后 0.6~2.4s 扫描当前窗口未见可见的广告语义视图
+///   SuspectIneffective= 有反证：返回值与原实现全相同 / 数据层动作命中却零效果 / 命中后屏幕仍见广告类视图
+typedef NS_ENUM(NSInteger, FLEXingMethodEffectVerdict) {
+    FLEXingMethodEffectVerdictNone = 0,
+    FLEXingMethodEffectVerdictEffective = 1,
+    FLEXingMethodEffectVerdictProbableEffective = 2,
+    FLEXingMethodEffectVerdictSuspectIneffective = 3,
+};
+
+/// 条目是否是方法层规则（layer=1 或动作属方法层）。
+BOOL FLEXingRuleAuditEntryIsMethodRule(NSDictionary * _Nullable entry);
+/// 方法层规则的证据判定；非方法层或无证据返回 None。
+FLEXingMethodEffectVerdict FLEXingRuleAuditMethodVerdict(NSDictionary * _Nullable entry);
+/// 方法层规则的单行证据摘要：「有效：过滤 12 条广告数据…」「疑似无效：…」；非方法层返回空串。
+NSString *FLEXingRuleAuditMethodEvidenceText(NSDictionary * _Nullable entry);
+
+/// 方法层效果事件上报（注入侧 UnitEngine 调用，不要在每个命中里做重活）：
+///   @"filtered"       amount>0  FilterAdItems 实际从数组移除的广告条目数
+///   @"blocked"        amount>0  SkipAdInsertion 拦截的广告条目插入次数
+///   @"cleaned"        amount>0  AutoCleanAdSubviews 隐藏的广告子视图数
+///   @"finished"       amount=1  InvokeAdFinish 成功调用结束方法
+///   @"finishMissing"  amount=1  InvokeAdFinish 宿主没有结束方法
+///   @"noEffect"       amount=1  FilterAdItems 命中但这次没过滤掉任何条目
+///   @"probeChanged"   amount=1  纯谓词返回值对照：原实现返回值 ≠ 规则返回值
+///   @"probeSame"      amount=1  纯谓词返回值对照：原实现返回值 = 规则返回值
+/// meta: @{@"action":@(FLEXingRuleAction), @"layer":@1, @"className":…, @"selector":…, @"name":…}
+void FLEXingRuleAuditNoteMethodEvent(NSString *uuid, NSDictionary *meta, NSString *event,
+                                     NSInteger amount, double origValue, double ruleValue);
+
+/// 方法层命中后的屏幕旁证观察：0.6s 后在主线程扫描窗口，是否仍有可见的广告语义视图；
+/// 仍见则在 2.4s 后再看一次（给结束流程/收起留时间）。调用方负责抽样（每条规则最多几次）。
+void FLEXingRuleAuditScheduleMethodScreenProbe(NSString *uuid, NSDictionary *meta);
+
 /// 本轮规则是否值得用户在意的（有问题）。
 BOOL FLEXingRuleAuditEntryHasProblem(NSDictionary * _Nullable entry);
+
+/// 运行时注入/装载状态（hits.json 的 status 字段）短标签：
+/// 已安装 / 已装载·待触发 / 待安装 / 类未加载 / 方法不存在 / 未装上 / 未上报 …
+NSString *FLEXingRuleAuditInstallStatusShortText(NSString * _Nullable status, BOOL enabled);
+BOOL FLEXingRuleAuditStatusIsInstalled(NSString * _Nullable status);
+BOOL FLEXingRuleAuditStatusIsWaiting(NSString * _Nullable status);
+BOOL FLEXingRuleAuditStatusIsFailure(NSString * _Nullable status);
 
 /// 是否建议「待复查 / 停用」：跨 App 版本持续无效，或样本足够但无效占多数。
 /// 只做建议，不会自动修改规则；页面提供一键停用入口。

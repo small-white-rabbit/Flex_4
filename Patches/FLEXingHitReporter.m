@@ -25,6 +25,10 @@ static NSMutableDictionary<NSString *, FLEXingRule *> *gFLEXingTrackedRules;
 /// onViewAppear 排队、尚未交给引擎的规则 UUID
 static NSMutableSet<NSString *> *gFLEXingQueuedRuleUUIDs;
 
+@interface FLEXingHitReporter ()
++ (NSDictionary<NSString *, FLEXingRule *> *)_trackedSnapshot;
+@end
+
 @implementation FLEXingHitReporter
 
 + (NSLock *)reporterLock {
@@ -72,11 +76,25 @@ static NSMutableSet<NSString *> *gFLEXingQueuedRuleUUIDs;
         FLEXingRule *rule = tracked[uuid];
         NSString *status = rule.installStatus;
         if (status.length == 0 && [queued containsObject:uuid]) status = @"queued";
+        // 已随本轮规则装载、但还没有任何引擎回写状态（常见于尚未匹配到视图的
+        // L2/L3 延迟规则）：给出 pending，管理 App 才能把「已装载未触发」和
+        // 「根本没上报 / 没注入」区分开。
+        if (status.length == 0) status = @"pending";
         if (!rule.enabled) status = @"disabled";
         if (status.length == 0) continue;
         result[uuid] = [status copy];
     }
     return result;
+}
+
+/// 登记规则的 action/layer 快照：命中条目带上动作与层级，规则检查页才能把
+/// 「方法层规则」和「视图层规则」分开用不同的效果口径展示。
++ (NSDictionary<NSString *, FLEXingRule *> *)_trackedSnapshot {
+    NSLock *lock = [self reporterLock];
+    [lock lock];
+    NSDictionary<NSString *, FLEXingRule *> *tracked = [gFLEXingTrackedRules copy];
+    [lock unlock];
+    return tracked ?: @{};
 }
 
 + (void)startForBundle:(NSString *)bundleID {
@@ -162,11 +180,22 @@ static NSMutableSet<NSString *> *gFLEXingQueuedRuleUUIDs;
         snapshot[uuid] = entry;
     }
 
+    // 动作 / 层级并入命中条目：规则检查页据此区分方法层与视图层效果口径。
+    NSDictionary<NSString *, FLEXingRule *> *tracked = [self _trackedSnapshot];
+    for (NSString *uuid in tracked) {
+        FLEXingRule *rule = tracked[uuid];
+        NSMutableDictionary *entry = [snapshot[uuid] mutableCopy];
+        if (!entry) continue;
+        entry[@"action"] = @(rule.action);
+        entry[@"layer"] = @(rule.layer);
+        snapshot[uuid] = entry;
+    }
+
     NSMutableString *fingerprint = [NSMutableString string];
     for (NSString *uuid in [snapshot.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSDictionary *entry = snapshot[uuid];
-        [fingerprint appendFormat:@"%@:%@:%@:%@;", uuid, entry[@"count"], entry[@"last"],
-                                  entry[@"status"] ?: @""];
+        [fingerprint appendFormat:@"%@:%@:%@:%@:%@:%@;", uuid, entry[@"count"], entry[@"last"],
+                                  entry[@"status"] ?: @"", entry[@"action"] ?: @"", entry[@"layer"] ?: @""];
     }
     if (lastFingerprint && [fingerprint isEqualToString:lastFingerprint]) return;
 

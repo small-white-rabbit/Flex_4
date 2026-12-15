@@ -77,6 +77,25 @@ static NSLock *FLEXingAuditLock(void) {
     return lock;
 }
 
+/// 合并写盘：连续命中只落一次，且不在主线程做 IO。
+static void FLEXingAuditScheduleFlush(void) {
+    BOOL needFlush = NO;
+    [FLEXingAuditLock() lock];
+    if (!gAuditFlushScheduled) {
+        gAuditFlushScheduled = YES;
+        needFlush = YES;
+    }
+    [FLEXingAuditLock() unlock];
+    if (!needFlush) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [FLEXingAuditLock() lock];
+        gAuditFlushScheduled = NO;
+        [FLEXingAuditLock() unlock];
+        [FLEXingRuleAudit writeSnapshotForBundle:FLEXingAuditCurrentBundleID()];
+    });
+}
+
 static NSString *FLEXingAuditKeyForVerdict(FLEXingRuleAuditVerdict verdict) {
     switch (verdict) {
         case FLEXingRuleAuditVerdictEffective:   return FLEXingRuleAuditVerdictKeyEffective;
@@ -98,7 +117,49 @@ NSString *FLEXingRuleAuditVerdictDisplayName(NSString *verdictKey) {
 
 BOOL FLEXingRuleAuditEntryHasProblem(NSDictionary *entry) {
     if (![entry isKindOfClass:[NSDictionary class]]) return NO;
-    return [entry[@"blank"] integerValue] > 0 || [entry[@"ineffective"] integerValue] > 0;
+    if ([entry[@"blank"] integerValue] > 0 || [entry[@"ineffective"] integerValue] > 0) return YES;
+    return FLEXingRuleAuditMethodVerdict(entry) == FLEXingMethodEffectVerdictSuspectIneffective;
+}
+
+BOOL FLEXingRuleAuditStatusIsInstalled(NSString *status) {
+    if (![status isKindOfClass:[NSString class]]) return NO;
+    return [status isEqualToString:@"installed"] || [status isEqualToString:@"installedForward"];
+}
+
+BOOL FLEXingRuleAuditStatusIsWaiting(NSString *status) {
+    if (![status isKindOfClass:[NSString class]]) return NO;
+    return [status isEqualToString:@"queued"] || [status isEqualToString:@"classNotFound"] ||
+           [status isEqualToString:@"needsReboot"] || [status isEqualToString:@"unvalidated"];
+}
+
+BOOL FLEXingRuleAuditStatusIsFailure(NSString *status) {
+    if (![status isKindOfClass:[NSString class]] || status.length == 0) return NO;
+    if (FLEXingRuleAuditStatusIsInstalled(status) || FLEXingRuleAuditStatusIsWaiting(status)) return NO;
+    if ([status isEqualToString:@"disabled"] || [status isEqualToString:@"pending"]) return NO;
+    return YES;
+}
+
+/// 注入状态短词：规则检查列表第二行与徽标都用它，避免只看到「未判定」却不知道
+/// 规则到底有没有被装进目标 App。
+NSString *FLEXingRuleAuditInstallStatusShortText(NSString *status, BOOL enabled) {
+    if (!enabled || [status isEqualToString:@"disabled"]) return @"已禁用";
+    if (status.length == 0) return @"未上报";
+    if ([status isEqualToString:@"installed"])        return @"已安装";
+    if ([status isEqualToString:@"installedForward"]) return @"已安装·兼容";
+    if ([status isEqualToString:@"queued"])           return @"待安装";
+    if ([status isEqualToString:@"pending"])          return @"已装载·待触发";
+    if ([status isEqualToString:@"classNotFound"])    return @"类未加载";
+    if ([status isEqualToString:@"methodNotFound"])   return @"方法不存在";
+    if ([status isEqualToString:@"hookFailed"])       return @"Hook失败";
+    if ([status isEqualToString:@"signatureMismatch"]) return @"签名不符";
+    if ([status isEqualToString:@"unsupportedSignature"]) return @"签名不支持";
+    if ([status isEqualToString:@"needsReboot"])      return @"需重启";
+    if ([status isEqualToString:@"unvalidated"])      return @"未校验";
+    if ([status hasPrefix:@"域拦截已下线"])            return @"已下线";
+    if ([status hasPrefix:@"未填写"])                  return @"未填参数";
+    if ([status hasPrefix:@"不支持"])                  return @"不支持";
+    if ([status hasPrefix:@"已自动停用"])              return @"已自动停用";
+    return @"未装上";
 }
 
 BOOL FLEXingRuleAuditEntryShouldRetire(NSDictionary *entry) {
@@ -353,6 +414,368 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
     }
 }
 
+// ─── 方法层（L1）效果证据 ─────────────────────────────────────────────────────
+// 方法层规则经常没有「某个 UIView 不见了」这种可见性样本（它改的是数据源 / 返回值 /
+// 插入点）。这里用三类证据回答「它到底有没有起作用」：
+//   1) 直接效果：钩子实际过滤/拦截/清扫了多少广告数据、结束方法是否真的被调用；
+//   2) 返回值对照：对 0 参数 BOOL 纯谓词（is/has/should…）抽样调一次原实现，
+//      比较「原返回值」与「规则改写值」是否不同 —— 不同才证明规则改变了行为；
+//   3) 屏幕旁证：命中后 0.6~2.4s 扫描窗口里还有没有可见的广告语义视图。
+// 证据只做统计，不修改任何视图 / 返回值。
+
+static NSMutableDictionary *FLEXingAuditEnsureEntryLocked(NSString *uuid,
+                                                          NSInteger action,
+                                                          NSInteger layer,
+                                                          NSString *className,
+                                                          NSString *name,
+                                                          NSString *selector) {
+    NSMutableDictionary *entry = FLEXingAuditEntries()[uuid];
+    if (entry) return entry;
+    entry = [@{
+        @"action": @(action),
+        @"className": className ?: @"",
+        @"name": name ?: @"",
+        @"selector": selector ?: @"",
+        @"hits": @0,
+        @"samples": @0,
+        @"effective": @0,
+        @"blank": @0,
+        @"ineffective": @0,
+        @"offscreen": @0,
+        @"lastAt": @0,
+        @"lastVerdict": @"",
+        @"lastRowHeight": @0,
+        @"lastFrame": @"",
+        @"lastClass": className ?: @"",
+        @"classes": [NSMutableArray array],
+        @"classCount": @0,
+    } mutableCopy];
+    if (layer > 0) entry[@"layer"] = @(layer);
+    FLEXingAuditEntries()[uuid] = entry;
+    return entry;
+}
+
+static NSInteger FLEXingAuditMethodNumber(NSDictionary *entry, NSString *key) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return 0;
+    id value = entry[key];
+    return [value isKindOfClass:[NSNumber class]] ? [value integerValue] : 0;
+}
+
+BOOL FLEXingRuleAuditEntryIsMethodRule(NSDictionary *entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return NO;
+    id layer = entry[@"layer"];
+    if ([layer isKindOfClass:[NSNumber class]]) {
+        return [layer integerValue] == FLEXingRuleLayerL1;
+    }
+    id action = entry[@"action"];
+    if ([action isKindOfClass:[NSNumber class]]) {
+        return FLEXingRuleCategoryForAction((FLEXingRuleAction)[action integerValue]) ==
+               FLEXingRuleCategoryMethod;
+    }
+    return NO;
+}
+
+FLEXingMethodEffectVerdict FLEXingRuleAuditMethodVerdict(NSDictionary *entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return FLEXingMethodEffectVerdictNone;
+    if (!FLEXingRuleAuditEntryIsMethodRule(entry)) return FLEXingMethodEffectVerdictNone;
+
+    NSInteger filtered = FLEXingAuditMethodNumber(entry, @"methodFiltered");
+    NSInteger blocked  = FLEXingAuditMethodNumber(entry, @"methodBlocked");
+    NSInteger cleaned  = FLEXingAuditMethodNumber(entry, @"methodCleaned");
+    NSInteger finished = FLEXingAuditMethodNumber(entry, @"methodFinished");
+    NSInteger changed  = FLEXingAuditMethodNumber(entry, @"methodProbeChanged");
+    NSInteger same     = FLEXingAuditMethodNumber(entry, @"methodProbeSame");
+    NSInteger noEffect = FLEXingAuditMethodNumber(entry, @"methodNoEffect");
+    NSInteger clean    = FLEXingAuditMethodNumber(entry, @"methodScreenClean");
+    NSInteger dirty    = FLEXingAuditMethodNumber(entry, @"methodScreenDirty");
+    NSInteger hits     = FLEXingAuditMethodNumber(entry, @"hits");
+    NSInteger action   = FLEXingAuditMethodNumber(entry, @"action");
+
+    // 直接证据优先：只要出现过一次真实效果，就按有效算，不再被零效果样本翻案。
+    if (filtered + blocked + cleaned + finished + changed > 0) {
+        return FLEXingMethodEffectVerdictEffective;
+    }
+    // 反证：返回值对照全是「和原实现一样」——规则没有改变行为。
+    if (same >= 3 && changed == 0) return FLEXingMethodEffectVerdictSuspectIneffective;
+    // 反证：数据层动作命中多次却从没过滤到任何广告条目。
+    if (noEffect >= 3 && filtered == 0) return FLEXingMethodEffectVerdictSuspectIneffective;
+    // 反证：清扫动作布局命中多次却一个广告子视图都没扫到。
+    if (action == FLEXingRuleActionAutoCleanAdSubviews && hits >= 3 && cleaned == 0) {
+        return FLEXingMethodEffectVerdictSuspectIneffective;
+    }
+    // 反证：命中后多次屏幕观察仍见广告类视图（多数仍是脏的）。
+    if (dirty >= 2 && dirty > clean) return FLEXingMethodEffectVerdictSuspectIneffective;
+    // 旁证：屏幕观察干净次数多于仍见次数。
+    if (clean > dirty) return FLEXingMethodEffectVerdictProbableEffective;
+    return FLEXingMethodEffectVerdictNone;
+}
+
+static NSString *FLEXingAuditProbeBoolText(NSInteger value) {
+    return value != 0 ? @"YES" : @"NO";
+}
+
+static NSString *FLEXingAuditProbeArrowText(NSDictionary *entry) {
+    NSInteger orig = FLEXingAuditMethodNumber(entry, @"methodProbeOrig");
+    NSInteger rule = FLEXingAuditMethodNumber(entry, @"methodProbeRule");
+    return [NSString stringWithFormat:@"原 %@ → 规则 %@",
+            FLEXingAuditProbeBoolText(orig), FLEXingAuditProbeBoolText(rule)];
+}
+
+NSString *FLEXingRuleAuditMethodEvidenceText(NSDictionary *entry) {
+    if (!FLEXingRuleAuditEntryIsMethodRule(entry)) return @"";
+
+    NSInteger hits = FLEXingAuditMethodNumber(entry, @"hits");
+    NSInteger filtered = FLEXingAuditMethodNumber(entry, @"methodFiltered");
+    NSInteger blocked  = FLEXingAuditMethodNumber(entry, @"methodBlocked");
+    NSInteger cleaned  = FLEXingAuditMethodNumber(entry, @"methodCleaned");
+    NSInteger finished = FLEXingAuditMethodNumber(entry, @"methodFinished");
+    NSInteger missing  = FLEXingAuditMethodNumber(entry, @"methodFinishMissing");
+    NSInteger changed  = FLEXingAuditMethodNumber(entry, @"methodProbeChanged");
+    NSInteger same     = FLEXingAuditMethodNumber(entry, @"methodProbeSame");
+    NSInteger noEffect = FLEXingAuditMethodNumber(entry, @"methodNoEffect");
+    NSInteger clean    = FLEXingAuditMethodNumber(entry, @"methodScreenClean");
+    NSInteger dirty    = FLEXingAuditMethodNumber(entry, @"methodScreenDirty");
+    NSInteger action   = FLEXingAuditMethodNumber(entry, @"action");
+    FLEXingMethodEffectVerdict verdict = FLEXingRuleAuditMethodVerdict(entry);
+
+    NSMutableArray<NSString *> *facts = [NSMutableArray array];
+    if (filtered > 0) [facts addObject:[NSString stringWithFormat:@"过滤 %ld 条广告数据", (long)filtered]];
+    if (blocked > 0) [facts addObject:[NSString stringWithFormat:@"拦截 %ld 次广告插入", (long)blocked]];
+    if (cleaned > 0) [facts addObject:[NSString stringWithFormat:@"清扫 %ld 个广告子视图", (long)cleaned]];
+    if (finished > 0) [facts addObject:[NSString stringWithFormat:@"触发结束方法 %ld 次", (long)finished]];
+    if (missing > 0) [facts addObject:[NSString stringWithFormat:@"%ld 次宿主无结束方法", (long)missing]];
+    if (changed + same > 0) {
+        [facts addObject:[NSString stringWithFormat:@"返回值改写 %ld/%ld 次（%@）",
+                          (long)changed, (long)(changed + same), FLEXingAuditProbeArrowText(entry)]];
+    }
+    if (clean + dirty > 0) {
+        NSString *detail = [NSString stringWithFormat:@"屏幕旁证：未见广告 %ld · 仍见 %ld",
+                            (long)clean, (long)dirty];
+        NSString *adClass = entry[@"methodScreenClass"];
+        if (dirty > 0 && [adClass isKindOfClass:[NSString class]] && adClass.length > 0) {
+            detail = [detail stringByAppendingFormat:@"（%@）", adClass];
+        }
+        [facts addObject:detail];
+    }
+    NSString *factText = [facts componentsJoinedByString:@"；"];
+
+    switch (verdict) {
+        case FLEXingMethodEffectVerdictEffective:
+            return factText.length > 0 ? [NSString stringWithFormat:@"有效：%@", factText] : @"有效";
+        case FLEXingMethodEffectVerdictProbableEffective:
+            return factText.length > 0 ? [NSString stringWithFormat:@"疑似有效（旁证）：%@", factText]
+                                       : @"疑似有效（旁证）";
+        case FLEXingMethodEffectVerdictSuspectIneffective: {
+            NSString *reason = @"疑似无效";
+            if (changed == 0 && same >= 3) {
+                reason = [NSString stringWithFormat:@"疑似无效：与原实现对照 %ld 次返回值都相同，规则没有改变行为",
+                          (long)same];
+            } else if (filtered + blocked + cleaned + finished + changed == 0 && noEffect >= 3) {
+                reason = [NSString stringWithFormat:@"疑似无效：命中 %ld 次但没过滤掉任何广告条目（过滤条件没匹配上）",
+                          (long)noEffect];
+            } else if (action == FLEXingRuleActionAutoCleanAdSubviews && cleaned == 0 && hits >= 3) {
+                reason = [NSString stringWithFormat:@"疑似无效：布局命中 %ld 次但未清扫到广告类子视图",
+                          (long)hits];
+            } else if (dirty >= 2 && dirty > clean) {
+                NSString *adClass = entry[@"methodScreenClass"];
+                reason = [NSString stringWithFormat:@"疑似无效：命中后屏幕观察仍见广告类视图（%ld 次仍见 / %ld 次未见%@）",
+                          (long)dirty, (long)clean,
+                          ([adClass isKindOfClass:[NSString class]] && adClass.length > 0)
+                              ? [NSString stringWithFormat:@"，如 %@", adClass] : @""];
+            }
+            return factText.length > 0 ? [NSString stringWithFormat:@"%@；%@", reason, factText] : reason;
+        }
+        case FLEXingMethodEffectVerdictNone:
+        default:
+            if (hits > 0) return [NSString stringWithFormat:@"命中 %ld 次 · 无效果证据", (long)hits];
+            return @"尚未命中";
+    }
+}
+
+/// 注入侧上报方法层效果事件：只更新统计字段，不改视图。
+void FLEXingRuleAuditNoteMethodEvent(NSString *uuid, NSDictionary *meta, NSString *event,
+                                     NSInteger amount, double origValue, double ruleValue) {
+    if (![uuid isKindOfClass:[NSString class]] || uuid.length == 0) return;
+    if (![event isKindOfClass:[NSString class]] || event.length == 0) return;
+    if (![meta isKindOfClass:[NSDictionary class]]) return;
+
+    NSInteger delta = amount > 0 ? amount : 1;
+    [FLEXingAuditLock() lock];
+    NSMutableDictionary *entry = FLEXingAuditEnsureEntryLocked(
+        uuid, [meta[@"action"] integerValue], MAX([meta[@"layer"] integerValue], (NSInteger)1),
+        meta[@"className"], meta[@"name"], meta[@"selector"]);
+    NSString *className = meta[@"className"];
+    if ([className isKindOfClass:[NSString class]] && className.length > 0) {
+        entry[@"lastClass"] = className;
+        NSMutableArray *classes = entry[@"classes"];
+        if ([classes isKindOfClass:[NSMutableArray class]] && ![classes containsObject:className]) {
+            if (classes.count < 8) [classes addObject:className];
+            entry[@"classCount"] = @([entry[@"classCount"] integerValue] + 1);
+        }
+    }
+    entry[@"lastAt"] = @([NSDate date].timeIntervalSince1970);
+
+    if ([event isEqualToString:@"filtered"]) {
+        entry[@"methodFiltered"] = @(FLEXingAuditMethodNumber(entry, @"methodFiltered") + delta);
+    } else if ([event isEqualToString:@"blocked"]) {
+        entry[@"methodBlocked"] = @(FLEXingAuditMethodNumber(entry, @"methodBlocked") + delta);
+    } else if ([event isEqualToString:@"cleaned"]) {
+        entry[@"methodCleaned"] = @(FLEXingAuditMethodNumber(entry, @"methodCleaned") + delta);
+    } else if ([event isEqualToString:@"finished"]) {
+        entry[@"methodFinished"] = @(FLEXingAuditMethodNumber(entry, @"methodFinished") + delta);
+    } else if ([event isEqualToString:@"finishMissing"]) {
+        entry[@"methodFinishMissing"] = @(FLEXingAuditMethodNumber(entry, @"methodFinishMissing") + delta);
+    } else if ([event isEqualToString:@"noEffect"]) {
+        entry[@"methodNoEffect"] = @(FLEXingAuditMethodNumber(entry, @"methodNoEffect") + delta);
+    } else if ([event isEqualToString:@"probeChanged"]) {
+        entry[@"methodProbeChanged"] = @(FLEXingAuditMethodNumber(entry, @"methodProbeChanged") + delta);
+        entry[@"methodProbeOrig"] = @(origValue);
+        entry[@"methodProbeRule"] = @(ruleValue);
+    } else if ([event isEqualToString:@"probeSame"]) {
+        entry[@"methodProbeSame"] = @(FLEXingAuditMethodNumber(entry, @"methodProbeSame") + delta);
+        entry[@"methodProbeOrig"] = @(origValue);
+        entry[@"methodProbeRule"] = @(ruleValue);
+    }
+    [FLEXingAuditLock() unlock];
+
+    FLEXingAuditScheduleFlush();
+}
+
+// ─── 屏幕旁证扫描（主线程、只读） ──────────────────────────────────────────────
+
+static int32_t gFLEXingMethodScreenProbeInFlight = 0;
+
+static BOOL FLEXingAuditAcquireScreenProbeSlot(void) {
+    // 同一时刻最多 4 个屏幕观察在途，避免启动瞬间几十条规则同时扫窗口。
+    int32_t n = __sync_fetch_and_add(&gFLEXingMethodScreenProbeInFlight, 1);
+    if (n >= 4) {
+        __sync_fetch_and_sub(&gFLEXingMethodScreenProbeInFlight, 1);
+        return NO;
+    }
+    return YES;
+}
+
+static void FLEXingAuditReleaseScreenProbeSlot(void) {
+    __sync_fetch_and_sub(&gFLEXingMethodScreenProbeInFlight, 1);
+}
+
+/// 扫描时排除系统类 / FLEX 自身类：它们不是广告视图，也不该被误判。
+static BOOL FLEXingAuditScreenClassExcluded(NSString *name) {
+    if (name.length == 0) return YES;
+    static NSArray<NSString *> *prefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        prefixes = @[@"UI", @"_UI", @"WK", @"NS", @"FLEXing", @"FlexPatch", @"FLEX", @"FHS"];
+    });
+    for (NSString *prefix in prefixes) {
+        if ([name hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
+static NSString *FLEXingAuditFirstVisibleAdLikeSubtree(UIView *view, UIView *window,
+                                                        NSString *bundleID, NSInteger depth,
+                                                        NSInteger *budget) {
+    if (!view || !window || depth > 14 || !budget || *budget <= 0) return @"";
+    (*budget)--;
+    NSString *name = NSStringFromClass(view.class) ?: @"";
+    if (!FLEXingAuditScreenClassExcluded(name) &&
+        FLEXingAuditClassNameLooksLikeAd(bundleID, name) &&
+        FLEXingAuditViewOnScreen(view)) {
+        CGRect inWindow = [view convertRect:view.bounds toView:window];
+        CGRect visible = CGRectIntersection(inWindow, window.bounds);
+        if (!CGRectIsNull(visible) && !CGRectIsEmpty(visible) &&
+            CGRectGetWidth(visible) >= 12.0 && CGRectGetHeight(visible) >= 12.0) {
+            return name;
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        if (*budget <= 0) break;
+        NSString *hit = FLEXingAuditFirstVisibleAdLikeSubtree(subview, window, bundleID,
+                                                              depth + 1, budget);
+        if (hit.length > 0) return hit;
+    }
+    return @"";
+}
+
+/// 当前屏幕上第一个可见的广告语义视图类名；没有返回空串；还没有可观察的窗口返回 nil
+/// （窗口没就绪时不能把「没扫到广告」记成干净样本）。只在主线程调用。
+static NSString *FLEXingAuditFirstVisibleAdLikeClass(void) {
+    if (![NSThread isMainThread]) return nil;
+    NSArray<UIWindow *> *windows = UIApplication.sharedApplication.windows;
+    if (windows.count == 0) return nil;
+    NSString *bundleID = FLEXingAuditCurrentBundleID();
+    BOOL hasObservableWindow = NO;
+    for (UIWindow *window in windows) {
+        if (![window isKindOfClass:[UIWindow class]]) continue;
+        if (window.hidden || window.alpha <= 0.01) continue;
+        CGRect bounds = window.bounds;
+        if (bounds.size.width < 40.0 || bounds.size.height < 40.0) continue;
+        // 跳过 FLEX 自己的面板窗口，避免把插件界面里的视图当成广告。
+        NSString *windowClass = NSStringFromClass(window.class) ?: @"";
+        NSString *rootClass = NSStringFromClass(window.rootViewController.class) ?: @"";
+        if ([windowClass hasPrefix:@"FLEX"] || [windowClass hasPrefix:@"FlexPatch"] ||
+            [rootClass hasPrefix:@"FLEXing"] || [rootClass hasPrefix:@"FLEX"]) continue;
+        hasObservableWindow = YES;
+
+        NSInteger budget = 700;
+        NSString *hit = FLEXingAuditFirstVisibleAdLikeSubtree(window, window, bundleID, 0, &budget);
+        if (hit.length > 0) return hit;
+    }
+    return hasObservableWindow ? @"" : nil;
+}
+
+static void FLEXingAuditRecordMethodScreenResult(NSString *uuid, NSDictionary *meta,
+                                                 NSString *visibleAdClass) {
+    NSString *uuidCopy = [uuid isKindOfClass:[NSString class]] ? uuid : @"";
+    if (uuidCopy.length == 0 || ![meta isKindOfClass:[NSDictionary class]]) return;
+    BOOL dirty = ([visibleAdClass isKindOfClass:[NSString class]] && visibleAdClass.length > 0);
+
+    [FLEXingAuditLock() lock];
+    NSMutableDictionary *entry = FLEXingAuditEnsureEntryLocked(
+        uuidCopy, [meta[@"action"] integerValue], MAX([meta[@"layer"] integerValue], (NSInteger)1),
+        meta[@"className"], meta[@"name"], meta[@"selector"]);
+    NSString *key = dirty ? @"methodScreenDirty" : @"methodScreenClean";
+    entry[key] = @(FLEXingAuditMethodNumber(entry, key) + 1);
+    if (dirty) entry[@"methodScreenClass"] = visibleAdClass;
+    entry[@"lastAt"] = @([NSDate date].timeIntervalSince1970);
+    [FLEXingAuditLock() unlock];
+
+    FLEXingAuditScheduleFlush();
+}
+
+void FLEXingRuleAuditScheduleMethodScreenProbe(NSString *uuid, NSDictionary *meta) {
+    if (![uuid isKindOfClass:[NSString class]] || uuid.length == 0) return;
+    if (![meta isKindOfClass:[NSDictionary class]]) return;
+    if (!FLEXingAuditAcquireScreenProbeSlot()) return;
+
+    NSString *uuidCopy = [uuid copy];
+    NSDictionary *metaCopy = [meta copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAuditFirstLookDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSString *visible = FLEXingAuditFirstVisibleAdLikeClass();
+        if (!visible) {
+            // 窗口还没就绪 / 已不可观察：不计样本，免得把「界面还没出来」误算成没有广告。
+            FLEXingAuditReleaseScreenProbeSlot();
+            return;
+        }
+        if (visible.length == 0) {
+            FLEXingAuditRecordMethodScreenResult(uuidCopy, metaCopy, @"");
+            FLEXingAuditReleaseScreenProbeSlot();
+            return;
+        }
+        // 仍有广告类视图在屏上：给结束流程 / 收起留一个周期再看一眼。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(kAuditSecondLookDelay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            NSString *again = FLEXingAuditFirstVisibleAdLikeClass();
+            // 复查时窗口已消失同样算干净（结束流程把窗口关了），nil 归为空串。
+            FLEXingAuditRecordMethodScreenResult(uuidCopy, metaCopy, again ?: @"");
+            FLEXingAuditReleaseScreenProbeSlot();
+        });
+    });
+}
+
 // ─── 记录 ────────────────────────────────────────────────────────────────────
 
 @interface FLEXingRuleAudit ()
@@ -502,31 +925,9 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
     if (uuid.length == 0) return;
 
     [FLEXingAuditLock() lock];
-    NSMutableDictionary *entry = FLEXingAuditEntries()[uuid];
-    if (!entry) {
-        entry = [@{
-            @"action": @(action),
-            @"className": className ?: @"",
-            @"name": name ?: @"",
-            @"selector": selector ?: @"",
-            @"hits": @0,
-            @"samples": @0,
-            @"effective": @0,
-            @"blank": @0,
-            @"ineffective": @0,
-            @"offscreen": @0,
-            @"lastAt": @0,
-            @"lastVerdict": @"",
-            @"lastRowHeight": @0,
-            @"lastFrame": @"",
-            @"lastClass": className ?: @"",
-            // 影响面：这条规则到底命中了多少个不同的类。
-            // 批量加的功能不明规则最常见的特征就是「一装上去影响十几个类」。
-            @"classes": [NSMutableArray array],
-            @"classCount": @0,
-        } mutableCopy];
-        FLEXingAuditEntries()[uuid] = entry;
-    }
+    // 影响面：这条规则到底命中了多少个不同的类。
+    // 批量加的功能不明规则最常见的特征就是「一装上去影响十几个类」。
+    NSMutableDictionary *entry = FLEXingAuditEnsureEntryLocked(uuid, action, 0, className, name, selector);
     entry[@"hits"] = @([entry[@"hits"] integerValue] + 1);
     entry[@"lastAt"] = @([NSDate date].timeIntervalSince1970);
     if (className.length > 0) {
@@ -568,10 +969,15 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
     if (entry) {
         entry[@"samples"] = @([entry[@"samples"] integerValue] + 1);
         entry[key] = @([entry[key] integerValue] + 1);
-        entry[@"lastVerdict"] = key;
         entry[@"lastAt"] = @([NSDate date].timeIntervalSince1970);
-        entry[@"lastRowHeight"] = @(rowFound ? rowHeight : 0);
-        entry[@"lastFrame"] = NSStringFromCGRect(frame);
+        // 「未判定」只说明这次采样时视图滚走 / 被复用，不能覆盖之前已经拿到的
+        // 有效 / 空白 / 无效结论 —— 否则一条稳定生效的规则会因最后一次滑动
+        // 把徽标翻成「未判定」，用户看到满屏「未判定」找不到真正起作用的规则。
+        if (verdict != FLEXingRuleAuditVerdictOffscreen) {
+            entry[@"lastVerdict"] = key;
+            entry[@"lastRowHeight"] = @(rowFound ? rowHeight : 0);
+            entry[@"lastFrame"] = NSStringFromCGRect(frame);
+        }
         // 按 App 版本累计「无效」：同一版本只记一次，换版本仍在无效才继续累加；
         // 出现有效样本立即清零（说明规则在当前版本已经修好了）。
         if (verdict == FLEXingRuleAuditVerdictIneffective) {
@@ -584,22 +990,11 @@ static FLEXingRuleAuditVerdict FLEXingAuditVerdictForAction(FLEXingRuleAction ac
             entry[@"badRuns"] = @0;
             entry[@"badVersion"] = @"";
         }
-        if (!gAuditFlushScheduled) {
-            gAuditFlushScheduled = YES;
-            needFlush = YES;
-        }
+        needFlush = YES;
     }
     [FLEXingAuditLock() unlock];
 
-    if (!needFlush) return;
-    // 合并写盘：连续命中只落一次，且不在主线程做 IO。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [FLEXingAuditLock() lock];
-        gAuditFlushScheduled = NO;
-        [FLEXingAuditLock() unlock];
-        [self writeSnapshotForBundle:FLEXingAuditCurrentBundleID()];
-    });
+    if (needFlush) FLEXingAuditScheduleFlush();
 }
 
 // ─── 快照 / 落盘 ─────────────────────────────────────────────────────────────
@@ -742,18 +1137,31 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 }
 
 + (NSString *)summaryLineForEntry:(NSDictionary *)entry {
-    if (![entry isKindOfClass:[NSDictionary class]]) return @"尚未采样";
+    if (![entry isKindOfClass:[NSDictionary class]]) return @"未上报命中/装载状态";
+
+    // 方法层规则用自己的效果证据说话：命中只证明钩子跑过，要看它实际改了什么。
+    if (FLEXingRuleAuditEntryIsMethodRule(entry)) {
+        NSString *methodLine = FLEXingRuleAuditMethodEvidenceText(entry);
+        if (methodLine.length > 0) return methodLine;
+    }
 
     NSInteger samples = [entry[@"samples"] integerValue];
+    NSInteger hits = [entry[@"hits"] integerValue];
     if (samples <= 0) {
-        NSInteger hits = [entry[@"hits"] integerValue];
-        return hits > 0 ? [NSString stringWithFormat:@"命中 %ld 次 · 尚未采样", (long)hits]
-                        : @"尚未命中";
+        if (hits > 0) return [NSString stringWithFormat:@"命中 %ld 次 · 未采样可见性", (long)hits];
+        NSString *status = entry[@"status"];
+        if ([status isKindOfClass:[NSString class]] && status.length > 0) return @"尚未命中";
+        return @"尚未命中";
     }
-    return [NSString stringWithFormat:@"有效 %ld · 空白 %ld · 无效 %ld",
-            (long)[entry[FLEXingRuleAuditVerdictKeyEffective] integerValue],
-            (long)[entry[FLEXingRuleAuditVerdictKeyBlank] integerValue],
-            (long)[entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue]];
+    NSInteger effective = [entry[FLEXingRuleAuditVerdictKeyEffective] integerValue];
+    NSInteger blank = [entry[FLEXingRuleAuditVerdictKeyBlank] integerValue];
+    NSInteger ineffective = [entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue];
+    NSInteger offscreen = [entry[FLEXingRuleAuditVerdictKeyOffscreen] integerValue];
+    NSMutableString *line = [NSMutableString stringWithFormat:
+        @"命中 %ld 次 · 有效 %ld · 空白 %ld · 无效 %ld",
+        (long)MAX(hits, samples), (long)effective, (long)blank, (long)ineffective];
+    if (offscreen > 0) [line appendFormat:@" · 未判定 %ld", (long)offscreen];
+    return line;
 }
 
 + (NSDictionary<NSString *, id> *)diagnosticsForBundle:(NSString *)bundleID {
@@ -859,13 +1267,28 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
     if (rule) {
         [text appendFormat:@"规则：%@\n", rule.name.length > 0 ? rule.name : (rule.deduplicationKey ?: @"—")];
-        [text appendFormat:@"动作：%@（%@）\n", FLEXingRuleActionDisplayName(rule.action),
+        [text appendFormat:@"规则开关：%@ · 动作：%@（%@）\n",
+                          rule.enabled ? @"启用" : @"已禁用",
+                          FLEXingRuleActionDisplayName(rule.action),
                           FLEXingRuleLayerShortName(rule.layer)];
         if (rule.className.length > 0) [text appendFormat:@"类：%@\n", rule.className];
         if (rule.selector.length > 0) {
             [text appendFormat:@"方法：%@%@\n", rule.isClassMethod ? @"+" : @"-", rule.selector];
         }
-        [text appendFormat:@"状态：%@\n", FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled)];
+        NSString *runtimeStatus = [entry isKindOfClass:[NSDictionary class]] ? entry[@"status"] : nil;
+        if (![runtimeStatus isKindOfClass:[NSString class]] || runtimeStatus.length == 0) {
+            runtimeStatus = rule.installStatus;
+        }
+        if (runtimeStatus.length > 0) {
+            [text appendFormat:@"注入状态：%@%@\n",
+                FLEXingRuleAuditInstallStatusShortText(runtimeStatus, rule.enabled),
+                [FLEXingRuleAuditStatusIsInstalled(runtimeStatus) ? @"" : [NSString stringWithFormat:@"（%@）",
+                    FLEXingRuleInstallStatusDisplayText(runtimeStatus, rule.enabled)]]];
+        } else if (hitCount > 0) {
+            [text appendString:@"注入状态：已命中（目标 App 已上报命中，但未携带装载状态）\n"];
+        } else {
+            [text appendString:@"注入状态：未上报（目标 App 本次未运行 / 未注入，或规则尚未装载）\n"];
+        }
         [text appendFormat:@"UUID：%@\n", rule.ruleUUID ?: @"—"];
         NSString *advisory = FLEXingRuleActionAdvisory(rule.action);
         if (advisory.length > 0) {
@@ -876,6 +1299,17 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         }
     } else {
         [text appendString:@"（规则已不在本地列表中，只剩检查记录）\n"];
+        if ([entry isKindOfClass:[NSDictionary class]]) {
+            NSString *status = entry[@"status"];
+            if ([status isKindOfClass:[NSString class]] && status.length > 0) {
+                [text appendFormat:@"注入状态：%@\n",
+                    FLEXingRuleAuditInstallStatusShortText(status, YES)];
+            } else if (hitCount > 0) {
+                [text appendString:@"注入状态：已命中（目标 App 已上报命中，但未携带装载状态）\n"];
+            } else {
+                [text appendString:@"注入状态：未上报（目标 App 本次未运行 / 未注入）\n"];
+            }
+        }
     }
 
     if ([entry isKindOfClass:[NSDictionary class]]) {
@@ -884,9 +1318,65 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         [text appendFormat:@"命中 %ld 次 · 采样 %ld 次\n",
                              (long)MAX(hitCount, [entry[@"hits"] integerValue]),
                              (long)[entry[@"samples"] integerValue]];
+        BOOL methodRule = FLEXingRuleAuditEntryIsMethodRule(entry);
+        if (methodRule) {
+            FLEXingMethodEffectVerdict mv = FLEXingRuleAuditMethodVerdict(entry);
+            NSString *verdictText = @"无效果证据（仅命中 / 尚未命中）";
+            if (mv == FLEXingMethodEffectVerdictEffective) verdictText = @"有效（直接效果证据）";
+            else if (mv == FLEXingMethodEffectVerdictProbableEffective) verdictText = @"疑似有效（仅屏幕旁证）";
+            else if (mv == FLEXingMethodEffectVerdictSuspectIneffective) verdictText = @"疑似无效（有反证）";
+            [text appendFormat:@"\n─── 方法层效果证据 ───\n判定：%@\n", verdictText];
+
+            NSInteger mFiltered = FLEXingAuditMethodNumber(entry, @"methodFiltered");
+            NSInteger mBlocked  = FLEXingAuditMethodNumber(entry, @"methodBlocked");
+            NSInteger mCleaned  = FLEXingAuditMethodNumber(entry, @"methodCleaned");
+            NSInteger mFinished = FLEXingAuditMethodNumber(entry, @"methodFinished");
+            NSInteger mMissing  = FLEXingAuditMethodNumber(entry, @"methodFinishMissing");
+            NSInteger mChanged  = FLEXingAuditMethodNumber(entry, @"methodProbeChanged");
+            NSInteger mSame     = FLEXingAuditMethodNumber(entry, @"methodProbeSame");
+            NSInteger mNoEffect = FLEXingAuditMethodNumber(entry, @"methodNoEffect");
+            NSInteger mClean    = FLEXingAuditMethodNumber(entry, @"methodScreenClean");
+            NSInteger mDirty    = FLEXingAuditMethodNumber(entry, @"methodScreenDirty");
+            NSString *mAdClass  = [entry[@"methodScreenClass"] isKindOfClass:[NSString class]]
+                                  ? entry[@"methodScreenClass"] : nil;
+
+            if (mFiltered > 0) [text appendFormat:@"· 数据层过滤：累计移除 %ld 条广告条目\n", (long)mFiltered];
+            if (mBlocked > 0)  [text appendFormat:@"· 广告插入拦截：累计拦截 %ld 次广告条目插入\n", (long)mBlocked];
+            if (mCleaned > 0)  [text appendFormat:@"· 子视图清扫：累计隐藏 %ld 个广告类子视图\n", (long)mCleaned];
+            if (mFinished + mMissing > 0) {
+                [text appendFormat:@"· 结束流程：成功调用结束方法 %ld 次 · 宿主无结束方法 %ld 次\n",
+                    (long)mFinished, (long)mMissing];
+            }
+            if (mChanged + mSame > 0) {
+                [text appendFormat:@"· 返回值对照：改写 %ld 次 · 与原实现相同 %ld 次（最近一次：%@）\n",
+                    (long)mChanged, (long)mSame, FLEXingAuditProbeArrowText(entry)];
+            }
+            if (mClean + mDirty > 0) {
+                [text appendFormat:@"· 屏幕旁证：未见广告类视图 %ld 次 · 仍见 %ld 次%@\n",
+                    (long)mClean, (long)mDirty,
+                    (mDirty > 0 && mAdClass.length > 0) ? [NSString stringWithFormat:@"（最近仍见：%@）", mAdClass] : @""];
+            }
+            if (mNoEffect > 0) {
+                [text appendFormat:@"· 空转样本：命中但本次没过滤掉任何广告条目 %ld 次\n", (long)mNoEffect];
+            }
+            [text appendString:@"说明：命中只证明钩子执行过，不等于有效。\n"
+                              @"· 有效 = 过滤 / 拦截 / 清扫到广告数据、结束方法调用成功，或返回值与原实现对照不同；\n"
+                              @"· 疑似有效 = 只有屏幕旁证（命中后 0.6~2.4s 扫描窗口未见可见的广告语义视图，可能受其它广告位影响）；\n"
+                              @"· 疑似无效 = 返回值对照与原实现全相同 / 数据层动作命中却零效果 / 命中后屏幕仍见广告类视图；\n"
+                              @"· 无效果证据 = 钩子跑过，但还没触发任何可观测效果（继续刷新 / 滚动页面让规则有机会作用到广告数据）。\n"];
+        }
+        NSInteger samples = [entry[@"samples"] integerValue];
+        NSInteger effective = [entry[FLEXingRuleAuditVerdictKeyEffective] integerValue];
+        NSInteger blank = [entry[FLEXingRuleAuditVerdictKeyBlank] integerValue];
+        NSInteger ineffective = [entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue];
+        NSInteger offscreen = [entry[FLEXingRuleAuditVerdictKeyOffscreen] integerValue];
         NSString *lastVerdict = entry[@"lastVerdict"];
-        if ([lastVerdict isKindOfClass:[NSString class]] && lastVerdict.length > 0) {
+        if ([lastVerdict isKindOfClass:[NSString class]] && lastVerdict.length > 0 &&
+            ![lastVerdict isEqual:FLEXingRuleAuditVerdictKeyOffscreen]) {
             [text appendFormat:@"最近判定：%@\n", FLEXingRuleAuditVerdictDisplayName(lastVerdict)];
+        } else if (samples > 0 && effective == 0 && blank == 0 && ineffective == 0) {
+            [text appendFormat:@"最近采样：未判定（%ld 次样本均因视图滚走 / Cell 复用无法坐实）\n",
+                (long)offscreen];
         }
         double rowHeight = [entry[@"lastRowHeight"] doubleValue];
         if (rowHeight > 0) [text appendFormat:@"最近行高：%.1f\n", rowHeight];
@@ -925,15 +1415,45 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
                 [text appendString:@"· 无效：命中后仍然看得见（多半被列表复用重新显示，"
                                   @"或同一视图上有更强的规则/代码把它改回来）。\n"];
             }
-        } else if ([entry[@"samples"] integerValue] == 0) {
-            [text appendString:@"\n还没采到样：可能规则还没作用到视图，"
-                              @"也可能这个动作本来就不改变可见性（方法层 / 禁交互 / 倒计时）。\n"];
+            if (FLEXingRuleAuditMethodVerdict(entry) == FLEXingMethodEffectVerdictSuspectIneffective) {
+                [text appendString:@"· 方法层疑似无效（有反证）：看上方「方法层效果证据」——"
+                                  @"返回值与原实现对照全相同 / 数据层动作命中却零效果 / 命中后屏幕仍见广告类视图。"
+                                  @"常见原因是规则改的字段不在广告控制链的关键点上（例如只改广告标识 getter 不会让广告条目消失），"
+                                  @"应改在数据源过滤、插入点拦截或页面结束流程上；本页只做提示，不会自动停用规则。\n"];
+            }
+        } else if (samples == 0) {
+            if (MAX(hitCount, [entry[@"hits"] integerValue]) > 0) {
+                FLEXingRuleAction act = rule ? rule.action : (FLEXingRuleAction)[entry[@"action"] integerValue];
+                if (methodRule) {
+                    [text appendString:@"\n命中只说明钩子被调用过，不等于规则有效：上面「方法层效果证据」还没有拿到直接或旁证效果。"
+                                      @"继续刷新 / 滚动页面，让规则有实际过滤、拦截、清扫、返回值对照或屏幕观察的机会；"
+                                      @"若长期只有命中，多半是规则改的字段不在广告控制链的关键点上。\n"];
+                } else if (FLEXingAuditActionObservable(act)) {
+                    [text appendString:@"\n已命中但还没采到可见性样本：动作已经作用到目标视图，"
+                                      @"只是这次没轮到回看（可能很快被滚动/复用）。\n"];
+                } else {
+                    [text appendString:@"\n已命中：这个动作本来就不追求「看得见/看不见」"
+                                      @"（禁交互 / 倒计时 / 网页层等），命中说明钩子已经执行过，"
+                                      @"无需可见性采样。\n"];
+                }
+            } else {
+                [text appendString:@"\n尚未命中：规则没有作用到任何目标（可能对应界面还没出现，"
+                                  @"或规则未装上 / 已被 App 更新改掉）。看上方注入状态判断。\n"];
+            }
+        } else if (effective == 0 && blank == 0 && ineffective == 0 && offscreen > 0) {
+            [text appendString:@"\n已命中，但可见性样本都记为「未判定」：命中后视图很快被滚动出屏或"
+                              @"Cell 被复用，无法坐实效果 —— 这不代表规则无效，命中数已经证明它作用到了目标。\n"];
         }
     } else {
         [text appendFormat:@"\n─── 检查结果 ───\n尚未采样。"];
         if (hitCount > 0) {
-            [text appendString:@"命中过，但这个动作不产生「看得见/看不见」的结果（方法层调用、"
-                              @"禁交互、倒计时等），所以没有效果数据。"];
+            if (rule && FLEXingRuleCategoryForAction(rule.action) == FLEXingRuleCategoryMethod) {
+                [text appendString:@"命中过，但还没有拿到方法层效果证据（规则检查会统计过滤 / 拦截 / 清扫 / "
+                                  @"返回值对照 / 屏幕旁证结果）。"];
+            } else {
+                [text appendString:@"命中过，但这个动作不产生「看得见/看不见」的结果（禁交互、"
+                                  @"倒计时等），所以没有效果数据。"];
+            }
         } else {
             [text appendString:@"这条规则还没作用到任何东西。"];
         }
@@ -1010,7 +1530,8 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 - (void)reloadCrossApp;
 - (NSDictionary *)displayEntryForUUID:(NSString *)uuid fallback:(NSDictionary *)fallback;
 - (NSInteger)rankForEntry:(NSDictionary *)entry;
-- (void)decorateBadge:(UITableViewCell *)cell entry:(NSDictionary *)entry;
+- (NSInteger)rankForRule:(FLEXingRule *)rule entry:(NSDictionary *)entry;
+- (void)decorateBadge:(UITableViewCell *)cell entry:(NSDictionary *)entry enabled:(BOOL)enabled;
 - (NSString *)overviewText;
 - (void)shareTapped:(id)sender;
 @end
@@ -1069,50 +1590,108 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 - (void)reloadSingleApp {
     NSString *bundleID = self.bundleIdentifier ?: FLEXingAuditCurrentBundleID();
-    // 规则来源用执行快照，与执行期看到的是同一份。
-    FLEXingRuleSnapshot *snapshot =
-        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
-    self.rules = snapshot.rules ?: @[];
+    // 规则来源用展示列表（含已禁用）：已禁用规则也要能看到注入状态与历史效果，
+    // 否则用户找不到「为什么这条没生效」。
+    self.rules = [[FLEXingRuleStore sharedStore] displayRulesForBundle:bundleID] ?: @[];
     self.entries = [FLEXingRuleAudit snapshotForBundle:bundleID] ?: @{};
     self.hitCounts = [FLEXingHitStats loadStatsForBundle:bundleID] ?: @{};
 
     NSDictionary *entries = self.entries;
+    NSDictionary *hits = self.hitCounts;
     self.sortedRules = [self.rules sortedArrayUsingComparator:^NSComparisonResult(FLEXingRule *a, FLEXingRule *b) {
-        NSInteger ra = [self rankForEntry:entries[a.ruleUUID ?: @""]];
-        NSInteger rb = [self rankForEntry:entries[b.ruleUUID ?: @""]];
+        NSString *ua = a.ruleUUID ?: @"";
+        NSString *ub = b.ruleUUID ?: @"";
+        NSDictionary *ea = [self displayEntryForUUID:ua fallback:entries[ua]];
+        NSDictionary *eb = [self displayEntryForUUID:ub fallback:entries[ub]];
+        NSInteger ra = [self rankForRule:a entry:ea ?: hits[ua]];
+        NSInteger rb = [self rankForRule:b entry:eb ?: hits[ub]];
         if (ra != rb) return ra < rb ? NSOrderedAscending : NSOrderedDescending;
+        NSInteger ha = [ea[@"hits"] integerValue];
+        NSInteger hb = [eb[@"hits"] integerValue];
+        if (ha != hb) return ha > hb ? NSOrderedAscending : NSOrderedDescending;
         return [(a.name ?: a.className ?: @"") compare:(b.name ?: b.className ?: @"")];
     }];
 }
 
 - (void)reloadCrossApp {
     NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary *> *> *all =
-        [FLEXingRuleAudit allSnapshots];
+        [FLEXingRuleAudit allSnapshots] ?: @{};
     NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *allHits =
         [FLEXingHitStats loadAllStats] ?: @{};
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
-    NSArray<NSString *> *bundles = [all.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, FLEXingRule *> *> *rulesByBundle =
+        [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[]) {
+        NSString *bundleID = rule.bundleIdentifier;
+        if (bundleID.length == 0 || rule.ruleUUID.length == 0) continue;
+        NSMutableDictionary *bucket = rulesByBundle[bundleID];
+        if (!bucket) { bucket = [NSMutableDictionary dictionary]; rulesByBundle[bundleID] = bucket; }
+        bucket[rule.ruleUUID] = rule;
+    }
 
+    // 三份数据取并集：规则库（含从未命中/未装上的规则）、审计结果（视图层观察）、
+    // 命中统计（L1 方法规则只有这一份）。旧实现只遍历审计结果，L1 方法规则和
+    // 从未被采样的规则在「全部 App」页根本不会出现。
+    NSMutableSet<NSString *> *bundleSet = [NSMutableSet set];
+    [bundleSet addObjectsFromArray:all.allKeys];
+    [bundleSet addObjectsFromArray:allHits.allKeys];
+    [bundleSet addObjectsFromArray:rulesByBundle.allKeys];
+    NSArray<NSString *> *bundles = [bundleSet.allObjects sortedArrayUsingSelector:@selector(compare:)];
+
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
     for (NSString *bundleID in bundles) {
-        NSDictionary *entries = all[bundleID];
-        NSDictionary *hits = allHits[bundleID];
-        for (NSString *uuid in entries) {
-            // 命中数优先用跨层统计（方法层规则只有那份数据）。
-            NSMutableDictionary *entry = [entries[uuid] mutableCopy];
-            NSInteger hitCount = [hits[uuid][@"count"] integerValue];
-            if (hitCount > [entry[@"hits"] integerValue]) entry[@"hits"] = @(hitCount);
-            [rows addObject:@{ @"bundle": bundleID, @"uuid": uuid, @"entry": entry }];
+        NSDictionary *entries = all[bundleID] ?: @{};
+        NSDictionary *hits = allHits[bundleID] ?: @{};
+        NSDictionary<NSString *, FLEXingRule *> *rules = rulesByBundle[bundleID] ?: @{};
+        NSMutableSet<NSString *> *uuidSet = [NSMutableSet set];
+        [uuidSet addObjectsFromArray:entries.allKeys];
+        [uuidSet addObjectsFromArray:hits.allKeys];
+        [uuidSet addObjectsFromArray:rules.allKeys];
+        for (NSString *uuid in uuidSet) {
+            NSDictionary *entry = entries[uuid];
+            NSDictionary *hit = hits[uuid];
+            FLEXingRule *rule = rules[uuid];
+            NSMutableDictionary *merged = [NSMutableDictionary dictionary];
+            if ([entry isKindOfClass:[NSDictionary class]]) [merged addEntriesFromDictionary:entry];
+            if ([hit isKindOfClass:[NSDictionary class]]) {
+                NSInteger hitCount = [hit[@"count"] integerValue];
+                if (hitCount > [merged[@"hits"] integerValue]) merged[@"hits"] = @(hitCount);
+                NSString *status = hit[@"status"];
+                if ([status isKindOfClass:[NSString class]] && status.length > 0) merged[@"status"] = status;
+                if ([hit[@"statusOnly"] boolValue]) merged[@"statusOnly"] = @YES;
+                double last = [hit[@"last"] doubleValue];
+                if (last > 0 && [merged[@"lastAt"] doubleValue] == 0) merged[@"lastAt"] = @(last);
+                if (hit[@"action"] && !merged[@"action"]) merged[@"action"] = hit[@"action"];
+                if (hit[@"layer"] && !merged[@"layer"]) merged[@"layer"] = hit[@"layer"];
+            }
+            if (rule) {
+                if (![merged[@"name"] isKindOfClass:[NSString class]] || [merged[@"name"] length] == 0) {
+                    merged[@"name"] = rule.name ?: @"";
+                }
+                merged[@"action"] = @(rule.action);
+                merged[@"layer"] = @(rule.layer);
+                merged[@"enabled"] = @(rule.enabled);
+                if ([merged[@"className"] length] == 0 && rule.className.length > 0) {
+                    merged[@"className"] = rule.className;
+                }
+            } else if (![merged[@"enabled"] isKindOfClass:[NSNumber class]]) {
+                merged[@"enabled"] = @YES;
+            }
+            if (merged.count == 0) continue;
+            [rows addObject:@{ @"bundle": bundleID, @"uuid": uuid, @"entry": [merged copy],
+                               @"rule": rule ?: [NSNull null] }];
         }
     }
-    // 问题优先，其次样本多的在前。
+    // 问题优先，其次有效 / 已命中，再按命中数倒序。
     [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        NSInteger pa = FLEXingRuleAuditEntryHasProblem(a[@"entry"]) ? 0 : 1;
-        NSInteger pb = FLEXingRuleAuditEntryHasProblem(b[@"entry"]) ? 0 : 1;
-        if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
-        NSInteger sa = [a[@"entry"][@"samples"] integerValue];
-        NSInteger sb = [b[@"entry"][@"samples"] integerValue];
-        if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
-        return [a[@"bundle"] compare:b[@"bundle"]];
+        NSInteger ra = [self rankForEntry:a[@"entry"]];
+        NSInteger rb = [self rankForEntry:b[@"entry"]];
+        if (ra != rb) return ra < rb ? NSOrderedAscending : NSOrderedDescending;
+        NSInteger ha = [a[@"entry"][@"hits"] integerValue];
+        NSInteger hb = [b[@"entry"][@"hits"] integerValue];
+        if (ha != hb) return ha > hb ? NSOrderedAscending : NSOrderedDescending;
+        NSComparisonResult bc = [a[@"bundle"] compare:b[@"bundle"]];
+        if (bc != NSOrderedSame) return bc;
+        return [a[@"entry"][@"name"] ?: @"" compare:b[@"entry"][@"name"] ?: @""];
     }];
     self.crossAppRows = rows;
     self.entries = @{};
@@ -1123,29 +1702,59 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 #pragma mark - 组合展示
 
-/// 命中数优先取跨层统计（L1 方法规则只有那份数据），audit 自己的 hits 只作后备。
+/// 合并审计结果（视图层观察）与命中统计（跨层 count / last / status / statusOnly）。
+/// 旧实现只在 hitCount 更大时替换，status 字段经常被丢掉。
 - (NSDictionary *)displayEntryForUUID:(NSString *)uuid fallback:(NSDictionary *)fallback {
     NSDictionary *hit = uuid.length > 0 ? self.hitCounts[uuid] : nil;
-    if (![hit isKindOfClass:[NSDictionary class]]) return fallback;
+    BOOL hasFallback = [fallback isKindOfClass:[NSDictionary class]];
+    BOOL hasHit = [hit isKindOfClass:[NSDictionary class]];
+    if (!hasFallback && !hasHit) return nil;
 
-    NSInteger hitCount = [hit[@"count"] integerValue];
-    if (![fallback isKindOfClass:[NSDictionary class]]) {
-        if (hitCount <= 0) return nil;
-        return @{ @"hits": @(hitCount), @"samples": @0, @"lastVerdict": @"" };
+    NSMutableDictionary *copy = hasFallback ? [fallback mutableCopy] : [NSMutableDictionary dictionary];
+    if (hasHit) {
+        NSInteger hitCount = [hit[@"count"] integerValue];
+        if (hitCount > [copy[@"hits"] integerValue]) copy[@"hits"] = @(hitCount);
+        NSString *status = hit[@"status"];
+        if ([status isKindOfClass:[NSString class]] && status.length > 0) copy[@"status"] = status;
+        if ([hit[@"statusOnly"] boolValue]) copy[@"statusOnly"] = @YES;
+        double last = [hit[@"last"] doubleValue];
+        if (last > 0) copy[@"lastAt"] = @(MAX([copy[@"lastAt"] doubleValue], last));
+        if (hit[@"action"] && !copy[@"action"]) copy[@"action"] = hit[@"action"];
+        if (hit[@"layer"] && !copy[@"layer"]) copy[@"layer"] = hit[@"layer"];
     }
-    if (hitCount <= [fallback[@"hits"] integerValue]) return fallback;
-
-    NSMutableDictionary *copy = [fallback mutableCopy];
-    copy[@"hits"] = @(hitCount);
-    return copy;
+    if (!hasFallback && [copy[@"hits"] integerValue] <= 0 &&
+        ![copy[@"status"] isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    if (![copy[@"samples"] isKindOfClass:[NSNumber class]]) copy[@"samples"] = @0;
+    return [copy copy];
 }
 
+/// 安装/注入状态在排序里的权重：问题(0/1) → 有效/疑似有效(2) → 仅命中(3) → 未装上(4)
+/// → 等待(5) → 已装载未命中/未上报(6)。让「真正起作用的规则」集中在列表上方。
 - (NSInteger)rankForEntry:(NSDictionary *)entry {
-    if (![entry isKindOfClass:[NSDictionary class]]) return 2;
-    if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) return 0;
-    if ([entry[FLEXingRuleAuditVerdictKeyBlank] integerValue] > 0) return 1;
-    if ([entry[@"samples"] integerValue] == 0) return 2;
-    return 3;
+    if (![entry isKindOfClass:[NSDictionary class]]) return 6;
+    NSInteger samples = [entry[@"samples"] integerValue];
+    NSInteger hits = [entry[@"hits"] integerValue];
+    FLEXingMethodEffectVerdict methodVerdict = FLEXingRuleAuditMethodVerdict(entry);
+    if (FLEXingRuleAuditEntryHasProblem(entry)) {
+        if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0 ||
+            methodVerdict == FLEXingMethodEffectVerdictSuspectIneffective) return 0;
+        return 1;
+    }
+    if ([entry[FLEXingRuleAuditVerdictKeyEffective] integerValue] > 0 ||
+        methodVerdict == FLEXingMethodEffectVerdictEffective ||
+        methodVerdict == FLEXingMethodEffectVerdictProbableEffective) return 2;
+    if (hits > 0 || samples > 0) return 3;
+    NSString *status = entry[@"status"];
+    if (FLEXingRuleAuditStatusIsFailure(status)) return 4;
+    if (FLEXingRuleAuditStatusIsWaiting(status)) return 5;
+    return 6;
+}
+
+- (NSInteger)rankForRule:(FLEXingRule *)rule entry:(NSDictionary *)entry {
+    if (rule && !rule.enabled) return 7;
+    return [self rankForEntry:entry];
 }
 
 #pragma mark - Table
@@ -1156,13 +1765,23 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (self.showingAllApps) return @"全部 App 的检查记录";
-    return section == 0 ? @"概览" : @"规则（问题优先）";
+    return section == 0 ? @"概览" : @"规则（问题优先 → 有效/已命中 → 未装上）";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (self.showingAllApps || section != 1) return nil;
-    return @"有效 = 命中后真的消失且没留空白；空白 = 消失了但行还占着高度（该行只能靠数据层或占位自愈）；"
-            @"无效 = 命中后仍看得见。检查只观察、不改动视图。";
+    if (self.showingAllApps) {
+        return section == 0
+            ? @"注入状态来自各 App 容器 hits.json：已安装 / 已装载·待触发 / 待安装 / 类未加载 / 未装上；"
+              @"未上报 = 该 App 本次未运行、tweak 未注入或规则未装载。"
+              @"方法层规则按效果证据显示：有效 / 疑似有效 / 疑似无效 / 仅命中（命中只证明钩子跑过，不等于有效）。"
+            : nil;
+    }
+    if (section != 1) return nil;
+    return @"注入=规则在目标 App 里的装载状态（来自各容器 hits.json 的 status）。"
+            @"视图层：有效 = 命中后真的消失且没留空白；空白 = 消失了但行还占高度；无效 = 命中后仍看得见。"
+            @"方法层：有效 = 过滤/拦截/清扫到广告数据、结束方法调用成功或返回值与原实现对照不同；"
+            @"疑似有效 = 仅屏幕旁证未见广告类视图；疑似无效 = 返回值对照全同 / 命中却零效果 / 命中后屏幕仍见广告类视图；"
+            @"仅命中 = 钩子跑过但尚无效果证据。检查只观察、不改动视图。";
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -1194,13 +1813,18 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
         NSString *classB = [entry[@"className"] isKindOfClass:[NSString class]] ? entry[@"className"] : nil;
         cell.textLabel.text = (name.length > 0 ? name : (classA.length > 0 ? classA
                               : (classB.length > 0 ? classB : @"—")));
+        BOOL enabled = [entry[@"enabled"] isKindOfClass:[NSNumber class]]
+            ? [entry[@"enabled"] boolValue] : YES;
         FLEXingRuleAction rowAction = (FLEXingRuleAction)[entry[@"action"] integerValue];
-        NSString *rowDetail = [NSString stringWithFormat:@"%@ · %@ · %@%@",
-                               row[@"bundle"], FLEXingRuleActionDisplayName(rowAction),
+        NSString *statusShort = FLEXingRuleAuditInstallStatusShortText(entry[@"status"], enabled);
+        NSString *rowDetail = [NSString stringWithFormat:@"%@ · %@ · %@ · %@%@",
+                               row[@"bundle"], statusShort,
+                               FLEXingRuleActionDisplayName(rowAction),
                                [FLEXingRuleAudit summaryLineForEntry:entry],
                                FLEXingRuleActionIsSuperseded(rowAction) ? @" · ⚠ 旧动作" : @""];
+        cell.textLabel.textColor = enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
         cell.detailTextLabel.text = rowDetail;
-        [self decorateBadge:cell entry:entry];
+        [self decorateBadge:cell entry:entry enabled:enabled];
         return cell;
     }
 
@@ -1220,8 +1844,9 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     cell.textLabel.text = title ?: @"—";
 
     NSMutableString *detail = [NSMutableString string];
-    [detail appendFormat:@"%@ · %@", FLEXingRuleActionDisplayName(rule.action),
-                          [FLEXingRuleAudit summaryLineForEntry:entry]];
+    NSString *statusShort = FLEXingRuleAuditInstallStatusShortText(entry[@"status"], rule.enabled);
+    [detail appendFormat:@"%@ · 注入:%@ · %@", FLEXingRuleActionDisplayName(rule.action),
+                          statusShort, [FLEXingRuleAudit summaryLineForEntry:entry]];
     NSInteger classCount = [entry[@"classCount"] integerValue];
     if (classCount > 3) {
         [detail appendFormat:@" · 影响 %ld 个类", (long)classCount];
@@ -1233,33 +1858,63 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     }
     if (FLEXingRuleActionIsSuperseded(rule.action)) [detail appendString:@" · ⚠ 旧动作"];
     if (FLEXingRuleAuditEntryShouldRetire(entry)) [detail appendString:@" · 建议停用"];
+    cell.textLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
     cell.detailTextLabel.text = detail;
-    [self decorateBadge:cell entry:entry];
+    [self decorateBadge:cell entry:entry enabled:rule.enabled];
     return cell;
 }
 
-- (void)decorateBadge:(UITableViewCell *)cell entry:(NSDictionary *)entry {
-    NSString *verdict = [entry isKindOfClass:[NSDictionary class]] ? entry[@"lastVerdict"] : nil;
-    NSString *text = FLEXingRuleAuditVerdictDisplayName(verdict);
+- (void)decorateBadge:(UITableViewCell *)cell entry:(NSDictionary *)entry enabled:(BOOL)enabled {
+    NSString *status = [entry isKindOfClass:[NSDictionary class]] ? entry[@"status"] : nil;
+    NSInteger samples = [entry[@"samples"] integerValue];
+    NSInteger hits = [entry[@"hits"] integerValue];
+    NSInteger effective = [entry[FLEXingRuleAuditVerdictKeyEffective] integerValue];
+    FLEXingMethodEffectVerdict methodVerdict = FLEXingRuleAuditMethodVerdict(entry);
+    BOOL methodRule = FLEXingRuleAuditEntryIsMethodRule(entry);
+    NSString *text = nil;
     UIColor *color = FLEXingUISecondaryTextColor();
 
-    if (FLEXingRuleAuditEntryShouldRetire(entry)) {
+    if (!enabled || [status isEqual:@"disabled"]) {
+        text = @"已禁用";
+    } else if (FLEXingRuleAuditEntryShouldRetire(entry)) {
         text = @"待复查";
         color = FLEXingUIDestructiveColor();
     } else if (FLEXingRuleAuditEntryHasProblem(entry)) {
-        if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {
+        if (methodVerdict == FLEXingMethodEffectVerdictSuspectIneffective) {
+            text = @"疑似无效";
+            color = FLEXingUIDestructiveColor();
+        } else if ([entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue] > 0) {
             text = [entry[FLEXingRuleAuditVerdictKeyBlank] integerValue] > 0 ? @"无效/空白" : @"无效";
             color = FLEXingUIDestructiveColor();
         } else {
             text = @"空白";
             color = FLEXingUIWarningColor();
         }
-    } else if ([entry[@"samples"] integerValue] > 0) {
+    } else if (effective > 0 || methodVerdict == FLEXingMethodEffectVerdictEffective) {
+        text = @"有效";
         color = FLEXingUISuccessColor();
+    } else if (methodVerdict == FLEXingMethodEffectVerdictProbableEffective) {
+        text = @"疑似有效";
+        color = FLEXingUIWarningColor();
+    } else if (hits > 0 || samples > 0) {
+        // 方法层规则：命中只证明钩子跑过，没有效果证据时不再标绿「已命中」误导成生效。
+        text = methodRule ? @"仅命中" : @"已命中";
+        color = methodRule ? FLEXingUISecondaryTextColor() : FLEXingUISuccessColor();
+    } else if (FLEXingRuleAuditStatusIsFailure(status)) {
+        text = FLEXingRuleAuditInstallStatusShortText(status, enabled);
+        color = FLEXingUIDestructiveColor();
+    } else if (FLEXingRuleAuditStatusIsWaiting(status)) {
+        text = FLEXingRuleAuditInstallStatusShortText(status, enabled);
+        color = FLEXingUIWarningColor();
+    } else if (FLEXingRuleAuditStatusIsInstalled(status) ||
+               [status isEqualToString:@"pending"]) {
+        text = @"未命中";
+    } else {
+        text = @"未上报";
     }
 
     UILabel *label = [[UILabel alloc] init];
-    label.text = text;
+    label.text = text ?: @"未上报";
     label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     label.textColor = color;
     [label sizeToFit];
@@ -1268,31 +1923,61 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 
 - (NSString *)overviewText {
     NSInteger total = self.rules.count;
-    NSInteger sampled = 0, effective = 0, blank = 0, ineffective = 0, superseded = 0;
+    NSInteger installed = 0, waiting = 0, failed = 0, unreported = 0, disabled = 0;
+    NSInteger effectiveRules = 0, probableRules = 0, problemRules = 0, hitRules = 0, noHitRules = 0, superseded = 0;
     for (FLEXingRule *rule in self.rules) {
         if (FLEXingRuleActionIsSuperseded(rule.action)) superseded++;
         NSDictionary *entry = [self displayEntryForUUID:rule.ruleUUID fallback:self.entries[rule.ruleUUID ?: @""]];
-        if (![entry isKindOfClass:[NSDictionary class]]) continue;
-        if ([entry[@"samples"] integerValue] > 0) sampled++;
-        effective   += [entry[FLEXingRuleAuditVerdictKeyEffective] integerValue];
-        blank       += [entry[FLEXingRuleAuditVerdictKeyBlank] integerValue];
-        ineffective += [entry[FLEXingRuleAuditVerdictKeyIneffective] integerValue];
+        NSString *status = [entry isKindOfClass:[NSDictionary class]] ? entry[@"status"] : nil;
+        if (!rule.enabled || [status isEqual:@"disabled"]) {
+            disabled++;
+        } else if (FLEXingRuleAuditStatusIsInstalled(status) || [status isEqual:@"pending"]) {
+            installed++;
+        } else if (FLEXingRuleAuditStatusIsWaiting(status)) {
+            waiting++;
+        } else if (FLEXingRuleAuditStatusIsFailure(status)) {
+            failed++;
+        } else if ([entry[@"hits"] integerValue] > 0) {
+            installed++;   // 有命中但旧版未带 status：视为已装载
+        } else {
+            unreported++;
+        }
+
+        if (![entry isKindOfClass:[NSDictionary class]]) { noHitRules++; continue; }
+        BOOL problem = FLEXingRuleAuditEntryHasProblem(entry);
+        FLEXingMethodEffectVerdict mv = FLEXingRuleAuditMethodVerdict(entry);
+        BOOL effective = [entry[FLEXingRuleAuditVerdictKeyEffective] integerValue] > 0 ||
+                         mv == FLEXingMethodEffectVerdictEffective;
+        BOOL probable = (mv == FLEXingMethodEffectVerdictProbableEffective);
+        NSInteger hits = [entry[@"hits"] integerValue];
+        if (problem) problemRules++;
+        else if (effective) effectiveRules++;
+        else if (probable) probableRules++;
+        else if (hits > 0 || [entry[@"samples"] integerValue] > 0) hitRules++;
+        else noHitRules++;
     }
 
     NSString *supersededNote = superseded > 0
         ? [NSString stringWithFormat:@"⚠ %ld 条用了 F6 接管后已无必要的旧动作（标记「⚠ 旧动作」），点开看取舍建议。\n",
                                      (long)superseded]
         : @"";
-    if (sampled == 0) {
-        return [NSString stringWithFormat:@"规则 %ld 条 · 还没有可核查的命中。\n在目标 App 里滑动/切换页面，"
-                                          @"让规则真的作用到视图上，再回来看这里。\n%@",
-                (long)total, supersededNote];
-    }
     NSMutableString *overview = [NSMutableString stringWithFormat:
-        @"规则 %ld 条 · 已核查 %ld 条\n有效 %ld · 空白 %ld · 无效 %ld\n",
-        (long)total, (long)sampled, (long)effective, (long)blank, (long)ineffective];
+        @"规则 %ld 条 · 注入状态：已安装 %ld · 待安装/待加载 %ld · 未装上 %ld · 未上报 %ld%@\n",
+        (long)total, (long)installed, (long)waiting, (long)failed, (long)unreported,
+        disabled > 0 ? [NSString stringWithFormat:@" · 已禁用 %ld", (long)disabled] : @""];
+    [overview appendFormat:@"效果：有效 %ld · 疑似有效 %ld · 疑似无效/空白 %ld · 仅命中 %ld · 未命中 %ld\n",
+        (long)effectiveRules, (long)probableRules, (long)problemRules, (long)hitRules, (long)noHitRules];
+    if (total == 0) {
+        return @"当前 App 还没有规则。\n";
+    }
+    if (effectiveRules == 0 && probableRules == 0 && hitRules == 0 && problemRules == 0) {
+        [overview appendString:@"还没有任何命中记录。在目标 App 里滑动/切换页面让规则作用到目标，"
+                           @"或先看上方「未装上 / 未上报」是不是规则还没装载。\n"];
+    }
     [overview appendString:supersededNote];
-    [overview appendString:@"点一行看这条规则具体做了什么。"];
+    [overview appendString:@"方法层：有效 = 有直接效果证据（过滤/拦截/清扫广告数据、结束方法成功或返回值对照不同）；"
+                       @"疑似有效 = 仅屏幕旁证；疑似无效 = 返回值对照全同 / 命中却零效果 / 命中后屏幕仍见广告类视图；"
+                       @"仅命中 = 钩子跑过但还没拿到效果证据。点一行看详情。"];
     return overview;
 }
 

@@ -1229,6 +1229,7 @@ NSString *FLEXingRuleInstallStatusDisplayText(NSString *status, BOOL enabled) {
     if ([status isEqualToString:@"needsReboot"])          return @"需重启生效";
     if ([status isEqualToString:@"unvalidated"])          return @"未校验";
     if ([status isEqualToString:@"queued"])               return @"等页面出现后安装";
+    if ([status isEqualToString:@"pending"])              return @"已装载（等待命中）";
     if ([status isEqualToString:@"disabled"])             return @"已禁用";
     return status;
 }

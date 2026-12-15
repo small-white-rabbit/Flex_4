@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingConfig.h"
+#import "FLEXingAppConfig.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <dispatch/dispatch.h>
 #import <fcntl.h>
@@ -327,20 +328,38 @@ static NSArray<NSString *> *FLEXingLaunchTraceCandidatePaths(void) {
     for (NSString *prefix in FLEXingRootPrefixCandidates()) {
         add([prefix stringByAppendingString:relative]);
     }
-    // 注入进程写不了共享目录，trace 现在落在各 App 自己的数据容器里（沙盒内一定
-    // 可写）。独立 App 有 no-sandbox 权限，扫描全部数据容器把它读出来——这与
-    // FLEXingRuleStore 的容器镜像读取是同一套已验证机制。
-    NSString *containerRelative =
-        [@"Library/Preferences" stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+    // 注入进程写不了共享目录，trace 基本都落在各 App 自己的数据容器里
+    // （Library/Preferences，极少数兜底到容器 tmp）。这里复用 FLEXingRuleStore
+    // 已验证的容器发现逻辑：LSApplicationWorkspace 的 dataContainerURL 为主、
+    // 目录扫描兜底。roothide 下只硬编码 /var/mobile/Containers/Data/Application
+    // 枚举会失败（或挂载前缀不一致），导致目标 App 写了 trace 但管理 App 一条都读不到，
+    // 页面只剩管理 App 自检探针写进共享目录的假记录。
+    for (NSString *prefPath in FLEXingAppContainerPreferencePaths(FLEXingLaunchTraceFileName)) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:prefPath]) add(prefPath);
+        // 倒推出容器根：<container>/Library/Preferences/<file>
+        NSString *preferencesDir = [prefPath stringByDeletingLastPathComponent];
+        NSString *libraryDir = [preferencesDir stringByDeletingLastPathComponent];
+        NSString *container = [libraryDir stringByDeletingLastPathComponent];
+        if (container.length > 0) {
+            NSString *tmpCandidate = [[container stringByAppendingPathComponent:@"tmp"]
+                                      stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+            if ([fm fileExistsAtPath:tmpCandidate]) add(tmpCandidate);
+        }
+    }
+    // roothide 的 jbroot 下也可能存在容器根（不同版本前缀不一致），补一层前缀扫描。
     NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSArray<NSString *> *containerRoots = @[@"/var/mobile/Containers/Data/Application",
-                                           @"/private/var/mobile/Containers/Data/Application"];
-    for (NSString *root in containerRoots) {
+    for (NSString *prefix in FLEXingRootPrefixCandidates()) {
+        NSString *root = [prefix stringByAppendingString:@"/var/mobile/Containers/Data/Application"];
         NSArray<NSString *> *children = [fileManager contentsOfDirectoryAtPath:root error:nil];
         for (NSString *child in children) {
-            NSString *candidate = [[root stringByAppendingPathComponent:child]
-                                   stringByAppendingPathComponent:containerRelative];
-            if ([fileManager fileExistsAtPath:candidate]) add(candidate);
+            NSString *container = [root stringByAppendingPathComponent:child];
+            NSString *pref = [[container stringByAppendingPathComponent:@"Library/Preferences"]
+                              stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+            if ([fileManager fileExistsAtPath:pref]) add(pref);
+            NSString *tmp = [[container stringByAppendingPathComponent:@"tmp"]
+                             stringByAppendingPathComponent:FLEXingLaunchTraceFileName];
+            if ([fileManager fileExistsAtPath:tmp]) add(tmp);
         }
     }
 #endif
@@ -373,17 +392,50 @@ BOOL FLEXingClearLaunchTrace(void) {
     return removed;
 }
 
+// 只探测可写性，不往真实 trace 文件里写垃圾行：
+// 文件已存在 → 以 O_WRONLY|O_APPEND 试开（不写）；不存在 → 在同一个目录建临时
+// probe 文件写一行再删除。旧实现直接往 trace 里追加 "launch trace write probe"，
+// 诊断页「原始日志」里只剩探针、看不到真实启动事件，容易被误判成「写成功但没事件」。
+static BOOL FLEXingTestLaunchTraceWritable(NSString *path, int *outErrno) {
+    if (outErrno) *outErrno = 0;
+    if (path.length == 0) {
+        if (outErrno) *outErrno = ENOENT;
+        return NO;
+    }
+    const char *fsPath = path.fileSystemRepresentation;
+    if (!fsPath) {
+        if (outErrno) *outErrno = EINVAL;
+        return NO;
+    }
+    if (access(fsPath, F_OK) == 0) {
+        int fd = open(fsPath, O_WRONLY | O_APPEND);
+        if (fd < 0) {
+            if (outErrno) *outErrno = errno;
+            return NO;
+        }
+        close(fd);
+        return YES;
+    }
+    NSString *probePath = [path stringByAppendingString:@".writeprobe"];
+    int failure = 0;
+    BOOL ok = FLEXingAppendLaunchTraceLine(probePath, @"probe\n", &failure);
+    if (ok) unlink(probePath.fileSystemRepresentation);
+    if (!ok && outErrno) *outErrno = failure;
+    return ok;
+}
+
 // 诊断页专用：逐条列出候选路径的「是否存在 / 能否写 / errno」。
 // 有了它，即使注入侧一条 trace 都没写成功，诊断页也能直接显示失败原因
 // （例如共享目录 EPERM、沙盒 tmp 不可达），而不是只显示一片空白让人误判成
-// 「tweak 没被注入」。
+// 「tweak 没被注入」。注意：这里测的是管理 App 自身进程的路径，仅用于判断
+// 落盘能力；目标 App 的 trace 从各 App 容器里枚举读取。
 NSString *FLEXingLaunchTraceWriteTestReport(void) {
     NSMutableString *report = [NSMutableString string];
     NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSString *probe = @"[FLEXing] launch trace write probe\n";
 
-    [report appendFormat:@"当前进程：%@ (pid=%d)\n",
-     NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid()];
+    [report appendFormat:@"当前进程：%@ (pid=%d) 诊断开关=%@\n",
+     NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid(),
+     FLEXingDiagnosticsEnabled() ? @"ON" : @"OFF"];
 
     for (NSString *path in FLEXingLaunchTraceWritePaths()) {
         if (path.length == 0) {
@@ -394,7 +446,7 @@ NSString *FLEXingLaunchTraceWriteTestReport(void) {
         NSError *readError = nil;
         NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&readError];
         int failure = 0;
-        BOOL writable = FLEXingAppendLaunchTraceLine(path, probe, &failure);
+        BOOL writable = FLEXingTestLaunchTraceWritable(path, &failure);
         [report appendFormat:@"· %@\n    存在=%@ 现有字节=%lu 可写=%@",
          path, exists ? @"YES" : @"NO", (unsigned long)data.length,
          writable ? @"YES" : @"NO"];
@@ -407,9 +459,23 @@ NSString *FLEXingLaunchTraceWriteTestReport(void) {
         [report appendString:@"\n"];
     }
 
+#ifdef FLEXING_MANAGER_APP
+    // 容器发现诊断：把「枚举不到容器」和「容器里没有 trace」区分开。
+    NSArray<NSString *> *containerPrefPaths = FLEXingAppContainerPreferencePaths(FLEXingLaunchTraceFileName);
+    NSUInteger existingContainerTraces = 0;
+    for (NSString *prefPath in containerPrefPaths) {
+        if ([fileManager fileExistsAtPath:prefPath]) existingContainerTraces++;
+    }
+    [report appendFormat:@"\n容器发现：NSHomeDirectory=%@\n"
+     @"· 候选容器路径=%lu 个，其中已存在 trace 文件=%lu 个\n",
+     NSHomeDirectory(), (unsigned long)containerPrefPaths.count,
+     (unsigned long)existingContainerTraces];
+#endif
+
     // 读侧候选：确认管理 App 到底能从哪里读到内容。
-    [report appendString:@"\n读侧候选：\n"];
+    [report appendString:@"\n读侧候选（仅列出实际存在 trace 的文件）：\n"];
     for (NSString *path in FLEXingLaunchTraceCandidatePaths()) {
+        if (![fileManager fileExistsAtPath:path]) continue;
         NSData *data = [NSData dataWithContentsOfFile:path];
         [report appendFormat:@"· %@ → %lu bytes\n", path, (unsigned long)data.length];
     }

@@ -288,7 +288,9 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     [text appendString:@"\n─── 按 App 汇总（每个 App 最近 12 条原始事件）───\n"];
     [text appendString:[FLEXingInjectionDiagnosticsViewController summaryForRawTrace:raw]];
 
-    [text appendString:@"\n─── 写入路径自检（仅排查落盘失败时看）───\n"];
+    [text appendString:@"\n─── 写入路径自检（管理 App 自身进程，仅排查落盘失败时看）───\n"];
+    [text appendString:@"这里检测的是管理 App 自己的路径，不代表目标 App；探针不再写入 trace 文件。\n"];
+    [text appendString:@"目标 App 的 trace 落在各自沙盒容器（Library/Preferences 或 tmp），本页通过 LSApplicationWorkspace 枚举容器读取。\n"];
     [text appendString:@"每条都「可写=NO」= trace 落盘失败，不代表 tweak 没注入；请连同 errno 一起复制。\n\n"];
     [text appendString:FLEXingLaunchTraceWriteTestReport() ?: @"（自检不可用）\n"];
 
@@ -296,6 +298,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     [text appendString:raw.length ? raw : @"（日志文件为空或不可读）\n"];
     [text appendFormat:@"\n─── 日志位置 ───\n%@\n", FLEXingLaunchTracePath()];
     [text appendString:@"/tmp/com.github.devnoname120.flexing.launchtrace.log\n"];
+    [text appendString:@"各 App 容器：Library/Preferences/com.github.devnoname120.flexing.launchtrace.log（上一条为备选 tmp/）\n"];
     return text;
 }
 
@@ -701,7 +704,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
                 break;
             case 2:
                 cell.textLabel.text = @"规则检查";
-                cell.detailTextLabel.text = @"看每条规则命中后广告是不是真的消失了 · 空白 / 无效优先显示";
+                cell.detailTextLabel.text = @"看每条规则的注入状态 + 命中效果 · 有效/已命中/空白/无效";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
