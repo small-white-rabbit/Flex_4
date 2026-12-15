@@ -1,7 +1,6 @@
 name: Build rootless DEB
 
 on:
-  push:
   workflow_dispatch:
     inputs:
       publish_release:
