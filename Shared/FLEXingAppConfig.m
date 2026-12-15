@@ -436,55 +436,6 @@ BOOL FLEXingClearAllAdSkipLearnedPoints(void) {
     return _adSkipWriteShared(prefs);
 }
 
-/// 所有可能的记忆文件路径。管理 App 下用与 FLEXingRuleStore 容器镜像完全相同的
-/// 发现逻辑（LSApplicationWorkspace 的真实容器 + 自身容器父目录 + 常见挂载点兜底），
-/// 不再只硬编码两个 /var/mobile 前缀——roothide 下前缀与实际路径不一致会全漏。
-/// 注入进程只返回「本进程容器」，不越权扫别的 App。
-NSArray<NSString *> *FLEXingAppContainerPreferencePaths(NSString *fileName) {
-    if (fileName.length == 0) return @[];
-    NSMutableArray<NSString *> *paths = [NSMutableArray array];
-    NSString *relative = [@"Library/Preferences" stringByAppendingPathComponent:fileName];
-    void (^add)(NSString *) = ^(NSString *container) {
-        if (container.length == 0) return;
-        NSString *p = [container stringByAppendingPathComponent:relative];
-        if (![paths containsObject:p]) [paths addObject:p];
-    };
-    NSString *home = NSHomeDirectory();
-    add(home);
-#ifdef FLEXING_MANAGER_APP
-    @try {
-        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
-        SEL defaultSelector = NSSelectorFromString(@"defaultWorkspace");
-        SEL listSelector = NSSelectorFromString(@"allInstalledApplications");
-        if (workspaceClass && [workspaceClass respondsToSelector:defaultSelector]) {
-            id workspace = ((id (*)(id, SEL))[workspaceClass methodForSelector:defaultSelector])(workspaceClass, defaultSelector);
-            if (workspace && [workspace respondsToSelector:listSelector]) {
-                NSArray *proxies = ((id (*)(id, SEL))[workspace methodForSelector:listSelector])(workspace, listSelector);
-                if (![proxies isKindOfClass:NSArray.class]) proxies = nil;
-                for (id proxy in proxies) {
-                    SEL containerSelector = NSSelectorFromString(@"dataContainerURL");
-                    if (![proxy respondsToSelector:containerSelector]) continue;
-                    id url = ((id (*)(id, SEL))[proxy methodForSelector:containerSelector])(proxy, containerSelector);
-                    if ([url isKindOfClass:NSURL.class]) add([(NSURL *)url path]);
-                }
-            }
-        }
-    } @catch (__unused NSException *e) { }
-
-    NSMutableArray<NSString *> *roots = [NSMutableArray array];
-    NSString *parent = [home stringByDeletingLastPathComponent];
-    if ([parent.lastPathComponent isEqualToString:@"Application"]) [roots addObject:parent];
-    [roots addObject:@"/var/mobile/Containers/Data/Application"];
-    [roots addObject:@"/private/var/mobile/Containers/Data/Application"];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    for (NSString *root in roots) {
-        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
-        for (NSString *child in children) add([root stringByAppendingPathComponent:child]);
-    }
-#endif
-    return paths;
-}
-
 /// 启动广告跳过位置记忆的候选文件路径（本进程容器 / 全部容器）。
 static NSArray<NSString *> *_adSkipContainerPaths(void) {
     return FLEXingAppContainerPreferencePaths(FLEXingAdSkipPointsFile);

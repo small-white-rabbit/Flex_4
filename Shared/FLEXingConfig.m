@@ -65,6 +65,58 @@ NSString *FLEXingPreferencesPath(void) {
     return FLEXING_ROOT_PATH_NS(@"/var/mobile/Library/Preferences/com.github.devnoname120.flexing.plist");
 }
 
+// 容器路径发现：给「启动诊断 trace / 规则审计 / 广告记忆」等共用。
+// 注意：实现在这里而非 FLEXingAppConfig.m，因为 FLEXingShare 扩展只编译
+// FLEXingConfig.m，引用 AppConfig 会链接失败（2.3.24 CI）。
+/// 所有可能的记忆文件路径。管理 App 下用与 FLEXingRuleStore 容器镜像完全相同的
+/// 发现逻辑（LSApplicationWorkspace 的真实容器 + 自身容器父目录 + 常见挂载点兜底），
+/// 不再只硬编码两个 /var/mobile 前缀——roothide 下前缀与实际路径不一致会全漏。
+/// 注入进程只返回「本进程容器」，不越权扫别的 App。
+NSArray<NSString *> *FLEXingAppContainerPreferencePaths(NSString *fileName) {
+    if (fileName.length == 0) return @[];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *relative = [@"Library/Preferences" stringByAppendingPathComponent:fileName];
+    void (^add)(NSString *) = ^(NSString *container) {
+        if (container.length == 0) return;
+        NSString *p = [container stringByAppendingPathComponent:relative];
+        if (![paths containsObject:p]) [paths addObject:p];
+    };
+    NSString *home = NSHomeDirectory();
+    add(home);
+#ifdef FLEXING_MANAGER_APP
+    @try {
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        SEL defaultSelector = NSSelectorFromString(@"defaultWorkspace");
+        SEL listSelector = NSSelectorFromString(@"allInstalledApplications");
+        if (workspaceClass && [workspaceClass respondsToSelector:defaultSelector]) {
+            id workspace = ((id (*)(id, SEL))[workspaceClass methodForSelector:defaultSelector])(workspaceClass, defaultSelector);
+            if (workspace && [workspace respondsToSelector:listSelector]) {
+                NSArray *proxies = ((id (*)(id, SEL))[workspace methodForSelector:listSelector])(workspace, listSelector);
+                if (![proxies isKindOfClass:NSArray.class]) proxies = nil;
+                for (id proxy in proxies) {
+                    SEL containerSelector = NSSelectorFromString(@"dataContainerURL");
+                    if (![proxy respondsToSelector:containerSelector]) continue;
+                    id url = ((id (*)(id, SEL))[proxy methodForSelector:containerSelector])(proxy, containerSelector);
+                    if ([url isKindOfClass:NSURL.class]) add([(NSURL *)url path]);
+                }
+            }
+        }
+    } @catch (__unused NSException *e) { }
+
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    NSString *parent = [home stringByDeletingLastPathComponent];
+    if ([parent.lastPathComponent isEqualToString:@"Application"]) [roots addObject:parent];
+    [roots addObject:@"/var/mobile/Containers/Data/Application"];
+    [roots addObject:@"/private/var/mobile/Containers/Data/Application"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *root in roots) {
+        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
+        for (NSString *child in children) add([root stringByAppendingPathComponent:child]);
+    }
+#endif
+    return paths;
+}
+
 // ─── 启动链路追踪（注入诊断）──────────────────────────────────────────────
 // 核心约束：日志必须在 tweak 生命周期的最早期、且完全不依赖 FLEX / plist 写入 /
 // 主线程 UI 就能落盘。用 POSIX open(O_APPEND) + write 单行追加，多进程并发不会
