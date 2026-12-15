@@ -1,4 +1,5 @@
-diff --git a/Classes/ObjectExplorers/FLEXObjectExplorer.m b/Classes/ObjectExplorers/FLEXObjectExplorer.m
+﻿diff --git a/Classes/ObjectExplorers/FLEXObjectExplorer.m b/Classes/ObjectExplorers/FLEXObjectExplorer.m
+index 94f78d5..9abe51a 100644
 --- a/Classes/ObjectExplorers/FLEXObjectExplorer.m
 +++ b/Classes/ObjectExplorers/FLEXObjectExplorer.m
 @@ -94,6 +94,17 @@
@@ -19,3 +20,56 @@ diff --git a/Classes/ObjectExplorers/FLEXObjectExplorer.m b/Classes/ObjectExplor
      FLEXObjectExplorerDefaults *mutable = [FLEXObjectExplorerDefaults
          canEdit:YES wantsPreviews:!hidePreviews
      ];
+diff --git a/Classes/Utility/Runtime/Objc/Reflection/FLEXProperty.m b/Classes/Utility/Runtime/Objc/Reflection/FLEXProperty.m
+index d5d217f..857e349 100644
+--- a/Classes/Utility/Runtime/Objc/Reflection/FLEXProperty.m
++++ b/Classes/Utility/Runtime/Objc/Reflection/FLEXProperty.m
+@@ -21,6 +21,38 @@
+ @property (nonatomic, readonly) Class cls;
+ @end
+ 
++// FlexPatch：注入宿主 App 时，禁止 FLEX 自动调用宿主自己实现的 getter。
++// 对象探索器渲染一行（副标题预览 / 右侧 accessory 判断）时会用 NSInvocation 真调 getter，
++// 宿主某个 getter 一旦不返回（自旋 / 同步阻塞），主线程就会被永久挂住 —— 威锋长列表滚动
++// 到该属性即卡死，不闪退也无法恢复。系统框架里的 getter 认为安全，照常取值；只拦宿主二进制
++// （App 及内嵌第三方库）里的实现。非注入场景（如独立 FLEX App）行为完全不变。
++static BOOL FLEXPatchShouldBlockHostGetter(id object, SEL getter) {
++    if (!getter) return NO;
++    if (NSClassFromString(@"FLEXingRuleBridge") == Nil) return NO;
++
++    BOOL isClassTarget = object_isClass(object);
++    Class cls = isClassTarget ? (Class)object : [object class];
++    Method method = isClassTarget
++        ? class_getClassMethod(cls, getter)
++        : class_getInstanceMethod(cls, getter);
++    if (!method) return NO;
++
++    Dl_info info;
++    IMP imp = method_getImplementation(method);
++    if (!dladdr((const void *)imp, &info) || !info.dli_fname) {
++        return YES;
++    }
++
++    NSString *imagePath = [NSString stringWithUTF8String:info.dli_fname];
++    if ([imagePath hasPrefix:@"/System/"] ||
++        [imagePath hasPrefix:@"/usr/lib/"] ||
++        [imagePath containsString:@"/System/Library/"]) {
++        return NO;
++    }
++
++    return YES;
++}
++
+ @implementation FLEXProperty
+ @synthesize multiple = _multiple;
+ @synthesize imageName = _imageName;
+@@ -260,6 +292,9 @@
+         BOOL classAndClassProperty = objectIsClass && self.isClassProperty;
+ 
+         if (instanceAndInstanceProperty || classAndClassProperty) {
++            if (FLEXPatchShouldBlockHostGetter(target, self.likelyGetter)) {
++                return nil;
++            }
+             return [FLEXRuntimeUtility performSelector:self.likelyGetter onObject:target];
+         }
+     }
