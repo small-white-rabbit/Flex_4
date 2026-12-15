@@ -1,0 +1,21 @@
+diff --git a/Classes/ObjectExplorers/FLEXObjectExplorer.m b/Classes/ObjectExplorers/FLEXObjectExplorer.m
+--- a/Classes/ObjectExplorers/FLEXObjectExplorer.m
++++ b/Classes/ObjectExplorers/FLEXObjectExplorer.m
+@@ -94,6 +94,17 @@
+ 
+ + (void)configureDefaultsForItems:(NSArray<id<FLEXObjectExplorerItem>> *)items {
+     BOOL hidePreviews = NSUserDefaults.standardUserDefaults.flex_explorerHidesVariablePreviews;
++    // FlexPatch：注入场景默认关闭 Value Preview。
++    // 列表副标题的预览会用 NSInvocation 真正调用被探索对象的 getter（FLEXProperty
++    // getValue: → FLEXRuntimeUtility performSelector:…）。宿主 App 的某个 getter 一旦
++    // 不返回（自旋 / 同步阻塞），主线程就被永久挂住 —— 威锋长列表滚动到该属性即卡死，
++    // 既不闪退也无法恢复。列表渲染期调用任意 App getter 本身就不安全，所以注入侧默认
++    // 关闭预览；用户仍可在「…」→ Options 里手动打开，一旦设置过就尊重其选择。
++    if (!hidePreviews &&
++        NSClassFromString(@"FLEXingRuleBridge") != Nil &&
++        [NSUserDefaults.standardUserDefaults objectForKey:kFLEXDefaultsHideVariablePreviewsKey] == nil) {
++        hidePreviews = YES;
++    }
+     FLEXObjectExplorerDefaults *mutable = [FLEXObjectExplorerDefaults
+         canEdit:YES wantsPreviews:!hidePreviews
+     ];

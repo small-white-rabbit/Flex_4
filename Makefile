@@ -49,6 +49,14 @@ ifneq ($(wildcard $(FLEX_SWIPE_BACK_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SWIPE_BACK_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SWIPE_BACK_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 对象探索器列表里的 Value Preview 默认关闭：副标题预览会用 NSInvocation 真调用
+# 被探索对象的 getter，宿主某个 getter 不返回（自旋/阻塞）就会把主线程永久挂住
+# （威锋长列表滚动卡死，不闪退）。用户仍可在 Options 里手动打开。
+FLEX_PREVIEW_SAFETY_PATCH := $(CURDIR)/tools/flex-preview-safety.patch
+ifneq ($(wildcard $(FLEX_PREVIEW_SAFETY_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_PREVIEW_SAFETY_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_PREVIEW_SAFETY_PATCH) >/dev/null 2>&1 || true)
+endif
+
 # 只保留 plist 生成脚本：其余历史兼容脚本的效果已固化进源码，
 # 构建期不再对 Tweak.xm / Shared 做文本注入（1.7.29 清理）。
 ifneq ($(wildcard tools/flex4-autoflex-option-a.py),)
