@@ -803,14 +803,18 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
 
     NSUInteger classBuilt = [self.classRuleCounts[row.className] unsignedIntegerValue];
     if (row.methodCount > 0) {
-        // 有匹配方法：右侧用 ▾ / ▸ 表示展开态，点击行切换展开，不跳页。
+        // 有匹配方法：点击行进入该类的完整方法列表；右侧 ▾ / ▸ 按钮单独负责
+        // 展开 / 收起下方命中方法，避免「点类只是想看全部方法、结果把方法收起来了」。
         FLEXingPickerDecorateClassCell(cell, row.className, classBuilt,
-            [NSString stringWithFormat:@"%ld 个匹配方法", (long)row.methodCount]);
-        UILabel *chevron = [[UILabel alloc] init];
-        chevron.text = row.expanded ? @"▾" : @"▸";
-        chevron.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
-        chevron.textColor = UIColor.secondaryLabelColor;
-        [chevron sizeToFit];
+            [NSString stringWithFormat:@"%ld 个匹配方法 · 点按进入全部方法", (long)row.methodCount]);
+        UIButton *chevron = [UIButton buttonWithType:UIButtonTypeSystem];
+        [chevron setTitle:(row.expanded ? @"▾" : @"▸") forState:UIControlStateNormal];
+        chevron.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        chevron.tintColor = UIColor.secondaryLabelColor;
+        chevron.frame = CGRectMake(0, 0, 44, 44);
+        chevron.tag = row.groupIndex;
+        [chevron addTarget:self action:@selector(_toggleGroupExpanded:)
+          forControlEvents:UIControlEventTouchUpInside];
         cell.accessoryView = chevron;
     } else {
         FLEXingPickerDecorateClassCell(cell, row.className, classBuilt, nil);
@@ -864,16 +868,46 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
         return;
     }
 
-    // 类行：有匹配方法 → 展开 / 收起；只命中类名 → 进完整方法列表。
-    if (row.methodCount > 0 && row.groupIndex >= 0 &&
-        row.groupIndex < (NSInteger)self.groups.count) {
-        _FLEXingPickerGroup *group = self.groups[(NSUInteger)row.groupIndex];
-        group.expanded = !group.expanded;
-        [self _rebuildRows];
-        [self.tableView reloadData];
-        return;
-    }
+    // 类行：无论是否已有匹配方法，点按都进入该类的完整方法列表。
+    // 下方命中方法的展开 / 收起由右侧 ▾ / ▸ 按钮负责（_toggleGroupExpanded:）。
     [self _pushMethodListForClassName:row.className];
+}
+
+/// 类行右侧 ▾ / ▸ 按钮：只切换下方命中方法的展开态，不跳页。
+- (void)_toggleGroupExpanded:(UIButton *)sender {
+    NSInteger groupIndex = sender.tag;
+    if (groupIndex < 0 || groupIndex >= (NSInteger)self.groups.count) return;
+
+    // 批量态下重建行会丢掉勾选：先按「类名 + 方法名 + 类/实例」记下已勾选方法，
+    // 重建后重新定位选中，避免展开某个类时所有勾选被清空。
+    NSMutableArray<NSString *> *selectedKeys = [NSMutableArray array];
+    if (self.tableView.editing) {
+        for (NSIndexPath *ip in self.tableView.indexPathsForSelectedRows) {
+            _FLEXingMethodEntry *entry = [self _entryAtIndexPath:ip];
+            if (!entry) continue;
+            NSString *className = entry.ownerClass
+                ? [NSString stringWithUTF8String:class_getName(entry.ownerClass)] : @"";
+            [selectedKeys addObject:
+                FLEXingRuleMethodIndexKey(className, entry.selectorName, entry.isClassMethod)];
+        }
+    }
+
+    _FLEXingPickerGroup *group = self.groups[(NSUInteger)groupIndex];
+    group.expanded = !group.expanded;
+    [self _rebuildRows];
+    [self.tableView reloadData];
+
+    for (NSUInteger i = 0; i < self.rows.count; i++) {
+        _FLEXingPickerDisplayRow *row = self.rows[i];
+        if (!row.isMethodRow) continue;
+        NSString *key = FLEXingRuleMethodIndexKey(row.method.ownerClass
+                ? [NSString stringWithUTF8String:class_getName(row.method.ownerClass)] : @"",
+                row.method.selectorName, row.method.isClassMethod);
+        if (![selectedKeys containsObject:key]) continue;
+        [self.tableView selectRowAtIndexPath:[NSIndexPath indexPathForRow:(NSInteger)i inSection:0]
+                                    animated:NO scrollPosition:UITableViewScrollPositionNone];
+    }
+    if (self.tableView.editing) [self _updateBatchState];
 }
 
 - (void)tableView:(UITableView *)tv didDeselectRowAtIndexPath:(NSIndexPath *)ip {
