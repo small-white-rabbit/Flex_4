@@ -95,6 +95,10 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, strong) UIBarButtonItem *disableSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
+// 最近一次批量启用 / 停用的规则 UUID：列表用浅绿 / 浅红底色区分，
+// 单条开关拨动后清除该条标记，回到常规的启用 / 停用底色。
+@property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchEnabledRuleIDs;
+@property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchDisabledRuleIDs;
 @end
 
 @implementation FLEXingAppSettingsViewController
@@ -165,6 +169,9 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
     self.tableView.estimatedRowHeight = 56.0;
 
+    self.recentBatchEnabledRuleIDs = [NSMutableSet set];
+    self.recentBatchDisabledRuleIDs = [NSMutableSet set];
+
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(rulesDidSync:)
                                                  name:FLEXingManagerRulesDidSyncNotification
@@ -199,7 +206,47 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 }
 
 - (void)rulesDidSync:(NSNotification *)notification {
-    [self reloadRules];
+    // 本页保存规则也会经共享文件 → Darwin 通知回环到这里。结构没变时只重配可见行，
+    // 不整表 reloadData，避免拨开关后整页重建（跑马灯、滚动位置重来）表现为抖动。
+    [self _refreshFromStoreKeepingPresentation];
+}
+
+/// 规则集合结构没变时的温和刷新：只重配可见规则行。
+/// 规则增删 / 置顶导致顺序变化时才走 reloadRules 整表刷新。
+- (void)_refreshFromStoreKeepingPresentation {
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    NSArray<FLEXingRule *> *localRules = [[FLEXingRuleStore sharedStore] displayRulesForBundle:bundleID];
+    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:localRules.count];
+    for (FLEXingRule *rule in localRules) if (rule.pinned) [ordered addObject:rule];
+    for (FLEXingRule *rule in localRules) if (!rule.pinned) [ordered addObject:rule];
+
+    BOOL sameStructure = (ordered.count == self.rules.count);
+    if (sameStructure) {
+        for (NSUInteger i = 0; i < ordered.count; i++) {
+            if ([ordered[i].ruleUUID isEqualToString:self.rules[i].ruleUUID]) continue;
+            sameStructure = NO;
+            break;
+        }
+    }
+
+    self.rules = ordered;
+    [self applyHitStatsIfAvailable];
+
+    if (!sameStructure) {
+        [self reloadRules];
+        return;
+    }
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        NSIndexPath *ip = [self.tableView indexPathForCell:cell];
+        if (ip.section != FLEXingAppSettingsSectionRules) continue;
+        if (ip.row >= (NSInteger)self.rules.count) continue;
+        if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) continue;
+        FLEXingRule *rule = self.rules[(NSUInteger)ip.row];
+        [self configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                           rule:rule
+                  versionReview:[self.versionReviewRuleIDs containsObject:rule.ruleUUID]
+                        editing:self.tableView.isEditing];
+    }
 }
 
 #pragma mark - 自动保存
@@ -547,13 +594,37 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     return nil;
 }
 
+- (NSIndexPath *)indexPathForRuleUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    NSUInteger row = [self.rules indexOfObjectPassingTest:
+        ^BOOL(FLEXingRule *rule, NSUInteger idx, BOOL *stop) {
+            return [rule.ruleUUID isEqualToString:uuid];
+        }];
+    if (row == NSNotFound) return nil;
+    return [NSIndexPath indexPathForRow:(NSInteger)row
+                              inSection:FLEXingAppSettingsSectionRules];
+}
+
 /// 开关直接改本地规则的启用状态并落盘。
 - (void)ruleSwitchChanged:(FLEXingAppRuleSwitch *)sender {
     FLEXingRule *rule = [self ruleForUUID:sender.ruleUUID];
     if (!rule) return;
     rule.enabled = sender.isOn;
     [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
-    [self reloadRules];
+
+    // 单条拨动：清掉这条的批量标记，底色回到常规的启用 / 停用色。
+    [self.recentBatchEnabledRuleIDs removeObject:rule.ruleUUID];
+    [self.recentBatchDisabledRuleIDs removeObject:rule.ruleUUID];
+
+    // 只就地重配这一行，不整表 reloadData，避免整页抖动。
+    NSIndexPath *indexPath = [self indexPathForRuleUUID:rule.ruleUUID];
+    if (!indexPath) return;
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+    if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) return;
+    [self configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                       rule:rule
+              versionReview:[self.versionReviewRuleIDs containsObject:rule.ruleUUID]
+                    editing:self.tableView.isEditing];
 }
 
 #pragma mark - 批量选择
@@ -678,12 +749,22 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *targets = [self selectedRules];
     if (targets.count == 0) return;
 
-    for (FLEXingRule *rule in targets) rule.enabled = enabled;
+    // 批量启停：给这批规则打上「最近批量」标记，列表用浅绿（刚启用）/ 浅红（刚停用）
+    // 底色区分，方便测试时一眼看出哪些是这次批量改的；单条拨开关会清掉对应标记。
+    NSMutableSet<NSString *> *marks = enabled ? self.recentBatchEnabledRuleIDs
+                                              : self.recentBatchDisabledRuleIDs;
+    NSMutableSet<NSString *> *opposite = enabled ? self.recentBatchDisabledRuleIDs
+                                                 : self.recentBatchEnabledRuleIDs;
+    for (FLEXingRule *rule in targets) {
+        rule.enabled = enabled;
+        [opposite removeObject:rule.ruleUUID];
+        [marks addObject:rule.ruleUUID];
+    }
     NSError *error = nil;
     [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
 
+    // 退出批量态时只重配可见规则行，不做整表 reloadData，避免整页抖动。
     [self exitSelectMode];
-    [self reloadRules];
     if (error) {
         [self showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
     }
@@ -832,7 +913,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FLEXingAppSettingsSectionLaunch) return nil;
     if (section == FLEXingAppSettingsSectionRules) {
-        NSString *base = @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。开关直接启用或停用规则，所有规则都可以编辑、删除和置顶。";
+        NSString *base = @"点击规则进入详情；左滑可删除或置顶（置顶规则排在列表最前）。开关直接启用或停用规则，所有规则都可以编辑、删除和置顶。"
+                          "\n浅绿底 = 最近批量启用，浅红底 = 最近批量停用；单条拨开关后即恢复常规底色。";
         if (self.versionReviewRuleIDs.count > 0) {
             base = [base stringByAppendingString:@"\n「版本待复核」= 规则创建时的 App 版本与当前不同，仅提示复核，不会自动停用。"];
         }
@@ -943,86 +1025,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             ruleCell.actionLabel.text = @"在目标 App 内选取元素后会自动同步到这里";
             return cell;
         }
-
         FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
-        NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
-                             rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
-        NSString *className = rule.className ?: @"?";
-        // 有具体 selector 时显示「类名.selector」；没有则退回类名。
-        NSString *target = (rule.layer == FLEXingRuleLayerL1 && rule.selector.length > 0)
-            ? [NSString stringWithFormat:@"%@.%@", className, rule.selector]
-            : className;
-        NSString *baseName = rule.name.length > 0 ? rule.name :
-            [NSString stringWithFormat:@"[%@] %@", layerTag, target];
-        // 第一行名称；第二行值类型 + 具体 selector（超长自动滚动）；第三行动作与命中。
-        ruleCell.nameLabel.text = baseName;
-
-        NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
-        FLEXingRuleValueType displayType = rule.valueType == FLEXingRuleValueTypeVoid && rule.typeEncoding.length > 0
-            ? FLEXingRuleValueTypeForTypeEncoding(rule.typeEncoding) : rule.valueType;
-        NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
-                                FLEXingRuleValueTypeShortName(displayType), target];
-        NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
-        // 版本待复核放最前：规则腐烂时最重要的信息不能被长尾裁掉。
-        BOOL versionReview = [self.versionReviewRuleIDs containsObject:rule.ruleUUID];
-        if (versionReview) [thirdParts addObject:@"版本待复核"];
-        if (rule.pinned) [thirdParts addObject:@"置顶"];
-        [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];
-        if (rule.enabled && rule.hitCount >= 0) {
-            NSString *hitText = rule.hitCount > 0
-                ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
-                   (long)rule.hitCount, [FLEXingHitStats ageTextForLastHit:rule.lastHitTime]]
-                : @"本次未命中";
-            [thirdParts addObject:hitText];
-        }
-        // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
-        NSString *conditionsText = rule.conditionsSummaryText;
-        if (conditionsText.length > 0) {
-            [thirdParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
-        }
-        [thirdParts addObject:layerTag];
-        if (status.length > 0) [thirdParts addObject:status];
-        [ruleCell setTargetText:secondLine];
-        ruleCell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
-        ruleCell.actionLabel.textColor = versionReview
-            ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
-
-        // 颜色：置顶=橙色；其余按装载状态着色。
-        if (rule.pinned && rule.enabled) {
-            ruleCell.nameLabel.textColor = UIColor.systemOrangeColor;
-        } else if ([rule.installStatus hasPrefix:@"installed"]) {   // installed / installedForward
-            ruleCell.nameLabel.textColor = UIColor.labelColor;
-        } else if (!rule.enabled) {
-            ruleCell.nameLabel.textColor = UIColor.secondaryLabelColor;
-        } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] ||
-                   [status containsString:@"不一致"] || [status containsString:@"不存在"] ||
-                   [status containsString:@"自动停用"]) {
-            ruleCell.nameLabel.textColor = UIColor.systemRedColor;
-        } else if ([rule.installStatus isEqualToString:@"classNotFound"] ||
-                   [rule.installStatus isEqualToString:@"queued"]) {
-            // 借鉴 appfix 三态：绿 已装上 / 橙 等待（类未加载、等页面出现）/ 红 装不上
-            ruleCell.nameLabel.textColor = UIColor.systemOrangeColor;
-        }
-        // 底色标识：置顶=浅橙，其余用默认分组底色。
-        cell.backgroundColor = rule.pinned
-            ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
-            : UIColor.secondarySystemGroupedBackgroundColor;
-
-        if (tableView.isEditing) {
-            // 多选模式下隐藏开关，让系统勾选框正常显示。
-            cell.accessoryView = nil;
-            return cell;
-        }
-        FLEXingAppRuleSwitch *toggle =
-            [cell.accessoryView isKindOfClass:FLEXingAppRuleSwitch.class]
-                ? (FLEXingAppRuleSwitch *)cell.accessoryView
-                : [[FLEXingAppRuleSwitch alloc] init];
-        [toggle removeTarget:self action:@selector(ruleSwitchChanged:)
-            forControlEvents:UIControlEventValueChanged];
-        toggle.ruleUUID = rule.ruleUUID;
-        toggle.on = rule.enabled;
-        [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
+        [self configureRuleCell:ruleCell
+                           rule:rule
+                  versionReview:[self.versionReviewRuleIDs containsObject:rule.ruleUUID]
+                        editing:tableView.isEditing];
         return cell;
     }
 
@@ -1034,6 +1041,101 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     self.adjustmentsTextView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [cell.contentView addSubview:self.adjustmentsTextView];
     return cell;
+}
+
+/// 统一配置一行规则（cellForRow 与拨开关后的就地刷新共用）。
+/// 拨开关时只重配这一行、不做整表 reloadData：后者会重建所有 cell，
+/// 第二行跑马灯动画和滚动位置一起重来，表现为整页抖动。
+- (void)configureRuleCell:(FLEXingRuleDisplayCell *)ruleCell
+                     rule:(FLEXingRule *)rule
+            versionReview:(BOOL)versionReview
+                  editing:(BOOL)editing {
+    NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
+                         rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
+    NSString *className = rule.className ?: @"?";
+    // 有具体 selector 时显示「类名.selector」；没有则退回类名。
+    NSString *target = (rule.layer == FLEXingRuleLayerL1 && rule.selector.length > 0)
+        ? [NSString stringWithFormat:@"%@.%@", className, rule.selector]
+        : className;
+    NSString *baseName = rule.name.length > 0 ? rule.name :
+        [NSString stringWithFormat:@"[%@] %@", layerTag, target];
+    // 第一行名称；第二行值类型 + 具体 selector（超长自动滚动）；第三行动作与命中。
+    ruleCell.nameLabel.text = baseName;
+
+    NSString *status = FLEXingRuleInstallStatusDisplayText(rule.installStatus, rule.enabled);
+    FLEXingRuleValueType displayType = rule.valueType == FLEXingRuleValueTypeVoid && rule.typeEncoding.length > 0
+        ? FLEXingRuleValueTypeForTypeEncoding(rule.typeEncoding) : rule.valueType;
+    NSString *secondLine = [NSString stringWithFormat:@"%@ · %@",
+                            FLEXingRuleValueTypeShortName(displayType), target];
+    NSMutableArray<NSString *> *thirdParts = [NSMutableArray array];
+    // 版本待复核放最前：规则腐烂时最重要的信息不能被长尾裁掉。
+    if (versionReview) [thirdParts addObject:@"版本待复核"];
+    if (rule.pinned) [thirdParts addObject:@"置顶"];
+    [thirdParts addObject:FLEXingRuleActionDisplayName(rule.action)];
+    if (rule.enabled && rule.hitCount >= 0) {
+        NSString *hitText = rule.hitCount > 0
+            ? [NSString stringWithFormat:@"命中 %ld 次 · %@",
+               (long)rule.hitCount, [FLEXingHitStats ageTextForLastHit:rule.lastHitTime]]
+            : @"本次未命中";
+        [thirdParts addObject:hitText];
+    }
+    // P3a：1 条显示摘要（「isAd 为真」），多条显示「N 个条件（全部满足）：…」
+    NSString *conditionsText = rule.conditionsSummaryText;
+    if (conditionsText.length > 0) {
+        [thirdParts addObject:[NSString stringWithFormat:@"条件 %@", conditionsText]];
+    }
+    [thirdParts addObject:layerTag];
+    if (status.length > 0) [thirdParts addObject:status];
+    [ruleCell setTargetText:secondLine];
+    ruleCell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
+    ruleCell.actionLabel.textColor = versionReview
+        ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
+
+    // 颜色：置顶=橙色；其余按装载状态着色。
+    ruleCell.nameLabel.textColor = UIColor.labelColor;
+    if (rule.pinned && rule.enabled) {
+        ruleCell.nameLabel.textColor = UIColor.systemOrangeColor;
+    } else if ([rule.installStatus hasPrefix:@"installed"]) {   // installed / installedForward
+        ruleCell.nameLabel.textColor = UIColor.labelColor;
+    } else if (!rule.enabled) {
+        ruleCell.nameLabel.textColor = UIColor.secondaryLabelColor;
+    } else if ([status containsString:@"不支持"] || [status containsString:@"失败"] ||
+               [status containsString:@"不一致"] || [status containsString:@"不存在"] ||
+               [status containsString:@"自动停用"]) {
+        ruleCell.nameLabel.textColor = UIColor.systemRedColor;
+    } else if ([rule.installStatus isEqualToString:@"classNotFound"] ||
+               [rule.installStatus isEqualToString:@"queued"]) {
+        // 借鉴 appfix 三态：绿 已装上 / 橙 等待（类未加载、等页面出现）/ 红 装不上
+        ruleCell.nameLabel.textColor = UIColor.systemOrangeColor;
+    }
+
+    // 底色标识：最近批量启用=浅绿；最近批量停用=浅红；置顶=浅橙；其余用默认分组底色。
+    // 单条开关拨动会清掉该条批量标记，所以只有批量操作过的行才会出现这两层浅色。
+    if ([self.recentBatchEnabledRuleIDs containsObject:rule.ruleUUID]) {
+        ruleCell.backgroundColor = [UIColor.systemGreenColor colorWithAlphaComponent:0.15];
+    } else if ([self.recentBatchDisabledRuleIDs containsObject:rule.ruleUUID]) {
+        ruleCell.backgroundColor = [UIColor.systemRedColor colorWithAlphaComponent:0.12];
+    } else if (rule.pinned) {
+        ruleCell.backgroundColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.12];
+    } else {
+        ruleCell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    }
+
+    if (editing) {
+        // 多选模式下隐藏开关，让系统勾选框正常显示。
+        ruleCell.accessoryView = nil;
+        return;
+    }
+    FLEXingAppRuleSwitch *toggle =
+        [ruleCell.accessoryView isKindOfClass:FLEXingAppRuleSwitch.class]
+            ? (FLEXingAppRuleSwitch *)ruleCell.accessoryView
+            : [[FLEXingAppRuleSwitch alloc] init];
+    [toggle removeTarget:self action:@selector(ruleSwitchChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    toggle.ruleUUID = rule.ruleUUID;
+    toggle.on = rule.enabled;
+    [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    ruleCell.accessoryView = toggle;
 }
 
 /// 规则行都允许左滑（删除 / 置顶）。

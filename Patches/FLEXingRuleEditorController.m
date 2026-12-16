@@ -240,8 +240,42 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
 
 - (void)_rulesDidReload {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self reload];
+        [self _refreshFromStoreKeepingPresentation];
     });
+}
+
+/// 规则文件变化后的刷新：规则集合结构没变时只重配可见行，不 reloadData。
+/// 整表重建会让第二行跑马灯动画和滚动位置一起重来，拨开关后整页抖动就是这么来的；
+/// 只有规则增删、置顶导致顺序变化时才走整表 reload。
+- (void)_refreshFromStoreKeepingPresentation {
+    NSArray<FLEXingRule *> *loaded = [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID];
+    NSMutableArray<FLEXingRule *> *ordered = [NSMutableArray arrayWithCapacity:loaded.count];
+    for (FLEXingRule *rule in loaded) if (rule.pinned) [ordered addObject:rule];
+    for (FLEXingRule *rule in loaded) if (!rule.pinned) [ordered addObject:rule];
+
+    BOOL sameStructure = (ordered.count == self.rules.count);
+    if (sameStructure) {
+        for (NSUInteger i = 0; i < ordered.count; i++) {
+            if ([ordered[i].ruleUUID isEqualToString:self.rules[i].ruleUUID]) continue;
+            sameStructure = NO;
+            break;
+        }
+    }
+
+    self.rules = ordered;
+    [self _applyHitStats];
+
+    if (!sameStructure) {
+        [self reload];
+        return;
+    }
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        NSIndexPath *ip = [self.tableView indexPathForCell:cell];
+        if (ip.section != 1 || ip.row >= (NSInteger)self.rules.count) continue;
+        if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) continue;
+        [self _configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                            rule:self.rules[(NSUInteger)ip.row]];
+    }
 }
 
 - (void)reload {
@@ -357,6 +391,17 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     }
 
     FLEXingRule *rule = self.rules[(NSUInteger)indexPath.row];
+    [self _configureRuleCell:cell rule:rule];
+    return cell;
+}
+
+/// 统一配置规则行（cellForRow 与拨开关 / 规则热重载后的就地刷新共用）。
+- (void)_configureRuleCell:(FLEXingRuleDisplayCell *)cell rule:(FLEXingRule *)rule {
+    // 复用行先恢复默认排版，避免残留上一行的颜色。
+    cell.nameLabel.textColor = UIColor.labelColor;
+    cell.actionLabel.textColor = UIColor.secondaryLabelColor;
+    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+
     NSString *layerTag = rule.layer == FLEXingRuleLayerL1 ? @"L1" :
                          rule.layer == FLEXingRuleLayerL2 ? @"L2" : @"L3";
 
@@ -413,14 +458,18 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
         ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
         : UIColor.secondarySystemGroupedBackgroundColor;
 
-    // 行内开关：不进入详情页即可启停，满足「快速修改」。
-    FLEXingRuleListSwitch *toggle = [[FLEXingRuleListSwitch alloc] init];
+    // 行内开关：不进入详情页即可启停，满足「快速修改」。复用已有开关，
+    // 就地刷新时不替换控件，避免开关状态动画被打断。
+    FLEXingRuleListSwitch *toggle =
+        [cell.accessoryView isKindOfClass:FLEXingRuleListSwitch.class]
+            ? (FLEXingRuleListSwitch *)cell.accessoryView
+            : [[FLEXingRuleListSwitch alloc] init];
+    [toggle removeTarget:self action:@selector(_ruleSwitchChanged:)
+        forControlEvents:UIControlEventValueChanged];
     toggle.ruleUUID = rule.ruleUUID;
     toggle.on = rule.enabled;
     [toggle addTarget:self action:@selector(_ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = toggle;
-
-    return cell;
 }
 
 - (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -435,6 +484,17 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
         if (![rule.ruleUUID isEqualToString:sender.ruleUUID]) continue;
         rule.enabled = sender.isOn;
         [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+
+        // 就地重配这一行（名称颜色 / 状态文案随启停变化），不整表 reloadData：
+        // 整表重建会让第二行跑马灯和滚动位置重来，表现为整页抖动。
+        NSUInteger row = [self.rules indexOfObjectIdenticalTo:rule];
+        if (row != NSNotFound && row < (NSUInteger)self.rules.count) {
+            NSIndexPath *ip = [NSIndexPath indexPathForRow:(NSInteger)row inSection:1];
+            UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:ip];
+            if ([cell isKindOfClass:FLEXingRuleDisplayCell.class]) {
+                [self _configureRuleCell:(FLEXingRuleDisplayCell *)cell rule:rule];
+            }
+        }
         break;
     }
 }
