@@ -99,6 +99,12 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 // 单条开关拨动后清除该条标记，回到常规的启用 / 停用底色。
 @property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchEnabledRuleIDs;
 @property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchDisabledRuleIDs;
+
+- (void)_refreshFromStoreKeepingPresentation;
+- (void)configureRuleCell:(FLEXingRuleDisplayCell *)ruleCell
+                     rule:(FLEXingRule *)rule
+            versionReview:(BOOL)versionReview
+                  editing:(BOOL)editing;
 @end
 
 @implementation FLEXingAppSettingsViewController
@@ -195,8 +201,12 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
     // 容器规则导入已由 AppDelegate 的 Darwin 通知统一处理，这里只回读共享文件。
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    // 先用上一次的命中统计渲染（避免切回来时命中行先消失再出现），再后台刷新统计。
+    // 结构没变时只重配可见行，不整表 reloadData：整页重建会让切回本页时
+    // 规则行底色闪一下（cell 重建的中间态），这也是「底色闪现」的来源。
+    [self _refreshFromStoreKeepingPresentation];
     self.hitStatsByBundle = nil;
-    [self reloadRules];
+    [self loadHitStatsIfNeeded];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -570,17 +580,18 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
             strongSelf.hitStatsByBundle = stats;
             [strongSelf applyHitStatsIfAvailable];
 
-            // 只刷新当前可见的规则行，避免整表重载打断用户滚动。
-            NSMutableArray<NSIndexPath *> *visibleRulePaths = [NSMutableArray array];
+            // 就地重配可见规则行，不 reloadRows：重建 cell 会让背景色/跑马灯
+            // 出现一次可见的闪烁。
             for (UITableViewCell *cell in strongSelf.tableView.visibleCells) {
                 NSIndexPath *indexPath = [strongSelf.tableView indexPathForCell:cell];
                 if (indexPath.section != FLEXingAppSettingsSectionRules) continue;
                 if (indexPath.row >= (NSInteger)strongSelf.rules.count) continue;
-                [visibleRulePaths addObject:indexPath];
-            }
-            if (visibleRulePaths.count > 0) {
-                [strongSelf.tableView reloadRowsAtIndexPaths:visibleRulePaths
-                                            withRowAnimation:UITableViewRowAnimationNone];
+                if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) continue;
+                FLEXingRule *rule = strongSelf.rules[(NSUInteger)indexPath.row];
+                [strongSelf configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                                         rule:rule
+                                versionReview:[strongSelf.versionReviewRuleIDs containsObject:rule.ruleUUID]
+                                      editing:strongSelf.tableView.isEditing];
             }
         });
     });
@@ -698,18 +709,17 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (void)exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
 
-    // 恢复可见规则行的开关；屏幕外的行会在复用/下次刷新时自动带上。
-    NSMutableArray<NSIndexPath *> *rulePaths = [NSMutableArray array];
+    // 恢复可见规则行的开关与配色：就地重配，不 reloadRows（避免整行重建闪一下）。
     for (UITableViewCell *cell in self.tableView.visibleCells) {
         NSIndexPath *visibleIndexPath = [self.tableView indexPathForCell:cell];
-        if (visibleIndexPath.section == FLEXingAppSettingsSectionRules &&
-            visibleIndexPath.row < (NSInteger)self.rules.count) {
-            [rulePaths addObject:visibleIndexPath];
-        }
-    }
-    if (rulePaths.count > 0) {
-        [self.tableView reloadRowsAtIndexPaths:rulePaths
-                              withRowAnimation:UITableViewRowAnimationNone];
+        if (visibleIndexPath.section != FLEXingAppSettingsSectionRules) continue;
+        if (visibleIndexPath.row >= (NSInteger)self.rules.count) continue;
+        if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) continue;
+        FLEXingRule *rule = self.rules[(NSUInteger)visibleIndexPath.row];
+        [self configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                           rule:rule
+                  versionReview:[self.versionReviewRuleIDs containsObject:rule.ruleUUID]
+                        editing:NO];
     }
 
     self.navigationItem.rightBarButtonItems = @[
@@ -1134,6 +1144,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         forControlEvents:UIControlEventValueChanged];
     toggle.ruleUUID = rule.ruleUUID;
     toggle.on = rule.enabled;
+    // 批量态曾把开关隐藏/禁用，退出后要恢复可交互。
+    toggle.hidden = NO;
+    toggle.userInteractionEnabled = YES;
     [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     ruleCell.accessoryView = toggle;
 }

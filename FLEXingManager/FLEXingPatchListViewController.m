@@ -205,7 +205,6 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 /// 规则显示倒序：YES 时非置顶规则按添加倒序排列（最新加的排最前）。
 /// 入口在分组头「…」菜单的「倒序」项（带勾选态），选择自动记忆，下次沿用。
 @property (nonatomic, assign) BOOL sortDescending;
-@property (nonatomic, assign) NSUInteger reloadGeneration;
 /// 批量启停保存去抖：仅最后一次延迟任务落盘，过期结果不提示。
 @property (nonatomic, assign) NSUInteger bulkToggleGeneration;
 // 分组收纳：记录已收起的 bundleID，持久化到 NSUserDefaults
@@ -226,6 +225,10 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, strong) UIBarButtonItem *disableSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *deleteSelectedButton;
 @property (nonatomic, strong) UIBarButtonItem *setActionSelectedButton;
+// 最近一次批量启用 / 停用的规则 UUID：列表用浅绿 / 浅红底色区分，
+// 单条开关拨动后清除该条标记，回到常规底色。
+@property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchEnabledRuleIDs;
+@property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchDisabledRuleIDs;
 /// bundleID → (ruleUUID → 命中快照)，跨进程从各 App 容器读取。
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 /// 命中统计 / 容器导入都跨进程扫文件，统一放后台，避免进页面或切前台卡顿。
@@ -247,6 +250,10 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 - (void)scheduleContainerImportIfNeeded;
 - (void)scheduleHitStatsLoadIfNeeded;
 - (void)reloadVisibleRuleRows;
+- (void)_refreshVisibleRuleSectionHeaders;
+- (void)_configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                     rule:(FLEXingRule *)rule
+                  editing:(BOOL)editing;
 - (void)restoreScrollOffset:(CGPoint)offset;
 /// 切到指定 App 但保留当前关键词：用于「搜索命中在其它 App」时的跳转。
 - (void)switchToBundleKeepingQuery:(NSString *)bundleID;
@@ -269,6 +276,8 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
     self.placeholderIconCache = [NSMutableDictionary dictionary];
     self.loadingIconBundleIDs = [NSMutableSet set];
     self.sessionRetainedBundleIDs = [NSMutableSet set];
+    self.recentBatchEnabledRuleIDs = [NSMutableSet set];
+    self.recentBatchDisabledRuleIDs = [NSMutableSet set];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64;
@@ -420,6 +429,8 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
 
 - (void)exitSelectMode {
     [self.tableView setEditing:NO animated:YES];
+    // 就地恢复可见规则行的开关与配色（编辑态下新建的行没有开关），不整表重建。
+    [self reloadVisibleRuleRows];
 
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
@@ -458,12 +469,24 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
     NSArray<FLEXingRule *> *targets = [self selectedRules];
     if (targets.count == 0) return;
 
-    for (FLEXingRule *rule in targets) rule.enabled = enabled;
+    // 批量启停：给这批规则打上「最近批量」标记，列表用浅绿（刚启用）/ 浅红（刚停用）
+    // 底色区分，方便测试时看出哪些是这次批量改的；单条拨开关会清掉对应标记。
+    NSMutableSet<NSString *> *marks = enabled ? self.recentBatchEnabledRuleIDs
+                                              : self.recentBatchDisabledRuleIDs;
+    NSMutableSet<NSString *> *opposite = enabled ? self.recentBatchDisabledRuleIDs
+                                                 : self.recentBatchEnabledRuleIDs;
+    for (FLEXingRule *rule in targets) {
+        rule.enabled = enabled;
+        [opposite removeObject:rule.ruleUUID];
+        [marks addObject:rule.ruleUUID];
+    }
     NSError *error = nil;
     [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
 
     [self exitSelectMode];
-    [self reloadRules];
+    // 只就地重配可见行，不做整表 reloadData（跑马灯 / 滚轮 header 不重来）。
+    [self _refreshVisibleRuleSectionHeaders];
+    [self updateSummary];
     if (error) {
         [self showAlert:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
     }
@@ -1124,10 +1147,43 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)reloadVisibleRuleRows {
-    NSArray<NSIndexPath *> *visibleRows = self.tableView.indexPathsForVisibleRows;
-    if (visibleRows.count > 0) {
-        [self.tableView reloadRowsAtIndexPaths:visibleRows
-                              withRowAnimation:UITableViewRowAnimationNone];
+    // 只就地重配可见规则行，不 reloadRows：重建 cell 会让第二行跑马灯动画
+    // 从头再来，并可能闪一下底色。
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        NSIndexPath *ip = [self.tableView indexPathForCell:cell];
+        if (ip.section < 0 || ip.section >= (NSInteger)self.sections.count) continue;
+        if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) continue;
+        NSArray<FLEXingRule *> *rules = self.sections[(NSUInteger)ip.section][FLEXingRulesKey];
+        if (ip.row < 0 || ip.row >= (NSInteger)rules.count) continue;
+        [self _configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                            rule:rules[(NSUInteger)ip.row]
+                         editing:self.tableView.isEditing];
+    }
+}
+
+/// 就地刷新分组头的「N 条 · 生效 M」：只改标签，不 reloadSections（避免整表重建）。
+- (void)_refreshVisibleRuleSectionHeaders {
+    for (NSUInteger s = 0; s < self.sections.count; s++) {
+        FLEXingRuleSectionHeaderView *header = (FLEXingRuleSectionHeaderView *)
+            [self.tableView headerViewForSection:(NSInteger)s];
+        if (![header isKindOfClass:FLEXingRuleSectionHeaderView.class]) continue;
+        NSDictionary *group = self.sections[s];
+        NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
+        NSString *bundleID = group[FLEXingBundleIDKey];
+        if (bundleID.length == 0) continue;
+        BOOL collapsed = [self.collapsedBundleIDs containsObject:bundleID];
+        header.bundleID = bundleID;
+        [header configureWithTitle:group[FLEXingAppNameKey]
+                            detail:[NSString stringWithFormat:@"%lu 条 · 生效 %lu",
+                                    (unsigned long)rules.count,
+                                    (unsigned long)[self enabledCountInRules:rules]]
+                         collapsed:collapsed
+                      showsChevron:YES];
+        [self configureMenuForHeader:header
+                            bundleID:bundleID
+                             appName:group[FLEXingAppNameKey]
+                           ruleCount:rules.count
+                           collapsed:collapsed];
     }
 }
 
@@ -1428,16 +1484,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [self rebuildSections];
 }
 
-- (void)scheduleReload {
-    NSUInteger generation = ++self.reloadGeneration;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || generation != strongSelf.reloadGeneration) return;
-        [strongSelf rebuildSections];
-    });
-}
-
 - (FLEXingRule *)ruleForUUID:(NSString *)uuid {
     if (uuid.length == 0) return nil;
     for (FLEXingRule *rule in self.allRules) {
@@ -1457,6 +1503,20 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     return [self ruleForUUID:uuid];
 }
 
+/// 规则 UUID 反查它在当前 sections 里的行号（就地刷新用）。
+- (NSIndexPath *)indexPathForRuleUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    for (NSUInteger s = 0; s < self.sections.count; s++) {
+        NSArray<FLEXingRule *> *rules = self.sections[s][FLEXingRulesKey];
+        for (NSUInteger r = 0; r < rules.count; r++) {
+            if ([rules[r].ruleUUID isEqualToString:uuid]) {
+                return [NSIndexPath indexPathForRow:(NSInteger)r inSection:(NSInteger)s];
+            }
+        }
+    }
+    return nil;
+}
+
 #pragma mark - Actions
 
 - (void)addTapped {
@@ -1474,8 +1534,23 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     if (error) {
         NSLog(@"[FlexPatch] 保存规则开关失败：%@", error.localizedDescription);
     }
+
+    // 单条拨动：清掉这条的批量标记，底色回到常规状态色。
+    [self.recentBatchEnabledRuleIDs removeObject:rule.ruleUUID];
+    [self.recentBatchDisabledRuleIDs removeObject:rule.ruleUUID];
+
+    // 就地重配这一行 + 概况，不再延迟 rebuildSections 整表 reloadData：
+    // 整表重建会让所有可见行的跑马灯重来、滚轮 header 重排，表现为整页抖动。
     [self updateSummary];
-    [self scheduleReload];
+    NSIndexPath *indexPath = [self indexPathForRuleUUID:rule.ruleUUID];
+    if (!indexPath) return;
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+    if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) return;
+    [self _configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                        rule:rule
+                     editing:self.tableView.isEditing];
+    // 分组头的「生效 N」也随开关更新，但不 reloadSections。
+    [self _refreshVisibleRuleSectionHeaders];
 }
 
 - (void)duplicateRule:(FLEXingRule *)rule {
@@ -1709,8 +1784,19 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     if (targets.count == 0) return;
 
-    // 先让开关、分组头生效数和概况行立刻反映本次操作，不等磁盘写入。
-    [self rebuildSections];
+    // 分组头「启用/关闭全部规则」也是批量启停：打上最近批量标记（浅绿 / 浅红），
+    // 只就地刷新可见行与分组头，不 rebuildSections 整表重建，避免整页抖动。
+    NSMutableSet<NSString *> *marks = enabled ? self.recentBatchEnabledRuleIDs
+                                              : self.recentBatchDisabledRuleIDs;
+    NSMutableSet<NSString *> *opposite = enabled ? self.recentBatchDisabledRuleIDs
+                                                 : self.recentBatchEnabledRuleIDs;
+    for (FLEXingRule *rule in targets) {
+        [opposite removeObject:rule.ruleUUID];
+        [marks addObject:rule.ruleUUID];
+    }
+    [self reloadVisibleRuleRows];
+    [self _refreshVisibleRuleSectionHeaders];
+    [self updateSummary];
 
     NSUInteger generation = ++self.bulkToggleGeneration;
     NSArray<FLEXingRule *> *rulesToSave = [targets copy];
@@ -1951,7 +2037,15 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *group = self.sections[(NSUInteger)indexPath.section];
     NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+    [self _configureRuleCell:cell rule:rule editing:tableView.isEditing];
+    return cell;
+}
 
+/// 统一配置一行规则（cellForRow 与拨开关 / 命中统计刷新时的就地重配共用）。
+/// 就地重配不重建 cell，第二行跑马灯动画不会重来，避免整页抖动。
+- (void)_configureRuleCell:(FLEXingRuleDisplayCell *)cell
+                     rule:(FLEXingRule *)rule
+                   editing:(BOOL)editing {
     NSString *className = rule.className ?: @"?";
     // 有具体 selector 时显示「类名.selector」；没有则退回类名。
     NSString *target = (rule.layer == FLEXingRuleLayerL1 && rule.selector.length > 0)
@@ -1965,10 +2059,16 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     } else {
         cell.nameLabel.textColor = rule.enabled ? UIColor.labelColor : UIColor.tertiaryLabelColor;
     }
-    // 底色只标识置顶：浅橙。
-    cell.backgroundColor = rule.pinned
-        ? [UIColor.systemOrangeColor colorWithAlphaComponent:0.12]
-        : UIColor.secondarySystemGroupedBackgroundColor;
+    // 底色：最近批量启用=浅绿；最近批量停用=浅红；置顶=浅橙；其余默认分组底色。
+    if ([self.recentBatchEnabledRuleIDs containsObject:rule.ruleUUID]) {
+        cell.backgroundColor = [UIColor.systemGreenColor colorWithAlphaComponent:0.15];
+    } else if ([self.recentBatchDisabledRuleIDs containsObject:rule.ruleUUID]) {
+        cell.backgroundColor = [UIColor.systemRedColor colorWithAlphaComponent:0.12];
+    } else if (rule.pinned) {
+        cell.backgroundColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.12];
+    } else {
+        cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    }
 
     NSString *failure = rule.installStatus ?: @"";
     NSString *statusText = [self _installStatusTextForRule:rule];
@@ -2015,21 +2115,26 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     cell.actionLabel.textColor = failed ? UIColor.systemRedColor
         : (waiting ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor);
 
-    FLEXingRuleSwitch *toggle = [[FLEXingRuleSwitch alloc] init];
-    toggle.ruleUUID = rule.ruleUUID;
-    toggle.on = rule.enabled;
-    [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-
-    if (tableView.isEditing) {
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    if (editing) {
         // 编辑（多选）模式下隐藏开关，让 checkmark 有地方显示
         cell.accessoryView = nil;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-    } else {
-        cell.accessoryView = toggle;
-        cell.accessoryType = UITableViewCellAccessoryNone;
+        return;
     }
-
-    return cell;
+    // 复用已有开关，就地重配时不替换控件，避免开关状态动画被打断。
+    FLEXingRuleSwitch *toggle =
+        [cell.accessoryView isKindOfClass:FLEXingRuleSwitch.class]
+            ? (FLEXingRuleSwitch *)cell.accessoryView
+            : [[FLEXingRuleSwitch alloc] init];
+    [toggle removeTarget:self action:@selector(ruleSwitchChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    toggle.ruleUUID = rule.ruleUUID;
+    toggle.on = rule.enabled;
+    // 批量态曾把开关隐藏/禁用，退出后要恢复可交互。
+    toggle.hidden = NO;
+    toggle.userInteractionEnabled = YES;
+    [toggle addTarget:self action:@selector(ruleSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
