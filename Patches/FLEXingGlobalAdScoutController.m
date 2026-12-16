@@ -49,6 +49,7 @@
 #import "FLEXingGlobalAdScoutController.h"
 #import <objc/runtime.h>
 #include <stdlib.h>
+#include <math.h>
 #import "../Shared/FLEXingUIStyle.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import "FLEXingElementPriors.h"
@@ -1149,7 +1150,58 @@ static void FLEXingScoutCapturePendingPoint(UIView *anchor) {
     gFLEXingPendingPointValid = YES;
 }
 
-/// 确认跳过后把坐标写入记忆（下一轮抢跑用）；已有记录时累加 hits，等同自动校准。
+// 历史点位上限：周期预测最多看 4 步，12 条足够覆盖 3 轮完整循环。
+static const NSUInteger kFLEXingLearnedHistoryCap = 12;
+
+/// 历史点位是否与当前屏幕 / 方向一致。换机型、转屏后的旧点只作历史，不参与抢跑。
+static BOOL FLEXingScoutPointMatchesScreen(NSDictionary *point, CGSize size, NSInteger ori) {
+    if (![point isKindOfClass:NSDictionary.class]) return NO;
+    NSNumber *sw = point[FLEXingAdSkipPointKeyScreenWidth];
+    NSNumber *sh = point[FLEXingAdSkipPointKeyScreenHeight];
+    NSNumber *po = point[FLEXingAdSkipPointKeyOrientation];
+    if (sw.doubleValue < size.width - 2.0 || sw.doubleValue > size.width + 2.0) return NO;
+    if (sh.doubleValue < size.height - 2.0 || sh.doubleValue > size.height + 2.0) return NO;
+    NSInteger saved = po.integerValue;
+    if (saved != 0 && ori != 0 && saved != ori) return NO;
+    return YES;
+}
+
+/// 两个归一化点是否算「同一位置」：短边 5% 容差，避免不同机型 / 取整误差导致误判。
+static BOOL FLEXingScoutPointsClose(NSNumber *ax, NSNumber *ay, NSNumber *bx, NSNumber *by) {
+    if (![ax respondsToSelector:@selector(doubleValue)] ||
+        ![ay respondsToSelector:@selector(doubleValue)] ||
+        ![bx respondsToSelector:@selector(doubleValue)] ||
+        ![by respondsToSelector:@selector(doubleValue)]) return NO;
+    return fabs(ax.doubleValue - bx.doubleValue) <= 0.05 &&
+           fabs(ay.doubleValue - by.doubleValue) <= 0.05;
+}
+
+static BOOL FLEXingScoutHistPointsClose(NSDictionary *a, NSDictionary *b) {
+    if (![a isKindOfClass:NSDictionary.class] || ![b isKindOfClass:NSDictionary.class]) return NO;
+    return FLEXingScoutPointsClose(a[FLEXingAdSkipPointKeyNX], a[FLEXingAdSkipPointKeyNY],
+                                   b[FLEXingAdSkipPointKeyNX], b[FLEXingAdSkipPointKeyNY]);
+}
+
+/// 从历史点里找周期（2/3/4）：最近 p 个点与再往前 p 个点逐位重合，就算这个 App 的
+/// 跳过按钮按周期轮换位置。找不到返回 0，调用方退回「只用识别」。
+static NSInteger FLEXingScoutDetectPeriod(NSArray<NSDictionary *> *history) {
+    NSUInteger n = history.count;
+    for (NSInteger p = 2; p <= 4; p++) {
+        if (n < (NSUInteger)(p * 2)) continue;
+        BOOL match = YES;
+        for (NSUInteger i = n - (NSUInteger)p; i < n; i++) {
+            if (!FLEXingScoutHistPointsClose(history[i], history[i - (NSUInteger)p])) {
+                match = NO;
+                break;
+            }
+        }
+        if (match) return p;
+    }
+    return 0;
+}
+
+/// 确认跳过后把坐标写入记忆（下一轮抢跑用）：追加历史点、累加 hits、把「连续记忆
+/// 抢跑次数」归零（这一轮识别/点击已核对过位置）。
 static void FLEXingScoutPersistLearnedPoint(NSString *channel) {
     // 幂等：watcher 退出点会再 flush 一次，避免重复累加 hits / 重复写盘。
     if (gFLEXingLearnedPointSaved) return;
@@ -1173,22 +1225,46 @@ static void FLEXingScoutPersistLearnedPoint(NSString *channel) {
     NSInteger hits = 1;
     NSNumber *oldHits = existing[FLEXingAdSkipPointKeyHits];
     if ([oldHits respondsToSelector:@selector(integerValue)]) hits = oldHits.integerValue + 1;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSNumber *nx = @(gFLEXingPendingScreenPoint.x / size.width);
+    NSNumber *ny = @(gFLEXingPendingScreenPoint.y / size.height);
+
+    // 历史点位：稳定位置会重复出现同样的坐标，周期性移动则会形成可预测的循环。
+    NSMutableArray<NSDictionary *> *history = [NSMutableArray array];
+    id oldHist = existing[FLEXingAdSkipPointKeyHistory];
+    if ([oldHist isKindOfClass:NSArray.class]) {
+        for (id item in oldHist) {
+            if ([item isKindOfClass:NSDictionary.class]) [history addObject:item];
+        }
+    }
+    [history addObject:@{
+        FLEXingAdSkipPointKeyNX:           nx,
+        FLEXingAdSkipPointKeyNY:           ny,
+        FLEXingAdSkipPointKeyScreenWidth:  @(size.width),
+        FLEXingAdSkipPointKeyScreenHeight: @(size.height),
+        FLEXingAdSkipPointKeyOrientation:  @(gFLEXingPendingOrientation),
+        FLEXingAdSkipPointKeyTime:         @(now),
+    }];
+    while (history.count > kFLEXingLearnedHistoryCap) [history removeObjectAtIndex:0];
+
     NSDictionary *record = @{
-        FLEXingAdSkipPointKeyNX:            @(gFLEXingPendingScreenPoint.x / size.width),
-        FLEXingAdSkipPointKeyNY:            @(gFLEXingPendingScreenPoint.y / size.height),
+        FLEXingAdSkipPointKeyNX:            nx,
+        FLEXingAdSkipPointKeyNY:            ny,
         FLEXingAdSkipPointKeyScreenWidth:   @(size.width),
         FLEXingAdSkipPointKeyScreenHeight:  @(size.height),
         FLEXingAdSkipPointKeyOrientation:   @(gFLEXingPendingOrientation),
         FLEXingAdSkipPointKeyHits:          @(hits),
         FLEXingAdSkipPointKeyChannel:       channel ?: @"?",
-        FLEXingAdSkipPointKeyTime:          @([NSDate date].timeIntervalSince1970),
+        FLEXingAdSkipPointKeyTime:          @(now),
+        FLEXingAdSkipPointKeyHistory:       history,
+        FLEXingAdSkipPointKeyMemoryFires:   @0,
     };
     BOOL ok = FLEXingSaveAdSkipLearnedPoint(bundleID, record);
     if (ok) gFLEXingLearnedPointSaved = YES;
     FLEXingTraceLaunch(@"adskip.learned.save",
-        [NSString stringWithFormat:@"%@ @%.3f,%.3f hits=%ld ok=%@",
-         bundleID, gFLEXingPendingScreenPoint.x / size.width,
-         gFLEXingPendingScreenPoint.y / size.height, (long)hits, ok ? @"YES" : @"NO"]);
+        [NSString stringWithFormat:@"%@ @%.3f,%.3f hits=%ld hist=%lu ok=%@",
+         bundleID, nx.doubleValue, ny.doubleValue, (long)hits,
+         (unsigned long)history.count, ok ? @"YES" : @"NO"]);
 }
 
 /// 本轮已尝试过、但没让广告消失的通道族：下一轮换一种手段，避免一直打同一个控件。
@@ -1403,9 +1479,10 @@ static BOOL FLEXingScoutHasLaunchAdContext(void) {
     return NO;
 }
 
-/// 按上次成功记住的跳过按钮坐标，在广告刚出现时抢先投一次合成触摸。
-/// 只作为「加速」：不停止 watcher、不跳过识别通道；打偏由识别 / OCR / HID 继续兜底，
-/// 识别成功后会自动把新坐标校准回记忆，跳过按钮位置变动可自愈。
+/// 按学习到的历史点位，在广告刚出现时抢先投一次合成触摸。
+/// 默认自动学习：位置稳定就记忆与识别交替，周期性移动就按周期预测；找不到规律时
+/// 不按记忆盲点，只走识别。只作为「加速」：不停止 watcher、不跳过识别通道；打偏由
+/// 识别 / OCR / HID 继续兜底，识别成功后会把新坐标追加进历史，位置变动可自愈。
 /// 误触防护：启动 3 秒窗口 + 进程内 2 次上限 + 屏幕尺寸/方向校验 + 开屏广告上下文
 /// + 命中视图必须是右上角小按钮或含跳过文案；只用合成触摸，不投系统级 HID。
 BOOL FLEXingScoutTryLearnedSkipTap(void) {
@@ -1443,8 +1520,62 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
         return NO;
     }
 
+    // ─── 自动学习策略：由历史点位决定这一击走「记忆」还是「只识别」──────────────
+    // 位置几乎不变 → 记忆与识别交替（连续 3 次记忆后强制 1 次识别核对）；
+    // 位置隔几次变一次 → 在历史里找 2~4 的周期并预测下一个位置；
+    // 两者都不是 → 不按记忆盲点，本次只走识别，避免位置变了以后每次都点空。
+    CGSize screenSize = bounds.size;
+    NSMutableArray<NSDictionary *> *history = [NSMutableArray array];
+    id rawHistory = rec[FLEXingAdSkipPointKeyHistory];
+    if ([rawHistory isKindOfClass:NSArray.class]) {
+        for (id item in rawHistory) {
+            if (FLEXingScoutPointMatchesScreen(item, screenSize, currentOri)) [history addObject:item];
+        }
+    }
+    // 只看最近 5 个点判断「位置是否稳定」：按钮挪一次之后，新位置连续成功几次就会
+    // 重新算稳定，不会被很久以前的旧位置一直拖着「不稳定」。
+    NSUInteger stableCount = MIN(history.count, (NSUInteger)5);
+    BOOL stable = YES;
+    for (NSUInteger i = history.count - stableCount; i < history.count; i++) {
+        NSDictionary *point = history[i];
+        if (!FLEXingScoutPointsClose(point[FLEXingAdSkipPointKeyNX],
+                                     point[FLEXingAdSkipPointKeyNY], nx, ny)) {
+            stable = NO;
+            break;
+        }
+    }
     CGPoint screen = CGPointMake(nx.doubleValue * bounds.size.width,
                                  ny.doubleValue * bounds.size.height);
+    NSString *mode = @"stable";
+    if (!stable) {
+        NSInteger period = FLEXingScoutDetectPeriod(history);
+        if (period > 0) {
+            NSDictionary *predicted = history[(NSUInteger)(history.count - period)];
+            screen = CGPointMake([predicted[FLEXingAdSkipPointKeyNX] doubleValue] * bounds.size.width,
+                                 [predicted[FLEXingAdSkipPointKeyNY] doubleValue] * bounds.size.height);
+            mode = [NSString stringWithFormat:@"pattern%ld", (long)period];
+        } else {
+            FLEXingTraceLaunch(@"adskip.learned.unstable",
+                [NSString stringWithFormat:@"历史 %lu 点既不稳定也没有 2~4 周期，本次只用识别",
+                 (unsigned long)history.count]);
+            return NO;
+        }
+    }
+    NSInteger memoryFires = [rec[FLEXingAdSkipPointKeyMemoryFires] integerValue];
+    NSMutableDictionary *updated = [rec mutableCopy];
+    if (memoryFires >= 3) {
+        // 自动纠错：连续 3 次记忆后强制走一次纯识别，防止记忆长期不核对。
+        updated[FLEXingAdSkipPointKeyMemoryFires] = @0;
+        FLEXingSaveAdSkipLearnedPoint(bundleID, updated);
+        FLEXingTraceLaunch(@"adskip.learned.probe", @"连续 3 次记忆抢跑，本轮改用识别核对");
+        return NO;
+    }
+    updated[FLEXingAdSkipPointKeyMemoryFires] = @(memoryFires + 1);
+    FLEXingSaveAdSkipLearnedPoint(bundleID, updated);
+    FLEXingTraceLaunch(@"adskip.learned.decide",
+        [NSString stringWithFormat:@"%@ 第 %ld 次记忆 @%.0f,%.0f 历史 %lu 点",
+         mode, (long)(memoryFires + 1), screen.x, screen.y, (unsigned long)history.count]);
+
     UIApplication *app = UIApplication.sharedApplication;
     NSArray<UIWindow *> *windows =
         [app.windows sortedArrayUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
@@ -5417,7 +5548,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     NSNumber *override = FLEXingGetAdSkipFallbackOverride(self.bundleID ?: @"");
     NSString *suffix = override
         ? (enabled ? @"开(本App)" : @"关(本App)")
-        : (enabled ? @"开(全局)" : @"关");
+        : (enabled ? @"开(默认)" : @"关");
     self.adSkipFallbackItem.title = [NSString stringWithFormat:@"备用跳过:%@", suffix];
     // 语义色保留（开=橙 / 关=蓝），但字体与前景色仍走统一外观，不受宿主 App 影响。
     FLEXingStyleBarButtonItem(self.adSkipFallbackItem,
@@ -5428,37 +5559,41 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     NSString *bundleID = self.bundleID ?: NSBundle.mainBundle.bundleIdentifier ?: @"";
     NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleID);
     NSString *current = override
-        ? [NSString stringWithFormat:@"当前：%@（仅本 App 覆盖）", override.boolValue ? @"开启" : @"关闭"]
-        : [NSString stringWithFormat:@"当前：跟随全局默认（%@）",
-           FLEXingGetAdSkipFallbackEnabled() ? @"开启" : @"关闭"];
+        ? [NSString stringWithFormat:@"当前：%@（仅本 App）", override.boolValue ? @"开启" : @"关闭"]
+        : [NSString stringWithFormat:@"当前：%@（默认）",
+           FLEXingIsAdSkipFallbackEnabledForBundle(bundleID) ? @"开启" : @"关闭"];
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"启动广告备用跳过"
         message:[NSString stringWithFormat:
             @"%@\n\n我们识别到广告会直接隐藏（更快、无副作用）。开启备用跳过后："
             @"冷启动后 10 秒内跳过文字出现即拦截，另有每 0.3 秒一次兜底扫描（最多 33 次），命中一次即停止；"
             @"探索页清扫启动/插屏广告时也会先试跳过，失败再隐藏。"
-            @"这一步慢一层，依赖广告真的放了可点控件，且不会落盘为常驻规则。",
+            @"这一步慢一层，依赖广告真的放了可点控件，且不会落盘为常驻规则。\n\n"
+            @"开启期间会自动学习跳过按钮位置：位置稳定就记忆与识别交替，周期性移动就按周期预测，"
+            @"找不到规律只用识别；关闭时自动清除已学习的位置。",
             current]
         preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"跟随全局默认（清除本 App 覆盖）"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        FLEXingClearAdSkipFallbackOverride(bundleID);
-        [self _refreshAdSkipFallbackItem];
-        [self.tableView reloadData];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"开启（仅本 App）"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"开启（仅本 App，自动学习）"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         FLEXingSaveAdSkipFallbackOverride(bundleID, YES);
         [self _refreshAdSkipFallbackItem];
         [self.tableView reloadData];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"关闭（仅本 App）"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"关闭（仅本 App，清除已学习位置）"
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         FLEXingSaveAdSkipFallbackOverride(bundleID, NO);
         [self _refreshAdSkipFallbackItem];
         [self.tableView reloadData];
     }]];
+    if (override) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认（清除本 App 覆盖）"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            FLEXingClearAdSkipFallbackOverride(bundleID);
+            [self _refreshAdSkipFallbackItem];
+            [self.tableView reloadData];
+        }]];
+    }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
     sheet.popoverPresentationController.barButtonItem = self.adSkipFallbackItem;

@@ -369,8 +369,6 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
 
 @interface FLEXingSettingsViewController ()
 @property (nonatomic, strong) UISwitch *systemAppsSwitch;
-@property (nonatomic, strong) UISwitch *adSkipFallbackSwitch;
-@property (nonatomic, strong) UISwitch *placeholderHealSwitch;
 @end
 
 @implementation FLEXingSettingsViewController
@@ -390,15 +388,6 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     // 容器规则导入已由 AppDelegate 的 Darwin 通知统一处理，这里只回读共享文件。
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
     [self.tableView reloadData];
-}
-
-/// 长说明不再占用副标题，点击行时用弹窗完整展示。
-- (void)showRowInfoWithTitle:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - Helpers
@@ -466,33 +455,6 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
 
 - (void)systemAppsSwitchChanged:(UISwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"FLEXingPrefsShowSystemApps"];
-}
-
-- (void)adSkipFallbackSwitchChanged:(UISwitch *)sender {
-    // 走共享 plist + Darwin 通知：目标 App 里的全局探索页下次读取即生效。
-    FLEXingSaveAdSkipFallbackEnabled(sender.isOn);
-}
-
-- (void)placeholderHealSwitchChanged:(UISwitch *)sender {
-    // 占位自愈：广告藏起来之后那块空白由尺寸层收掉（table 自适应行高 /
-    // collection self-sizing / IGListKit 都覆盖）。默认开，可通过这里关闭。
-    FLEXingSavePlaceholderHealEnabled(sender.isOn);
-}
-
-- (void)confirmClearLearnedPoints {
-    NSUInteger count = FLEXingAdSkipLearnedPointCount();
-    NSString *message = [NSString stringWithFormat:
-        @"位置记忆 = 记忆抢跑 + 识别保底 + 成功自动校准：只有确认成功后才记录跳过按钮坐标，下次冷启动在广告刚出现时按记忆先点一次，识别通道仍全程兜底。\n\n当前记录了 %lu 个 App 的跳过按钮坐标。\n\n%@\n\n清除后旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。若只是按钮位置小幅变动，其实不用清——每次识别成功都会自动校准。",
-        (unsigned long)count, FLEXingAdSkipLearnedPointDiagnostics(nil)];
-    __weak typeof(self) weakSelf = self;
-    FLEXingShowConfirm(@"清除已学习的跳过位置", message, @"清除", @"取消", YES, ^{
-        BOOL ok = FLEXingClearAllAdSkipLearnedPoints();
-        [weakSelf.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:3 inSection:0]]
-                                  withRowAnimation:UITableViewRowAnimationNone];
-        FLEXingShowNotice(ok ? @"已清除" : @"清除失败",
-                          ok ? @"已让全部旧坐标失效。请从后台彻底退出目标 App，重新冷启动后会自动重新识别并记录。"
-                             : @"写入共享配置失败，请检查偏好设置目录权限后重试。");
-    });
 }
 
 - (void)persistPreferences:(NSMutableDictionary *)preferences {
@@ -590,7 +552,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 5;   // 第 4 行：清除已学习的跳过位置；5：列表占位自愈
+        case 0: return 2;   // Hook 引擎策略 / FLEX UI 加载时机
         case 1: return 1;
         case 2: return 3;
         case 3: return 5;   // 本地规则文件 / 偏好设置文件 / 规则检查 / 命中条件自检 / 注入诊断
@@ -624,32 +586,6 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
             cell.textLabel.text = @"FLEX UI 加载时机";
             cell.accessoryView = [self dropdownButtonWithTitle:FLEXingExplorerLoadTriggerShortName(FLEXingGetDefaultExplorerLoadTrigger())
                                                        actions:[self loadTriggerActions]];
-        } else if (indexPath.row == 2) {
-            cell.textLabel.text = @"启动广告备用跳过";
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            if (!self.adSkipFallbackSwitch) {
-                self.adSkipFallbackSwitch = [[UISwitch alloc] init];
-                [self.adSkipFallbackSwitch addTarget:self
-                                              action:@selector(adSkipFallbackSwitchChanged:)
-                                    forControlEvents:UIControlEventValueChanged];
-            }
-            self.adSkipFallbackSwitch.on = FLEXingGetAdSkipFallbackEnabled();
-            cell.accessoryView = self.adSkipFallbackSwitch;
-        } else if (indexPath.row == 3) {
-            cell.textLabel.text = @"清除已学习的跳过位置";
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 4) {
-            cell.textLabel.text = @"列表占位自愈";
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            if (!self.placeholderHealSwitch) {
-                self.placeholderHealSwitch = [[UISwitch alloc] init];
-                [self.placeholderHealSwitch addTarget:self
-                                               action:@selector(placeholderHealSwitchChanged:)
-                                     forControlEvents:UIControlEventValueChanged];
-            }
-            self.placeholderHealSwitch.on = FLEXingGetPlaceholderHealEnabled();
-            cell.accessoryView = self.placeholderHealSwitch;
         }
         return cell;
     }
@@ -751,18 +687,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-    if (indexPath.section == 0) {
-        if (indexPath.row == 2) {
-            [self showRowInfoWithTitle:@"启动广告备用跳过"
-                               message:@"默认关闭。开启后，冷启动 10 秒内跳过文字 / 控件一出现就即时拦截，并有每 0.3 秒一次的兜底扫描；确认跳过后会记住按钮坐标，下次启动在广告刚出现时按记忆抢跑点击一次，识别通道仍全程兜底，成功后自动校准。\n\n该功能不落盘为常驻规则，单独开启也能工作。"];
-        } else if (indexPath.row == 3) {
-            [self confirmClearLearnedPoints];
-        } else if (indexPath.row == 4) {
-            [self showRowInfoWithTitle:@"列表占位自愈"
-                               message:@"默认开启。广告被隐藏后剩下的空白行，会自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原。\n\n关闭后只隐藏广告本身，不再回收它占用的空白。"];
-        }
-        return;
-    }
+    if (indexPath.section == 0) return;
 
     if (indexPath.section == 1) {
         [self.navigationController pushViewController:[[FLEXingAdMemoryCenterViewController alloc] init]

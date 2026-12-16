@@ -18,17 +18,15 @@ static NSString * const kExplorerLoadTrigger   = @"ExplorerLoadTrigger";
 static NSString * const kApplicationsKey       = @"Applications";
 static NSString * const kDefaultHookEngine     = @"DefaultHookEngine";
 static NSString * const kDefaultLoadTrigger    = @"DefaultExplorerLoadTrigger";
-// 启动广告备用跳过：root 级总开关 + Applications[bundleID] 级覆盖。默认 NO（直接隐藏更快）。
+// 启动广告备用跳过：只有 Applications[bundleID] 级开关，没有 root 总开关。
 static NSString * const kAdSkipFallback         = @"AdSkipFallbackEnabled";
 // 自定义域名拦截：root 级名单 + 总开关。默认空名单、关闭。
 static NSString * const kCustomBlockedHosts     = @"CustomBlockedHosts";
 static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
-// 启动广告跳过位置记忆：共享 plist 里的记录表 + 两级重置令牌；明细落在目标 App 容器。
+// 启动广告跳过位置记忆：历史记录表 + 明细（明细落在目标 App 容器）。
 static NSString * const kAdSkipLearnedPoints    = @"AdSkipLearnedPoints";
-// 列表占位自愈（F6）：root 级总开关 + Applications[bundleID] 级覆盖。默认 YES。
+// 列表占位自愈（F6）：只有 Applications[bundleID] 级开关。默认 YES。
 static NSString * const kPlaceholderHeal        = @"PlaceholderHealEnabled";
-static NSString * const kAdSkipLearnedToken    = @"AdSkipLearnedResetToken";
-static NSString * const kAdSkipLearnedTokens   = @"AdSkipLearnedResetTokens";
 static NSString * const FLEXingAdSkipPointsFile =
     @"com.github.devnoname120.flexing.adskippoints.plist";
 
@@ -40,11 +38,9 @@ NSString * const FLEXingAdSkipPointKeyOrientation   = @"ori";
 NSString * const FLEXingAdSkipPointKeyHits          = @"hits";
 NSString * const FLEXingAdSkipPointKeyChannel       = @"ch";
 NSString * const FLEXingAdSkipPointKeyTime          = @"ts";
-static NSString * const kAdSkipPointToken           = @"token";
-static NSString * const kAdSkipPointGlobalToken     = @"gtoken";
-// 阈值 >1e9 表示「清除时刻的 Unix 时间戳」，<=1e9 是升级前遗留的递增计数令牌。
-static const NSTimeInterval kAdSkipThresholdEpoch   = 1e9;
-// 实现在「统计」段；FLEXingAdSkipLearnedPoint 定义在它前面，先声明避免隐式声明。
+NSString * const FLEXingAdSkipPointKeyHistory       = @"hist";
+NSString * const FLEXingAdSkipPointKeyMemoryFires   = @"mf";
+// 实现在「位置记忆」段末；FLEXingAdSkipLearnedPoint 定义在它前面，先声明避免隐式声明。
 static NSDictionary<NSString *, NSDictionary *> *_adSkipAllRecords(void);
 
 // ─── 内部辅助 ─────────────────────────────────────────────────────────────────
@@ -222,15 +218,8 @@ FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void) {
         ? (FLEXingExplorerLoadTrigger)value.integerValue : FLEXingExplorerLoadTriggerWindowReady;
 }
 
-// ─── 启动广告备用跳过（跨进程共享）───────────────────────────────────────────
-// 默认关闭：我们识别到广告直接隐藏（主动、快）；AdSkip 式「等出现跳过控件再触发」
-// 慢一层，只作为可选备用路径，且绝不落盘成常驻规则。
-
-BOOL FLEXingGetAdSkipFallbackEnabled(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSNumber *value = preferences[kAdSkipFallback];
-    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : NO;
-}
+// ─── 启动广告备用跳过（按 App 开关，跨进程共享）───────────────────────────────
+// 它比「识别到广告直接隐藏」慢一层，只作为可选备用路径，且绝不落盘成常驻规则。
 
 NSNumber *FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return nil;
@@ -241,7 +230,6 @@ NSNumber *FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier) {
 BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
     NSNumber *override = FLEXingGetAdSkipFallbackOverride(bundleIdentifier);
     if (override) return override.boolValue;
-    if (FLEXingGetAdSkipFallbackEnabled()) return YES;
     // 2026-12-09（方案 §3「开关口径」）：外部情报库里有本 App 开屏预防条目的，
     // 「开屏处理」默认开；用户在单 App 设置里显式关闭（override=NO）仍然优先。
     return FLEXingExternalLexiconHasSplashRulesForBundle(bundleIdentifier);
@@ -250,8 +238,8 @@ BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
 // ─── 启动广告跳过位置记忆 ──────────────────────────────────────────────────────
 // 注入进程写不了共享 Preferences（见 FLEXingConfig.m 的 trace 落盘注释），因此记录
 // 落在目标 App 自己的数据容器 Library/Preferences 下——读写都在同一进程，永远可靠。
-// 管理 App 的「清除」不跨容器删文件，只递增共享 plist 里的重置令牌：目标 App 下次
-// 冷启动发现记录里的旧令牌 != 当前令牌，就当作失效丢弃并重新走识别。
+// 关闭单 App 开关时由管理 App 扫描全部容器文件删除该 App 的记录；不再有「清除时刻
+// 令牌」那套跨进程同步，记录生效与否只看坐标本身是否合法。
 
 static NSString *_adSkipContainerPath(void) {
     NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
@@ -261,49 +249,16 @@ static NSString *_adSkipContainerPath(void) {
             stringByAppendingPathComponent:FLEXingAdSkipPointsFile];
 }
 
-// 清除阈值。旧版写的是递增计数（0/1/2…），新版写的是清除时刻时间戳。
-static NSTimeInterval _adSkipGlobalThreshold(void) {
-    id v = FLEXingLoadPreferences()[kAdSkipLearnedToken];
-    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0.0;
-}
-
-static NSTimeInterval _adSkipAppThreshold(NSString *bundleID) {
-    NSDictionary *tokens = FLEXingLoadPreferences()[kAdSkipLearnedTokens];
-    if (![tokens isKindOfClass:NSDictionary.class]) return 0.0;
-    id v = tokens[bundleID];
-    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0.0;
-}
-
-/// 记录是否仍可用于抢跑：坐标合法 + 学习时间晚于最后一次清除。
-/// 2026-12-07 修复：旧版用「记录里的 token == 共享 plist 里的 token」判定，隐含
-/// 要求注入进程能读到共享配置。注入进程实际读不到/写入被拒，用户点过一次清除后
-/// 新记录永远带着旧 token，被判死 → 独立 App 里永远显示「未学习」。现在只比时间戳，
-/// 保存端不需要读任何共享配置；旧版计数型令牌与无 ts 的记录仍兼容。
-static BOOL _adSkipRecordValid(NSDictionary *rec, NSString *bundleID) {
+/// 记录是否仍可用于抢跑：只要最新坐标合法即可。历史点（hist）与记忆抢跑计数（mf）
+/// 由调用方自行解释，配置层不做淘汰。
+static BOOL _adSkipRecordValid(NSDictionary *rec) {
     if (![rec isKindOfClass:NSDictionary.class]) return NO;
     NSNumber *nx = rec[FLEXingAdSkipPointKeyNX];
     NSNumber *ny = rec[FLEXingAdSkipPointKeyNY];
     if (![nx respondsToSelector:@selector(doubleValue)] ||
         ![ny respondsToSelector:@selector(doubleValue)]) return NO;
     double x = nx.doubleValue, y = ny.doubleValue;
-    if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) return NO;
-
-    NSTimeInterval global = _adSkipGlobalThreshold();
-    NSTimeInterval app = _adSkipAppThreshold(bundleID);
-    id tsValue = rec[FLEXingAdSkipPointKeyTime];
-    NSTimeInterval ts = [tsValue respondsToSelector:@selector(doubleValue)]
-        ? [tsValue doubleValue] : 0.0;
-
-    if (global > kAdSkipThresholdEpoch || app > kAdSkipThresholdEpoch) {
-        // 有清除动作：必须是在那之后重新学到的坐标。
-        return ts > global && ts > app;
-    }
-    if (ts > 0.0) return YES;  // 旧版计数型阈值无法与时间戳比较，不把新记录判死
-    // 极老的升级前记录（无 ts）：退回 token 字段比较。
-    id t = rec[kAdSkipPointToken], gt = rec[kAdSkipPointGlobalToken];
-    double rt  = [t respondsToSelector:@selector(doubleValue)]  ? [t doubleValue]  : 0.0;
-    double rgt = [gt respondsToSelector:@selector(doubleValue)] ? [gt doubleValue] : 0.0;
-    return rt == app && rgt == global;
+    return x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0;
 }
 
 static NSDictionary *_adSkipSharedRecords(void) {
@@ -371,22 +326,19 @@ NSDictionary *FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier) {
     // 的容器没有。旧实现只查共享 plist + 本进程容器，导致独立 App 的单 App 设置页
     // 永远显示「未学习」（共享写入在沙盒里通常失败）。统一走全容器汇总。
     NSDictionary *rec = _adSkipAllRecords()[bundleIdentifier];
-    return _adSkipRecordValid(rec, bundleIdentifier) ? rec : nil;
+    return _adSkipRecordValid(rec) ? rec : nil;
 }
 
 BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *record) {
     if (bundleIdentifier.length == 0 || ![record isKindOfClass:NSDictionary.class]) return NO;
     NSMutableDictionary *rec = [record mutableCopy];
-    // 令牌字段仅为兼容旧版读取路径保留；新版有效性只看 ts，不依赖注入进程读共享配置。
-    rec[kAdSkipPointToken]       = @(_adSkipAppThreshold(bundleIdentifier));
-    rec[kAdSkipPointGlobalToken] = @(_adSkipGlobalThreshold());
     if (![rec[FLEXingAdSkipPointKeyTime] respondsToSelector:@selector(doubleValue)]) {
         rec[FLEXingAdSkipPointKeyTime] = @([NSDate date].timeIntervalSince1970);
     }
 
     // 只写本进程容器。绝不 read-modify-write 共享 plist：注入进程拿到的是旧快照，
-    // 一旦写成功会把管理 App 刚写入的清除阈值 / 其它配置整体覆盖回去，属于
-    // 「影响原有功能」。管理 App 现在会扫全部容器，共享表只作历史兼容读取。
+    // 一旦写成功会把管理 App 刚写入的配置整体覆盖回去，属于「影响原有功能」。
+    // 管理 App 现在会扫全部容器，共享表只作历史兼容读取。
     NSString *path = _adSkipContainerPath();
     if (path.length == 0) return NO;
     NSString *dir = [path stringByDeletingLastPathComponent];
@@ -402,38 +354,32 @@ BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *rec
     return YES;
 }
 
-static BOOL _adSkipClearLocalRecords(BOOL all, NSString *bundleID) {
-    NSString *path = _adSkipContainerPath();
-    if (!path) return NO;
-    if (all) return [@{ } writeToFile:path atomically:YES];
-    NSMutableDictionary *local = [_adSkipLocalRecords() mutableCopy];
-    if (!local || !local[bundleID]) return YES;
-    [local removeObjectForKey:bundleID];
-    return [local writeToFile:path atomically:YES];
-}
-
 BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return NO;
+    // 1) 共享表里的历史记录（旧版本写入路径）一并删掉，避免容器已删除、共享快照
+    //    却把旧坐标带回来。不是每条记录都还在共享表里，所以「本来就没有」不算失败。
     NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *tokens = [prefs[kAdSkipLearnedTokens] mutableCopy] ?: [NSMutableDictionary dictionary];
-    // 写「清除时刻」而不是递增计数：目标 App 冷启动学到的新记录 ts 必然更晚，
-    // 无需跨进程同步令牌就能自动变成有效记录。
-    tokens[bundleIdentifier] = @([NSDate date].timeIntervalSince1970);
-    prefs[kAdSkipLearnedTokens] = tokens;
-    NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy] ?: [NSMutableDictionary dictionary];
-    [shared removeObjectForKey:bundleIdentifier];
-    if (shared.count) prefs[kAdSkipLearnedPoints] = shared;
-    else [prefs removeObjectForKey:kAdSkipLearnedPoints];
-    _adSkipClearLocalRecords(NO, bundleIdentifier);
-    return _adSkipWriteShared(prefs);
-}
+    NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy];
+    BOOL sharedChanged = NO;
+    if ([shared isKindOfClass:NSMutableDictionary.class] && shared[bundleIdentifier]) {
+        [shared removeObjectForKey:bundleIdentifier];
+        sharedChanged = YES;
+        if (shared.count) prefs[kAdSkipLearnedPoints] = shared;
+        else [prefs removeObjectForKey:kAdSkipLearnedPoints];
+    }
+    BOOL ok = sharedChanged ? _adSkipWriteShared(prefs) : YES;
 
-BOOL FLEXingClearAllAdSkipLearnedPoints(void) {
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    prefs[kAdSkipLearnedToken] = @([NSDate date].timeIntervalSince1970);
-    [prefs removeObjectForKey:kAdSkipLearnedPoints];
-    _adSkipClearLocalRecords(YES, nil);
-    return _adSkipWriteShared(prefs);
+    // 2) 学习记录落在各 App 容器里：逐个容器文件删掉这个 bundle 的键。
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *path in FLEXingAppContainerPreferencePaths(FLEXingAdSkipPointsFile)) {
+        NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![file isKindOfClass:NSDictionary.class] || !file[bundleIdentifier]) continue;
+        NSMutableDictionary *mutable = [file mutableCopy];
+        [mutable removeObjectForKey:bundleIdentifier];
+        if (![mutable writeToFile:path atomically:YES]) ok = NO;
+        [fm setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:path error:nil];
+    }
+    return ok;
 }
 
 /// 启动广告跳过位置记忆的候选文件路径（本进程容器 / 全部容器）。
@@ -463,66 +409,6 @@ static NSDictionary<NSString *, NSDictionary *> *_adSkipAllRecords(void) {
         merge([NSDictionary dictionaryWithContentsOfFile:path]);
     }
     return all;
-}
-
-NSUInteger FLEXingAdSkipLearnedPointCount(void) {
-    NSUInteger count = 0;
-    NSDictionary *all = _adSkipAllRecords();
-    for (NSString *bundleID in all) {
-        if (_adSkipRecordValid(all[bundleID], bundleID)) count++;
-    }
-    return count;
-}
-
-NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier) {
-    NSDictionary *rec = FLEXingAdSkipLearnedPoint(bundleIdentifier);
-    if (!rec) {
-        // 区分「压根没学到」与「学到了但被清除 / 坐标非法」，避免用户以为功能没工作。
-        NSDictionary *raw = _adSkipAllRecords()[bundleIdentifier];
-        return raw ? @"未学习：发现已失效的旧坐标，下次成功跳过后自动记录"
-                   : @"未学习：下次成功跳过后自动记录坐标";
-    }
-    NSNumber *nx = rec[FLEXingAdSkipPointKeyNX], *ny = rec[FLEXingAdSkipPointKeyNY];
-    NSNumber *hits = rec[FLEXingAdSkipPointKeyHits], *ts = rec[FLEXingAdSkipPointKeyTime];
-    NSString *ch = rec[FLEXingAdSkipPointKeyChannel] ?: @"?";
-    static NSDateFormatter *fmt;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        fmt = [NSDateFormatter new];
-        fmt.dateFormat = @"MM-dd HH:mm";
-    });
-    NSString *when = ts ? [fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts.doubleValue]] : @"?";
-    return [NSString stringWithFormat:@"已学习：屏幕 %.0f%% × %.0f%% · 成功 %ld 次 · %@ · %@",
-            nx.doubleValue * 100, ny.doubleValue * 100,
-            (long)([hits respondsToSelector:@selector(integerValue)] ? hits.integerValue : 1),
-            ch, when];
-}
-
-/// 给设置页确认框用的只读自检：能扫到几份容器记录文件、本 App 那条是否找到 / 有效。
-/// 传 nil 时只报全局统计。用于「成功跳过却显示未学习」时快速分辨写入失败与读取失败。
-NSString *FLEXingAdSkipLearnedPointDiagnostics(NSString * _Nullable bundleIdentifier) {
-    NSUInteger files = 0, readable = 0;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    for (NSString *path in _adSkipContainerPaths()) {
-        if (![fm fileExistsAtPath:path]) continue;
-        files++;
-        if ([NSDictionary dictionaryWithContentsOfFile:path]) readable++;
-    }
-    NSDictionary *shared = _adSkipSharedRecords();
-    NSMutableString *report = [NSMutableString stringWithFormat:
-        @"容器记录文件：%lu 份（可读 %lu 份）\n共享配置记录：%lu 条",
-        (unsigned long)files, (unsigned long)readable, (unsigned long)shared.count];
-    if (bundleIdentifier.length > 0) {
-        NSDictionary *raw = _adSkipAllRecords()[bundleIdentifier];
-        NSString *state = !raw ? @"未找到"
-            : (_adSkipRecordValid(raw, bundleIdentifier) ? @"已找到且有效"
-                                                        : @"已找到但已失效（清除时间晚于学习时间 / 坐标非法）");
-        [report appendFormat:@"\n本 App 记录：%@", state];
-        if (!raw) {
-            [report appendString:@"\n若刚成功跳过仍是「未找到」，请回传目标 App 诊断页里的 adskip.learned.save 记录。"];
-        }
-    }
-    return report;
 }
 
 // ─── 自定义域名拦截名单 ───────────────────────────────────────────────────────
@@ -615,13 +501,12 @@ BOOL FLEXingSaveDefaultExplorerLoadTrigger(FLEXingExplorerLoadTrigger trigger) {
     return _saveRootKey(kDefaultLoadTrigger, @(trigger));
 }
 
-BOOL FLEXingSaveAdSkipFallbackEnabled(BOOL enabled) {
-    return _saveRootKey(kAdSkipFallback, @(enabled));
-}
-
 BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled) {
     if (bundleIdentifier.length == 0) return NO;
-    return _saveBundleKey(bundleIdentifier, kAdSkipFallback, @(enabled));
+    BOOL ok = _saveBundleKey(bundleIdentifier, kAdSkipFallback, @(enabled));
+    // 关闭即清除：不留旧坐标给下次冷启动，重新打开时从识别开始重新学习。
+    if (!enabled) FLEXingClearAdSkipLearnedPoint(bundleIdentifier);
+    return ok;
 }
 
 BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier) {
@@ -650,15 +535,8 @@ BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier) {
 }
 
 // ─── 列表占位自愈（F6）───────────────────────────────────────────────────────
-// 与「启动广告备用跳过」同一套开关形态：root 总开关 + 单 App 覆盖。
-// 唯一区别是默认值：自愈默认开启（未设置视为 YES），因为它的触发前提是
+// 只有单 App 开关，没有全局总开关。未设置时默认开启，因为它的触发前提是
 // 「整行确实什么都看不到」，收掉这行不会丢失任何用户可见内容。
-
-BOOL FLEXingGetPlaceholderHealEnabled(void) {
-    NSDictionary *preferences = FLEXingLoadPreferences();
-    NSNumber *value = preferences[kPlaceholderHeal];
-    return [value respondsToSelector:@selector(boolValue)] ? value.boolValue : YES;
-}
 
 NSNumber *FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return nil;
@@ -668,12 +546,7 @@ NSNumber *FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier) {
 
 BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier) {
     NSNumber *override = FLEXingGetPlaceholderHealOverride(bundleIdentifier);
-    if (override) return override.boolValue;
-    return FLEXingGetPlaceholderHealEnabled();
-}
-
-BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled) {
-    return _saveRootKey(kPlaceholderHeal, @(enabled));
+    return override ? override.boolValue : YES;
 }
 
 BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled) {

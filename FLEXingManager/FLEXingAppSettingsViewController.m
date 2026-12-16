@@ -80,14 +80,9 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 @property (nonatomic, assign) FLEXingHookEngine cachedHookEngine;
 @property (nonatomic, assign) FLEXingExplorerLoadTrigger cachedLoadTrigger;
 @property (nonatomic, copy) NSNumber *cachedAdSkipOverride;
-@property (nonatomic, assign) BOOL cachedAdSkipGlobalOn;
 @property (nonatomic, assign) BOOL cachedAdSkipEffectiveOn;
 @property (nonatomic, copy) NSNumber *cachedHealOverride;
-@property (nonatomic, assign) BOOL cachedHealGlobalOn;
 @property (nonatomic, assign) BOOL cachedHealEffectiveOn;
-/// 学习坐标摘要在进入页面时算一次：读取会扫全部 App 数据容器，不能放在 cellForRow 里
-/// 让每次滚动都重扫。清除后主动重算。
-@property (nonatomic, copy) NSString *adSkipLearnedSummary;
 // 批量选择
 @property (nonatomic, strong) UIBarButtonItem *selectBarButton;
 @property (nonatomic, strong) UIBarButtonItem *doneBarButton;
@@ -195,8 +190,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
     [self updateStateControlAppearance];
-    // 学习摘要 / 命中统计都要扫目标 App 容器，放后台算，避免进入页面时卡顿。
-    [self loadAdSkipLearnedSummaryAsync];
     [self refreshLaunchSettingsCache];
 
     // 容器规则导入已由 AppDelegate 的 Darwin 通知统一处理，这里只回读共享文件。
@@ -321,19 +314,23 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     self.cachedLoadTrigger = FLEXingGetExplorerLoadTrigger(bundleID);
 
     self.cachedAdSkipOverride = FLEXingGetAdSkipFallbackOverride(bundleID);
-    self.cachedAdSkipGlobalOn = FLEXingGetAdSkipFallbackEnabled();
     self.cachedAdSkipEffectiveOn = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
 
     self.cachedHealOverride = FLEXingGetPlaceholderHealOverride(bundleID);
-    self.cachedHealGlobalOn = FLEXingGetPlaceholderHealEnabled();
     self.cachedHealEffectiveOn = FLEXingIsPlaceholderHealEnabledForBundle(bundleID);
 }
 
 - (void)adSkipFallbackSwitchChanged:(UISwitch *)sender {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
+    // 关闭时 FLEXingSaveAdSkipFallbackOverride 会顺带清除本 App 已学习的位置。
     FLEXingSaveAdSkipFallbackOverride(bundleID, sender.isOn);
     [self refreshLaunchSettingsCache];
+    [self reloadLaunchRowIfVisible:2];
+    if (!sender.isOn) {
+        [self showAlertWithTitle:@"已关闭备用跳过"
+                         message:@"已同时清除本 App 已学习的位置，下次打开时从识别开始重新学习。"];
+    }
 }
 
 - (void)placeholderHealSwitchChanged:(UISwitch *)sender {
@@ -341,49 +338,16 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     if (bundleID.length == 0) return;
     FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
     [self refreshLaunchSettingsCache];
+    [self reloadLaunchRowIfVisible:3];
 }
 
-/// 读取「已学习的跳过位置」摘要会扫描全部 App 容器，必须放后台，避免进入页面卡顿。
-- (void)loadAdSkipLearnedSummaryAsync {
-    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    if (bundleID.length == 0) return;
-
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSString *summary = FLEXingAdSkipLearnedPointSummary(bundleID);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            if ([strongSelf.adSkipLearnedSummary isEqualToString:summary]) return;
-            strongSelf.adSkipLearnedSummary = summary;
-            if (!strongSelf.isViewLoaded) return;
-            NSIndexPath *indexPath =
-                [NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch];
-            if (![strongSelf.tableView cellForRowAtIndexPath:indexPath]) return;
-            [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath]
-                                        withRowAnimation:UITableViewRowAnimationNone];
-        });
-    });
-}
-
-- (void)confirmClearLearnedPoint {
-    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
-    if (bundleID.length == 0) return;
-    NSString *message = [NSString stringWithFormat:
-        @"%@\n\n%@\n\n清除后本 App 的旧坐标立即失效，下次冷启动重新走识别并自动记录新位置。识别成功会自动校准，通常无需手动清除。",
-        FLEXingAdSkipLearnedPointSummary(bundleID),
-        FLEXingAdSkipLearnedPointDiagnostics(bundleID)];
-    __weak typeof(self) weakSelf = self;
-    FLEXingShowConfirm(@"清除本 App 跳过位置", message, @"清除", @"取消", YES, ^{
-        BOOL ok = FLEXingClearAdSkipLearnedPoint(bundleID);
-        weakSelf.adSkipLearnedSummary = FLEXingAdSkipLearnedPointSummary(bundleID);
-        [weakSelf.tableView reloadRowsAtIndexPaths:
-            @[[NSIndexPath indexPathForRow:3 inSection:FLEXingAppSettingsSectionLaunch]]
-                                  withRowAnimation:UITableViewRowAnimationNone];
-        [weakSelf showAlertWithTitle:ok ? @"已清除" : @"清除失败"
-                             message:ok ? @"请从后台彻底退出本 App，重新冷启动后会自动重新识别并记录。"
-                                        : @"写入共享配置失败，请检查偏好设置目录权限后重试。"];
-    });
+/// 开关拨动后刷新那一行的副标题（本 App / 默认），不影响整页其它行。
+- (void)reloadLaunchRowIfVisible:(NSInteger)row {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForRow:row
+                                                inSection:FLEXingAppSettingsSectionLaunch];
+    if (![self.tableView cellForRowAtIndexPath:indexPath]) return;
+    [self.tableView reloadRowsAtIndexPaths:@[indexPath]
+                          withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)textViewDidEndEditing:(UITextView *)textView {
@@ -892,8 +856,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return 1;
         case FLEXingAppSettingsSectionLaunch: {
-            // 0 引擎 / 1 加载时机 / 2 备用跳过 / 3 清除跳过位置 / 4 列表占位自愈
-            return 5;
+            // 0 引擎 / 1 加载时机 / 2 备用跳过（开启即自动学习）/ 3 列表占位自愈
+            return 4;
         }
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
@@ -988,10 +952,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         } else if (indexPath.row == 2) {
             cell.textLabel.text = @"启动广告备用跳过";
             cell.detailTextLabel.text = self.cachedAdSkipOverride
-                ? [NSString stringWithFormat:@"本 App 覆盖：%@",
+                ? [NSString stringWithFormat:@"本 App：%@ · 自动学习",
                    self.cachedAdSkipOverride.boolValue ? @"开启" : @"关闭"]
-                : [NSString stringWithFormat:@"跟随全局默认：%@",
-                   self.cachedAdSkipGlobalOn ? @"开启" : @"关闭"];
+                : [NSString stringWithFormat:@"默认：%@ · 自动学习",
+                   self.cachedAdSkipEffectiveOn ? @"开启" : @"关闭"];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             if (!self.adSkipFallbackSwitch) {
                 self.adSkipFallbackSwitch = [[UISwitch alloc] init];
@@ -1002,17 +966,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             self.adSkipFallbackSwitch.on = self.cachedAdSkipEffectiveOn;
             cell.accessoryView = self.adSkipFallbackSwitch;
         } else if (indexPath.row == 3) {
-            cell.textLabel.text = @"清除本 App 跳过位置";
-            cell.detailTextLabel.text = self.adSkipLearnedSummary ?: @"读取中…";
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 4) {
             cell.textLabel.text = @"列表占位自愈";
             cell.detailTextLabel.text = self.cachedHealOverride
-                ? [NSString stringWithFormat:@"本 App 覆盖：%@",
+                ? [NSString stringWithFormat:@"本 App：%@",
                    self.cachedHealOverride.boolValue ? @"开启" : @"关闭"]
-                : [NSString stringWithFormat:@"跟随全局默认：%@",
-                   self.cachedHealGlobalOn ? @"开启" : @"关闭"];
+                : [NSString stringWithFormat:@"默认：%@",
+                   self.cachedHealEffectiveOn ? @"开启" : @"关闭"];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             if (!self.placeholderHealSwitch) {
                 self.placeholderHealSwitch = [[UISwitch alloc] init];
@@ -1190,16 +1149,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 2) {
         [self showAlertWithTitle:@"启动广告备用跳过"
-                         message:@"默认跟随全局总开关，可在此按 App 单独覆盖。\n\n开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描；确认跳过后会记住按钮坐标，下次启动在广告刚出现时按记忆抢跑点击一次，识别通道仍全程兜底，成功后自动校准。\n\n不落盘为常驻规则。"];
+                         message:@"本 App 开关，没有全局总开关。\n\n开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描；同时默认自动学习跳过按钮位置：\n· 位置几乎不变：记忆与识别交替（连续 3 次记忆后走 1 次识别核对）；\n· 位置隔几次变一次：按历史找 2~4 的周期并预测下一个位置；\n· 找不到规律：只用识别，不按记忆盲点。\n\n关闭开关会自动清除本 App 已学习的位置。不落盘为常驻规则。"];
         return;
     }
     if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 3) {
-        [self confirmClearLearnedPoint];
-        return;
-    }
-    if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 4) {
         [self showAlertWithTitle:@"列表占位自愈"
-                         message:@"默认跟随全局总开关。开启后，广告被隐藏后剩下的空白行会自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原。\n\n关闭后只隐藏广告本身，不再回收它占用的空白。"];
+                         message:@"本 App 开关，没有全局总开关，未设置时默认开启。开启后，广告被隐藏后剩下的空白行会自动按「整行确实什么都看不到」识别并在尺寸层收掉（表格自适应行高 / 列表 self-sizing / IGListKit 都适用），内容一出现即自动还原。\n\n关闭后只隐藏广告本身，不再回收它占用的空白。"];
         return;
     }
     if (indexPath.section != FLEXingAppSettingsSectionRules || self.rules.count == 0) return;

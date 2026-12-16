@@ -68,28 +68,32 @@ FLEXingExplorerLoadTrigger FLEXingGetExplorerLoadTrigger(NSString *bundleIdentif
 FLEXingHookEngine FLEXingGetDefaultHookEngine(void);
 FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void);
 
-/// 启动/插屏广告「备用跳过」总开关（默认 NO）：开启后，冷启动 10 秒内跳过文字一出现
-/// 即通过 UIKit 事件钩子拦截，另有每 0.3 秒一次有界兜底扫描（最多 33 次，命中即停）；
-/// 全局探索清扫
-/// 启动/插屏广告时也先尝试跳过，失败再隐藏遮罩。关闭时直接隐藏（更快更稳）。
-/// 这是 AdSkip 式「识别到可跳过才触发跳过」的慢一层备用方案，不会落盘成常驻规则。
-BOOL FLEXingGetAdSkipFallbackEnabled(void);
-BOOL FLEXingSaveAdSkipFallbackEnabled(BOOL enabled);
+// 启动/插屏广告「备用跳过」：只有单 App 开关，没有全局总开关。
+// 开启后，冷启动 10 秒内跳过文字一出现即通过 UIKit 事件钩子拦截，另有每 0.3 秒一次
+// 有界兜底扫描（最多 33 次，命中即停）；全局探索清扫启动/插屏广告时也先尝试跳过，
+// 失败再隐藏遮罩。关闭时直接隐藏（更快更稳）。不会落盘成常驻规则。
+//
+// 开关即「自动学习」总闸：开启期间每次确认跳过都会记录坐标并按下面的策略自动纠错，
+// 关闭时自动清除本 App 已学习的位置，不留旧坐标给下次冷启动。
 
-/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
+/// 单个 App 的覆盖值（未设置返回 nil）。未设置时按外部情报库的开屏条目决定默认值。
 NSNumber * _Nullable FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier);
+/// 保存单 App 开关；传 NO 会同时清除该 App 已学习的位置（关闭即清除）。
 BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier);
 BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier);
 
-// ─── 启动广告跳过「位置记忆」（跨进程：目标 App 容器写入 + 共享重置令牌）─────────
-// 识别成功一次后把跳过按钮的归一化屏幕坐标记下来；下次启动在广告刚出现时按记忆坐标
-// 抢跑点击一次，识别通道仍全程兜底，成功后自动校准新坐标，位置变动可自愈。
+// ─── 启动广告跳过「位置记忆」（跨进程：目标 App 容器写入）─────────────────────
+// 开关打开期间默认自动学习：每次确认跳过都把坐标追加到历史点位；下次冷启动按历史
+// 自动判断——
+//   · 位置几乎不变：记忆与识别交替（连续 3 次记忆后强制走 1 次识别核对），一直不变
+//     就以记忆为主，识别兜底；
+//   · 位置隔几次变一次：用历史点找周期（2/3/4）并预测下一个位置；
+//   · 找不到规律：只用识别，不再按记忆盲点。
+// 识别成功会自动把新坐标追加进历史，所以位置漂移能自愈；关闭单 App 开关即清除记录。
 // 注入进程写不了共享 Preferences（见 FLEXingConfig.m），所以记录只落在目标 App 自己的
 // 数据容器里；管理 App 有 no-sandbox 权限，读写统一扫描全部容器（与 FLEXingRuleStore
 // 容器镜像同一套发现逻辑）。注入进程绝不回写共享 plist，避免覆盖管理 App 的配置。
-// 清除动作发生在管理 App，只在共享 plist 记一个「清除时刻时间戳」：记录的 ts 早于它
-// 就失效，不依赖注入进程能否读到共享配置，也无需跨容器删文件。
 
 extern NSString * const FLEXingAdSkipPointKeyNX;             // 归一化 x（0~1）
 extern NSString * const FLEXingAdSkipPointKeyNY;             // 归一化 y（0~1）
@@ -99,23 +103,19 @@ extern NSString * const FLEXingAdSkipPointKeyOrientation;   // 学习时 statusB
 extern NSString * const FLEXingAdSkipPointKeyHits;          // 累计确认成功次数
 extern NSString * const FLEXingAdSkipPointKeyChannel;      // 最后成功的触发通道
 extern NSString * const FLEXingAdSkipPointKeyTime;         // 最后更新时间戳
+extern NSString * const FLEXingAdSkipPointKeyHistory;      // 最近成功点位列表（最多 12 条）
+extern NSString * const FLEXingAdSkipPointKeyMemoryFires;  // 连续记忆抢跑次数（自动纠错用）
 
-/// 取出仍有效的记忆记录；被清除 / 学习时间早于清除时刻 / 坐标非法时返回 nil。
+/// 取出仍有效的记忆记录；坐标非法时返回 nil。
 /// 管理 App 下会扫全部 App 数据容器，注入进程下只扫本进程容器 + 共享历史记录。
 NSDictionary * _Nullable FLEXingAdSkipLearnedPoint(NSString *bundleIdentifier);
 
-/// 保存或校准一次成功点击。record 需含 nx/ny/sw/sh/ori/hits/ch/ts；ts 由本函数兜底补齐。
-/// 只写本进程容器（注入进程唯一保证可写的位置），不碰共享 plist。
+/// 保存或校准一次成功点击。record 需含 nx/ny/sw/sh/ori/hits/ch/ts（hist/mf 可选）；
+/// ts 由本函数兜底补齐。只写本进程容器（注入进程唯一保证可写的位置），不碰共享 plist。
 BOOL FLEXingSaveAdSkipLearnedPoint(NSString *bundleIdentifier, NSDictionary *record);
 
-/// 清除：写入「清除时刻时间戳」（单 App / 全局两级），并清掉共享历史记录。
+/// 清除该 App 的学习记录：从所有可见容器的记录文件里删掉这个 bundleID 的键。
 BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier);
-BOOL FLEXingClearAllAdSkipLearnedPoints(void);
-
-/// 供设置页展示：有效记忆数量、单 App 的可读摘要、容器扫描自检（bundleID 传 nil 只看全局）。
-NSUInteger FLEXingAdSkipLearnedPointCount(void);
-NSString *FLEXingAdSkipLearnedPointSummary(NSString *bundleIdentifier);
-NSString *FLEXingAdSkipLearnedPointDiagnostics(NSString * _Nullable bundleIdentifier);
 
 // ─── 自定义域名拦截名单（跨进程共享）────────────────────────────────────────────
 // 与规则里的 BlockAdHosts 完全独立：必须用户显式开启并显式添加域名才生效。
@@ -134,11 +134,8 @@ NSString * _Nullable FLEXingNormalizeBlockedHost(NSString *raw);
 // 不可见」且这行仍占着 ≥24pt 高度，就在尺寸层把这一行收掉（self-sizing 两条
 // 通用入口），并记住「这类 cell 需要自愈」，下次启动直接接管。
 // 每次判定都实时重算，普通行内容一出现就自动还原，所以不会污染正常条目。
-// 默认开启：触发前提是「整行确实什么都看不到」，用户没有信息损失。
-BOOL FLEXingGetPlaceholderHealEnabled(void);
-BOOL FLEXingSavePlaceholderHealEnabled(BOOL enabled);
-
-/// 单个 App 的覆盖值（未设置返回 nil）。有效值优先级：App 覆盖 > 总开关 > NO。
+// 只有单 App 开关、没有全局总开关；未设置时默认开启（触发前提是「整行确实什么都
+// 看不到」，用户没有信息损失）。
 NSNumber * _Nullable FLEXingGetPlaceholderHealOverride(NSString *bundleIdentifier);
 BOOL FLEXingSavePlaceholderHealOverride(NSString *bundleIdentifier, BOOL enabled);
 BOOL FLEXingIsPlaceholderHealEnabledForBundle(NSString *bundleIdentifier);
