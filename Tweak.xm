@@ -18,6 +18,7 @@
 #import "Patches/FLEXingRuleBridge.h"
 #import "Patches/FLEXingRuleStore.h"
 #import "Patches/FLEXingLaunchGuard.h"
+#import "Patches/FLEXingLaunchAdTerminator.h"
 #import "Patches/FLEXingLazyLoadController.h"
 #import "Patches/FLEXingViewEngine.h"
 #import <rootless.h>
@@ -309,6 +310,89 @@ extern "C" void FLEXingFLEXUIDidBecomeAvailable(void) {
     }
 }
 
+// ─── 启动广告窗口压制：保证 FLEX 功能栏始终可点 ───────────────────────────────
+// FLEXWindow 的层级固定为 UIWindowLevelAlert - 1。部分 App 的开屏广告会单独建一个
+// 高层级 UIWindow（例如 QMAd.YYSplashWindow / QMAppAd.QMSplashWindow），层级高于
+// FLEXWindow，于是「广告盖住功能栏、点哪里都落到广告窗口」。
+// 不移除、不隐藏广告（避免打断 App 自己的开屏流程），只把这类窗口压到 FLEXWindow
+// 之下；FLEX 窗口除工具栏外是透明的，广告其余区域仍能正常收到点击。
+// 只在 FLEX 面板真的显示过之后才记录窗口（weak），避免为了查层级提前创建
+// FLEXExplorerViewController / 工具栏。
+static __weak UIWindow *gFLEXingFLEXWindow = nil;
+
+static UIWindow *FLEXingCurrentFLEXWindow(void) {
+    UIWindow *window = gFLEXingFLEXWindow;
+    if (!window || window.hidden || window.alpha < 0.01) return nil;
+    return window;
+}
+
+/// 是否「启动广告 / 启动页」窗口。FLEX 自己的窗口和系统窗口（状态栏、键盘、
+/// 文本特效等）一律跳过，避免把面板和系统 UI 也压下去。
+static BOOL FLEXingWindowLooksLikeLaunchAd(UIWindow *window) {
+    if (!window) return NO;
+    NSString *className = NSStringFromClass(object_getClass(window)) ?: @"";
+    if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"UI"] ||
+        [className hasPrefix:@"_UI"] || [className hasPrefix:@"NS"]) return NO;
+    if (FLEXingLaunchAdTerminatorClassLooksLaunch(className)) return YES;
+
+    // 部分 SDK 用普通 UIWindow + 开屏 VC：再看根 VC / 最上层 modal 的类名。
+    UIViewController *root = window.rootViewController;
+    if (root) {
+        if (FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(object_getClass(root)) ?: @"")) return YES;
+        UIViewController *top = root;
+        NSInteger guard = 0;
+        while (top.presentedViewController && guard++ < 4) top = top.presentedViewController;
+        if (top != root &&
+            FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(object_getClass(top)) ?: @"")) return YES;
+    }
+
+    // 普通 UIWindow + 广告子视图：只看窗口最上面几层（预算 24 个视图），
+    // 命中开屏 / 广告类名就当作广告窗口，避免整窗全量遍历。
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSInteger budget = 24;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if (![view isKindOfClass:UIWindow.class]) {
+            NSString *viewClassName = NSStringFromClass(object_getClass(view)) ?: @"";
+            if (FLEXingLaunchAdTerminatorClassLooksLaunch(viewClassName)) return YES;
+        }
+        NSArray<UIView *> *subviews = view.subviews;
+        NSUInteger start = subviews.count > 6 ? subviews.count - 6 : 0;
+        for (NSUInteger i = subviews.count; i > start; i--) {
+            [stack addObject:subviews[i - 1]];
+        }
+    }
+    return NO;
+}
+
+static void FLEXingDemoteLaunchAdWindowAboveFLEX(UIWindow *window) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ FLEXingDemoteLaunchAdWindowAboveFLEX(window); });
+        return;
+    }
+    if (!initialized || isFLEXingManagerProcess() || !window) return;
+
+    UIWindow *flexWindow = FLEXingCurrentFLEXWindow();
+    if (!flexWindow || flexWindow == window) return;
+    if (flexWindow.hidden || flexWindow.alpha < 0.01) return;
+    if (window.hidden || window.alpha < 0.01) return;
+    if (window.windowLevel < flexWindow.windowLevel) return;
+    if (!FLEXingWindowLooksLikeLaunchAd(window)) return;
+
+    CGFloat originalLevel = window.windowLevel;
+    window.windowLevel = flexWindow.windowLevel - 1.0;
+    HBLogInfo(@"[FlexPatch] 启动广告窗口 %@ 层级 %.1f → %.1f，保持在 FLEX 之下",
+              NSStringFromClass(object_getClass(window)) ?: @"?",
+              (double)originalLevel, (double)window.windowLevel);
+}
+
+static void FLEXingDemoteLaunchAdWindowsAboveFLEX(void) {
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        FLEXingDemoteLaunchAdWindowAboveFLEX(window);
+    }
+}
+
 %group FLEXingUI
 %hook UIWindow
 - (BOOL)_shouldCreateContextAsSecure {
@@ -340,12 +424,41 @@ extern "C" void FLEXingFLEXUIDidBecomeAvailable(void) {
     // App 的字体、甚至整块透明。面板窗口成为 key 时统一一次整棵视图树，之后
     // 新建的视图由 UIView.didMoveToWindow 的兜底逐点补齐。
     if (isFLEXWindow) {
+        gFLEXingFLEXWindow = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             FLEXingApplyUniformAppearanceToFLEXWindow(self);
         });
+        // 面板先出现、广告后出现时（或广告窗口已经存在）统一压一次。
+        FLEXingDemoteLaunchAdWindowsAboveFLEX();
+    } else {
+        // 广告窗口自己成为 key：把它压到 FLEX 之下，避免盖住功能栏。
+        FLEXingDemoteLaunchAdWindowAboveFLEX(self);
     }
 
     FLEXingAttachEntryGestureToWindowIfNeeded(self);
+}
+
+// 部分开屏窗口先 makeKeyAndVisible、之后才设置 windowLevel；两个入口都检查一次。
+- (void)makeKeyAndVisible {
+    %orig;
+    FLEXingDemoteLaunchAdWindowAboveFLEX(self);
+}
+
+- (void)setWindowLevel:(UIWindowLevel)windowLevel {
+    %orig;
+    FLEXingDemoteLaunchAdWindowAboveFLEX(self);
+}
+
+// FLEX 面板只是 hidden = NO 显示出来时不会成为 key window，必须在这里记录窗口。
+- (void)setHidden:(BOOL)hidden {
+    %orig;
+    if (hidden) return;
+    if (FLEXingIsFLEXWindow(self)) {
+        gFLEXingFLEXWindow = self;
+        FLEXingDemoteLaunchAdWindowsAboveFLEX();
+    } else {
+        FLEXingDemoteLaunchAdWindowAboveFLEX(self);
+    }
 }
 %end
 
@@ -432,6 +545,32 @@ extern "C" void FLEXingFLEXUIDidBecomeAvailable(void) {
     UIWindow *window = self.window;
     if (!FLEXingIsFLEXWindow(window)) return;
     if (isFLEXingManagerProcess()) return;
+
+    // 少数开屏广告不是独立窗口，而是把广告视图直接加到「当前 keyWindow」上；
+    // FLEX 面板打开时 keyWindow 就是 FLEX 窗口，广告会盖在功能栏之上并抢走点击。
+    // 把它降到 FLEX 根视图之下 / 根视图最底层：广告仍然显示，功能栏保持可点。
+    UIViewController *rootVC = window.rootViewController;
+    UIView *rootView = rootVC.viewIfLoaded;
+    if (rootView && self != rootView) {
+        BOOL onWindow = (self.superview == window);
+        BOOL inRootView = (self.superview == rootView);
+        if (onWindow || inRootView) {
+            NSString *viewClassName = NSStringFromClass(object_getClass(self)) ?: @"";
+            if (FLEXingLaunchAdTerminatorClassLooksLaunch(viewClassName)) {
+                if (onWindow) {
+                    NSInteger selfIndex = [window.subviews indexOfObject:self];
+                    NSInteger rootIndex = [window.subviews indexOfObject:rootView];
+                    if (selfIndex != NSNotFound && rootIndex != NSNotFound && selfIndex > rootIndex) {
+                        [window insertSubview:self belowSubview:rootView];
+                        HBLogInfo(@"[FlexPatch] 广告视图 %@ 被压到 FLEX 面板之下", viewClassName);
+                    }
+                } else if ([rootView.subviews indexOfObject:self] > 0) {
+                    [rootView insertSubview:self atIndex:0];
+                    HBLogInfo(@"[FlexPatch] 广告视图 %@ 被压到 FLEX 根视图最底层", viewClassName);
+                }
+            }
+        }
+    }
 
     if ([self isKindOfClass:[UINavigationBar class]]) {
         FLEXingStyleNavigationBar((UINavigationBar *)self);

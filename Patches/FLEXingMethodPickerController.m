@@ -66,6 +66,13 @@
 @implementation _FLEXingPickerDisplayRow
 @end
 
+/// 搜索范围：只搜类 / 类和方法一起搜 / 只搜方法。
+typedef NS_ENUM(NSInteger, FLEXingPickerSearchMode) {
+    FLEXingPickerSearchModeClass    = 0,   // 只显示类
+    FLEXingPickerSearchModeCombined = 1,   // 类 + 方法（默认，保持旧行为）
+    FLEXingPickerSearchModeMethod   = 2,   // 只显示方法
+};
+
 // 常见关键词（如 view）能命中几千个类，整棵树会长到几万行：限制展示规模。
 static const NSUInteger kFLEXingPickerMaxGroups = 200;
 static const NSUInteger kFLEXingPickerMaxMethodsPerClass = 40;
@@ -176,7 +183,8 @@ static void FLEXingPickerResetCellTypography(UITableViewCell *cell) {
 static void FLEXingPickerDecorateMethodCell(UITableViewCell *cell,
                                             _FLEXingMethodEntry *entry,
                                             NSUInteger builtCount,
-                                            BOOL showScopePrefix) {
+                                            BOOL showScopePrefix,
+                                            NSString * _Nullable ownerClassName) {
     FLEXingReturnGroup group = [FLEXingTypeEncoding returnGroupForTypeEncoding:entry.typeEncoding];
     UIColor *groupColor = [FLEXingTypeEncoding colorForReturnGroup:group];
     NSString *keyHint = [FLEXingTypeEncoding keyMethodHintForSelector:entry.selectorName
@@ -202,6 +210,11 @@ static void FLEXingPickerDecorateMethodCell(UITableViewCell *cell,
     UIFont *typeFont = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     UIFont *monoFont = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     NSMutableAttributedString *detail = [NSMutableAttributedString new];
+    // 方法模式没有类行做分组，直接在副标题最前面写类名，避免同名方法分不清归属。
+    if (ownerClassName.length > 0) {
+        FLEXingPickerAppend(detail, [ownerClassName stringByAppendingString:@"  "],
+                            monoFont, UIColor.secondaryLabelColor);
+    }
     if (keyHint) {
         FLEXingPickerAppend(detail, [NSString stringWithFormat:@"★ 疑似关键·%@  ", keyHint],
                             tagFont, UIColor.systemOrangeColor);
@@ -301,6 +314,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
 @property (nonatomic, strong) NSArray<_FLEXingPickerGroup *> *groups;    // 有查询时的搜索树
 @property (nonatomic, strong) NSArray<_FLEXingPickerDisplayRow *> *rows; // 扁平化后的展示行
 @property (nonatomic, assign) BOOL treeMode;          // YES = 正在展示类 / 方法树
+@property (nonatomic, assign) FLEXingPickerSearchMode searchMode; // 类 / 组合 / 方法
+@property (nonatomic, assign) BOOL methodSearchAwaitingQuery; // 方法模式空查询：提示先输入关键词
 @property (nonatomic, assign) BOOL searchPending;     // 后台搜索进行中
 @property (nonatomic, assign) BOOL resultsTruncated;
 @property (nonatomic, assign) NSUInteger searchGeneration;
@@ -372,6 +387,12 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     _searchController.hidesNavigationBarDuringPresentation = NO;
     _searchController.searchBar.placeholder = @"类名 / 方法名搜索（空格分层）";
     _searchController.searchBar.delegate = self;
+    // 搜索范围：类 / 组合 / 方法。默认「组合」保持旧行为（输入即同时搜类和方法）。
+    _searchController.searchBar.scopeButtonTitles = @[@"类", @"组合", @"方法"];
+    _searchController.searchBar.selectedScopeButtonIndex = FLEXingPickerSearchModeCombined;
+    _searchController.searchBar.showsScopeBar = YES;
+    self.searchMode = FLEXingPickerSearchModeCombined;
+    [self _syncSearchBarPlaceholder];
     self.navigationItem.searchController = _searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
@@ -593,7 +614,28 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     });
 }
 
-// ─── UISearchResultsUpdating ──────────────────────────────────────────────────
+// ─── UISearchResultsUpdating / UISearchBarDelegate ────────────────────────────
+
+/// 占位文案跟随搜索范围，提示当前会搜什么。
+- (void)_syncSearchBarPlaceholder {
+    NSString *placeholder = @"类名 / 方法名搜索（空格分层）";
+    if (self.searchMode == FLEXingPickerSearchModeClass) {
+        placeholder = @"搜索类名";
+    } else if (self.searchMode == FLEXingPickerSearchModeMethod) {
+        placeholder = @"搜索方法名（空格分层）";
+    }
+    self.searchController.searchBar.placeholder = placeholder;
+}
+
+- (void)searchBar:(UISearchBar *)searchBar selectedScopeButtonIndexDidChange:(NSInteger)selectedScope {
+    FLEXingPickerSearchMode mode = (FLEXingPickerSearchMode)selectedScope;
+    if (mode == self.searchMode) return;
+    self.searchMode = mode;
+    [self _syncSearchBarPlaceholder];
+    // 切换范围后旧选择可能落在不可选 / 已消失的行上，先退出批量态。
+    if (self.tableView.editing) [self _exitBatchMode];
+    [self updateSearchResultsForSearchController:self.searchController];
+}
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc {
     NSArray<NSString *> *tokens = [FLEXingPathSearch tokensForQuery:sc.searchBar.text];
@@ -602,20 +644,26 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     self.searchGeneration += 1;
 
     if (tokens.count == 0) {
-        // 空查询维持老行为：纯类名列表，点击进入该类完整方法列表。
-        // 类列表没有可选方法，直接退出批量态，避免勾选框挂在不可选的行上。
+        // 空查询：类 / 组合维持纯类名列表；方法模式无法枚举全量方法，只提示输入。
         if (self.tableView.editing) [self _exitBatchMode];
-        self.treeMode = NO;
         self.groups = @[];
         self.rows = nil;
         self.searchPending = NO;
         self.resultsTruncated = NO;
         self.batchItem.enabled = NO;
+        if (self.searchMode == FLEXingPickerSearchModeMethod) {
+            self.treeMode = YES;
+            self.methodSearchAwaitingQuery = YES;
+        } else {
+            self.treeMode = NO;
+            self.methodSearchAwaitingQuery = NO;
+        }
         [self.tableView reloadData];
         return;
     }
 
     self.treeMode = YES;
+    self.methodSearchAwaitingQuery = NO;
     self.resultsTruncated = NO;
     self.searchPending = YES;
 
@@ -641,13 +689,17 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     });
 }
 
-/// 后台扫描：类名整串命中的类 + 方法名命中的类都生成分组，
-/// 命中方法以树形挂在所属类下面（类名 → 方法名两级匹配）。
+/// 后台扫描。三种范围：
+///   · 类：只按类名命中，不枚举方法；
+///   · 组合：类名整串命中的类 + 方法名命中的类都生成分组，命中方法挂在类下面；
+///   · 方法：枚举方法，最后一词必须落在方法名上，只保留有方法命中的类。
 - (void)_performSearchWithTokens:(NSArray<NSString *> *)tokens
                         classes:(NSArray<NSString *> *)allClasses
                      generation:(NSUInteger)generation {
     NSString *lastToken = tokens.lastObject ?: @"";
     const char *lastTokenC = lastToken.UTF8String ?: "";
+    FLEXingPickerSearchMode mode = self.searchMode;
+    BOOL classOnly = (mode == FLEXingPickerSearchModeClass);
 
     NSMutableArray<_FLEXingPickerGroup *> *groups = [NSMutableArray array];
     BOOL truncated = NO;
@@ -659,12 +711,27 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
         }
 
         BOOL nameMatched = [FLEXingPathSearch matchesTokens:tokens levels:@[className]];
+
+        // 类模式：只输出类名命中的类，不碰方法列表。
+        if (classOnly) {
+            if (!nameMatched) continue;
+            _FLEXingPickerGroup *group = [_FLEXingPickerGroup new];
+            group.className = className;
+            group.methods   = @[];
+            group.expanded  = NO;
+            [groups addObject:group];
+            continue;
+        }
+
         Class cls = objc_getClass(className.UTF8String);
         if (!nameMatched && !cls) continue;
 
         NSArray<_FLEXingMethodEntry *> *methods = @[];
         if (cls) {
-            if (nameMatched) {
+            if (mode == FLEXingPickerSearchModeMethod) {
+                // 方法模式：只看方法名，类名是否整串命中都继续搜。
+                methods = FLEXingPickerMatchingMethods(cls, className, tokens, lastTokenC);
+            } else if (nameMatched) {
                 // 类名整串命中：额外挂上「方法名里带最后一个关键词」的方法，
                 // 这样类名相同的类也能直接在树里选到方法。
                 methods = FLEXingPickerMatchingMethods(cls, @"", @[lastToken], lastTokenC);
@@ -674,6 +741,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
                 if (methods.count == 0) continue;
             }
         }
+        // 方法模式不显示空类行。
+        if (mode == FLEXingPickerSearchModeMethod && methods.count == 0) continue;
 
         _FLEXingPickerGroup *group = [_FLEXingPickerGroup new];
         group.className = className;
@@ -693,25 +762,33 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     });
 }
 
-/// 把「分组 + 展开状态」摊平成表格行：类行后面紧跟它展开的匹配方法。
+/// 把「分组 + 展开状态」摊平成表格行。
+/// 类模式只出类行；组合模式类行后跟展开的命中方法；方法模式只平铺方法行。
 - (void)_rebuildRows {
     if (!self.treeMode) {
         self.rows = nil;
         return;
     }
 
+    FLEXingPickerSearchMode mode = self.searchMode;
+    BOOL methodOnly = (mode == FLEXingPickerSearchModeMethod);
+    BOOL classOnly  = (mode == FLEXingPickerSearchModeClass);
+
     NSMutableArray<_FLEXingPickerDisplayRow *> *rows = [NSMutableArray array];
+    BOOL hasMethodRow = NO;
     for (NSUInteger i = 0; i < self.groups.count; i++) {
         _FLEXingPickerGroup *group = self.groups[i];
 
-        _FLEXingPickerDisplayRow *classRow = [_FLEXingPickerDisplayRow new];
-        classRow.className   = group.className;
-        classRow.groupIndex  = (NSInteger)i;
-        classRow.methodCount = (NSInteger)group.methods.count;
-        classRow.expanded    = group.expanded;
-        [rows addObject:classRow];
+        if (!methodOnly) {
+            _FLEXingPickerDisplayRow *classRow = [_FLEXingPickerDisplayRow new];
+            classRow.className   = group.className;
+            classRow.groupIndex  = (NSInteger)i;
+            classRow.methodCount = (NSInteger)group.methods.count;
+            classRow.expanded    = group.expanded;
+            [rows addObject:classRow];
+        }
 
-        if (!group.expanded) continue;
+        if (classOnly || (!methodOnly && !group.expanded)) continue;
         for (_FLEXingMethodEntry *entry in group.methods) {
             _FLEXingPickerDisplayRow *methodRow = [_FLEXingPickerDisplayRow new];
             methodRow.isMethodRow = YES;
@@ -719,13 +796,14 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
             methodRow.groupIndex  = (NSInteger)i;
             methodRow.method      = entry;
             [rows addObject:methodRow];
+            hasMethodRow = YES;
         }
     }
     self.rows = rows;
 
-    // 批量选择只在搜索结果里有方法行时可用
+    // 批量选择只在搜索结果里有方法行时可用（类模式没有可选方法）。
     if (!self.tableView.editing) {
-        self.batchItem.enabled = (rows.count > 0);
+        self.batchItem.enabled = hasMethodRow;
     } else {
         [self _updateBatchState];
     }
@@ -771,6 +849,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
         (self.treeMode && self.rows.count == 0)) {
         if (!self.treeMode) {
             cell.textLabel.text = @"正在加载类列表…";
+        } else if (self.methodSearchAwaitingQuery) {
+            cell.textLabel.text = @"输入关键词搜索方法";
         } else if (self.searchPending) {
             cell.textLabel.text = @"正在搜索类与方法…";
         } else {
@@ -795,8 +875,11 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
 
     if (row.isMethodRow) {
         _FLEXingMethodEntry *entry = row.method;
-        cell.indentationLevel = 1;
-        FLEXingPickerDecorateMethodCell(cell, entry, [self _builtCountForEntry:entry], YES);
+        // 方法模式没有类行分组，把类名写进副标题，避免同名方法分不清归属。
+        BOOL methodOnly = (self.searchMode == FLEXingPickerSearchModeMethod);
+        if (!methodOnly) cell.indentationLevel = 1;
+        FLEXingPickerDecorateMethodCell(cell, entry, [self _builtCountForEntry:entry], YES,
+                                        methodOnly ? row.className : nil);
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -1538,7 +1621,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     _FLEXingMethodEntry *e = _filteredMethods[(NSUInteger)ip.row];
     // 色点（返回类型）+ ★ 关键开关 + ✎ 已建 + 可读签名，统一由装饰函数处理
-    FLEXingPickerDecorateMethodCell(cell, e, [self _builtCountForEntry:e], NO);
+    FLEXingPickerDecorateMethodCell(cell, e, [self _builtCountForEntry:e], NO, nil);
     NSString *unsupported = [FLEXingTypeEncoding unsupportedReasonForTypeEncoding:e.typeEncoding];
     // 选择态由 selectedIndexPaths 驱动；非选择态才显示右侧箭头。
     BOOL rowSelected = [self.selectedIndexPaths containsObject:ip];
