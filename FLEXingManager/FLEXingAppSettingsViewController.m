@@ -324,10 +324,16 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
     BOOL enabled = sender.isOn;
+    // 主线程只更新内存缓存与这一行的副标题；不读盘、不 reload、不弹窗。
+    self.cachedAdSkipOverride = @(enabled);
+    self.cachedAdSkipEffectiveOn = enabled;
+    [self updateLaunchDetailForRow:2
+                              text:[NSString stringWithFormat:@"本 App：%@ · 自动学习",
+                                    enabled ? @"开启" : @"关闭"]];
     // 关闭时 FLEXingSaveAdSkipFallbackOverride 会顺带清除本 App 已学习的位置。
     [self persistLaunchSwitchChange:^{
         FLEXingSaveAdSkipFallbackOverride(bundleID, enabled);
-    } row:2];
+    }];
     if (!enabled) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -341,18 +347,22 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
     BOOL enabled = sender.isOn;
+    self.cachedHealOverride = @(enabled);
+    self.cachedHealEffectiveOn = enabled;
+    [self updateLaunchDetailForRow:3
+                              text:[NSString stringWithFormat:@"本 App：%@",
+                                    enabled ? @"开启" : @"关闭"]];
     [self persistLaunchSwitchChange:^{
         FLEXingSavePlaceholderHealOverride(bundleID, enabled);
-    } row:3];
+    }];
 }
 
-/// 启动区开关统一走后台串行队列落盘。
-/// 两个同步点必须挪出主线程：① `_saveBundleKey` 是「读全量 → 改一个键 → 写全量」，
-/// ② 关闭备用跳过还要扫全部 App 容器删学习记录（LSApplicationWorkspace + 逐个文件读写）。
-/// 在开关的触摸回调里同步做会把主线程卡住，表现就是整个管理 App 死住。
-/// 写完再回主线程刷新副标题；刷新也延后一拍，避免在 UISwitch 的 valueChanged
-/// 回调里重载它所在的 cell（UIKit 触摸跟踪与行重载重入会卡住主线程）。
-- (void)persistLaunchSwitchChange:(dispatch_block_t)change row:(NSInteger)row {
+/// 启动区开关统一走后台串行队列落盘，且**写完不回主线程做任何事**。
+/// 两个同步点都可能非常慢：① `_saveBundleKey` 是「读全量 → 改一个键 → 写全量」，
+/// ② 关闭备用跳过还要扫全部 App 容器删学习记录（LSApplicationWorkspace + 逐个文件
+/// 读写）。之前把它们放在开关的触摸回调里、写完立刻 reload 该行，主线程会直接卡住；
+/// 现在副标题已用内存里的新状态就地更新，表格无需重建，后台写盘也不会再碰 UI。
+- (void)persistLaunchSwitchChange:(dispatch_block_t)change {
     if (!change) return;
     static dispatch_queue_t queue;
     static dispatch_once_t once;
@@ -360,25 +370,16 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         queue = dispatch_queue_create("com.github.devnoname120.flexing.appsettings.prefs",
                                       DISPATCH_QUEUE_SERIAL);
     });
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(queue, ^{
-        change();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            [strongSelf refreshLaunchSettingsCache];
-            [strongSelf reloadLaunchRowIfVisible:row];
-        });
-    });
+    dispatch_async(queue, change);
 }
 
-/// 开关拨动后刷新那一行的副标题（本 App / 默认），不影响整页其它行。
-- (void)reloadLaunchRowIfVisible:(NSInteger)row {
+/// 只改这一行现有的副标题，不 reloadRows（重建 cell 会在开关触摸跟踪期间重入 UIKit）。
+- (void)updateLaunchDetailForRow:(NSInteger)row text:(NSString *)text {
     NSIndexPath *indexPath = [NSIndexPath indexPathForRow:row
                                                 inSection:FLEXingAppSettingsSectionLaunch];
-    if (![self.tableView cellForRowAtIndexPath:indexPath]) return;
-    [self.tableView reloadRowsAtIndexPaths:@[indexPath]
-                          withRowAnimation:UITableViewRowAnimationNone];
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+    if (!cell) return;
+    cell.detailTextLabel.text = text;
 }
 
 - (void)textViewDidEndEditing:(UITextView *)textView {

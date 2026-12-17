@@ -213,6 +213,7 @@ static id FLEX4BetaPerformNoArg(id target, NSString *selectorName) {
 
 // ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次）────────────────────────
 static void FLEXingInstallExplorerQuickAddHook(void);
+static void FLEXingInstallExplorerFilterHook(void);
 
 static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
     // 1. 启动守卫检查 + 规则安装（installForCurrentBundle 内部处理守卫、安装、markStable）
@@ -242,6 +243,9 @@ static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
     // 5. FLEX 视图选择器：选中元素后显示「＋ 添加到规则」
     //    必须在 libFLEX 载入之后安装，Logos 的 %hook 此时才找得到 FLEX 的类。
     FLEXingInstallExplorerQuickAddHook();
+
+    // 5.1 类详情顶部筛选（全部 / 方法），同样依赖 libFLEX 已载入
+    FLEXingInstallExplorerFilterHook();
 
     // 6. 独立 App 发起的「在目标 App 中选取元素」：自动打开 FLEX 选取器
     if (FLEXingConsumeElementPickRequestForBundle(bundleID)) {
@@ -846,4 +850,130 @@ static void FLEXingInstallExplorerQuickAddHook(void) {
     });
 }
 
+// ─── FLEX 类详情：顶部「全部 / 方法」筛选 ────────────────────────────────────
+// 类详情页（SHORTCUTS / IVARS / METHODS / CLASS METHODS）的导航标题就是类名，
+// 名字一长，右侧再加按钮很难点到。这里直接把导航标题换成「全部 | 方法」分段控件：
+// 默认「全部」保持原显示效果，切到「方法」只保留原列表里的实例方法 / 类方法分区。
+// 与批量添加按钮一样，FLEX 是运行时 dlopen 的，只能在载入后用 runtime 挂 hook。
+
+static const void *FLEXingExplorerFilterModeKey = &FLEXingExplorerFilterModeKey;
+static const void *FLEXingExplorerFilterControlKey = &FLEXingExplorerFilterControlKey;
+static const void *FLEXingExplorerFilterTargetKey = &FLEXingExplorerFilterTargetKey;
+
+static IMP gFLEXingOrigExplorerViewDidLoad = NULL;
+static IMP gFLEXingOrigExplorerMakeSections = NULL;
+
+// FLEXMetadataKind：1 Properties / 2 ClassProperties / 3 Ivars /
+// 4 Methods / 5 ClassMethods / 6 ClassHierarchy / 7 Protocols / 8 Other
+static const NSInteger FLEXingMetadataKindMethods = 4;
+static const NSInteger FLEXingMetadataKindClassMethods = 5;
+
+static NSArray *FLEXingExplorerFilteredSections(id explorer, NSArray *sections) {
+    if (![sections isKindOfClass:[NSArray class]]) return @[];
+    NSInteger mode = [objc_getAssociatedObject(explorer, FLEXingExplorerFilterModeKey) integerValue];
+    if (mode != 1) return sections;
+
+    SEL kindSel = NSSelectorFromString(@"metadataKind");
+    NSMutableArray *result = [NSMutableArray array];
+    for (id section in sections) {
+        if (![NSStringFromClass([section class]) isEqualToString:@"FLEXMetadataSection"]) continue;
+        if (![section respondsToSelector:kindSel]) continue;
+        IMP imp = [section methodForSelector:kindSel];
+        NSInteger kind = ((NSInteger (*)(id, SEL))imp)(section, kindSel);
+        if (kind == FLEXingMetadataKindMethods || kind == FLEXingMetadataKindClassMethods) {
+            [result addObject:section];
+        }
+    }
+    return result.copy;
+}
+
+static NSArray *FLEXingExplorerMakeSectionsHook(id self, SEL _cmd) {
+    NSArray *sections = gFLEXingOrigExplorerMakeSections
+        ? ((NSArray *(*)(id, SEL))gFLEXingOrigExplorerMakeSections)(self, _cmd) : @[];
+    return FLEXingExplorerFilteredSections(self, sections);
+}
+
+/// 切换分段：重建一次分区（FLEX 只在初始化时调用 makeSections），再刷新表格。
+static void FLEXingExplorerApplyFilterMode(id explorer, NSInteger mode) {
+    objc_setAssociatedObject(explorer, FLEXingExplorerFilterModeKey, @(mode),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SEL sel = NSSelectorFromString(@"makeSections");
+    if (![explorer respondsToSelector:sel]) return;
+    IMP imp = class_getMethodImplementation([explorer class], sel);
+    if (!imp) return;
+    NSArray *sections = ((NSArray *(*)(id, SEL))imp)(explorer, sel);
+    @try {
+        [explorer setValue:sections forKey:@"allSections"];
+    } @catch (__unused NSException *exception) {
+        return;
+    }
+    NSUInteger oldCount = sections.count;
+    id table = nil;
+    @try {
+        table = [explorer valueForKey:@"tableView"];
+    } @catch (__unused NSException *exception) {
+        table = nil;
+    }
+    if ([table isKindOfClass:[UITableView class]]) {
+        [(UITableView *)table reloadData];
+    }
+    HBLogInfo(@"[FlexPatch] 类详情筛选 mode=%ld 分区 %lu -> %lu",
+              (long)mode, (unsigned long)oldCount, (unsigned long)sections.count);
+}
+
+@interface FLEXingExplorerFilterTarget : NSObject
+@property (nonatomic, weak) UIViewController *host;
+@end
+
+@implementation FLEXingExplorerFilterTarget
+- (void)filterChanged:(UISegmentedControl *)sender {
+    UIViewController *host = self.host;
+    if (!host) return;
+    FLEXingExplorerApplyFilterMode(host, sender.selectedSegmentIndex);
+}
+@end
+
+static void FLEXingExplorerViewDidLoadHook(id self, SEL _cmd) {
+    if (gFLEXingOrigExplorerViewDidLoad) {
+        ((void (*)(id, SEL))gFLEXingOrigExplorerViewDidLoad)(self, _cmd);
+    }
+
+    if (![self isKindOfClass:[UIViewController class]]) return;
+    if (objc_getAssociatedObject(self, FLEXingExplorerFilterControlKey)) return;
+
+    UIViewController *host = (UIViewController *)self;
+    UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[@"全部", @"方法"]];
+    control.selectedSegmentIndex = 0;
+    control.tintColor = FLEXingUIAccentColor();
+
+    FLEXingExplorerFilterTarget *target = [FLEXingExplorerFilterTarget new];
+    target.host = host;
+    [control addTarget:target
+                action:@selector(filterChanged:)
+      forControlEvents:UIControlEventValueChanged];
+
+    objc_setAssociatedObject(self, FLEXingExplorerFilterTargetKey, target,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, FLEXingExplorerFilterControlKey, control,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    host.navigationItem.titleView = control;
+}
+
+static void FLEXingInstallExplorerFilterHook(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class explorerClass = objc_getClass("FLEXObjectExplorerViewController");
+        if (!explorerClass) {
+            HBLogInfo(@"[FlexPatch] FLEXObjectExplorerViewController 未找到，跳过类详情筛选");
+            return;
+        }
+        FLEXingReplaceOwnInstanceMethod(explorerClass, @selector(viewDidLoad),
+                                        (IMP)FLEXingExplorerViewDidLoadHook, "v@:",
+                                        &gFLEXingOrigExplorerViewDidLoad);
+        FLEXingReplaceOwnInstanceMethod(explorerClass, NSSelectorFromString(@"makeSections"),
+                                        (IMP)FLEXingExplorerMakeSectionsHook, "@@:",
+                                        &gFLEXingOrigExplorerMakeSections);
+        HBLogInfo(@"[FlexPatch] 已挂载类详情「全部 / 方法」筛选");
+    });
+}
 
