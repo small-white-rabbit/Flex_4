@@ -323,22 +323,53 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 - (void)adSkipFallbackSwitchChanged:(UISwitch *)sender {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
+    BOOL enabled = sender.isOn;
     // 关闭时 FLEXingSaveAdSkipFallbackOverride 会顺带清除本 App 已学习的位置。
-    FLEXingSaveAdSkipFallbackOverride(bundleID, sender.isOn);
-    [self refreshLaunchSettingsCache];
-    [self reloadLaunchRowIfVisible:2];
-    if (!sender.isOn) {
-        [self showAlertWithTitle:@"已关闭备用跳过"
-                         message:@"已同时清除本 App 已学习的位置，下次打开时从识别开始重新学习。"];
+    [self persistLaunchSwitchChange:^{
+        FLEXingSaveAdSkipFallbackOverride(bundleID, enabled);
+    } row:2];
+    if (!enabled) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf showAlertWithTitle:@"已关闭备用跳过"
+                                 message:@"已同时清除本 App 已学习的位置，下次打开时从识别开始重新学习。"];
+        });
     }
 }
 
 - (void)placeholderHealSwitchChanged:(UISwitch *)sender {
     NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     if (bundleID.length == 0) return;
-    FLEXingSavePlaceholderHealOverride(bundleID, sender.isOn);
-    [self refreshLaunchSettingsCache];
-    [self reloadLaunchRowIfVisible:3];
+    BOOL enabled = sender.isOn;
+    [self persistLaunchSwitchChange:^{
+        FLEXingSavePlaceholderHealOverride(bundleID, enabled);
+    } row:3];
+}
+
+/// 启动区开关统一走后台串行队列落盘。
+/// 两个同步点必须挪出主线程：① `_saveBundleKey` 是「读全量 → 改一个键 → 写全量」，
+/// ② 关闭备用跳过还要扫全部 App 容器删学习记录（LSApplicationWorkspace + 逐个文件读写）。
+/// 在开关的触摸回调里同步做会把主线程卡住，表现就是整个管理 App 死住。
+/// 写完再回主线程刷新副标题；刷新也延后一拍，避免在 UISwitch 的 valueChanged
+/// 回调里重载它所在的 cell（UIKit 触摸跟踪与行重载重入会卡住主线程）。
+- (void)persistLaunchSwitchChange:(dispatch_block_t)change row:(NSInteger)row {
+    if (!change) return;
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.github.devnoname120.flexing.appsettings.prefs",
+                                      DISPATCH_QUEUE_SERIAL);
+    });
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(queue, ^{
+        change();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf refreshLaunchSettingsCache];
+            [strongSelf reloadLaunchRowIfVisible:row];
+        });
+    });
 }
 
 /// 开关拨动后刷新那一行的副标题（本 App / 默认），不影响整页其它行。
