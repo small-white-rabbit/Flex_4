@@ -1213,9 +1213,9 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 /// showAll=NO：只列出当前规则能用的动作；YES：列出全部，不适用的灰显并写明原因。
 - (void)_presentActionPickerShowingAll:(BOOL)showAll {
     NSMutableArray<NSArray *> *catalog = [[self _actionCatalog] mutableCopy];
-    // 已下线动作：只在「当前规则正在用」或「显示全部」时出现，避免新建规则被无意义旧动作干扰。
+    // 旧版动作：只在「当前规则正在用」或「显示全部」时出现，避免新建规则被无意义旧动作干扰。
     NSMutableSet<NSNumber *> *retiredActions = [NSMutableSet set];
-    for (NSArray<NSArray *> *legacy in [self _legacyActionCatalog]) {
+    for (NSArray *legacy in [self _legacyActionCatalog]) {
         FLEXingRuleAction act = (FLEXingRuleAction)[legacy[0] integerValue];
         [retiredActions addObject:@(act)];
         if (!showAll && act != _rule.action) continue;
