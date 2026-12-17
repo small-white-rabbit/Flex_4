@@ -8,6 +8,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import "FLEXingRuleModel.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -64,6 +65,9 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 
 /// 仅返回指定 bundleIdentifier 的本地规则
 - (NSArray<FLEXingRule *> *)localRulesForBundle:(NSString *)bundleID;
+/// 按 UUID 返回 store 内存里的最新规则对象（不存在返回 nil）。
+/// 编辑字段（置顶 / 动作 / 复制）或落盘前应先用它取最新对象，不要回写 UI 手里的旧快照。
+- (nullable FLEXingRule *)localRuleWithUUID:(NSString *)uuid;
 
 /// 添加或更新一条本地规则（以 ruleUUID 为键）；写入磁盘并发 Darwin 通知
 - (BOOL)saveLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing _Nullable *)error;
@@ -74,6 +78,23 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 批量合并写入：按 ruleUUID 更新/追加，只做一次整表落盘和一次 Darwin 通知。
 /// 批量添加规则时必须用这个，避免逐条写盘（每条都要序列化整表 + 写诊断）卡住主线程。
 - (BOOL)saveLocalRulesMerged:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing _Nullable *)error;
+
+/// 按 UUID 批量设置启用状态：只改内存，立即生效，不写盘（配合 schedulePersistAfter: 使用）。
+/// 必须传 UUID 而不是规则对象：调用方手里的对象可能来自旧快照，直接整条回写会把
+/// 之后发生的单条修改覆盖掉（表现为「批量启停偶尔有一条反着来」）。返回实际改动条数。
+- (NSUInteger)applyEnabled:(BOOL)enabled toRulesWithUUIDs:(NSArray<NSString *> *)uuids;
+
+/// 按 bundleIdentifier 批量设置启用状态（「启用 / 关闭全部规则」入口专用）。
+/// 直接在 store 内存里遍历，不依赖调用方手里那份列表的 UUID，页面数据过期也不会漏改。
+- (NSUInteger)applyEnabled:(BOOL)enabled toRulesForBundle:(NSString *)bundleID;
+
+/// 合并落盘：delay 秒内的多次调用只写一次，写入「当时内存里的最新快照」，
+/// 注入侧同时写容器镜像。启停这类高频操作统一走它，避免在主线程序列化整表。
+- (void)schedulePersistAfter:(NSTimeInterval)delay;
+
+/// 本进程最近一次成功写入规则文件的时间。
+/// 管理 App 用它忽略「自己写盘 → Darwin 通知 → 又触发一次全量容器导入」的自激回路。
++ (CFAbsoluteTime)lastRuleWriteTime;
 
 /// 删除指定 ruleUUID 的本地规则
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing _Nullable *)error;

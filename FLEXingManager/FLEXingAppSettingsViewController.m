@@ -614,23 +614,41 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 /// 开关直接改本地规则的启用状态并落盘。
 - (void)ruleSwitchChanged:(FLEXingAppRuleSwitch *)sender {
-    FLEXingRule *rule = [self ruleForUUID:sender.ruleUUID];
-    if (!rule) return;
-    rule.enabled = sender.isOn;
-    [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+    NSString *uuid = sender.ruleUUID;
+    if (uuid.length == 0) return;
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    // 按 UUID 改 store 里的最新对象并合并落盘，不回写列表里的旧快照。
+    [store applyEnabled:sender.isOn toRulesWithUUIDs:@[uuid]];
+    [store schedulePersistAfter:0];
 
     // 单条拨动：清掉这条的批量标记，底色回到常规的启用 / 停用色。
-    [self.recentBatchEnabledRuleIDs removeObject:rule.ruleUUID];
-    [self.recentBatchDisabledRuleIDs removeObject:rule.ruleUUID];
+    [self.recentBatchEnabledRuleIDs removeObject:uuid];
+    [self.recentBatchDisabledRuleIDs removeObject:uuid];
+
+    // 本地列表引用同步到 store 的最新对象，避免后续配置 / 批量操作改到旧对象。
+    FLEXingRule *rule = [store localRuleWithUUID:uuid];
+    if (!rule) {
+        // 规则已不在 store（被其它入口删除 / 重载替换）：重读一遍，别让开关停在错误状态。
+        [self _refreshFromStoreKeepingPresentation];
+        return;
+    }
+    NSMutableArray<FLEXingRule *> *updated = [self.rules mutableCopy];
+    for (NSUInteger i = 0; i < updated.count; i++) {
+        if ([updated[i].ruleUUID isEqualToString:uuid]) {
+            updated[i] = rule;
+            self.rules = updated;
+            break;
+        }
+    }
 
     // 只就地重配这一行，不整表 reloadData，避免整页抖动。
-    NSIndexPath *indexPath = [self indexPathForRuleUUID:rule.ruleUUID];
+    NSIndexPath *indexPath = [self indexPathForRuleUUID:uuid];
     if (!indexPath) return;
     UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
     if (![cell isKindOfClass:FLEXingRuleDisplayCell.class]) return;
     [self configureRuleCell:(FLEXingRuleDisplayCell *)cell
                        rule:rule
-              versionReview:[self.versionReviewRuleIDs containsObject:rule.ruleUUID]
+              versionReview:[self.versionReviewRuleIDs containsObject:uuid]
                     editing:self.tableView.isEditing];
 }
 
@@ -755,25 +773,33 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *targets = [self selectedRules];
     if (targets.count == 0) return;
 
-    // 批量启停：给这批规则打上「最近批量」标记，列表用浅绿（刚启用）/ 浅红（刚停用）
-    // 底色区分，方便测试时一眼看出哪些是这次批量改的；单条拨开关会清掉对应标记。
+    NSMutableArray<NSString *> *uuids = [NSMutableArray arrayWithCapacity:targets.count];
+    for (FLEXingRule *rule in targets) {
+        if (rule.ruleUUID.length > 0) [uuids addObject:rule.ruleUUID];
+    }
+    if (uuids.count == 0) return;
+
+    // 批量启停：只按 UUID 改内存里的最新对象 + 合并落盘，不回写列表里的旧快照。
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    [store applyEnabled:enabled toRulesWithUUIDs:uuids];
+    [store schedulePersistAfter:0.15];
+
+    // 批量底色：浅绿=刚启用，浅红=刚停用；单条拨动会清掉对应标记。
     NSMutableSet<NSString *> *marks = enabled ? self.recentBatchEnabledRuleIDs
                                               : self.recentBatchDisabledRuleIDs;
     NSMutableSet<NSString *> *opposite = enabled ? self.recentBatchDisabledRuleIDs
                                                  : self.recentBatchEnabledRuleIDs;
-    for (FLEXingRule *rule in targets) {
-        rule.enabled = enabled;
-        [opposite removeObject:rule.ruleUUID];
-        [marks addObject:rule.ruleUUID];
+    for (NSString *uuid in uuids) {
+        [opposite removeObject:uuid];
+        [marks addObject:uuid];
     }
-    NSError *error = nil;
-    [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:targets error:&error];
+
+    // 本地列表引用同步到 store 的最新对象（整页口径与 store 完全一致）。
+    // 直接按 UUID 覆写 references，避免 store 重载后界面对象与内存对象不是同一份。
+    [self _refreshFromStoreKeepingPresentation];
 
     // 退出批量态时只重配可见规则行，不做整表 reloadData，避免整页抖动。
     [self exitSelectMode];
-    if (error) {
-        [self showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"规则文件写入失败。"];
-    }
 }
 
 - (void)enableSelectedRules  { [self setSelectedRulesEnabled:YES]; }
@@ -850,15 +876,19 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                  toRules:(NSArray<FLEXingRule *> *)rules {
     NSMutableArray<FLEXingRule *> *changed = [NSMutableArray array];
     NSUInteger skipped = 0;
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
     for (FLEXingRule *rule in rules) {
-        if (rule.layer != requiredLayer) { skipped++; continue; }
-        rule.action = newAction;
-        [changed addObject:rule];
+        // 改 store 里的最新对象，避免把期间的启停等修改回写回旧值。
+        FLEXingRule *current = [store localRuleWithUUID:rule.ruleUUID];
+        if (!current) continue;
+        if (current.layer != requiredLayer) { skipped++; continue; }
+        current.action = newAction;
+        [changed addObject:current];
     }
 
     NSError *error = nil;
     if (changed.count > 0) {
-        [[FLEXingRuleStore sharedStore] saveLocalRulesMerged:changed error:&error];
+        [store saveLocalRulesMerged:changed error:&error];
     }
     [self exitSelectMode];
     [self reloadRules];
@@ -1224,8 +1254,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         contextualActionWithStyle:UIContextualActionStyleNormal
                             title:(rule.pinned ? @"取消置顶" : @"置顶")
                           handler:^(UIContextualAction *action, UIView *sourceView, void (^done)(BOOL)) {
-        rule.pinned = !rule.pinned;
-        [[FLEXingRuleStore sharedStore] saveLocalRule:rule error:nil];
+        FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+        FLEXingRule *current = [store localRuleWithUUID:rule.ruleUUID] ?: rule;
+        current.pinned = !current.pinned;
+        [store saveLocalRule:current error:nil];
         [self reloadRules];
         done(YES);
     }];

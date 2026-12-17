@@ -53,6 +53,12 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 @interface FLEXingRuleStore ()
 @property (nonatomic, strong) NSMutableArray<FLEXingRule *> *localRules;
 @property (nonatomic, strong) NSLock *lock;
+/// 内存里改了启停但还没落盘（applyEnabled: 之后、schedulePersistAfter: 之前）。
+/// 这段时间内发生的磁盘重载 / 容器导入必须保留内存里的启停值，否则用户会看到
+/// 「关闭全部没反应，切个页又全打开了」。
+@property (nonatomic, assign) BOOL hasPendingEnabledChanges;
+/// 启停改动代号：写盘期间若有新的启停改动，落盘完成时不能把「待落盘」标记清掉。
+@property (nonatomic, assign) NSUInteger pendingEnabledGeneration;
 /// 删除留痕索引缓存（bundle|dedupKey → 1），按文件 mtime 失效。
 @property (nonatomic, strong) NSDictionary<NSString *, NSNumber *> *historyIndexCache;
 @property (nonatomic, strong) NSDate *historyIndexMTime;
@@ -72,6 +78,32 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path
                                           readError:(NSError *__autoreleasing *)readError;
 - (NSMutableArray<FLEXingRule *> *)_loadNewestRulesFromCandidates:(NSArray<NSString *> *)candidates;
++ (NSDate *)_newestModificationDateForCandidates:(NSArray<NSString *> *)candidates;
+/// 把内存里「还没落盘的启停值」覆盖到另一份规则列表上（按 UUID 对齐，只覆盖 enabled）。
+/// 磁盘重载与容器导入都要经过这一步，避免旧快照把用户刚点的启停改回去。
+- (void)_overlayPendingEnabledStatesOnRules:(NSMutableArray<FLEXingRule *> *)rules;
+/// 纯函数：把 source 里每条规则的 enabled 按 UUID 抄到 target 上（不持锁、不分配新规则）。
+- (void)_applyEnabledStatesFromRules:(NSArray<FLEXingRule *> *)source
+                             toRules:(NSArray<FLEXingRule *> *)target;
+/// 调用方必须持有 _lock：把待落盘的启停值合并进 newRules 后替换内存表。
+/// 必须在锁内一次性完成，否则重载/导入期间新拨的开关会落在被替换掉的旧数组上丢失。
+- (void)_replaceLocalRulesPreservingPendingEnabled:(NSMutableArray<FLEXingRule *> *)newRules;
+/// 持锁调用的版本：把待落盘启停值合并进 rules。
+- (void)_overlayPendingEnabledStatesOnRulesLocked:(NSMutableArray<FLEXingRule *> *)rules;
+- (BOOL)_saveLocalRuleLocked:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error;
+- (BOOL)_saveLocalRulesLocked:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error;
+- (BOOL)_saveLocalRulesMergedLocked:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error;
+- (BOOL)_deleteLocalRuleWithUUIDLocked:(NSString *)uuid error:(NSError *__autoreleasing *)error;
+- (BOOL)_deleteLocalRulesWithUUIDsLocked:(NSArray<NSString *> *)uuids error:(NSError *__autoreleasing *)error;
+- (BOOL)persistCurrentRulesWithError:(NSError *__autoreleasing *)error;
+/// 取当前「启停改动代号」：写盘前记下，写盘完成后比对，避免把写盘期间的新改动误标为已落盘。
+- (NSUInteger)_pendingEnabledGenerationSnapshot;
+- (void)_clearPendingEnabledIfGenerationMatches:(NSUInteger)generation;
+/// 原子批量改启停：uuidSet / bundleID 二选一，返回实际改动条数。
+- (NSUInteger)_applyEnabledLocked:(BOOL)enabled
+                          uuidSet:(NSSet<NSString *> *)uuidSet
+                         bundleID:(NSString *)bundleID;
+- (FLEXingRule *)_localRuleWithUUIDLocked:(NSString *)uuid;
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromCandidates:(NSArray<NSString *> *)candidates
                                                   localPath:(NSString *)localPath;
 - (NSData *)_jsonDataForRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error;
@@ -92,6 +124,29 @@ NSString * const FLEXingRuleStoreDidReloadNotification = @"com.roothide.flexpatc
 - (NSDictionary<NSString *, NSArray<NSNumber *> *> *)_outcomeIndex;
 - (void)_appendOutcomeRecords:(NSArray<NSDictionary *> *)records;
 @end
+
+// 规则文件的「读-改-写」必须串行：批量启停落盘（persist 队列）和容器导入
+// （sync 队列）会同时改同一份共享文件，交错写会把刚保存的启停状态覆盖回旧内容。
+static NSRecursiveLock *FLEXingRuleIOLock(void) {
+    static NSRecursiveLock *lock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ lock = [NSRecursiveLock new]; });
+    return lock;
+}
+
+// 启停落盘的合并队列：150ms 内的连续操作只写最后一次，且写的永远是「当时的
+// 最新内存快照」，不再持有旧对象快照去回写状态。
+static dispatch_queue_t FLEXingRulePersistQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.roothide.flexpatch.rule-persist", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static CFAbsoluteTime FLEXingLastRuleWriteTime = 0;
+static BOOL FLEXingRulePersistScheduled = NO;
 
 @implementation FLEXingRuleStore
 
@@ -321,32 +376,17 @@ static NSString * const FLEXingContainerRulesRelativePath =
     NSArray<NSString *> *containerPaths = [self applicationContainerRulePaths];
 
     FLEXingRuleStore *store = [self sharedStore];
-    NSMutableArray<FLEXingRule *> *merged =
-        [store _loadNewestRulesFromCandidates:[self localRulesPathCandidates]];
-    // 合并前快照：用于判断容器里的规则是否真的带来了变化。
-    NSArray<FLEXingRule *> *before = [merged copy];
 
-    // 按 UUID / 去重键建索引，避免每导入一条都线性扫一遍 merged（规则多时 O(n²)）。
-    NSMutableDictionary<NSString *, NSNumber *> *uuidIndex = [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, NSNumber *> *dedupIndex = [NSMutableDictionary dictionary];
-    for (NSUInteger i = 0; i < merged.count; i++) {
-        FLEXingRule *r = merged[i];
-        if (r.ruleUUID.length > 0) uuidIndex[r.ruleUUID] = @(i);
-        NSString *dedupKey = [r deduplicationKey];
-        if (dedupKey.length > 0 && !dedupIndex[dedupKey]) dedupIndex[dedupKey] = @(i);
-    }
+    NSMutableDictionary<NSString *, id> *report = [NSMutableDictionary dictionary];
+    report[@"containers"] = @(containerPaths.count);
 
-    NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
+    // ① 容器文件读取放在锁外：枚举 / 读取可能耗时数秒，不能阻塞主线程上的启停保存。
+    NSMutableArray<NSDictionary *> *sources = [NSMutableArray array];
     NSMutableArray<NSString *> *readFailures = [NSMutableArray array];
-    NSUInteger foundFiles = 0;
-    NSUInteger importedCount = 0;
-
     for (NSString *path in containerPaths) {
         if (![fileManager fileExistsAtPath:path]) {
             continue;
         }
-        foundFiles++;
-
         NSError *readError = nil;
         NSArray<FLEXingRule *> *rules = [store _loadRulesFromPath:path readError:&readError];
         if (readError) {
@@ -359,6 +399,55 @@ static NSString * const FLEXingContainerRulesRelativePath =
         if (rules.count == 0) {
             continue;
         }
+        NSDate *modified = [fileManager attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+        [sources addObject:@{@"path": path,
+                             @"rules": rules,
+                             @"modified": modified ?: (id)[NSDate distantPast]}];
+    }
+    report[@"files"] = @(sources.count);
+    report[@"imported"] = @0;
+    if (readFailures.count > 0) {
+        report[@"readFailures"] = [readFailures copy];
+    }
+    if (sources.count == 0) {
+        return report;
+    }
+
+    // ② 读-改-写整段串行：避免与后台的启停落盘交错写同一份共享文件。
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    NSUInteger enabledGeneration = [store _pendingEnabledGenerationSnapshot];
+
+    NSMutableArray<FLEXingRule *> *merged =
+        [store _loadNewestRulesFromCandidates:[self localRulesPathCandidates]];
+    // 内存里还没落盘的启停改动优先：导入不能把它们改回磁盘里的旧值。
+    [store _overlayPendingEnabledStatesOnRules:merged];
+    // 合并前快照：用于判断容器里的规则是否真的带来了变化。
+    NSArray<FLEXingRule *> *before = [merged copy];
+
+    // 容器镜像不比共享文件新时，它只可能是旧快照：只能补充共享列表里没有的规则，
+    // 不能覆盖共享侧已有规则的字段（否则批量启停会被镜像里的旧状态改回去）。
+    NSDate *sharedModified = [self _newestModificationDateForCandidates:[self localRulesPathCandidates]]
+        ?: [NSDate distantPast];
+
+    // 按 UUID / 去重键建索引，避免每导入一条都线性扫一遍 merged（规则多时 O(n²)）。
+    NSMutableDictionary<NSString *, NSNumber *> *uuidIndex = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *dedupIndex = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < merged.count; i++) {
+        FLEXingRule *r = merged[i];
+        if (r.ruleUUID.length > 0) uuidIndex[r.ruleUUID] = @(i);
+        NSString *dedupKey = [r deduplicationKey];
+        if (dedupKey.length > 0 && !dedupIndex[dedupKey]) dedupIndex[dedupKey] = @(i);
+    }
+
+    NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
+    NSUInteger importedCount = 0;
+
+    for (NSDictionary *source in sources) {
+        NSString *path = source[@"path"];
+        NSArray<FLEXingRule *> *rules = source[@"rules"];
+        BOOL containerIsNewer =
+            [sharedModified compare:source[@"modified"]] == NSOrderedAscending;
 
         for (FLEXingRule *rule in rules) {
             // 以 ruleUUID 合并：不同 UUID 的规则一律保留。
@@ -375,13 +464,25 @@ static NSString * const FLEXingContainerRulesRelativePath =
             }
             if (indexNumber) index = indexNumber.unsignedIntegerValue;
             if (index != NSNotFound) {
-                // 同一 UUID 以注入端版本为准，但保留共享列表里的 UUID，
+                if (!containerIsNewer) {
+                    // 镜像比共享文件旧：这条以共享侧为准，什么都不改。
+                    continue;
+                }
+                // 同一 UUID 以更新的注入端版本为准，但保留共享列表里的 UUID，
                 // 避免同步后规则“换 id”导致目标 App 侧重复安装。
                 FLEXingRule *oldRule = merged[index];
                 NSDictionary *beforeDict = [oldRule toDictionary];
                 NSString *oldDedupKey = [oldRule deduplicationKey];
                 NSString *keptUUID = oldRule.ruleUUID;
                 rule.ruleUUID = keptUUID;
+                // 镜像文件是在本进程最后一次写盘之前写出的：它带的 enabled 一定比用户刚拨的
+                // 状态旧。此时只允许它更新其它字段，绝不能用它把启停改回去，否则表现为
+                // 「关闭全部没反应，切个页又全开了」。
+                BOOL mirrorPredatesLocalWrite =
+                    [(NSDate *)source[@"modified"] timeIntervalSinceReferenceDate] < FLEXingLastRuleWriteTime;
+                if (mirrorPredatesLocalWrite && rule.enabled != oldRule.enabled) {
+                    rule.enabled = oldRule.enabled;
+                }
                 merged[index] = rule;
 
                 if (keptUUID.length > 0) uuidIndex[keptUUID] = @(index);
@@ -407,17 +508,15 @@ static NSString * const FLEXingContainerRulesRelativePath =
         [importedPaths addObject:path];
     }
 
-    NSMutableDictionary<NSString *, id> *report = [NSMutableDictionary dictionary];
-    report[@"containers"] = @(containerPaths.count);
-    report[@"files"] = @(foundFiles);
-    report[@"imported"] = @(importedCount);
-    if (readFailures.count > 0) {
-        report[@"readFailures"] = [readFailures copy];
-    }
+    // 容器里更新过的条目可能带着自己的 enabled 覆盖上面叠加过的待落盘值：
+    // 合并完再叠一次，保证用户刚点的启停不被容器镜像改回去。
+    [store _overlayPendingEnabledStatesOnRules:merged];
 
+    report[@"imported"] = @(importedCount);
     if (importedCount == 0) {
         // 只有读取失败时保留容器副本并提示；规则完全一致的情况也算导入完成
         // （镜像清理不了没关系，下一轮会因内容相同而收敛为 0）。
+        [ioLock unlock];
         return report;
     }
 
@@ -437,6 +536,7 @@ static NSString * const FLEXingContainerRulesRelativePath =
             [fileManager removeItemAtPath:path error:nil];
         }
         report[@"imported"] = @0;
+        [ioLock unlock];
         return report;
     }
 
@@ -451,8 +551,11 @@ static NSString * const FLEXingContainerRulesRelativePath =
     }
 
     [store.lock lock];
-    store.localRules = merged;
+    // 锁内替换并保留「导入/写盘期间」新拨的启停值：直接赋值会把旧 localRules 上
+    // 刚改的状态连对象一起丢掉（表现为某条规则又弹回旧值）。
+    [store _replaceLocalRulesPreservingPendingEnabled:merged];
     [store.lock unlock];
+    if (persisted) [store _clearPendingEnabledIfGenerationMatches:enabledGeneration];
 
     if (persisted) {
         // 共享写成功后再清理沙盒副本，失败时宁可重复导入也不丢规则。
@@ -460,9 +563,11 @@ static NSString * const FLEXingContainerRulesRelativePath =
             [fileManager removeItemAtPath:path error:nil];
         }
     }
+    [ioLock unlock];
+
     report[@"persisted"] = @(persisted);
     NSLog(@"[FlexPatch] 已从目标 App 沙盒导入 %lu 条规则（检查 %lu 个容器 / %lu 份文件，%@）",
-          (unsigned long)importedCount, (unsigned long)containerPaths.count, (unsigned long)foundFiles,
+          (unsigned long)importedCount, (unsigned long)containerPaths.count, (unsigned long)sources.count,
           persisted ? @"已写入共享文件" : @"仅本次会话可见");
     return report;
 #else
@@ -537,14 +642,67 @@ static NSString * const FLEXingContainerRulesRelativePath =
 // ─── 读取 ─────────────────────────────────────────────────────────────────────
 
 - (void)reloadFromDisk {
-    [_lock lock];
-    _localRules = [self _loadRulesFromCandidates:[FLEXingRuleStore localRulesPathCandidates]
-                                       localPath:[FLEXingRuleStore processLocalRulesPath]];
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+
+    NSMutableArray<FLEXingRule *> *reloaded =
+        [self _loadRulesFromCandidates:[FLEXingRuleStore localRulesPathCandidates]
+                             localPath:[FLEXingRuleStore processLocalRulesPath]];
     // 来源以「文件归属」为准：本地文件里的规则一律视为本地。
-    for (FLEXingRule *rule in _localRules) {
+    for (FLEXingRule *rule in reloaded) {
         rule.source = FLEXingRuleSourceLocal;
     }
+
+    // 落盘前的启停改动只存在于内存里：在锁内把「当前内存」的启停值叠到新读出的规则上，
+    // 再整体替换。读盘期间用户新拨的开关也还在当前内存里，不会随旧数组一起被丢掉。
+    // 不这样做就会出现「关闭全部没反应，切个页又全打开了」。
+    [_lock lock];
+    [self _replaceLocalRulesPreservingPendingEnabled:reloaded];
     [_lock unlock];
+
+    [ioLock unlock];
+}
+
+/// 把内存里还没落盘的启停值覆盖到新读出来的规则上（按 UUID 对齐，只覆盖 enabled）。
+/// 调用方不持锁；本方法内部短暂持锁取快照后立刻释放，再做纯数据拷贝。
+- (void)_overlayPendingEnabledStatesOnRules:(NSMutableArray<FLEXingRule *> *)rules {
+    if (rules.count == 0) return;
+    [_lock lock];
+    [self _overlayPendingEnabledStatesOnRulesLocked:rules];
+    [_lock unlock];
+}
+
+/// 调用方必须持有 _lock。
+- (void)_overlayPendingEnabledStatesOnRulesLocked:(NSMutableArray<FLEXingRule *> *)rules {
+    if (!_hasPendingEnabledChanges || rules.count == 0) return;
+    [self _applyEnabledStatesFromRules:_localRules toRules:rules];
+}
+
+/// 纯函数：只拷贝 enabled 字段，不替换规则对象，不触碰其他字段（动作 / 名称 / 置顶等）。
+- (void)_applyEnabledStatesFromRules:(NSArray<FLEXingRule *> *)source
+                             toRules:(NSArray<FLEXingRule *> *)target {
+    if (source.count == 0 || target.count == 0) return;
+    NSMutableDictionary<NSString *, NSNumber *> *enabledByUUID =
+        [NSMutableDictionary dictionaryWithCapacity:source.count];
+    for (FLEXingRule *rule in source) {
+        if (rule.ruleUUID.length > 0) enabledByUUID[rule.ruleUUID] = @(rule.enabled);
+    }
+    if (enabledByUUID.count == 0) return;
+    for (FLEXingRule *rule in target) {
+        if (rule.ruleUUID.length == 0) continue;
+        NSNumber *enabled = enabledByUUID[rule.ruleUUID];
+        if (!enabled) continue;
+        rule.enabled = enabled.boolValue;
+    }
+}
+
+/// 调用方必须持有 _lock。把「待落盘启停值」合并进 newRules，再替换内存表。
+- (void)_replaceLocalRulesPreservingPendingEnabled:(NSMutableArray<FLEXingRule *> *)newRules {
+    if (!newRules) newRules = [NSMutableArray array];
+    if (_hasPendingEnabledChanges) {
+        [self _applyEnabledStatesFromRules:_localRules toRules:newRules];
+    }
+    _localRules = newRules;
 }
 
 // 共享规则 + 进程本地规则合并：本地文件里同 UUID 的规则覆盖共享版本，
@@ -600,6 +758,18 @@ static NSString * const FLEXingContainerRulesRelativePath =
         return [NSMutableArray array];
     }
     return [self _loadRulesFromPath:newestPath];
+}
+
+// 所有候选路径里最新的修改时间（不存在则返回 nil）。容器导入用它判断镜像是否过期。
++ (NSDate *)_newestModificationDateForCandidates:(NSArray<NSString *> *)candidates {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSDate *newest = nil;
+    for (NSString *path in candidates) {
+        NSDate *modified = [fileManager attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+        if (!modified) continue;
+        if (!newest || [modified compare:newest] == NSOrderedDescending) newest = modified;
+    }
+    return newest;
 }
 
 - (NSMutableArray<FLEXingRule *> *)_loadRulesFromPath:(NSString *)path {
@@ -758,6 +928,12 @@ static NSString * const FLEXingContainerRulesRelativePath =
     // 能把镜像清理掉、不至于每次都重复导入。
     chmod(path.fileSystemRepresentation, 0666);
     chmod(directory.fileSystemRepresentation, 0777);
+    // 记录本进程的写盘时间：管理 App 据此忽略自己写盘触发的 Darwin 通知，
+    // 否则每次批量启停都会再触发一次全量容器导入。
+    // 只有规则文件会广播 Darwin 通知，history / outcome 等旁路数据不计入。
+    if (postNotification) {
+        FLEXingLastRuleWriteTime = CFAbsoluteTimeGetCurrent();
+    }
 
     // Darwin 通知：让 tweak 侧热重载。
     // 删除留痕（history）用它写盘时必须跳过：它不是规则数据，广播会触发规则热
@@ -1194,6 +1370,21 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     return copy;
 }
 
+- (FLEXingRule *)localRuleWithUUID:(NSString *)uuid {
+    if (uuid.length == 0) return nil;
+    [_lock lock];
+    FLEXingRule *found = [self _localRuleWithUUIDLocked:uuid];
+    [_lock unlock];
+    return found;
+}
+
+- (FLEXingRule *)_localRuleWithUUIDLocked:(NSString *)uuid {
+    for (FLEXingRule *rule in _localRules) {
+        if ([rule.ruleUUID isEqualToString:uuid]) return rule;
+    }
+    return nil;
+}
+
 - (NSArray<FLEXingRule *> *)localRulesForBundle:(NSString *)bundleID {
     [_lock lock];
     NSArray *copy = [_localRules copy];
@@ -1207,7 +1398,24 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 
 - (BOOL)saveLocalRule:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error {
     if (!rule) return NO;
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    NSUInteger enabledGeneration = [self _pendingEnabledGenerationSnapshot];
+    BOOL saved = [self _saveLocalRuleLocked:rule error:error];
+    [ioLock unlock];
+    if (saved) [self _clearPendingEnabledIfGenerationMatches:enabledGeneration];
+    return saved;
+}
+
+- (BOOL)_saveLocalRuleLocked:(FLEXingRule *)rule error:(NSError *__autoreleasing *)error {
+    if (!rule) return NO;
     [_lock lock];
+    // 启停正在等待落盘时，以内存里的最新状态为准：这次整条保存（详情页 / 置顶 / 动作）
+    // 手里的对象可能是旧快照，直接写回会把刚拨的开关改回去。
+    if (_hasPendingEnabledChanges && rule.ruleUUID.length > 0) {
+        FLEXingRule *pending = [self _localRuleWithUUIDLocked:rule.ruleUUID];
+        if (pending) rule.enabled = pending.enabled;
+    }
     // 以 ruleUUID 为键，存在则更新，不存在则追加
     NSUInteger idx = [_localRules indexOfObjectPassingTest:^BOOL(FLEXingRule *r, NSUInteger i, BOOL *stop) {
         return [r.ruleUUID isEqualToString:rule.ruleUUID];
@@ -1264,8 +1472,23 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 }
 
 - (BOOL)saveLocalRules:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    NSUInteger enabledGeneration = [self _pendingEnabledGenerationSnapshot];
+    BOOL saved = [self _saveLocalRulesLocked:rules error:error];
+    [ioLock unlock];
+    if (saved) [self _clearPendingEnabledIfGenerationMatches:enabledGeneration];
+    return saved;
+}
+
+- (BOOL)_saveLocalRulesLocked:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
     [_lock lock];
-    _localRules = [rules mutableCopy] ?: [NSMutableArray array];
+    NSMutableArray<FLEXingRule *> *newRules = [rules mutableCopy] ?: [NSMutableArray array];
+    // 整表替换前先叠回「已改内存但还没落盘」的启停值，否则这次保存会把它们一起丢回旧值。
+    if (_hasPendingEnabledChanges) {
+        [self _applyEnabledStatesFromRules:_localRules toRules:newRules];
+    }
+    _localRules = newRules;
     NSArray *snapshot = [_localRules copy];
     [_lock unlock];
     return [self _writeRules:snapshot toCandidates:[FLEXingRuleStore localRulesPathCandidates] error:error];
@@ -1273,10 +1496,26 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 
 - (BOOL)saveLocalRulesMerged:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
     if (rules.count == 0) return YES;
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    NSUInteger enabledGeneration = [self _pendingEnabledGenerationSnapshot];
+    BOOL saved = [self _saveLocalRulesMergedLocked:rules error:error];
+    [ioLock unlock];
+    if (saved) [self _clearPendingEnabledIfGenerationMatches:enabledGeneration];
+    return saved;
+}
+
+- (BOOL)_saveLocalRulesMergedLocked:(NSArray<FLEXingRule *> *)rules error:(NSError *__autoreleasing *)error {
+    if (rules.count == 0) return YES;
 
     [_lock lock];
     for (FLEXingRule *rule in rules) {
         if (!rule) continue;
+        // 与 _saveLocalRuleLocked 一致：待落盘的启停值优先，批量合并不能把它们改回旧值。
+        if (_hasPendingEnabledChanges && rule.ruleUUID.length > 0) {
+            FLEXingRule *pending = [self _localRuleWithUUIDLocked:rule.ruleUUID];
+            if (pending) rule.enabled = pending.enabled;
+        }
         NSUInteger idx = [_localRules indexOfObjectPassingTest:^BOOL(FLEXingRule *r, NSUInteger i, BOOL *stop) {
             return [r.ruleUUID isEqualToString:rule.ruleUUID];
         }];
@@ -1319,7 +1558,129 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 #endif
 }
 
+// ─── 启停：只改内存 + 合并落盘 ────────────────────────────────────────────────
+// 旧实现是「拿调用方手里的规则对象整条 merge 回写」，有两个隐患：
+//   · 对象可能是 store 重载前的旧快照，回写会把之后发生的修改覆盖掉；
+//   · 延迟落盘期间再拨单条开关，批量任务会用它捕获的旧状态把这条改回去。
+// 现在统一改成「按 UUID 改内存里的最新对象」+「落盘写当时的最新快照」。
+
+- (NSUInteger)applyEnabled:(BOOL)enabled toRulesWithUUIDs:(NSArray<NSString *> *)uuids {
+    if (uuids.count == 0) return 0;
+    NSSet<NSString *> *targets = [NSSet setWithArray:uuids];
+    return [self _applyEnabledLocked:enabled uuidSet:targets bundleID:nil];
+}
+
+- (NSUInteger)applyEnabled:(BOOL)enabled toRulesForBundle:(NSString *)bundleID {
+    if (bundleID.length == 0) return 0;
+    return [self _applyEnabledLocked:enabled uuidSet:nil bundleID:bundleID];
+}
+
+/// 原子地把内存里命中的规则改成目标状态；uuidSet / bundleID 二选一。
+- (NSUInteger)_applyEnabledLocked:(BOOL)enabled
+                          uuidSet:(NSSet<NSString *> *)uuidSet
+                         bundleID:(NSString *)bundleID {
+    if (uuidSet.count == 0 && bundleID.length == 0) return 0;
+    NSUInteger changed = 0;
+    [_lock lock];
+    for (FLEXingRule *rule in _localRules) {
+        if (bundleID.length > 0) {
+            if (![rule.bundleIdentifier isEqualToString:bundleID]) continue;
+        } else {
+            if (rule.ruleUUID.length == 0 || ![uuidSet containsObject:rule.ruleUUID]) continue;
+        }
+        if (rule.enabled == enabled) continue;
+        rule.enabled = enabled;
+        changed += 1;
+    }
+    if (changed > 0) {
+        _hasPendingEnabledChanges = YES;
+        _pendingEnabledGeneration += 1;
+    }
+    [_lock unlock];
+    return changed;
+}
+
+- (NSUInteger)_pendingEnabledGenerationSnapshot {
+    [_lock lock];
+    NSUInteger generation = _pendingEnabledGeneration;
+    [_lock unlock];
+    return generation;
+}
+
+- (void)_clearPendingEnabledIfGenerationMatches:(NSUInteger)generation {
+    [_lock lock];
+    if (generation == _pendingEnabledGeneration) _hasPendingEnabledChanges = NO;
+    [_lock unlock];
+}
+
+- (void)schedulePersistAfter:(NSTimeInterval)delay {
+    @synchronized ([FLEXingRuleStore class]) {
+        if (FLEXingRulePersistScheduled) return;
+        FLEXingRulePersistScheduled = YES;
+    }
+    NSTimeInterval safeDelay = delay > 0 ? delay : 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(safeDelay * NSEC_PER_SEC)),
+                   FLEXingRulePersistQueue(), ^{
+        @synchronized ([FLEXingRuleStore class]) {
+            FLEXingRulePersistScheduled = NO;
+        }
+        [self persistCurrentRulesWithError:NULL];
+    });
+}
+
+/// 把「当时内存里的最新规则」整表写一次（注入侧同时写容器镜像）。
+/// 序列化放在后台队列执行，主线程只负责内存状态。
+- (BOOL)persistCurrentRulesWithError:(NSError *__autoreleasing *)error {
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    [_lock lock];
+    // 没有待落盘的启停改动就不必整表写盘 / 广播 Darwin 通知。
+    if (!_hasPendingEnabledChanges) {
+        [_lock unlock];
+        [ioLock unlock];
+        return YES;
+    }
+    NSArray<FLEXingRule *> *snapshot = [_localRules copy];
+    NSUInteger enabledGeneration = _pendingEnabledGeneration;
+    [_lock unlock];
+
+#ifndef FLEXING_MANAGER_APP
+    [self _writeRules:snapshot
+        toCandidates:@[[FLEXingRuleStore processLocalRulesPath]]
+               error:nil];
+#endif
+    NSError *sharedError = nil;
+    BOOL sharedOK = [self _writeRules:snapshot
+                        toCandidates:[FLEXingRuleStore localRulesPathCandidates]
+                               error:&sharedError];
+    if (sharedOK) [self _clearPendingEnabledIfGenerationMatches:enabledGeneration];
+    [ioLock unlock];
+
+    if (sharedOK) return YES;
+#ifdef FLEXING_MANAGER_APP
+    if (error) *error = sharedError;
+    return NO;
+#else
+    NSLog(@"[FlexPatch] 共享目录不可写，启停状态已镜像到本进程沙盒");
+    return YES;
+#endif
+}
+
++ (CFAbsoluteTime)lastRuleWriteTime {
+    return FLEXingLastRuleWriteTime;
+}
+
 - (BOOL)deleteLocalRuleWithUUID:(NSString *)uuid error:(NSError *__autoreleasing *)error {
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    NSUInteger enabledGeneration = [self _pendingEnabledGenerationSnapshot];
+    BOOL deleted = [self _deleteLocalRuleWithUUIDLocked:uuid error:error];
+    [ioLock unlock];
+    if (deleted) [self _clearPendingEnabledIfGenerationMatches:enabledGeneration];
+    return deleted;
+}
+
+- (BOOL)_deleteLocalRuleWithUUIDLocked:(NSString *)uuid error:(NSError *__autoreleasing *)error {
     [_lock lock];
     FLEXingRule *target = nil;
     for (FLEXingRule *r in _localRules) {
@@ -1357,6 +1718,18 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 // 批量删除：与 deleteLocalRuleWithUUID 对称，但整批只做一次内存过滤 + 一次落盘，
 // 避免逐条删除时每条都触发完整 JSON 序列化 + 原子写盘（N 条 = 2N 次写盘）造成主线程卡顿。
 - (BOOL)deleteLocalRulesWithUUIDs:(NSArray<NSString *> *)uuids error:(NSError *__autoreleasing *)error {
+    if (uuids.count == 0) return YES;
+    NSRecursiveLock *ioLock = FLEXingRuleIOLock();
+    [ioLock lock];
+    NSUInteger enabledGeneration = [self _pendingEnabledGenerationSnapshot];
+    BOOL deleted = [self _deleteLocalRulesWithUUIDsLocked:uuids error:error];
+    [ioLock unlock];
+    if (deleted) [self _clearPendingEnabledIfGenerationMatches:enabledGeneration];
+    return deleted;
+}
+
+- (BOOL)_deleteLocalRulesWithUUIDsLocked:(NSArray<NSString *> *)uuids
+                                   error:(NSError *__autoreleasing *)error {
     if (uuids.count == 0) return YES;
     NSSet<NSString *> *uuidSet = [NSSet setWithArray:uuids];
     [_lock lock];

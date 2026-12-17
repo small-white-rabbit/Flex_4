@@ -15,17 +15,39 @@
 
 // 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
 // 有新增时再广播 App 内通知，让首页 / 测试台 / App 详情页自动刷新（无需手动下拉）。
-static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
-                                               void *observer,
-                                               CFStringRef name,
-                                               const void *object,
-                                               CFDictionaryRef userInfo) {
-    // 容器扫描放到串行后台队列，完成后再回主线程通知页面刷新，避免切前台卡住。
+// 本进程写盘 → Darwin 通知 → 再次导入，会形成自激回路：导入读到的容器镜像比刚写的
+// 共享文件旧，容易把启停改回旧值。用一个短时间窗识别「自己写的回声」。
+static BOOL FLEXingManagerSyncDeferred = NO;
+
+static void FLEXingManagerSyncRulesFromContainers(void) {
     [FLEXingRuleStore syncRulesInBackgroundWithCompletion:^(NSUInteger imported) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(),
                                              (__bridge CFStringRef)FLEXingManagerRulesDidSyncNotification,
                                              NULL, NULL, YES);
     }];
+}
+
+static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
+                                               void *observer,
+                                               CFStringRef name,
+                                               const void *object,
+                                               CFDictionaryRef userInfo) {
+    // 1.5 秒内本进程刚写过盘：这条通知大概率是自己发出的回声，直接同步会立刻又触发
+    // 一次全量容器导入（表现为「关闭全部没反应 / 切页后又全打开了」）。
+    // 但不能丢掉通知——其它进程可能刚好也写了规则，所以延后到时间窗结束再同步一次。
+    CFTimeInterval sinceLocalWrite = CFAbsoluteTimeGetCurrent() - [FLEXingRuleStore lastRuleWriteTime];
+    if (sinceLocalWrite >= 0 && sinceLocalWrite < 1.5) {
+        if (FLEXingManagerSyncDeferred) return;
+        FLEXingManagerSyncDeferred = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            FLEXingManagerSyncDeferred = NO;
+            FLEXingManagerSyncRulesFromContainers();
+        });
+        return;
+    }
+    // 容器扫描放到串行后台队列，完成后再回主线程通知页面刷新，避免切前台卡住。
+    FLEXingManagerSyncRulesFromContainers();
 }
 
 // 未捕获异常的落盘：管理 App 里「分享面板点『更多』闪退」这类现场，系统只会给一段
