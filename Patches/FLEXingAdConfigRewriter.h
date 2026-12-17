@@ -42,6 +42,26 @@ void FLEXingAdConfigRewriteSetPathDisabled(NSString * _Nullable bundleID, NSStri
 /// 当前停用改写的路径。
 NSArray<NSString *> *FLEXingAdConfigRewriteDisabledPathsForBundle(NSString * _Nullable bundleID);
 
+#pragma mark - 配置候选确认（dataFlow 观察 → 用户确认 → 按路径改写）
+
+/// 已确认的配置候选路径（按 App 隔离，保存在本 App 的 NSUserDefaults，最多 32 条）。
+/// 条目字段：path（展示 / 停用路径，带 []，如 data.sections[].visible）、
+/// declaredPath（改写匹配用，不带 []）、key、expectedType（boolean/number/string）、
+/// replacement、source（固定 "candidate"）。
+/// 这些路径只在用户显式确认后才存在；外部情报的 adConfigKeys 仍按原逻辑独立生效。
+NSArray<NSDictionary<NSString *, id> *> *FLEXingAdConfigConfirmedCandidatesForBundle(NSString * _Nullable bundleID);
+
+/// 确认一条候选路径：写入已确认集合，下一次 JSON 解析起按该路径置 0（最多 32 条，重复确认覆盖）。
+/// path 接受带 [] 的展示路径或声明路径；expectedType 只接受 boolean / number / string，其它按 nil；
+/// replacement 为空时默认 @0。返回是否写入成功。
+BOOL FLEXingAdConfigConfirmCandidateForBundle(NSString * _Nullable bundleID,
+                                              NSString * _Nullable path,
+                                              NSString * _Nullable expectedType,
+                                              id _Nullable replacement);
+
+/// 取消确认并移除该路径（同时清理它的「按路径停用」标记，避免同一路径两处都留痕）。
+void FLEXingAdConfigRemoveCandidateForBundle(NSString * _Nullable bundleID, NSString * _Nullable path);
+
 /// 清空审计记录（不影响开关与停用路径）。
 void FLEXingAdConfigRewriteResetAudit(void);
 

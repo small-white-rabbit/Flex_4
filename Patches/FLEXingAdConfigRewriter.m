@@ -5,6 +5,7 @@
 
 #import "FLEXingAdConfigRewriter.h"
 #import "FLEXingLaunchGuard.h"
+#import "FLEXingDataFlowAnalyzer.h"
 #import "Shared/FLEXingAppConfig.h"
 #import "Shared/FLEXingExternalAdLexicon.h"
 #import <objc/runtime.h>
@@ -30,8 +31,10 @@ BOOL FLEXingAdConfigRewriteEnabledForBundle(NSString *bundleID) {
     NSNumber *stored = [[NSUserDefaults standardUserDefaults]
         objectForKey:FLEXingAdRewriteEnabledKey(bundleID)];
     if (stored) return stored.boolValue;
-    // 未显式设置：只有导入过该 App 的配置键才默认启用，避免对普通 App 做无意义的 JSON 改写。
-    return FLEXingExternalLexiconRawAdConfigKeysForBundle(bundleID).count > 0;
+    // 未显式设置：只有导入过该 App 的配置键、或用户确认过配置候选路径才默认启用，
+    // 避免对普通 App 做无意义的 JSON 改写。
+    return FLEXingExternalLexiconRawAdConfigKeysForBundle(bundleID).count > 0 ||
+           FLEXingAdConfigConfirmedCandidatesForBundle(bundleID).count > 0;
 }
 
 void FLEXingAdConfigRewriteSetEnabledForBundle(NSString *bundleID, BOOL enabled) {
@@ -108,6 +111,146 @@ void FLEXingAdConfigRewriteSetPathDisabled(NSString *bundleID, NSString *path, B
         [lock lock];
         gFLEXingAdRewriteDisabledPaths = [NSSet setWithArray:paths.array];
         [lock unlock];
+    }
+}
+
+#pragma mark - 配置候选确认（dataFlow 观察 → 用户确认）
+
+static const NSUInteger kFLEXingAdMaxConfirmedCandidates = 32;
+
+static NSString *FLEXingAdRewriteCandidatesKey(NSString *bundleID) {
+    return [@"FLEXing.adConfigCandidates." stringByAppendingString:bundleID ?: @""];
+}
+
+static NSLock *FLEXingAdCandidatesLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static NSMutableDictionary<NSString *, NSArray *> *gFLEXingAdCandidatesCache;
+
+static NSString *FLEXingAdCandidatesNormalizeType(id type) {
+    if (![type isKindOfClass:NSString.class]) return nil;
+    NSString *lower = [(NSString *)type lowercaseString];
+    if ([lower isEqualToString:@"boolean"] || [lower isEqualToString:@"bool"]) return @"boolean";
+    if ([lower isEqualToString:@"number"] || [lower isEqualToString:@"integer"] || [lower isEqualToString:@"int"] ||
+        [lower isEqualToString:@"double"] || [lower isEqualToString:@"float"]) return @"number";
+    if ([lower isEqualToString:@"string"]) return @"string";
+    return nil;
+}
+
+/// 替换值必须与声明的类型一致：字符串开关只接受字符串，布尔 / 数字开关只接受 NSNumber。
+/// 否则「字符串字段被写成数字 0」会改变宿主配置的字段类型，可能让 App 判定配置非法。
+static id FLEXingAdCandidatesNormalizeReplacement(id replacement, NSString *type) {
+    if ([type isEqualToString:@"string"]) {
+        return [replacement isKindOfClass:NSString.class] ? replacement : @"0";
+    }
+    if ([type isEqualToString:@"boolean"] || [type isEqualToString:@"number"]) {
+        if ([replacement isKindOfClass:NSNumber.class]) return replacement;
+        if ([replacement isKindOfClass:NSString.class]) return @([(NSString *)replacement doubleValue]);
+        return @0;
+    }
+    return (replacement && ![replacement isKindOfClass:NSNull.class]) ? replacement : @0;
+}
+
+NSArray<NSDictionary<NSString *, id> *> *FLEXingAdConfigConfirmedCandidatesForBundle(NSString *bundleID) {
+    if (bundleID.length == 0) return @[];
+    NSLock *lock = FLEXingAdCandidatesLock();
+    [lock lock];
+    NSArray *cached = gFLEXingAdCandidatesCache[bundleID];
+    [lock unlock];
+    if (cached) return cached;
+
+    NSArray *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:FLEXingAdRewriteCandidatesKey(bundleID)];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    for (id raw in stored ?: @[]) {
+        if (![raw isKindOfClass:NSDictionary.class] || items.count >= kFLEXingAdMaxConfirmedCandidates) continue;
+        NSDictionary *entry = raw;
+        NSString *path = [entry[@"path"] isKindOfClass:NSString.class] ? entry[@"path"] : @"";
+        NSString *declared = [entry[@"declaredPath"] isKindOfClass:NSString.class] ? entry[@"declaredPath"] : @"";
+        if (path.length == 0 && declared.length == 0) continue;
+        if (declared.length == 0) declared = [path stringByReplacingOccurrencesOfString:@"[]" withString:@""];
+        if (path.length == 0) path = declared;
+        NSString *key = [entry[@"key"] isKindOfClass:NSString.class] ? entry[@"key"] : @"";
+        if (key.length == 0) key = [declared componentsSeparatedByString:@"."].lastObject ?: @"";
+        if (key.length == 0) continue;
+        NSMutableDictionary *item = [NSMutableDictionary dictionary];
+        item[@"path"] = path;
+        item[@"declaredPath"] = declared;
+        item[@"key"] = key;
+        NSString *type = FLEXingAdCandidatesNormalizeType(entry[@"expectedType"]);
+        if (type) item[@"expectedType"] = type;
+        item[@"replacement"] = FLEXingAdCandidatesNormalizeReplacement(entry[@"replacement"], type);
+        item[@"source"] = @"candidate";
+        [items addObject:[item copy]];
+    }
+    NSArray *result = [items copy];
+    [lock lock];
+    if (!gFLEXingAdCandidatesCache) gFLEXingAdCandidatesCache = [NSMutableDictionary dictionary];
+    gFLEXingAdCandidatesCache[bundleID] = result;
+    [lock unlock];
+    return result;
+}
+
+static void FLEXingAdConfigWriteCandidates(NSString *bundleID, NSArray<NSDictionary *> *items) {
+    if (bundleID.length == 0) return;
+    [[NSUserDefaults standardUserDefaults] setObject:(items ?: @[]) forKey:FLEXingAdRewriteCandidatesKey(bundleID)];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    NSLock *lock = FLEXingAdCandidatesLock();
+    [lock lock];
+    if (!gFLEXingAdCandidatesCache) gFLEXingAdCandidatesCache = [NSMutableDictionary dictionary];
+    gFLEXingAdCandidatesCache[bundleID] = [items copy] ?: @[];
+    [lock unlock];
+}
+
+BOOL FLEXingAdConfigConfirmCandidateForBundle(NSString *bundleID, NSString *path,
+                                              NSString *expectedType, id replacement) {
+    if (bundleID.length == 0 || path.length == 0) return NO;
+    NSString *displayPath = path;
+    NSString *declaredPath = [path stringByReplacingOccurrencesOfString:@"[]" withString:@""];
+    NSString *key = [declaredPath componentsSeparatedByString:@"."].lastObject ?: @"";
+    if (key.length == 0) return NO;
+
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSDictionary *existing in FLEXingAdConfigConfirmedCandidatesForBundle(bundleID)) {
+        if (![existing[@"path"] isEqualToString:displayPath] &&
+            ![existing[@"declaredPath"] isEqualToString:declaredPath]) {
+            [items addObject:existing];
+        }
+    }
+    if (items.count >= kFLEXingAdMaxConfirmedCandidates) return NO;
+    NSMutableDictionary *item = [NSMutableDictionary dictionary];
+    item[@"path"] = displayPath;
+    item[@"declaredPath"] = declaredPath;
+    item[@"key"] = key;
+    NSString *type = FLEXingAdCandidatesNormalizeType(expectedType);
+    if (type) item[@"expectedType"] = type;
+    item[@"replacement"] = FLEXingAdCandidatesNormalizeReplacement(replacement, type);
+    item[@"source"] = @"candidate";
+    [items addObject:[item copy]];
+    FLEXingAdConfigWriteCandidates(bundleID, items);
+    return YES;
+}
+
+void FLEXingAdConfigRemoveCandidateForBundle(NSString *bundleID, NSString *path) {
+    if (bundleID.length == 0 || path.length == 0) return;
+    NSString *declaredPath = [path stringByReplacingOccurrencesOfString:@"[]" withString:@""];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSDictionary *existing in FLEXingAdConfigConfirmedCandidatesForBundle(bundleID)) {
+        if ([existing[@"path"] isEqualToString:path] ||
+            [existing[@"declaredPath"] isEqualToString:declaredPath]) continue;
+        [items addObject:existing];
+    }
+    FLEXingAdConfigWriteCandidates(bundleID, items);
+    // 同时清掉该路径在停用列表里的标记（带 [] 与不带 [] 两种写法都清），避免取消后残留停用状态。
+    if ([FLEXingAdConfigRewriteDisabledPathsForBundle(bundleID) containsObject:path]) {
+        FLEXingAdConfigRewriteSetPathDisabled(bundleID, path, NO);
+    }
+    if (![declaredPath isEqualToString:path] &&
+        [FLEXingAdConfigRewriteDisabledPathsForBundle(bundleID) containsObject:declaredPath]) {
+        FLEXingAdConfigRewriteSetPathDisabled(bundleID, declaredPath, NO);
     }
 }
 
@@ -250,9 +393,12 @@ NSDictionary<NSString *, id> *FLEXingAdConfigRewriteDiagnosticsForBundle(NSStrin
         @"paths": annotated,
         @"sameKeyMultiplePaths": sharedKeys,
         @"disabledPaths": disabled.allObjects ?: @[],
+        @"confirmedCandidates": FLEXingAdConfigConfirmedCandidatesForBundle(bundle) ?: @[],
+        @"confirmedCandidateCount": @(FLEXingAdConfigConfirmedCandidatesForBundle(bundle).count),
         @"verification": @"改写只证明「字段被置 0」，不证明广告因此消失。验证方法：对单条路径调用按路径停用（A），"
                          @"重新拉取配置后对比广告是否重新出现（B）；同名字段在不同路径必须分别验证。"
                          @"关闭总开关或停用路径后，下一次解析即保留原始值，重启 App 可完全还原。"
+                         @"匹配方式 candidate 表示该路径由用户从 dataFlow 配置候选中确认。"
     };
 }
 
@@ -400,7 +546,8 @@ static NSInteger FLEXingAdRewriteTrieNode(id node, NSDictionary *trie,
                     continue;
                 }
                 id replacement = FLEXingAdReplacementForEntry(entry);
-                FLEXingAdRewriteNoteChange(changes, path, key, value, replacement, @"path");
+                NSString *matchedBy = [entry[@"matchedBy"] isKindOfClass:NSString.class] ? entry[@"matchedBy"] : @"path";
+                FLEXingAdRewriteNoteChange(changes, path, key, value, replacement, matchedBy);
                 dict[key] = replacement;
                 changed++;
                 continue;
@@ -458,10 +605,35 @@ static id FLEXingHookJSONObjectWithData(Class self, SEL cmd, NSData *data,
     if ([[FLEXingLaunchGuard sharedGuard] shouldSkipAllRulesForBundle:gFLEXingAdRewriteBundleID]) {
         return original;
     }
+
+    // 配置出口观察（只读）：记录像模块 / 入口配置的数组与带广告语义的开关字段，
+    // 产出待确认的候选路径给 dataFlow 与 AI 分析包。与改写开关无关，失败也不影响解析。
+    @try {
+        FLEXingDataFlowObserveConfigTree(@"NSJSONSerialization", original);
+    } @catch (__unused NSException *exception) { }
+
     if (!FLEXingAdConfigRewriteEnabledForBundle(gFLEXingAdRewriteBundleID)) return original;
 
-    NSArray<NSDictionary<NSString *, id> *> *entries =
-        FLEXingExternalLexiconRawAdConfigKeyEntriesForBundle(gFLEXingAdRewriteBundleID);
+    // 改写条目 = 外部情报的配置键 + 用户确认过的配置候选路径（按完整路径匹配，互不覆盖）。
+    NSArray<NSDictionary<NSString *, id> *> *extEntries =
+        FLEXingExternalLexiconRawAdConfigKeyEntriesForBundle(gFLEXingAdRewriteBundleID) ?: @[];
+    NSArray<NSDictionary<NSString *, id> *> *confirmed =
+        FLEXingAdConfigConfirmedCandidatesForBundle(gFLEXingAdRewriteBundleID) ?: @[];
+    NSMutableArray<NSDictionary<NSString *, id> *> *entries =
+        [NSMutableArray arrayWithCapacity:extEntries.count + confirmed.count];
+    [entries addObjectsFromArray:extEntries];
+    for (NSDictionary *candidate in confirmed) {
+        NSString *declaredPath = [candidate[@"declaredPath"] isKindOfClass:NSString.class] ? candidate[@"declaredPath"] : @"";
+        if (declaredPath.length == 0) declaredPath = [candidate[@"path"] isKindOfClass:NSString.class] ? candidate[@"path"] : @"";
+        if (declaredPath.length == 0) continue;
+        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        entry[@"path"] = declaredPath;
+        entry[@"key"] = candidate[@"key"] ?: @"";
+        if (candidate[@"expectedType"]) entry[@"expectedType"] = candidate[@"expectedType"];
+        entry[@"replacement"] = candidate[@"replacement"] ?: @0;
+        entry[@"matchedBy"] = @"candidate";
+        [entries addObject:entry];
+    }
     if (entries.count == 0) return original;
 
     @try {

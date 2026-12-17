@@ -3008,7 +3008,8 @@ static BOOL FLEXingAIRowFrameCollapsed(NSDictionary *cell) {
 - (NSDictionary *)dataFlowSectionWithDiagnostics:(NSDictionary *)diagnostics classReferenceCount:(NSUInteger)referenceCount {
     NSMutableDictionary *section = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"schemaVersion", @"outlets", @"events", @"eventsDropped", @"arraySnapshots", @"snapshotsDropped",
-                            @"filterOutcomes", @"objectRegistry", @"listObservation", @"limits", @"notes"]) {
+                            @"filterOutcomes", @"configOutlets", @"configCandidates", @"configDropped",
+                            @"configLimits", @"configNotes", @"objectRegistry", @"listObservation", @"limits", @"notes"]) {
         id value = diagnostics[key];
         if (value) section[key] = value;
     }
@@ -3378,6 +3379,8 @@ static BOOL FLEXingAIRowFrameCollapsed(NSDictionary *cell) {
     NSArray *visual = adCandidates ?: @[];
     NSDictionary *configRewrite = [ruleEffects[@"configRewrite"] isKindOfClass:NSDictionary.class] ? ruleEffects[@"configRewrite"] : @{};
     NSUInteger rewritePaths = [configRewrite[@"paths"] isKindOfClass:NSArray.class] ? [configRewrite[@"paths"] count] : 0;
+    NSArray *observedConfigCandidates = [dataFlow[@"configCandidates"] isKindOfClass:NSArray.class] ? dataFlow[@"configCandidates"] : @[];
+    NSArray *observedConfigOutlets = [dataFlow[@"configOutlets"] isKindOfClass:NSArray.class] ? dataFlow[@"configOutlets"] : @[];
     NSArray *cellWarnings = ruleEffects[@"listCellViewLayerWarnings"] ?: @[];
     NSArray *suspects = ruleEffects[@"collateralSuspects"] ?: @[];
     BOOL hasLifecycleDiff = [lifecycle[@"diff"] isKindOfClass:NSDictionary.class];
@@ -3419,6 +3422,8 @@ static BOOL FLEXingAIRowFrameCollapsed(NSDictionary *cell) {
         @"protectedNeighbors": @(protectedNeighbors.count),
         @"configCandidates": @(configKeyCount),
         @"configRewrittenPaths": @(rewritePaths),
+        @"configObservedCandidates": @(observedConfigCandidates.count),
+        @"configObservedOutlets": @(observedConfigOutlets.count),
         @"listCellViewLayerWarnings": @(cellWarnings.count),
         @"collateralSuspects": @(suspects.count),
         @"captureModes": modes,
@@ -3468,15 +3473,20 @@ static BOOL FLEXingAIRowFrameCollapsed(NSDictionary *cell) {
                        @"confidence": (confirmedLinks > 0 || runtimeInsertion > 0) ? @"high" : (models.count > 0 ? @"medium" : @"none"),
                        @"basis": @"数据出口数组变化 / 模型字段 / 模型与 Cell 绑定（还没显示或与正常内容共用 Cell 的广告）"},
             @"config": @{@"count": @(configKeyCount), @"rewrittenPaths": @(rewritePaths),
-                         @"confidence": rewritePaths > 0 ? @"medium" : (configKeyCount > 0 ? @"low" : @"none"),
-                         @"basis": @"服务端配置开关（需 A/B 验证改写是否真的影响展示，见 ruleEffects.configRewrite.verification）"}
+                         @"observedCandidates": @(observedConfigCandidates.count),
+                         @"observedOutlets": @(observedConfigOutlets.count),
+                         @"confidence": rewritePaths > 0 ? @"medium" : ((configKeyCount > 0 || observedConfigCandidates.count > 0) ? @"low" : @"none"),
+                         @"basis": @"服务端配置开关：configOutlets / configCandidates 来自 JSON 解析观察，只是待确认候选；"
+                                    @"rewrittenPaths 来自配置改写审计（需 A/B 验证改写是否真的影响展示，见 ruleEffects.configRewrite.verification）"}
         },
         @"protectedNeighbors": protectedNeighbors,
         @"guidance": @[
             @"列表里的广告 Cell 与正常 Cell（如推荐 / 动态 Cell）同属一个 UITableView / UICollectionView 时，不要对广告 Cell 用 Hidden / PersistentHidden；优先在 isInsertionPoint 的出口上 FilterAdItems，其次 SkipAdInsertion。",
             @"protectedNeighbors 中的行必须在屏蔽后依然存在且位置正确；生成规则时在 note 中写明已核对。",
             @"不能只把广告行高设为 0 而不处理数据源数量与 indexPath 对应关系，否则列表刷新会异常。",
-            @"不要因为某个对象出现在广告附近就把它判成广告；只认本节各问题对应层的证据。"
+            @"不要因为某个对象出现在广告附近就把它判成广告；只认本节各问题对应层的证据。",
+            @"模块 / 入口整块消失优先查 dataFlow.configOutlets 与 configCandidates：候选路径是「带广告语义开关的配置字段」，"
+            @"确认前不会改写任何数据；需要用户确认后按该路径置 0，不要用逐个子视图 Hidden 代替。"
         ]
     };
     return @{@"summary": summary, @"fusion": fusion};

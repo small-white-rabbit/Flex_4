@@ -5698,7 +5698,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             : ([tone isEqualToString:@"muted"] ? [UIColor secondaryLabelColor]
             : ([tone isEqualToString:@"action"] ? [UIColor systemBlueColor] : [UIColor labelColor])));
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        BOOL actionable = [entry[@"kind"] isEqualToString:@"config"] || [entry[@"action"] length] > 0;
+        BOOL actionable = [entry[@"kind"] isEqualToString:@"config"] ||
+                          [entry[@"kind"] isEqualToString:@"configCandidate"] ||
+                          [entry[@"action"] length] > 0;
         cell.accessoryType = actionable ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
         return cell;
     }
@@ -6034,11 +6036,15 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
     }
     NSString *dataConfidence = dataHigh > 0 ? @"高" : (dataMedium > 0 ? @"中" : @"无");
 
-    // ── 配置类：广告配置改写逐路径审计 ──
+    // ── 配置类：广告配置改写逐路径审计 + JSON 观察候选 ──
     NSDictionary *config = FLEXingAdConfigRewriteDiagnosticsForBundle(bundleID) ?: @{};
     NSUInteger configKeys = [config[@"configKeyCount"] unsignedIntegerValue];
     NSArray *paths = [config[@"paths"] isKindOfClass:NSArray.class] ? config[@"paths"] : @[];
-    NSString *configConfidence = paths.count > 0 ? @"中" : (configKeys > 0 ? @"低" : @"无");
+    // 复用上面已经取到的 diagnostics，避免同一分区重建时重复生成整份数据流快照。
+    NSArray *flowCandidates = [diagnostics[@"configCandidates"] isKindOfClass:NSArray.class] ? diagnostics[@"configCandidates"] : @[];
+    NSArray<NSDictionary *> *confirmedCandidates = FLEXingAdConfigConfirmedCandidatesForBundle(bundleID) ?: @[];
+    NSString *configConfidence = paths.count > 0 ? @"中"
+        : ((configKeys > 0 || confirmedCandidates.count > 0 || flowCandidates.count > 0) ? @"低" : @"无");
 
     [rows addObject:@{@"kind": @"summary", @"tone": @"normal",
         @"title": [NSString stringWithFormat:@"视图 %lu（%@）· 数据 %lu（%@）· 配置 %lu（%@）",
@@ -6057,8 +6063,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
 
     if (paths.count == 0) {
         [rows addObject:@{@"kind": @"summary", @"tone": @"muted",
-            @"title": configKeys > 0 ? [NSString stringWithFormat:@"配置候选：已导入 %lu 个配置键，尚未命中", (unsigned long)configKeys]
-                                     : @"配置候选：当前情报没有配置键",
+            @"title": configKeys > 0 ? [NSString stringWithFormat:@"配置改写：已导入 %lu 个配置键，尚未命中", (unsigned long)configKeys]
+                                     : @"配置改写：当前情报没有配置键",
             @"detail": configKeys > 0 ? (([config[@"enabled"] boolValue]) ? @"改写已开启，但 App 还没解析到含这些键的 JSON（可能需要重新拉取配置或重启 App）。"
                                                                         : @"广告配置改写当前关闭（页头「外部情报」里可开启）。")
                                       : @"服务端配置驱动的广告需要先导入含 adConfigKeys 的外部情报。"}];
@@ -6072,7 +6078,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
                 @"title": [NSString stringWithFormat:@"配置改写%@ · %@", disabled ? @"（已停用）" : @"", path[@"path"] ?: @""],
                 @"detail": [NSString stringWithFormat:@"%@ → %@ · 命中 %@ 次 · 匹配方式 %@。点此%@该路径的改写，用于 A/B 验证它是否真的控制广告。",
                             path[@"originalValue"] ?: @"", path[@"replacementValue"] ?: @"", path[@"hits"] ?: @0,
-                            [path[@"matchedBy"] isEqualToString:@"path"] ? @"情报路径" : @"字段名全局匹配",
+                            [path[@"matchedBy"] isEqualToString:@"path"] ? @"情报路径"
+                                : ([path[@"matchedBy"] isEqualToString:@"candidate"] ? @"候选路径" : @"字段名全局匹配"),
                             disabled ? @"恢复" : @"停用"]}];
         }
         NSArray *shared = [config[@"sameKeyMultiplePaths"] isKindOfClass:NSArray.class] ? config[@"sameKeyMultiplePaths"] : @[];
@@ -6083,6 +6090,56 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
                 @"detail": [NSString stringWithFormat:@"例如 %@ 出现在 %@。同名字段不一定同义，请逐条停用验证，不要一刀切。",
                             first[@"key"] ?: @"", [first[@"paths"] componentsJoinedByString:@"、"] ?: @""]}];
         }
+    }
+
+    // ── 配置候选（dataFlow 观察 → 用户确认 → 按路径改写）──
+    NSMutableSet<NSString *> *confirmedPaths = [NSMutableSet set];
+    for (NSDictionary *confirmed in confirmedCandidates) {
+        if ([confirmed[@"path"] isKindOfClass:NSString.class]) [confirmedPaths addObject:confirmed[@"path"]];
+        // 兼容按声明路径（不带 []）确认过的记录：比较时两种写法都认。
+        if ([confirmed[@"declaredPath"] isKindOfClass:NSString.class]) [confirmedPaths addObject:confirmed[@"declaredPath"]];
+    }
+    NSUInteger shownCandidates = 0;
+    NSMutableSet<NSString *> *observedCandidatePaths = [NSMutableSet set];
+    for (NSDictionary *candidate in flowCandidates) {
+        NSString *candidatePath = [candidate[@"path"] isKindOfClass:NSString.class] ? candidate[@"path"] : @"";
+        if (candidatePath.length == 0) continue;
+        // 先记录「本轮观察到了该路径」，再受显示条数限制：否则超出显示上限的已确认候选
+        // 会被误判成「当前未观察到」而重复出现。
+        [observedCandidatePaths addObject:candidatePath];
+        if (shownCandidates >= 6) continue;
+        BOOL confirmed = [confirmedPaths containsObject:candidatePath] ||
+            [confirmedPaths containsObject:[candidatePath stringByReplacingOccurrencesOfString:@"[]" withString:@""]];
+        [rows addObject:@{@"kind": @"configCandidate", @"tone": confirmed ? @"normal" : @"warn",
+            @"path": candidatePath, @"confirmed": @(confirmed),
+            @"expectedType": candidate[@"expectedType"] ?: @"",
+            @"replacement": candidate[@"replacement"] ?: @0,
+            @"title": [NSString stringWithFormat:@"配置候选%@ · %@", confirmed ? @"（已确认）" : @"（待确认）", candidatePath],
+            @"detail": [NSString stringWithFormat:@"当前值 %@ · 证据 %@ · 命中 %@ 次。%@",
+                        candidate[@"currentValue"] ?: @"?", candidate[@"why"] ?: @"", candidate[@"hits"] ?: @0,
+                        confirmed ? @"点此取消确认（撤回该路径改写）。"
+                                  : @"点此确认后，下一次 JSON 解析起按该路径置 0，其它字段不动。"]}];
+        shownCandidates++;
+    }
+    // 已确认但本轮没有再观察到的路径也要能取消，否则重启 App / 配置变更后无处撤回。
+    for (NSDictionary *confirmed in confirmedCandidates) {
+        NSString *confirmedPath = [confirmed[@"path"] isKindOfClass:NSString.class] ? confirmed[@"path"] : @"";
+        if (confirmedPath.length == 0 || [observedCandidatePaths containsObject:confirmedPath]) continue;
+        [rows addObject:@{@"kind": @"configCandidate", @"tone": @"normal",
+            @"path": confirmedPath, @"confirmed": @YES,
+            @"expectedType": confirmed[@"expectedType"] ?: @"",
+            @"replacement": confirmed[@"replacement"] ?: @0,
+            @"title": [NSString stringWithFormat:@"配置候选（已确认·当前未观察到）· %@", confirmedPath],
+            @"detail": @"该路径已确认按 0 改写，但本轮 JSON 观察没有再看到它（可能尚未重新拉取配置，或字段类型已变）。点此取消确认。"}];
+    }
+    if (shownCandidates == 0 && confirmedCandidates.count == 0) {
+        [rows addObject:@{@"kind": @"summary", @"tone": @"muted",
+            @"title": @"配置候选：暂无（来自 JSON 解析观察）",
+            @"detail": @"App 解析含「广告语义开关字段」的配置 JSON 时会出现候选路径，列出当前值与证据；确认前不会改动任何数据。"}];
+    } else if (flowCandidates.count > shownCandidates) {
+        [rows addObject:@{@"kind": @"summary", @"tone": @"muted",
+            @"title": [NSString stringWithFormat:@"配置候选：另有 %lu 条未显示", (unsigned long)(flowCandidates.count - shownCandidates)],
+            @"detail": @"候选有硬上限（最多 24 条），按命中次数排序；完整列表见 AI 分析包的 dataFlow.configCandidates。"}];
     }
 
     NSString *observeDetail = FLEXingDataFlowListObservationActive()
@@ -6129,6 +6186,34 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
         FLEXingShowNotice(disabled ? @"已恢复该路径改写" : @"已停用该路径改写",
             [NSString stringWithFormat:@"%@\n下一次 JSON 解析生效（已解析的数据不会回滚，必要时重启 App）。对比广告是否%@，即可判断这条路径是否真的控制广告。",
              path, disabled ? @"再次消失" : @"重新出现"]);
+        [self _rebuildEvidenceRows];
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)section] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
+    if ([entry[@"kind"] isEqualToString:@"configCandidate"]) {
+        NSString *path = entry[@"path"];
+        if (path.length == 0) return;
+        BOOL confirmed = [entry[@"confirmed"] boolValue];
+        if (confirmed) {
+            FLEXingAdConfigRemoveCandidateForBundle(self.bundleID, path);
+            FLEXingShowNotice(@"已取消配置候选", [NSString stringWithFormat:@"%@\n取消后该路径不再改写；已解析的数据不回滚，重启 App 或重新拉取配置后完全还原。", path]);
+        } else {
+            // 类型与替换值在生成行时就已记录，不再二次生成整份数据流快照（避免点击卡顿）。
+            NSString *expectedType = [entry[@"expectedType"] isKindOfClass:NSString.class] ? entry[@"expectedType"] : nil;
+            if (expectedType.length == 0) expectedType = nil;
+            BOOL ok = FLEXingAdConfigConfirmCandidateForBundle(self.bundleID, path, expectedType, entry[@"replacement"]);
+            if (!ok) {
+                FLEXingShowNotice(@"确认失败",
+                    @"路径为空或已确认数量达到上限（32 条），未写入。");
+            } else if (!FLEXingAdConfigRewriteEnabledForBundle(self.bundleID)) {
+                // 用户显式关闭过改写总开关时，确认候选不会生效，必须明确提示，避免误以为已修复。
+                FLEXingShowNotice(@"已确认配置候选，但改写总开关是关闭的",
+                    [NSString stringWithFormat:@"%@\n「外部情报」里的「广告配置改写」当前被显式关闭；先在菜单里开启，下一次 JSON 解析才会按该路径置 0。", path]);
+            } else {
+                FLEXingShowNotice(@"已确认配置候选",
+                    [NSString stringWithFormat:@"%@\n下一次 JSON 解析生效（已解析的数据不会回滚，必要时重启 App）。确认只按该路径置 0，不改其它字段；上方「配置改写」列表可逐条停用做 A/B 验证。", path]);
+            }
+        }
         [self _rebuildEvidenceRows];
         [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)section] withRowAnimation:UITableViewRowAnimationNone];
         return;

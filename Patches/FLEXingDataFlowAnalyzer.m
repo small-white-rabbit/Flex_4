@@ -33,6 +33,16 @@ static const NSUInteger kDFMaxSelects           = 20;    // 单列表点击记�
 static const NSUInteger kDFMaxBindingScans      = 600;   // 单列表绑定扫描次数
 static const NSUInteger kDFMaxBindingsPerCell   = 6;
 static const NSUInteger kDFMaxModelFields       = 12;
+// 配置出口观察（configOutlets / configCandidates）：只读、只记有界证据，绝不自动改写。
+static const NSUInteger kDFMaxConfigOutlets        = 16;   // 配置出口数
+static const NSUInteger kDFMaxConfigCandidates     = 24;   // 候选路径数
+static const NSUInteger kDFMaxConfigEntriesShown   = 12;   // 单出口列出的入口数
+static const NSUInteger kDFMaxConfigKeysPerEntry   = 8;    // 单入口列出的字段数
+static const NSUInteger kDFMaxConfigFieldsPerOutlet = 12;  // 单出口汇总的字段名
+static const NSUInteger kDFMaxConfigValueLength    = 48;   // 标量值展示上限
+static const NSUInteger kDFMaxConfigNodesPerScan   = 4000; // 单次解析遍历节点预算
+static const NSInteger  kDFMaxConfigDepth          = 10;   // 遍历深度上限
+static const NSTimeInterval kDFConfigObserveMinGap = 0.05; // 两次观察最小间隔（秒）
 
 #pragma mark - 全局状态
 
@@ -62,6 +72,13 @@ static NSUInteger gDFObsRestored;
 static NSUInteger gDFObsDeferred;
 static NSUInteger gDFObsStarts;
 
+// 配置出口观察（bundle 隔离同 events：一个注入进程只服务一个 App）。
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *gDFConfigOutlets;      // key = 展示路径 data.sections[]
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *gDFConfigCandidates;   // key = 展示路径 data.sections[].visible
+static NSUInteger gDFConfigCandidatesDropped;
+static NSUInteger gDFConfigOutletsDropped;
+static CFAbsoluteTime gDFConfigLastObserveAt;
+
 static NSLock *FLEXingDataFlowLock(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -77,6 +94,8 @@ static NSLock *FLEXingDataFlowLock(void) {
         gDFListHooks = [NSMutableArray array];
         gDFListHookKeys = [NSMutableSet set];
         gDFObsSkipped = [NSMutableArray array];
+        gDFConfigOutlets = [NSMutableDictionary dictionary];
+        gDFConfigCandidates = [NSMutableDictionary dictionary];
     });
     return gDataFlowLock;
 }
@@ -491,6 +510,516 @@ void FLEXingDataFlowNoteFilterOutcome(NSString *hostClass, NSString *selector,
     row[@"lastAfter"] = @(afterCount);
     row[@"lastMs"] = nowMs;
     [FLEXingDataFlowLock() unlock];
+}
+
+#pragma mark - 配置出口观察（只读，候选改写路径来源）
+
+/// 单次 JSON 解析的收集器：遍历过程不持锁，结束后一次性并入全局表（与事件记录同一套预算思路）。
+/// 只做容器遍历 + 标量读取，不调用任何 getter，不修改传入对象。
+@interface FLEXingDFConfigScan : NSObject
+@property (nonatomic, copy) NSString *source;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *outlets;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *candidates;
+@property (nonatomic, assign) NSUInteger budget;
+@property (nonatomic, assign) NSUInteger droppedOutlets;
+@property (nonatomic, assign) NSUInteger droppedCandidates;
+@end
+@implementation FLEXingDFConfigScan
+- (instancetype)init {
+    if ((self = [super init])) {
+        _outlets = [NSMutableDictionary dictionary];
+        _candidates = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+@end
+
+/// 路径拼接与配置改写模块同口径：数组层用「[]」直接接在上一段后面（data.sections[].visible）。
+static NSString *FLEXingDFConfigJoinPath(NSArray<NSString *> *stack, NSString *key) {
+    NSMutableString *path = [NSMutableString string];
+    for (NSString *part in stack) {
+        if ([part isEqualToString:@"[]"]) { [path appendString:@"[]"]; continue; }
+        if (path.length > 0) [path appendString:@"."];
+        [path appendString:part];
+    }
+    if (key.length > 0) {
+        if (path.length > 0) [path appendString:@"."];
+        [path appendString:key];
+    }
+    return [path copy];
+}
+
+static NSString *FLEXingDFConfigValueText(id value) {
+    if (!value) return @"(nil)";
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *text = (NSString *)value;
+        return text.length > kDFMaxConfigValueLength
+            ? [[text substringToIndex:kDFMaxConfigValueLength] stringByAppendingString:@"…"] : [text copy];
+    }
+    if ([value isKindOfClass:NSNumber.class]) {
+        if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return [value boolValue] ? @"true" : @"false";
+        return [value stringValue] ?: @"";
+    }
+    if ([value isKindOfClass:NSDictionary.class]) return @"(dict)";
+    if ([value isKindOfClass:NSArray.class]) return @"(array)";
+    return NSStringFromClass([value class]) ?: @"?";
+}
+
+/// 开关字段名：精确名单 + 驼峰 / 下划线常见拼写（showAd / adEnable / isAdVisible）。
+/// 含计数、时间、标题、ID、类型这类后缀的一律不算开关，避免把 displayCount 当开关。
+static BOOL FLEXingDFConfigKeyIsSwitch(NSString *key) {
+    if (key.length == 0) return NO;
+    NSString *lower = key.lowercaseString;
+    static NSSet<NSString *> *exact;
+    static NSArray<NSString *> *stems;
+    static NSArray<NSString *> *nonSwitchWords;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exact = [NSSet setWithArray:@[@"enable", @"enabled", @"isenable", @"isenabled", @"show", @"isshow",
+                                      @"visible", @"isvisible", @"display", @"isdisplay", @"displayed", @"isdisplayed",
+                                      @"open", @"isopen", @"switch", @"switchon", @"switch_on", @"turnon", @"turn_on",
+                                      @"ison", @"is_on"]];
+        stems = @[@"show", @"enable", @"enabled", @"visible", @"display", @"displayed", @"open", @"switch"];
+        nonSwitchWords = @[@"count", @"num", @"number", @"time", @"duration", @"delay", @"index", @"idx",
+                           @"title", @"name", @"text", @"url", @"urls", @"type", @"code", @"desc", @"msg",
+                           @"tips", @"icon", @"img", @"image", @"style", @"color", @"id", @"ids"];
+    });
+    for (NSString *bad in nonSwitchWords) {
+        if ([lower containsString:bad]) return NO;
+    }
+    if ([exact containsObject:lower]) return YES;
+    if (lower.length > 24) return NO;
+    for (NSString *stem in stems) {
+        if ([lower hasPrefix:stem] || [lower hasSuffix:stem]) return YES;
+    }
+    if (([lower hasPrefix:@"is"] || [lower hasPrefix:@"has"]) && lower.length >= 4) {
+        for (NSString *stem in stems) {
+            if ([lower containsString:stem]) return YES;
+        }
+    }
+    return NO;
+}
+
+/// 开关值：只接受布尔 / 数字 / "0" "1" "true" "false" "yes" "no" "on" "off" 这类可安全置 0 的标量。
+static BOOL FLEXingDFConfigIsSwitchValue(id value) {
+    if ([value isKindOfClass:NSNumber.class]) return YES;
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *lower = [(NSString *)value lowercaseString];
+        return [@[@"0", @"1", @"true", @"false", @"yes", @"no", @"on", @"off"] containsObject:lower];
+    }
+    return NO;
+}
+
+static BOOL FLEXingDFConfigValueIsOff(id value) {
+    if ([value isKindOfClass:NSNumber.class]) return ![value boolValue];
+    if ([value isKindOfClass:NSString.class]) {
+        return [@[@"0", @"false", @"no", @"off"] containsObject:[(NSString *)value lowercaseString]];
+    }
+    return NO;
+}
+
+/// 候选改写值：布尔 / 数字 → 0（NSNumber），字符串开关 → "0"；同时回填 expectedType，
+/// 与 FLEXingAdConfigRewriter 的类型校验口径一致，避免把同名字段改错类型。
+static id FLEXingDFConfigReplacementForSwitch(id value, NSString **outType) {
+    if ([value isKindOfClass:NSNumber.class]) {
+        BOOL isBool = CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+        if (outType) *outType = isBool ? @"boolean" : @"number";
+        return @0;
+    }
+    if ([value isKindOfClass:NSString.class]) {
+        if (outType) *outType = @"string";
+        return @"0";
+    }
+    return nil;
+}
+
+/// 字符串里的广告语义：只认硬信号（广告二字、SDK 前缀、分隔后的整词 ad/ads、驼峰边界的 Ad/ad+大写），
+/// 不认 recommend / banner / sponsor 这类宽松词——数据层过滤的教训同样适用于配置层。
+static BOOL FLEXingDFConfigTextHasAdSignal(NSString *text) {
+    if (text.length == 0) return NO;
+    if ([text rangeOfString:@"广告"].location != NSNotFound) return YES;
+    // 长文案（整段 HTML / 描述）只看前缀：避免在 JSON 解析热路径上为大字符串做
+    // lowercase 复制与逐词切分，拖慢宿主解析。
+    if (text.length > 256) text = [text substringToIndex:256];
+    NSString *lower = text.lowercaseString;
+    static NSArray<NSString *> *strong;
+    static NSCharacterSet *seps;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        strong = @[@"advert", @"gdt", @"buad", @"csj", @"pangle", @"sigmob", @"mintegral", @"applovin",
+                   @"ksad", @"kwaiads", @"adslot", @"adunit", @"adzone", @"adbanner", @"adcard", @"adfeed",
+                   @"adtag", @"adview", @"adtype", @"adinfo", @"adconfig", @"adpos", @"adlayer", @"admark",
+                   @"adflag", @"adshow", @"adenable"];
+        seps = [NSCharacterSet characterSetWithCharactersInString:@"_-. /\\:[]&=,|~"];
+    });
+    for (NSString *word in strong) {
+        if ([lower containsString:word]) return YES;
+    }
+    for (NSString *token in [lower componentsSeparatedByCharactersInSet:seps]) {
+        if ([token isEqualToString:@"ad"] || [token isEqualToString:@"ads"]) return YES;
+    }
+    const char *s = text.UTF8String;
+    if (!s) return NO;
+    size_t n = strlen(s);
+    for (size_t i = 0; i + 1 < n; i++) {
+        char c0 = s[i], c1 = s[i + 1];
+        if (!((c0 == 'a' || c0 == 'A') && (c1 == 'd' || c1 == 'D'))) continue;
+        char prev = i > 0 ? s[i - 1] : '\0';
+        char next = (i + 2 < n) ? s[i + 2] : '\0';
+        BOOL prevBoundary = (prev == '\0' || prev == '_' || prev == '-' || prev == '.' || prev == '/' ||
+                             prev == ' ' || prev == '[' || prev == '&' || prev == '=');
+        BOOL nextBoundary = (next == '\0' || next == '_' || next == '-' || next == '.' || next == '/' ||
+                             next == ' ' || next == ']' || next == '&');
+        BOOL prevLower = (prev >= 'a' && prev <= 'z');
+        BOOL prevDigit = (prev >= '0' && prev <= '9');
+        BOOL nextUpper = (next >= 'A' && next <= 'Z');
+        if (prevBoundary && nextUpper) return YES;                          // adSlot / AdSlot
+        if ((prevBoundary || prevLower || prevDigit) && nextBoundary && (c0 == 'A' || c1 == 'D')) return YES; // showAd / AD
+        if (prevBoundary && c0 == 'a' && c1 == 'd' && (i + 2 < n) && s[i + 2] == 's') {   // ads / adsFeed
+            char after = (i + 3 < n) ? s[i + 3] : '\0';
+            if (after == '\0' || after == '_' || after == '-' || after == '.' || after == '/' || after == ' ' ||
+                (after >= 'A' && after <= 'Z')) return YES;
+        }
+    }
+    return NO;
+}
+
+/// 判断一条配置入口（数组里的字典）是否值得给出候选路径：
+/// 同一字典里既有可安全置 0 的开关字段，又有广告硬信号（字段名或标量值）。
+static void FLEXingDFConfigConsiderEntry(NSDictionary *dict, NSArray<NSString *> *stack,
+                                         NSString *outletPath, FLEXingDFConfigScan *scan) {
+    if (![dict isKindOfClass:NSDictionary.class] || dict.count == 0) return;
+    NSMutableArray<NSString *> *switchKeys = [NSMutableArray array];
+    NSUInteger scanned = 0;
+    for (id rawKey in dict) {
+        if (scanned++ >= 32) break;
+        if (![rawKey isKindOfClass:NSString.class]) continue;
+        NSString *key = (NSString *)rawKey;
+        id value = dict[key];
+        if ([value isKindOfClass:NSDictionary.class] || [value isKindOfClass:NSArray.class] ||
+            [value isKindOfClass:NSNull.class]) continue;
+        if (FLEXingDFConfigKeyIsSwitch(key) && FLEXingDFConfigIsSwitchValue(value)) {
+            if (switchKeys.count < 3) [switchKeys addObject:key];
+        }
+    }
+    if (switchKeys.count == 0) return;
+
+    NSString *signal = nil;
+    NSUInteger signalScanned = 0;
+    for (id rawKey in dict) {
+        if (signalScanned++ >= 64) break;
+        if (![rawKey isKindOfClass:NSString.class]) continue;
+        NSString *key = (NSString *)rawKey;
+        id value = dict[key];
+        if ([value isKindOfClass:NSString.class] && FLEXingDFConfigTextHasAdSignal((NSString *)value)) {
+            signal = [NSString stringWithFormat:@"%@=%@", key, FLEXingDFConfigValueText(value)];
+            break;
+        }
+    }
+    if (!signal) {
+        for (NSString *key in switchKeys) {
+            if (FLEXingDFConfigTextHasAdSignal(key)) {
+                signal = [NSString stringWithFormat:@"开关字段 %@", key];
+                break;
+            }
+        }
+    }
+    if (!signal) {
+        NSUInteger keyScanned = 0;
+        for (id rawKey in dict) {
+            if (keyScanned++ >= 64) break;
+            if (![rawKey isKindOfClass:NSString.class]) continue;
+            NSString *key = (NSString *)rawKey;
+            if (FLEXingDFConfigTextHasAdSignal(key)) {
+                signal = [NSString stringWithFormat:@"字段 %@", key];
+                break;
+            }
+        }
+    }
+    if (!signal) return;
+
+    NSString *switchKey = nil;
+    for (NSString *key in switchKeys) {
+        if (FLEXingDFConfigTextHasAdSignal(key)) { switchKey = key; break; }
+    }
+    if (!switchKey) switchKey = switchKeys.firstObject;
+    id switchValue = dict[switchKey];
+    if (FLEXingDFConfigValueIsOff(switchValue)) return;   // 已经是关的，不需要候选
+
+    NSString *type = nil;
+    id replacement = FLEXingDFConfigReplacementForSwitch(switchValue, &type);
+    if (!replacement) return;
+    NSString *path = FLEXingDFConfigJoinPath(stack, switchKey);
+    if (path.length == 0) return;
+
+    NSMutableDictionary *cand = scan.candidates[path];
+    if (!cand) {
+        if (scan.candidates.count >= kDFMaxConfigCandidates) { scan.droppedCandidates++; return; }
+        cand = [NSMutableDictionary dictionary];
+        cand[@"path"] = path;
+        cand[@"key"] = switchKey;
+        cand[@"expectedType"] = type ?: @"";
+        cand[@"replacement"] = replacement;
+        cand[@"currentValue"] = FLEXingDFConfigValueText(switchValue);
+        cand[@"adSignal"] = signal;
+        cand[@"why"] = [NSString stringWithFormat:@"开关 %@=%@，同条目带广告语义（%@）",
+                        switchKey, FLEXingDFConfigValueText(switchValue), signal];
+        cand[@"outletPath"] = outletPath ?: @"";
+        cand[@"source"] = scan.source ?: @"";
+        cand[@"hits"] = @0;
+        cand[@"_firstMs"] = FLEXingDFNowMs();
+        scan.candidates[path] = cand;
+    }
+    cand[@"hits"] = @([cand[@"hits"] unsignedIntegerValue] + 1);
+    cand[@"currentValue"] = FLEXingDFConfigValueText(switchValue);
+    cand[@"_lastMs"] = FLEXingDFNowMs();
+}
+
+/// 给一个配置出口追加「入口样本」：只保留有限个字段的标量摘要（优先开关 / 类型 / 名字类字段），
+/// 让 AI 分析包与界面能看出「这个数组装的是什么配置」，而不是只看到一个路径。
+static void FLEXingDFConfigAppendSample(FLEXingDFConfigScan *scan, NSString *outletPath,
+                                        NSDictionary *dict, NSUInteger index) {
+    if (outletPath.length == 0 || ![dict isKindOfClass:NSDictionary.class] || dict.count == 0) return;
+    NSMutableDictionary *meta = scan.outlets[outletPath];
+    if (!meta) return;
+    NSMutableArray *samples = meta[@"samples"];
+    if (samples.count >= kDFMaxConfigEntriesShown) return;
+
+    NSMutableArray<NSString *> *keys = [meta[@"keys"] mutableCopy] ?: [NSMutableArray array];
+    NSUInteger rawScanned = 0;
+    for (id rawKey in dict) {
+        if (rawScanned++ >= 64) break;
+        if (![rawKey isKindOfClass:NSString.class]) continue;
+        NSString *key = (NSString *)rawKey;
+        if ([keys containsObject:key]) continue;
+        if (keys.count >= kDFMaxConfigFieldsPerOutlet) break;
+        [keys addObject:key];
+    }
+    meta[@"keys"] = [keys copy];
+
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    for (id rawKey in dict) {
+        if (ordered.count >= 64) break;
+        if (![rawKey isKindOfClass:NSString.class]) continue;
+        NSString *key = (NSString *)rawKey;
+        NSString *lower = key.lowercaseString;
+        if (FLEXingDFConfigKeyIsSwitch(key) || [lower containsString:@"type"] || [lower isEqualToString:@"kind"] ||
+            [lower isEqualToString:@"biz"] || [lower isEqualToString:@"name"] || [lower isEqualToString:@"title"] ||
+            [lower isEqualToString:@"id"] || [lower isEqualToString:@"tab"] || [lower isEqualToString:@"tabid"] ||
+            [lower isEqualToString:@"module"] || [lower isEqualToString:@"section"]) {
+            [ordered addObject:key];
+        }
+    }
+    for (id rawKey in dict) {
+        if (ordered.count >= 64) break;
+        if (![rawKey isKindOfClass:NSString.class]) continue;
+        NSString *key = (NSString *)rawKey;
+        if (![ordered containsObject:key]) [ordered addObject:key];
+    }
+    NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+    for (NSString *key in ordered) {
+        if (fields.count >= kDFMaxConfigKeysPerEntry) break;
+        id value = dict[key];
+        if ([value isKindOfClass:NSDictionary.class] || [value isKindOfClass:NSArray.class]) continue;
+        fields[key] = FLEXingDFConfigValueText(value);
+    }
+    [samples addObject:@{@"index": @(index), @"fields": [fields copy]}];
+}
+
+static void FLEXingDFConfigWalk(id node, NSMutableArray<NSString *> *stack, NSString *outletPath,
+                                NSInteger depth, FLEXingDFConfigScan *scan) {
+    if (!node || scan.budget == 0 || depth > kDFMaxConfigDepth) return;
+    scan.budget--;
+    if ([node isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = (NSDictionary *)node;
+        if (outletPath.length > 0) FLEXingDFConfigConsiderEntry(dict, stack, outletPath, scan);
+        NSUInteger visited = 0;
+        for (id rawKey in dict) {
+            if (scan.budget == 0 || visited++ >= 64) break;
+            if (![rawKey isKindOfClass:NSString.class]) continue;
+            id value = dict[rawKey];
+            if ([value isKindOfClass:NSDictionary.class] || [value isKindOfClass:NSArray.class]) {
+                [stack addObject:(NSString *)rawKey];
+                FLEXingDFConfigWalk(value, stack, outletPath, depth + 1, scan);
+                [stack removeLastObject];
+            }
+        }
+    } else if ([node isKindOfClass:NSArray.class]) {
+        NSArray *arr = (NSArray *)node;
+        NSString *myOutlet = outletPath;
+        BOOL opened = NO;
+        if (outletPath.length == 0 && arr.count >= 2) {
+            NSUInteger dictCount = 0;
+            NSUInteger probe = MIN(arr.count, (NSUInteger)8);
+            for (NSUInteger i = 0; i < probe; i++) {
+                if ([arr[i] isKindOfClass:NSDictionary.class]) dictCount++;
+            }
+            if (dictCount >= 2) {
+                NSString *path = [FLEXingDFConfigJoinPath(stack, nil) stringByAppendingString:@"[]"];
+                if (path.length > 0) {
+                    NSMutableDictionary *meta = scan.outlets[path];
+                    if (!meta) {
+                        if (scan.outlets.count >= kDFMaxConfigOutlets) {
+                            scan.droppedOutlets++;
+                        } else {
+                            meta = [NSMutableDictionary dictionary];
+                            meta[@"path"] = path;
+                            meta[@"source"] = scan.source ?: @"";
+                            meta[@"hits"] = @0;
+                            meta[@"itemCount"] = @0;
+                            meta[@"keys"] = @[];
+                            meta[@"samples"] = [NSMutableArray array];
+                            scan.outlets[path] = meta;
+                        }
+                    }
+                    if (meta) {
+                        myOutlet = path;
+                        opened = YES;
+                        meta[@"hits"] = @([meta[@"hits"] unsignedIntegerValue] + 1);
+                        meta[@"itemCount"] = @(arr.count);
+                    }
+                }
+            }
+        }
+        NSUInteger visited = 0;
+        for (NSUInteger i = 0; i < arr.count; i++) {
+            if (scan.budget == 0 || visited++ >= 200) break;
+            id item = arr[i];
+            BOOL isContainer = [item isKindOfClass:NSDictionary.class] || [item isKindOfClass:NSArray.class];
+            if (!isContainer) continue;
+            if (opened && myOutlet.length > 0 && [item isKindOfClass:NSDictionary.class]) {
+                FLEXingDFConfigAppendSample(scan, myOutlet, (NSDictionary *)item, i);
+            }
+            [stack addObject:@"[]"];
+            FLEXingDFConfigWalk(item, stack, myOutlet, depth + 1, scan);
+            [stack removeLastObject];
+        }
+    }
+}
+
+void FLEXingDataFlowObserveConfigTree(NSString *source, id jsonRoot) {
+    if (!jsonRoot) return;
+    if (![jsonRoot isKindOfClass:NSDictionary.class] && ![jsonRoot isKindOfClass:NSArray.class]) return;
+    (void)FLEXingDataFlowLock();
+    // 节流：轮询 / 流式接口短时间反复解析时，不重复做整树遍历。
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gDFConfigLastObserveAt > 0 && now - gDFConfigLastObserveAt < kDFConfigObserveMinGap) return;
+    gDFConfigLastObserveAt = now;
+
+    FLEXingDFConfigScan *scan = [FLEXingDFConfigScan new];
+    scan.source = source ?: @"";
+    scan.budget = kDFMaxConfigNodesPerScan;
+    NSMutableArray<NSString *> *stack = [NSMutableArray array];
+    @try {
+        FLEXingDFConfigWalk(jsonRoot, stack, nil, 0, scan);
+    } @catch (__unused NSException *exception) {
+        return;   // 观察失败只丢本次样本，绝不向上抛给宿主解析
+    }
+    if (scan.outlets.count == 0 && scan.candidates.count == 0 &&
+        scan.droppedOutlets == 0 && scan.droppedCandidates == 0) return;
+
+    NSNumber *nowMs = FLEXingDFNowMs();
+    [FLEXingDataFlowLock() lock];
+    gDFConfigOutletsDropped += scan.droppedOutlets;
+    gDFConfigCandidatesDropped += scan.droppedCandidates;
+    for (NSString *path in scan.outlets) {
+        NSMutableDictionary *meta = scan.outlets[path];
+        NSMutableDictionary *existing = gDFConfigOutlets[path];
+        if (!existing) {
+            if (gDFConfigOutlets.count >= kDFMaxConfigOutlets) { gDFConfigOutletsDropped++; continue; }
+            existing = [meta mutableCopy];
+            existing[@"samples"] = [meta[@"samples"] copy] ?: @[];
+            existing[@"keys"] = [meta[@"keys"] copy] ?: @[];
+            existing[@"_firstMs"] = nowMs;
+            existing[@"_lastMs"] = nowMs;
+            gDFConfigOutlets[path] = existing;
+            continue;
+        }
+        existing[@"hits"] = @([existing[@"hits"] unsignedIntegerValue] + [meta[@"hits"] unsignedIntegerValue]);
+        existing[@"itemCount"] = meta[@"itemCount"] ?: existing[@"itemCount"];
+        existing[@"_lastMs"] = nowMs;
+        NSMutableArray *keys = [existing[@"keys"] mutableCopy] ?: [NSMutableArray array];
+        for (NSString *key in ([meta[@"keys"] isKindOfClass:NSArray.class] ? meta[@"keys"] : @[])) {
+            if (![keys containsObject:key] && keys.count < kDFMaxConfigFieldsPerOutlet) [keys addObject:key];
+        }
+        existing[@"keys"] = [keys copy];
+        NSMutableArray *samples = [existing[@"samples"] mutableCopy] ?: [NSMutableArray array];
+        for (NSDictionary *sample in ([meta[@"samples"] isKindOfClass:NSArray.class] ? meta[@"samples"] : @[])) {
+            if (samples.count >= kDFMaxConfigEntriesShown) break;
+            [samples addObject:sample];
+        }
+        existing[@"samples"] = [samples copy];
+    }
+    for (NSString *path in scan.candidates) {
+        NSMutableDictionary *cand = scan.candidates[path];
+        NSMutableDictionary *existing = gDFConfigCandidates[path];
+        if (!existing) {
+            if (gDFConfigCandidates.count >= kDFMaxConfigCandidates) { gDFConfigCandidatesDropped++; continue; }
+            existing = [cand mutableCopy];
+            existing[@"_firstMs"] = nowMs;
+            existing[@"_lastMs"] = nowMs;
+            gDFConfigCandidates[path] = existing;
+            continue;
+        }
+        existing[@"hits"] = @([existing[@"hits"] unsignedIntegerValue] + [cand[@"hits"] unsignedIntegerValue]);
+        existing[@"currentValue"] = cand[@"currentValue"] ?: existing[@"currentValue"];
+        existing[@"why"] = cand[@"why"] ?: existing[@"why"];
+        existing[@"adSignal"] = cand[@"adSignal"] ?: existing[@"adSignal"];
+        existing[@"expectedType"] = cand[@"expectedType"] ?: existing[@"expectedType"];
+        existing[@"replacement"] = cand[@"replacement"] ?: existing[@"replacement"];
+        existing[@"outletPath"] = cand[@"outletPath"] ?: existing[@"outletPath"];
+        existing[@"_lastMs"] = nowMs;
+    }
+    [FLEXingDataFlowLock() unlock];
+}
+
+NSDictionary<NSString *, id> *FLEXingDataFlowConfigSnapshotForBundle(NSString *bundleID) {
+    (void)bundleID;
+    (void)FLEXingDataFlowLock();
+    NSMutableArray *outlets = [NSMutableArray array];
+    NSMutableArray *candidates = [NSMutableArray array];
+    NSUInteger droppedOutlets = 0;
+    NSUInteger droppedCandidates = 0;
+    [FLEXingDataFlowLock() lock];
+    for (NSString *path in gDFConfigOutlets) {
+        NSMutableDictionary *row = [gDFConfigOutlets[path] mutableCopy];
+        row[@"firstSeenMs"] = row[@"_firstMs"] ?: @0;
+        row[@"lastSeenMs"] = row[@"_lastMs"] ?: @0;
+        id copy = FLEXingDFDeepCopy(row, 0);
+        if ([copy isKindOfClass:NSDictionary.class]) [outlets addObject:copy];
+    }
+    for (NSString *path in gDFConfigCandidates) {
+        NSMutableDictionary *row = [gDFConfigCandidates[path] mutableCopy];
+        row[@"firstSeenMs"] = row[@"_firstMs"] ?: @0;
+        row[@"lastSeenMs"] = row[@"_lastMs"] ?: @0;
+        id copy = FLEXingDFDeepCopy(row, 0);
+        if ([copy isKindOfClass:NSDictionary.class]) [candidates addObject:copy];
+    }
+    droppedOutlets = gDFConfigOutletsDropped;
+    droppedCandidates = gDFConfigCandidatesDropped;
+    [FLEXingDataFlowLock() unlock];
+
+    [outlets sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"hits"] compare:a[@"hits"]];
+    }];
+    [candidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"hits"] compare:a[@"hits"]];
+    }];
+    return @{
+        @"configOutlets": outlets,
+        @"configCandidates": candidates,
+        @"configDropped": @{@"outlets": @(droppedOutlets), @"candidates": @(droppedCandidates)},
+        @"limits": @{
+            @"maxOutlets": @(kDFMaxConfigOutlets), @"maxCandidates": @(kDFMaxConfigCandidates),
+            @"maxEntriesPerOutlet": @(kDFMaxConfigEntriesShown), @"maxKeysPerEntry": @(kDFMaxConfigKeysPerEntry),
+            @"maxFieldsPerOutlet": @(kDFMaxConfigFieldsPerOutlet), @"maxNodesPerScan": @(kDFMaxConfigNodesPerScan),
+            @"maxDepth": @(kDFMaxConfigDepth)
+        },
+        @"notes": @[
+            @"configOutlets / configCandidates 只来自 JSON 解析观察（NSJSONSerialization），未观察到的配置不会出现在这里。",
+            @"候选路径只是证据与建议，确认前不会改写任何数据；确认后由配置改写按该路径置 0，可在配置改写列表按路径停用。"
+        ]
+    };
 }
 
 #pragma mark - Cell ↔ Model 绑定（只读）
@@ -1453,6 +1982,7 @@ NSDictionary<NSString *, id> *FLEXingDataFlowDiagnosticsForBundle(NSString *bund
     NSUInteger eventsDropped = gDFEventsDropped;
     NSUInteger snapshotsDropped = gDFSnapshotsDropped;
     [FLEXingDataFlowLock() unlock];
+    NSDictionary *configSnapshot = FLEXingDataFlowConfigSnapshotForBundle(bundleID);
 
     [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"selector"] compare:b[@"selector"]];
@@ -1468,6 +1998,11 @@ NSDictionary<NSString *, id> *FLEXingDataFlowDiagnosticsForBundle(NSString *bund
         @"arraySnapshots": snapshots,
         @"snapshotsDropped": @(snapshotsDropped),
         @"filterOutcomes": filterOutcomes ?: @[],
+        @"configOutlets": configSnapshot[@"configOutlets"] ?: @[],
+        @"configCandidates": configSnapshot[@"configCandidates"] ?: @[],
+        @"configDropped": configSnapshot[@"configDropped"] ?: @{},
+        @"configLimits": configSnapshot[@"limits"] ?: @{},
+        @"configNotes": configSnapshot[@"notes"] ?: @[],
         @"objectRegistry": registry,
         @"listObservation": listObservation,
         @"limits": @{
@@ -1497,5 +2032,10 @@ void FLEXingDataFlowResetForBundle(NSString *bundleID) {
     gDFRegistryDropped = 0;
     [gDFObservedLists removeAllObjects];
     [gDFObsSkipped removeAllObjects];
+    [gDFConfigOutlets removeAllObjects];
+    [gDFConfigCandidates removeAllObjects];
+    gDFConfigOutletsDropped = 0;
+    gDFConfigCandidatesDropped = 0;
+    gDFConfigLastObserveAt = 0;   // 重置后允许立即重新观察，不会被上一次的节流窗口挡掉
     [FLEXingDataFlowLock() unlock];
 }

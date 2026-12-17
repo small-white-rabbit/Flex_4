@@ -54,8 +54,22 @@ void FLEXingDataFlowNoteFilterOutcome(NSString * _Nullable hostClass,
                                       NSUInteger afterCount);
 
 /// 当前 App 的数据流诊断快照。旧字段 outlets（selector / items[class, seen, fields]）保持不变；
-/// 新增 events / arraySnapshots / filterOutcomes / objectRegistry / listObservation / limits / notes。
+/// 新增 events / arraySnapshots / filterOutcomes / objectRegistry / listObservation / limits / notes，
+/// 以及配置观察字段 configOutlets / configCandidates（见下方 FLEXingDataFlowObserveConfigTree）。
 NSDictionary<NSString *, id> *FLEXingDataFlowDiagnosticsForBundle(NSString * _Nullable bundleID);
+
+#pragma mark - 配置出口观察（只读，候选改写路径来源）
+
+/// 观察一次 JSON 解析后的配置树：有界遍历对象树，找出「像模块 / 入口配置的数组」与
+/// 其中「带广告语义的开关字段」，产出待用户确认的候选改写路径。
+/// 只读容器与标量，不修改对象、不调用 getter；单次遍历节点数、记录数都有硬上限。
+/// 内部自带 50ms 节流；可在任意线程调用，与其它 dataFlow 观察共用同一把锁。
+void FLEXingDataFlowObserveConfigTree(NSString * _Nullable source, id _Nullable jsonRoot);
+
+/// 当前 App 的配置观察快照：configOutlets / configCandidates / limits / dropped / notes。
+/// 候选路径只是证据与建议，不会被自动执行；确认改写走 FLEXingAdConfigRewriter 的
+/// FLEXingAdConfigConfirmCandidateForBundle。
+NSDictionary<NSString *, id> *FLEXingDataFlowConfigSnapshotForBundle(NSString * _Nullable bundleID);
 
 /// 清空当前 App 的观察数据（切换 App / 重新开始分析时调用）。
 void FLEXingDataFlowResetForBundle(NSString * _Nullable bundleID);
