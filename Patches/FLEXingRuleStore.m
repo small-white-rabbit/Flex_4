@@ -6,6 +6,8 @@
 #import "FLEXingRuleStore.h"
 #import "Shared/FLEXingConfig.h"
 #import <sys/stat.h>
+#import <errno.h>
+#import <stdio.h>
 #import <CoreFoundation/CoreFoundation.h>
 
 #ifndef FLEXING_MANAGER_APP
@@ -147,6 +149,14 @@ static dispatch_queue_t FLEXingRulePersistQueue(void) {
 
 static CFAbsoluteTime FLEXingLastRuleWriteTime = 0;
 static BOOL FLEXingRulePersistScheduled = NO;
+
+/// 同一个合并窗口内注册的写盘回调；只在 @synchronized(FLEXingRuleStore.class) 内访问。
+static NSMutableArray *FLEXingRulePersistCallbackStorage(void) {
+    static NSMutableArray *callbacks;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ callbacks = [NSMutableArray array]; });
+    return callbacks;
+}
 
 @implementation FLEXingRuleStore
 
@@ -887,7 +897,9 @@ static NSString * const FLEXingContainerRulesRelativePath =
             toPath:(NSString *)path
   postNotification:(BOOL)postNotification
              error:(NSError *__autoreleasing *)error {
-    NSString *tmpPath = [path stringByAppendingString:@".tmp"];
+    // 每个进程使用独立临时文件；同目录 rename 会原子替换旧文件，读者只会看到完整旧版或新版。
+    NSString *tmpPath = [NSString stringWithFormat:@"%@.%d.tmp", path,
+                         (int)NSProcessInfo.processInfo.processIdentifier];
     NSFileManager *fileManager = [NSFileManager defaultManager];
 
     // 全新安装时 Preferences 目录可能还不存在；先补建，否则会被当成“没有权限写入”。
@@ -910,14 +922,16 @@ static NSString * const FLEXingContainerRulesRelativePath =
         return NO;
     }
 
-    NSError *moveErr = nil;
-    if (![[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:path error:&moveErr]) {
-        // moveItem 若目标存在会失败，先删再 move
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        if (![[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:path error:&moveErr]) {
-            if (error) *error = moveErr;
-            return NO;
-        }
+    // 在替换前就放开读权限，避免 rename 后到 chmod 前出现短暂的跨进程 EACCES。
+    chmod(tmpPath.fileSystemRepresentation, 0666);
+    if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        int renameCode = errno;
+        NSError *renameError = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                                   code:renameCode
+                                               userInfo:@{NSFilePathErrorKey: path}];
+        [fileManager removeItemAtPath:tmpPath error:nil];
+        if (error) *error = renameError;
+        return NO;
     }
 
     // 关键：writeToFile:atomically: 的临时文件默认 0600，rename 后保留。
@@ -1575,6 +1589,36 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
     return [self _applyEnabledLocked:enabled uuidSet:nil bundleID:bundleID];
 }
 
+- (NSUInteger)applyEnabledRuleIDs:(NSArray<NSString *> *)enabledIDs
+                  disabledRuleIDs:(NSArray<NSString *> *)disabledIDs {
+    if (enabledIDs.count == 0 && disabledIDs.count == 0) return 0;
+    NSSet<NSString *> *enabledSet = [NSSet setWithArray:enabledIDs];
+    NSSet<NSString *> *disabledSet = [NSSet setWithArray:disabledIDs];
+    NSUInteger changed = 0;
+
+    [_lock lock];
+    for (FLEXingRule *rule in _localRules) {
+        if (rule.ruleUUID.length == 0) continue;
+        BOOL targetEnabled;
+        if ([enabledSet containsObject:rule.ruleUUID]) {
+            targetEnabled = YES;
+        } else if ([disabledSet containsObject:rule.ruleUUID]) {
+            targetEnabled = NO;
+        } else {
+            continue;
+        }
+        if (rule.enabled == targetEnabled) continue;
+        rule.enabled = targetEnabled;
+        changed += 1;
+    }
+    if (changed > 0) {
+        _hasPendingEnabledChanges = YES;
+        _pendingEnabledGeneration += 1;
+    }
+    [_lock unlock];
+    return changed;
+}
+
 /// 原子地把内存里命中的规则改成目标状态；uuidSet / bundleID 二选一。
 - (NSUInteger)_applyEnabledLocked:(BOOL)enabled
                           uuidSet:(NSSet<NSString *> *)uuidSet
@@ -1614,17 +1658,33 @@ static NSString * const FLEXingDiagnosticFileName = @"Preferences/com.roothide.f
 }
 
 - (void)schedulePersistAfter:(NSTimeInterval)delay {
+    [self schedulePersistAfter:delay completion:nil];
+}
+
+- (void)schedulePersistAfter:(NSTimeInterval)delay
+                  completion:(void (^)(BOOL success, NSError *error))completion {
     @synchronized ([FLEXingRuleStore class]) {
+        if (completion) [FLEXingRulePersistCallbackStorage() addObject:[completion copy]];
         if (FLEXingRulePersistScheduled) return;
         FLEXingRulePersistScheduled = YES;
     }
     NSTimeInterval safeDelay = delay > 0 ? delay : 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(safeDelay * NSEC_PER_SEC)),
                    FLEXingRulePersistQueue(), ^{
+        NSArray *callbacks;
         @synchronized ([FLEXingRuleStore class]) {
             FLEXingRulePersistScheduled = NO;
+            callbacks = [FLEXingRulePersistCallbackStorage() copy];
+            [FLEXingRulePersistCallbackStorage() removeAllObjects];
         }
-        [self persistCurrentRulesWithError:NULL];
+        NSError *persistError = nil;
+        BOOL success = [self persistCurrentRulesWithError:&persistError];
+        if (callbacks.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (void (^callback)(BOOL, NSError *) in callbacks) {
+                callback(success, success ? nil : persistError);
+            }
+        });
     });
 }
 

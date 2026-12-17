@@ -227,6 +227,13 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 // 单条开关拨动后清除该条标记，回到常规底色。
 @property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchEnabledRuleIDs;
 @property (nonatomic, strong) NSMutableSet<NSString *> *recentBatchDisabledRuleIDs;
+// 半自动二分定位：只保存本次会话，置顶规则与测试期间新增规则不参与。
+@property (nonatomic, copy) NSString *ruleBisectBundleID;
+@property (nonatomic, copy) NSArray<NSString *> *ruleBisectAllIDs;
+@property (nonatomic, copy) NSArray<NSString *> *ruleBisectCandidateIDs;
+@property (nonatomic, copy) NSArray<NSString *> *ruleBisectActiveIDs;
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *ruleBisectOriginalEnabled;
+@property (nonatomic, assign) NSUInteger ruleBisectRound;
 /// bundleID → (ruleUUID → 命中快照)，跨进程从各 App 容器读取。
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *hitStatsByBundle;
 /// 命中统计 / 容器导入都跨进程扫文件，统一放后台，避免进页面或切前台卡顿。
@@ -259,8 +266,22 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 - (void)_applyBulkEnabled:(BOOL)enabled toRuleUUIDs:(NSArray<NSString *> *)uuids;
 /// 批量启停的界面收尾（底色 / 引用同步 / 就地刷新 / 校验兜底 / 合并落盘）。
 - (void)_finishBulkEnabled:(BOOL)enabled uuids:(NSArray<NSString *> *)uuids;
+/// 半自动定位一轮同时包含启用与停用，合并成一次刷新、一次底色更新、一次落盘。
+- (void)_applyBulkEnabledRuleIDs:(NSArray<NSString *> *)enabledIDs
+                  disabledRuleIDs:(NSArray<NSString *> *)disabledIDs;
+- (void)_finishBulkEnabledRuleIDs:(NSArray<NSString *> *)enabledIDs
+                   disabledRuleIDs:(NSArray<NSString *> *)disabledIDs;
 /// 列表里属于 uuids 的规则是否都已处于目标状态（用于校验兜底）。
 - (BOOL)_allTargetRowsMatchEnabled:(BOOL)enabled uuids:(NSArray<NSString *> *)uuids;
+- (void)beginRuleBisectionForBundleID:(NSString *)bundleID;
+- (void)showNextRuleBisectionRound;
+- (void)ruleBisectionAnswerEffectRemains:(BOOL)effectRemains;
+- (void)finishRuleBisection;
+- (void)cancelRuleBisection;
+- (void)switchRuleBisectionToManual;
+- (void)presentRuleBisectionAlertAfterPersist:(UIAlertController *)alert;
+- (void)clearRuleBisectionState;
+- (BOOL)ruleBisectionCandidatesAreValid;
 - (void)_configureRuleCell:(FLEXingRuleDisplayCell *)cell
                      rule:(FLEXingRule *)rule
                   editing:(BOOL)editing;
@@ -1785,6 +1806,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [weakSelf setAllRulesEnabled:NO forBundleID:bundleID];
     }];
 
+    UIAction *bisectRules = [UIAction
+        actionWithTitle:@"半自动定位"
+                  image:[UIImage systemImageNamed:@"scope"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf beginRuleBisectionForBundleID:bundleID];
+    }];
+
     UIAction *exportRules = [UIAction
         actionWithTitle:@"导出该应用规则"
                   image:[UIImage systemImageNamed:@"square.and.arrow.up"]
@@ -1803,7 +1832,255 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     deleteAll.attributes = UIMenuElementAttributesDestructive;
 
     header.flexMenuButton.menu = [UIMenu menuWithTitle:appName
-                                              children:@[toggle, reverseOrder, enableAll, disableAll, exportRules, deleteAll]];
+                                              children:@[toggle, reverseOrder, enableAll, disableAll, bisectRules, exportRules, deleteAll]];
+}
+
+- (void)beginRuleBisectionForBundleID:(NSString *)bundleID {
+    if (bundleID.length == 0) return;
+    if (self.ruleBisectBundleID.length > 0) {
+        [self showAlert:@"定位正在进行" message:@"请先完成当前轮，或选择「取消并恢复」。"];
+        return;
+    }
+
+    NSMutableArray<NSString *> *uuids = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSNumber *> *originalEnabled = [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID]) {
+        if (rule.pinned || rule.ruleUUID.length == 0) continue;
+        [uuids addObject:rule.ruleUUID];
+        originalEnabled[rule.ruleUUID] = @(rule.enabled);
+    }
+    if (uuids.count < 2) {
+        [self showAlert:@"无法开始定位" message:@"当前 App 至少需要 2 条非置顶规则。"];
+        return;
+    }
+
+    self.ruleBisectBundleID = bundleID;
+    self.ruleBisectAllIDs = [uuids copy];
+    self.ruleBisectCandidateIDs = [uuids copy];
+    self.ruleBisectOriginalEnabled = [originalEnabled copy];
+    self.ruleBisectRound = 0;
+    [self _applyBulkEnabledRuleIDs:uuids disabledRuleIDs:@[]];
+
+    NSString *message = [NSString stringWithFormat:
+        @"已启用全部 %lu 条非置顶规则，置顶规则保持原状。\n\n请切到目标 App，等页面响应稳定后确认目标效果确实存在，再回来开始。",
+        (unsigned long)uuids.count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"半自动定位"
+                                                                    message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"效果存在，开始"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf showNextRuleBisectionRound];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"转手动测试"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf switchRuleBisectionToManual];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消并恢复"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf cancelRuleBisection];
+    }]];
+    [self presentRuleBisectionAlertAfterPersist:alert];
+}
+
+- (BOOL)ruleBisectionCandidatesAreValid {
+    if (self.ruleBisectBundleID.length == 0 || self.ruleBisectCandidateIDs.count == 0) return NO;
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    for (NSString *uuid in self.ruleBisectCandidateIDs) {
+        FLEXingRule *rule = [store localRuleWithUUID:uuid];
+        if (!rule || rule.pinned || ![rule.bundleIdentifier isEqualToString:self.ruleBisectBundleID]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+- (void)showNextRuleBisectionRound {
+    if (![self ruleBisectionCandidatesAreValid]) {
+        [self cancelRuleBisection];
+        [self showAlert:@"定位已停止" message:@"候选规则已被删除、置顶或移到其它 App，已恢复仍可还原的启停状态。请重新开始。"];
+        return;
+    }
+    if (self.ruleBisectCandidateIDs.count == 1) {
+        [self finishRuleBisection];
+        return;
+    }
+
+    NSUInteger activeCount = (self.ruleBisectCandidateIDs.count + 1) / 2;
+    NSArray<NSString *> *active = [self.ruleBisectCandidateIDs subarrayWithRange:NSMakeRange(0, activeCount)];
+    NSSet<NSString *> *activeSet = [NSSet setWithArray:active];
+    NSMutableArray<NSString *> *disabled = [NSMutableArray array];
+    for (NSString *uuid in self.ruleBisectAllIDs) {
+        if (![activeSet containsObject:uuid]) [disabled addObject:uuid];
+    }
+    self.ruleBisectActiveIDs = active;
+    self.ruleBisectRound += 1;
+    [self _applyBulkEnabledRuleIDs:active disabledRuleIDs:disabled];
+
+    NSString *title = [NSString stringWithFormat:@"半自动定位 · 第 %lu 轮",
+                       (unsigned long)self.ruleBisectRound];
+    NSString *message = [NSString stringWithFormat:
+        @"当前候选 %lu 条：本轮启用 %lu 条，其余 %lu 条停用。\n\n请切到目标 App，等页面响应稳定后再检查：目标效果还在吗？",
+        (unsigned long)self.ruleBisectCandidateIDs.count,
+        (unsigned long)active.count,
+        (unsigned long)disabled.count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                    message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"效果还在"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf ruleBisectionAnswerEffectRemains:YES];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"效果消失"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf ruleBisectionAnswerEffectRemains:NO];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"转手动测试"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf switchRuleBisectionToManual];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消并恢复"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf cancelRuleBisection];
+    }]];
+    [self presentRuleBisectionAlertAfterPersist:alert];
+}
+
+- (void)ruleBisectionAnswerEffectRemains:(BOOL)effectRemains {
+    if (![self ruleBisectionCandidatesAreValid]) {
+        [self cancelRuleBisection];
+        [self showAlert:@"定位已停止" message:@"候选规则已被删除、置顶或移到其它 App，已恢复仍可还原的启停状态。请重新开始。"];
+        return;
+    }
+
+    NSSet<NSString *> *activeSet = [NSSet setWithArray:self.ruleBisectActiveIDs ?: @[]];
+    NSMutableArray<NSString *> *inactive = [NSMutableArray array];
+    for (NSString *uuid in self.ruleBisectCandidateIDs) {
+        if (![activeSet containsObject:uuid]) [inactive addObject:uuid];
+    }
+    self.ruleBisectCandidateIDs = effectRemains ? self.ruleBisectActiveIDs : [inactive copy];
+    if (self.ruleBisectCandidateIDs.count == 1) {
+        [self finishRuleBisection];
+    } else {
+        [self showNextRuleBisectionRound];
+    }
+}
+
+- (void)finishRuleBisection {
+    NSString *keyUUID = self.ruleBisectCandidateIDs.firstObject;
+    FLEXingRule *keyRule = [[FLEXingRuleStore sharedStore] localRuleWithUUID:keyUUID];
+    if (!keyRule) {
+        [self cancelRuleBisection];
+        [self showAlert:@"定位已停止" message:@"关键规则已不存在，已恢复其它规则的原始启停状态。"];
+        return;
+    }
+
+    NSMutableArray<NSString *> *disabled = [NSMutableArray array];
+    for (NSString *uuid in self.ruleBisectAllIDs) {
+        if (![uuid isEqualToString:keyUUID]) [disabled addObject:uuid];
+    }
+    [self _applyBulkEnabledRuleIDs:@[keyUUID] disabledRuleIDs:disabled];
+
+    NSString *target = keyRule.selector.length > 0
+        ? [NSString stringWithFormat:@"%@.%@", keyRule.className ?: @"?", keyRule.selector]
+        : (keyRule.className ?: @"未知规则");
+    NSString *display = keyRule.name.length > 0
+        ? [NSString stringWithFormat:@"%@\n%@", keyRule.name, target]
+        : target;
+    NSString *message = [NSString stringWithFormat:
+        @"%@\n\n仅保留该规则启用，其余非置顶规则已停用并保留。", display];
+    UIAlertController *result = [UIAlertController alertControllerWithTitle:@"已找到关键规则"
+                                                                     message:message
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [result addAction:[UIAlertAction actionWithTitle:@"好"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+        [weakSelf clearRuleBisectionState];
+    }]];
+    [self presentRuleBisectionAlertAfterPersist:result];
+}
+
+- (void)cancelRuleBisection {
+    NSArray<NSString *> *allIDs = self.ruleBisectAllIDs;
+    NSDictionary<NSString *, NSNumber *> *originalEnabled = self.ruleBisectOriginalEnabled;
+    if (allIDs.count > 0 && originalEnabled != nil) {
+        NSMutableArray<NSString *> *enabled = [NSMutableArray array];
+        NSMutableArray<NSString *> *disabled = [NSMutableArray array];
+        for (NSString *uuid in allIDs) {
+            if ([originalEnabled[uuid] boolValue]) {
+                [enabled addObject:uuid];
+            } else {
+                [disabled addObject:uuid];
+            }
+        }
+        [self _applyBulkEnabledRuleIDs:enabled disabledRuleIDs:disabled];
+    }
+    [self clearRuleBisectionState];
+}
+
+- (void)switchRuleBisectionToManual {
+    // 当前批次已经落盘；只销毁自动会话，保留 store 与列表里的启停状态供手动继续。
+    [self clearRuleBisectionState];
+}
+
+- (void)presentRuleBisectionAlertAfterPersist:(UIAlertController *)alert {
+    __weak typeof(self) weakSelf = self;
+    [[FLEXingRuleStore sharedStore] schedulePersistAfter:0.15 completion:^(BOOL success, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (success) {
+            [strongSelf presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+
+        NSString *detail = error.localizedDescription ?: @"未知写入错误";
+        NSString *message = [NSString stringWithFormat:
+            @"本轮状态未能保存，二分尚未推进。请重试，或恢复开始前状态。\n\n%@", detail];
+        UIAlertController *failure = [UIAlertController alertControllerWithTitle:@"规则保存失败"
+                                                                          message:message
+                                                                   preferredStyle:UIAlertControllerStyleAlert];
+        [failure addAction:[UIAlertAction actionWithTitle:@"重试保存"
+                                                    style:UIAlertActionStyleDefault
+                                                  handler:^(UIAlertAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf presentRuleBisectionAlertAfterPersist:alert];
+            });
+        }]];
+        [failure addAction:[UIAlertAction actionWithTitle:@"取消并恢复"
+                                                    style:UIAlertActionStyleCancel
+                                                  handler:^(UIAlertAction *action) {
+            [weakSelf cancelRuleBisection];
+        }]];
+        [strongSelf presentViewController:failure animated:YES completion:nil];
+    }];
+}
+
+- (void)clearRuleBisectionState {
+    self.ruleBisectBundleID = nil;
+    self.ruleBisectAllIDs = nil;
+    self.ruleBisectCandidateIDs = nil;
+    self.ruleBisectActiveIDs = nil;
+    self.ruleBisectOriginalEnabled = nil;
+    self.ruleBisectRound = 0;
 }
 
 /// 分组头「…」→「启用 / 关闭全部规则」。
@@ -1824,24 +2101,38 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 /// 多选工具栏批量启停。
 - (void)_applyBulkEnabled:(BOOL)enabled toRuleUUIDs:(NSArray<NSString *> *)uuids {
     if (uuids.count == 0) return;
-    // 1. 只改内存里的最新对象（UUID 定位），不写盘、不回写旧快照。
+    // 只改内存里的最新对象（UUID 定位），不写盘、不回写旧快照。
     [[FLEXingRuleStore sharedStore] applyEnabled:enabled toRulesWithUUIDs:uuids];
     [self _finishBulkEnabled:enabled uuids:uuids];
 }
 
+/// 一轮二分同时改两种状态，只触发一次界面收尾与合并落盘。
+- (void)_applyBulkEnabledRuleIDs:(NSArray<NSString *> *)enabledIDs
+                  disabledRuleIDs:(NSArray<NSString *> *)disabledIDs {
+    if (enabledIDs.count == 0 && disabledIDs.count == 0) return;
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    [store applyEnabledRuleIDs:enabledIDs disabledRuleIDs:disabledIDs];
+    [self _finishBulkEnabledRuleIDs:enabledIDs disabledRuleIDs:disabledIDs];
+}
+
 /// 批量启停的界面收尾：批量底色 → 引用同步 → 就地刷新 → 校验兜底 → 合并落盘。
 - (void)_finishBulkEnabled:(BOOL)enabled uuids:(NSArray<NSString *> *)uuids {
-    if (uuids.count == 0) return;
-
-    // 批量底色：浅绿=刚启用，浅红=刚停用；单条拨动会清掉对应标记。
-    NSMutableSet<NSString *> *marks = enabled ? self.recentBatchEnabledRuleIDs
-                                              : self.recentBatchDisabledRuleIDs;
-    NSMutableSet<NSString *> *opposite = enabled ? self.recentBatchDisabledRuleIDs
-                                                 : self.recentBatchEnabledRuleIDs;
-    for (NSString *uuid in uuids) {
-        [opposite removeObject:uuid];
-        [marks addObject:uuid];
+    if (enabled) {
+        [self _finishBulkEnabledRuleIDs:uuids disabledRuleIDs:@[]];
+    } else {
+        [self _finishBulkEnabledRuleIDs:@[] disabledRuleIDs:uuids];
     }
+}
+
+- (void)_finishBulkEnabledRuleIDs:(NSArray<NSString *> *)enabledIDs
+                   disabledRuleIDs:(NSArray<NSString *> *)disabledIDs {
+    if (enabledIDs.count == 0 && disabledIDs.count == 0) return;
+
+    // 只保留最近一次批量操作的底色；上一批恢复默认色（置顶行恢复浅橙）。
+    [self.recentBatchEnabledRuleIDs removeAllObjects];
+    [self.recentBatchDisabledRuleIDs removeAllObjects];
+    [self.recentBatchEnabledRuleIDs addObjectsFromArray:enabledIDs];
+    [self.recentBatchDisabledRuleIDs addObjectsFromArray:disabledIDs];
 
     // 引用同步到 store 的最新对象后就地刷新（跑马灯 / 滚轮 header 不重来）。
     [self _syncRuleReferencesWithStore];
@@ -1849,9 +2140,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     // 兜底：列表里如果还留着与刚才设置相反的状态（例如对象不在 store 里、或来自重载前的
     // 旧快照），直接整表重建，保证界面与内存一致，不会再出现「点了没反应，切页才变」。
-    if (![self _allTargetRowsMatchEnabled:enabled uuids:uuids]) {
-        [self rebuildSections];
-    }
+    BOOL enabledMatches = [self _allTargetRowsMatchEnabled:YES uuids:enabledIDs];
+    BOOL disabledMatches = [self _allTargetRowsMatchEnabled:NO uuids:disabledIDs];
+    if (!enabledMatches || !disabledMatches) [self rebuildSections];
 
     // 合并落盘：150ms 内连续启停只写一次，写的是「当时内存里的最新快照」。
     [[FLEXingRuleStore sharedStore] schedulePersistAfter:0.15];

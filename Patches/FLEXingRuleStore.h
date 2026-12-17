@@ -84,6 +84,11 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 之后发生的单条修改覆盖掉（表现为「批量启停偶尔有一条反着来」）。返回实际改动条数。
 - (NSUInteger)applyEnabled:(BOOL)enabled toRulesWithUUIDs:(NSArray<NSString *> *)uuids;
 
+/// 同一批里同时启用 / 停用：同一把锁、单次扫描、单个变更代次，适合大批量二分测试。
+/// 两组 UUID 不应重叠；若调用方传入重叠项，以 enabledIDs 为准。
+- (NSUInteger)applyEnabledRuleIDs:(NSArray<NSString *> *)enabledIDs
+                  disabledRuleIDs:(NSArray<NSString *> *)disabledIDs;
+
 /// 按 bundleIdentifier 批量设置启用状态（「启用 / 关闭全部规则」入口专用）。
 /// 直接在 store 内存里遍历，不依赖调用方手里那份列表的 UUID，页面数据过期也不会漏改。
 - (NSUInteger)applyEnabled:(BOOL)enabled toRulesForBundle:(NSString *)bundleID;
@@ -91,6 +96,9 @@ typedef NS_ENUM(NSInteger, FLEXingRuleOutcomeEvent) {
 /// 合并落盘：delay 秒内的多次调用只写一次，写入「当时内存里的最新快照」，
 /// 注入侧同时写容器镜像。启停这类高频操作统一走它，避免在主线程序列化整表。
 - (void)schedulePersistAfter:(NSTimeInterval)delay;
+/// 带结果的合并落盘：同一次合并窗口里的回调都会在最终写盘后回到主线程执行。
+- (void)schedulePersistAfter:(NSTimeInterval)delay
+                  completion:(void (^ _Nullable)(BOOL success, NSError * _Nullable error))completion;
 
 /// 本进程最近一次成功写入规则文件的时间。
 /// 管理 App 用它忽略「自己写盘 → Darwin 通知 → 又触发一次全量容器导入」的自激回路。
