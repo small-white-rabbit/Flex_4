@@ -1041,8 +1041,6 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @[@(FLEXingRuleActionSetArgument),          @"修改参数", @"调用原实现前改掉第 N 个参数；0 参数方法不适用", @"方法"],
         @[@(FLEXingRuleActionCallOrigThenOverride), @"调用后覆盖", @"先执行原实现，再覆盖它的返回值", @"方法"],
         // ── 启动广告 ──
-        @[@(FLEXingRuleActionFinishCountdown),      @"结束倒计时", @"把倒计时数字归零，让 App 自己走完跳过流程（视图层）", @"启动"],
-        @[@(FLEXingRuleActionActivateControl),      @"触发跳过控件", @"找到并点击界面上唯一的原生「跳过」按钮（视图层）", @"启动"],
         @[@(FLEXingRuleActionInvokeAdFinish),       @"触发结束/跳过", @"先跑原实现，再调用同类的结束 selector（如 enterApp）；启动广告秒进用这个", @"启动"],
         // ── 信息流广告 ──
         @[@(FLEXingRuleActionFilterAdItems),        @"过滤广告条目", @"拦截返回的数组，按 isAd 等字段剔除广告 model", @"信息流"],
@@ -1055,13 +1053,18 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         @[@(FLEXingRuleActionHidden),               @"隐藏元素", @"hidden=YES 并回收占位，最常用；顺带去掉广告留下的空白", @"视图"],
         @[@(FLEXingRuleActionPersistentHidden),     @"持久隐藏", @"类级钩子抗复用；⚠ 绝不要装在可复用 Cell 类上，会隐藏普通行", @"视图"],
         @[@(FLEXingRuleActionAlphaZero),            @"设为透明", @"alpha=0 且禁交互；⚠ F6 现在会连带收掉这一行的行高", @"视图"],
-        @[@(FLEXingRuleActionDisableInteraction),   @"禁用交互", @"只关掉点击/手势，广告仍然可见", @"视图"],
+        @[@(FLEXingRuleActionDisableInteraction),   @"禁用交互", @"只让该控件不响应点击/手势（广告仍可见）；适合「广告留着但不让人误点」的场景", @"视图"],
         @[@(FLEXingRuleActionRemoveFromSuperview),  @"从父视图移除", @"直接摘掉视图，不可恢复，高风险", @"视图"],
-        // ── 布局回收（L3）──
-        // ── 旧版布局回收：F6 已在尺寸层接管，保留仅为兼容旧规则 ──
-        @[@(FLEXingRuleActionReclaimConstraints),   @"约束归零（旧）", @"⚠ F6 已接管；它还会改 App 自己的约束，新建请选「隐藏元素」", @"旧布局·不推荐"],
-        @[@(FLEXingRuleActionReclaimFrame),         @"frame 归零（旧）", @"⚠ 与「隐藏元素」的占位回收完全重复，新建无需再用", @"旧布局·不推荐"],
-        @[@(FLEXingRuleActionReclaimRowHeight),     @"行高归零（旧）", @"⚠ 与 F6 抢同一个 heightForRow 钩子，建议停用", @"旧布局·不推荐"],
+    ];
+}
+
+/// 旧版动作（L3 回收）：仍由「遮挡检测 → 回收占位」产出，但不再出现在动作目录里，
+/// 只在「当前规则正在用」或「显示全部」时列出来，避免新建规则被旧动作干扰。
+- (NSArray<NSArray *> *)_legacyActionCatalog {
+    return @[
+        @[@(FLEXingRuleActionReclaimConstraints),   @"约束归零（旧）", @"遮挡检测的「回收占位」仍在用；新建请优先选「隐藏元素」", @"旧版（仅当前规则）"],
+        @[@(FLEXingRuleActionReclaimFrame),         @"frame 归零（旧）", @"遮挡检测的「回收占位」仍在用；新建请优先选「隐藏元素」", @"旧版（仅当前规则）"],
+        @[@(FLEXingRuleActionReclaimRowHeight),     @"行高归零（旧）", @"与 F6 抢同一个 heightForRow 钩子，两者会互相覆盖 IMP；建议停用", @"旧版（仅当前规则）"],
     ];
 }
 
@@ -1187,8 +1190,6 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
         case FLEXingRuleActionAlphaZero:
         case FLEXingRuleActionDisableInteraction:
         case FLEXingRuleActionRemoveFromSuperview:
-        case FLEXingRuleActionFinishCountdown:
-        case FLEXingRuleActionActivateControl:
         case FLEXingRuleActionPersistentHidden:
         case FLEXingRuleActionCollapseAdCell:
             _rule.layer = FLEXingRuleLayerL2;
@@ -1211,7 +1212,15 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
 
 /// showAll=NO：只列出当前规则能用的动作；YES：列出全部，不适用的灰显并写明原因。
 - (void)_presentActionPickerShowingAll:(BOOL)showAll {
-    NSArray<NSArray *> *catalog = [self _actionCatalog];
+    NSMutableArray<NSArray *> *catalog = [[self _actionCatalog] mutableCopy];
+    // 已下线动作：只在「当前规则正在用」或「显示全部」时出现，避免新建规则被无意义旧动作干扰。
+    NSMutableSet<NSNumber *> *retiredActions = [NSMutableSet set];
+    for (NSArray<NSArray *> *legacy in [self _legacyActionCatalog]) {
+        FLEXingRuleAction act = (FLEXingRuleAction)[legacy[0] integerValue];
+        [retiredActions addObject:@(act)];
+        if (!showAll && act != _rule.action) continue;
+        [catalog addObject:legacy];
+    }
     NSInteger hiddenCount = 0;
     for (NSArray *item in catalog) {
         if ([self _unavailableReasonForAction:(FLEXingRuleAction)[item[0] integerValue]]) hiddenCount++;
@@ -1254,6 +1263,9 @@ typedef NS_ENUM(NSInteger, RuleDetailSection) {
     for (NSArray *item in catalog) {
         FLEXingRuleAction act = (FLEXingRuleAction)[item[0] integerValue];
         NSString *reason = [self _unavailableReasonForAction:act];
+        if (!reason && [retiredActions containsObject:@(act)] && act != _rule.action) {
+            reason = @"旧版动作：新建规则请改用「隐藏元素」";
+        }
         if (reason && !showAll) continue;
 
         NSString *mark = (act == _rule.action) ? @"✓ " : @"";

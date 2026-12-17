@@ -1175,4 +1175,100 @@ static NSSet<NSString *> *FLEXingAdSeedFamilies(NSSet<NSString *> *seeds) {
     return rule;
 }
 
+#pragma mark - 方法用途 / 控制力（方法候选排序共用）
+
++ (NSString *)effectTextForSelector:(NSString *)selector action:(FLEXingRuleAction)action {
+    switch (action) {
+        case FLEXingRuleActionFilterAdItems:        return @"删除广告条目（列表不留空白）";
+        case FLEXingRuleActionSkipAdInsertion:      return @"拦截插入（广告不进列表）";
+        case FLEXingRuleActionAutoCleanAdSubviews:  return @"清扫广告子视图";
+        case FLEXingRuleActionInvokeAdFinish:       return @"让广告提前结束";
+        case FLEXingRuleActionPersistentHidden:     return @"类级持久隐藏（抗复用）";
+        case FLEXingRuleActionHidden:               return @"隐藏元素并回收占位";
+        case FLEXingRuleActionAlphaZero:            return @"透明化并回收占位";
+        case FLEXingRuleActionRemoveFromSuperview:  return @"从父视图移除";
+        case FLEXingRuleActionCollapseAdCell:       return @"广告 Cell 坍陷收行高";
+        case FLEXingRuleActionHideWebAd:            return @"隐藏网页广告元素";
+        case FLEXingRuleActionDisableInteraction:   return @"只禁用交互";
+        case FLEXingRuleActionReclaimConstraints:
+        case FLEXingRuleActionReclaimFrame:
+        case FLEXingRuleActionReclaimRowHeight:     return @"旧版占位回收（已下线）";
+        case FLEXingRuleActionBlockAdHosts:         return @"拦截广告域名（已下线）";
+        default: break;
+    }
+    // 方法层动作（覆盖返回值 / 跳过 / 改参数 / 调用后覆盖）按 selector 语义归类：
+    // 同一个 ReturnValue，作用在 numberOfRows 与作用在 isHidden 上完全不是一回事。
+    NSString *lower = FLEXingLower(selector);
+    if (lower.length == 0) return @"影响该控制点";
+    if (FLEXingNameContainsAny(lower, @[@"loadad", @"loadrequest", @"request", @"preload", @"fetch",
+                                        @"prepare", @"setupad", @"initad", @"startad"])) {
+        return @"阻止广告创建";
+    }
+    if (FLEXingNameContainsAny(lower, @[@"numberof", @"rows", @"count", @"array", @"list",
+                                        @"items", @"insert", @"append"])) {
+        return @"控制条目 / 行数";
+    }
+    if (FLEXingNameContainsAny(lower, @[@"show", @"present", @"display", @"attemp", @"canpresent"])) {
+        return @"阻止广告展示";
+    }
+    if (FLEXingNameContainsAny(lower, @[@"countdown", @"remaining", @"skiptime", @"skipsec",
+                                        @"second", @"timer", @"interval"])) {
+        return @"让广告提前结束";
+    }
+    if (FLEXingNameContainsAny(lower, @[@"skip", @"finish", @"dismiss", @"close", @"end"])) {
+        return @"让广告提前结束";
+    }
+    if (FLEXingNameContainsAny(lower, @[@"hidden", @"hide", @"alpha", @"frame", @"height", @"constraint"])) {
+        return @"只做视觉隐藏";
+    }
+    return @"影响该控制点";
+}
+
++ (NSInteger)effectRankForSelector:(NSString *)selector action:(FLEXingRuleAction)action {
+    NSString *text = [self effectTextForSelector:selector action:action];
+    if ([text hasPrefix:@"删除广告条目"] || [text hasPrefix:@"拦截插入"] ||
+        [text hasPrefix:@"控制条目"] || [text hasPrefix:@"阻止广告创建"]) {
+        return 0;
+    }
+    if ([text hasPrefix:@"清扫"] || [text hasPrefix:@"让广告提前结束"] ||
+        [text hasPrefix:@"阻止广告展示"] || [text hasPrefix:@"隐藏网页广告元素"]) {
+        return 1;
+    }
+    if ([text hasPrefix:@"隐藏元素"] || [text hasPrefix:@"类级持久隐藏"] ||
+        [text hasPrefix:@"透明化"] || [text hasPrefix:@"从父视图移除"] ||
+        [text hasPrefix:@"广告 Cell 坍陷"]) {
+        return 2;
+    }
+    if ([text hasPrefix:@"只做视觉隐藏"]) return 3;
+    return 4;
+}
+
++ (NSInteger)controlRankForSelector:(NSString *)selector typeEncoding:(NSString *)typeEncoding {
+    NSString *lower = FLEXingLower(selector);
+    NSString *enc = typeEncoding ?: @"";
+    if ([enc containsString:@"NSArray"] || [enc containsString:@"NSMutableArray"] ||
+        [lower containsString:@"numberof"] || [lower containsString:@"rows"] ||
+        [lower containsString:@"count"] || [lower containsString:@"itemlist"]) {
+        return 0;
+    }
+    if ([enc hasPrefix:@"B"] || [enc hasPrefix:@"c"] ||
+        [lower containsString:@"show"] || [lower containsString:@"present"] ||
+        [lower containsString:@"display"] || [lower containsString:@"load"] ||
+        [lower containsString:@"request"] || [lower containsString:@"attemp"]) {
+        return 1;
+    }
+    return 2;
+}
+
++ (NSString *)controlTextForSelector:(NSString *)selector typeEncoding:(NSString *)typeEncoding {
+    NSInteger rank = [self controlRankForSelector:selector typeEncoding:typeEncoding];
+    if (rank == 0) return @"能直接控制条目 / 行数（广告不进列表、不留空白）";
+    if (rank == 1) return @"能控制对象创建 / 展示";
+    NSString *lower = FLEXingLower(selector);
+    if (FLEXingNameContainsAny(lower, @[@"hidden", @"hide", @"alpha", @"frame", @"height", @"constraint"])) {
+        return @"只能视觉隐藏（元素仍占位，F6 会再收行高）";
+    }
+    return @"只影响该方法自身的副作用";
+}
+
 @end

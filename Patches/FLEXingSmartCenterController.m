@@ -863,11 +863,15 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
     NSString *suggestion = [self _suggestionTextForCandidate:candidate];
     NSString *groupTag = candidate.groupTitle.length > 0
         ? [NSString stringWithFormat:@"[%@] ", candidate.groupTitle] : @"";
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@",
-                                 groupTag,
-                                 suggestion,
-                                 candidate.reasonText ?: @"",
-                                 candidate.ownerClassName ?: candidate.className];
+    NSString *element = candidate.bindingText.length > 0 ? candidate.bindingText : @"选中元素自身";
+    NSString *effect = candidate.effectText.length > 0 ? candidate.effectText : @"用途未分类";
+    NSString *control = candidate.controlText.length > 0 ? candidate.controlText : @"控制力未评估";
+    // 三行：① 绑定到哪个元素、能干什么；② 控制力 + 建议动作；③ 类名 + 命中原因。
+    cell.detailTextLabel.text = [NSString stringWithFormat:
+        @"元素：%@ · 用途：%@\n控制力：%@ · %@\n%@%@ · %@",
+        element, effect, control, suggestion, groupTag,
+        candidate.ownerClassName ?: candidate.className,
+        candidate.reasonText ?: @""];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 }
 

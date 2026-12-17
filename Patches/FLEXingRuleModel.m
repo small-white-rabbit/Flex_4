@@ -654,7 +654,15 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
     r.siblingIndexTargeting = [dict[kSiblingIndexTargeting] boolValue];
     r.preciseTargeting  = [dict[kPreciseTargeting] boolValue];
 
-    r.action        = (FLEXingRuleAction)[dict[kAction] integerValue];
+    // 旧规则迁移：8 = 结束倒计时、9 = 触发跳过控件，两个动作已整体删除。
+    // 目标类都是 L2 视图，统一迁移到「隐藏元素」，保证旧规则继续生效而不是错位成别的动作。
+    NSInteger rawAction = [dict[kAction] integerValue];
+    if (rawAction == 8 || rawAction == 9) {
+        r.action = FLEXingRuleActionHidden;
+        r.layer = FLEXingRuleLayerL2;
+    } else {
+        r.action = (FLEXingRuleAction)rawAction;
+    }
     r.valueType     = (FLEXingRuleValueType)[dict[kValueType] integerValue];
     r.value         = dict[kValue];
     r.argumentIndex = [dict[kArgumentIndex] integerValue];
@@ -720,6 +728,10 @@ BOOL FLEXingEvaluateConditions(NSArray<FLEXingRuleCondition *> *conditions, BOOL
 
     r.hitCount     = 0;
     r.installStatus = nil;
+    if (rawAction == 8 || rawAction == 9) {
+        // 迁移提示放在这里：上面会统一清空 installStatus，提前写会被覆盖。
+        r.installStatus = @"旧动作已删除，已自动改为「隐藏元素」";
+    }
 
     return r;
 }
@@ -1055,10 +1067,6 @@ FLEXingRuleCategory FLEXingRuleCategoryForAction(FLEXingRuleAction action) {
         case FLEXingRuleActionReclaimRowHeight:
             return FLEXingRuleCategoryLayout;
 
-        case FLEXingRuleActionFinishCountdown:
-        case FLEXingRuleActionActivateControl:
-            return FLEXingRuleCategoryLaunch;
-
         default:
             return FLEXingRuleCategoryElement;
     }
@@ -1088,8 +1096,6 @@ NSString *FLEXingRuleActionDisplayName(FLEXingRuleAction action) {
         case FLEXingRuleActionAlphaZero:           return @"透明元素";
         case FLEXingRuleActionDisableInteraction:  return @"禁用交互";
         case FLEXingRuleActionRemoveFromSuperview: return @"移除视图";
-        case FLEXingRuleActionFinishCountdown:     return @"结束倒计时";
-        case FLEXingRuleActionActivateControl:     return @"触发跳过控件";
         case FLEXingRuleActionReclaimConstraints:  return @"约束归零";
         case FLEXingRuleActionReclaimFrame:        return @"frame 归零";
         case FLEXingRuleActionReclaimRowHeight:    return @"行高归零";

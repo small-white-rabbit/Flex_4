@@ -102,6 +102,16 @@ typedef NS_ENUM(NSInteger, FLEXingAdControlRole) {
 + (FLEXingRule *)draftRuleFromSuggestion:(FLEXingAdControlSuggestion *)suggestion
                                 bundleID:(NSString *)bundleID;
 
+// ── 方法用途 / 控制力（智能识别「方法候选」排序与展示共用）─────────────────
+/// 这条方法能把广告怎么样，返回一句人读说明（阻止创建 / 不展示 / 删条目 / 倒计时 / 只隐藏）。
++ (NSString *)effectTextForSelector:(NSString *)selector action:(FLEXingRuleAction)action;
+/// 用途优先级：0 = 阻止创建 / 不占位，数字越大效果越弱（仅视觉隐藏最弱）。
++ (NSInteger)effectRankForSelector:(NSString *)selector action:(FLEXingRuleAction)action;
+/// 控制力：0 = 能控制条目 / 行数，1 = 能控制创建 / 展示，2 = 只影响自身副作用。
++ (NSInteger)controlRankForSelector:(NSString *)selector typeEncoding:(NSString *)typeEncoding;
+/// 控制力的人读说明（能不能控制该元素显示、控制到什么程度）。
++ (NSString *)controlTextForSelector:(NSString *)selector typeEncoding:(NSString *)typeEncoding;
+
 @end
 
 NS_ASSUME_NONNULL_END

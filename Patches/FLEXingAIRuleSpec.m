@@ -45,7 +45,7 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
         @"action": @{
             @"ReturnValue": @0, @"Skip": @1, @"SetArgument": @2, @"CallOrigThenOverride": @3,
             @"Hidden": @4, @"AlphaZero": @5, @"DisableInteraction": @6, @"RemoveFromSuperview": @7,
-            @"FinishCountdown": @8, @"ActivateControl": @9, @"ReclaimConstraints": @10,
+            @"ReclaimConstraints": @10,
             @"ReclaimFrame": @11, @"ReclaimRowHeight": @12, @"FilterAdItems": @13,
             @"AutoCleanAdSubviews": @14, @"PersistentHidden": @15, @"BlockAdHosts": @16,
             @"SkipAdInsertion": @17, @"InvokeAdFinish": @18, @"CollapseAdCell": @19
@@ -155,10 +155,6 @@ static NSDictionary *FLEXingAIBaseRule(NSString *name, NSString *className, NSIn
           @"requires": @"className 在 viewTree；只关交互，广告仍可见", @"risk": @"low"},
         @{@"action": @7, @"name": @"RemoveFromSuperview", @"displayName": @"从父视图移除", @"layer": @2,
           @"requires": @"className 在 viewTree；不可恢复", @"risk": @"high"},
-        @{@"action": @8, @"name": @"FinishCountdown", @"displayName": @"结束倒计时", @"layer": @2,
-          @"requires": @"启动广告视图；把倒计时归零", @"risk": @"medium"},
-        @{@"action": @9, @"name": @"ActivateControl", @"displayName": @"触发跳过控件", @"layer": @2,
-          @"requires": @"启动广告视图且存在唯一原生跳过按钮", @"risk": @"medium"},
         @{@"action": @10, @"name": @"ReclaimConstraints", @"displayName": @"约束归零", @"layer": @3,
           @"requires": @"容器视图；约束归零 + layoutIfNeeded", @"risk": @"medium"},
         @{@"action": @11, @"name": @"ReclaimFrame", @"displayName": @"frame 归零", @"layer": @3,

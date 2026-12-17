@@ -1974,8 +1974,7 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
         if (orig) ((void (*)(id, SEL))orig)(self, hookedSel);
 
         // 安全调用：respondsToSelector 校验 + methodForSelector 取 IMP 直接调用，
-        // 不用 performSelector（避免静态分析对不明确选择器的告警），与现有
-        // FinishCountdown（L2）的调用方式保持一致。
+        // 不用 performSelector（避免静态分析对不明确选择器的告警）。
         if ([self respondsToSelector:finishSel]) {
             IMP finishImp = [self methodForSelector:finishSel];
             if (finishImp) {

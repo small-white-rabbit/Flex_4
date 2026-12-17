@@ -42,8 +42,6 @@ static BOOL FLEXingAIActionMatchesLayer(FLEXingRuleAction action, FLEXingRuleLay
         case FLEXingRuleActionAlphaZero:
         case FLEXingRuleActionDisableInteraction:
         case FLEXingRuleActionRemoveFromSuperview:
-        case FLEXingRuleActionFinishCountdown:
-        case FLEXingRuleActionActivateControl:
         case FLEXingRuleActionPersistentHidden:
         case FLEXingRuleActionCollapseAdCell:
             return layer == FLEXingRuleLayerL2;

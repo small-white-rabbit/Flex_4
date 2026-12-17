@@ -21,34 +21,36 @@ typedef NS_ENUM(NSInteger, FLEXingRuleLayer) {
 };
 
 // L1 动作
+// 注意：action 数值会写进规则文件，删除动作时必须保留原有数值（用显式赋值留空号），
+// 否则旧规则会被解释成别的动作。8 / 9 原为「结束倒计时 / 触发跳过控件」，已删除，
+// 旧规则在 fromDictionary 中自动迁移为「隐藏元素」。
 typedef NS_ENUM(NSInteger, FLEXingRuleAction) {
     // L1
     FLEXingRuleActionReturnValue = 0,       // 覆盖返回值，不调用原实现
-    FLEXingRuleActionSkip,                  // 完全跳过原实现
-    FLEXingRuleActionSetArgument,           // 修改指定参数后调用原实现
-    FLEXingRuleActionCallOrigThenOverride,  // 调用原实现后覆盖返回值
+    FLEXingRuleActionSkip = 1,              // 完全跳过原实现
+    FLEXingRuleActionSetArgument = 2,       // 修改指定参数后调用原实现
+    FLEXingRuleActionCallOrigThenOverride = 3, // 调用原实现后覆盖返回值
     // L2
-    FLEXingRuleActionHidden,                // hidden = YES + 回收占位（去掉广告留下的空白）
-    FLEXingRuleActionAlphaZero,             // alpha = 0 + 禁用交互
-    FLEXingRuleActionDisableInteraction,    // 仅禁用交互
-    FLEXingRuleActionRemoveFromSuperview,   // 从视图树移除（不可恢复）
-    FLEXingRuleActionFinishCountdown,       // 倒计时归零
-    FLEXingRuleActionActivateControl,       // 触发唯一原生跳过控件
+    FLEXingRuleActionHidden = 4,            // hidden = YES + 回收占位（去掉广告留下的空白）
+    FLEXingRuleActionAlphaZero = 5,         // alpha = 0 + 禁用交互
+    FLEXingRuleActionDisableInteraction = 6, // 仅禁用交互
+    FLEXingRuleActionRemoveFromSuperview = 7, // 从视图树移除（不可恢复）
+    // 8、9 已删除（结束倒计时 / 触发跳过控件）
     // L3
-    FLEXingRuleActionReclaimConstraints,    // 约束归零 + layoutIfNeeded
-    FLEXingRuleActionReclaimFrame,          // frame 归零 + layoutIfNeeded
-    FLEXingRuleActionReclaimRowHeight,      // 列表行高代理返回 0
+    FLEXingRuleActionReclaimConstraints = 10, // 约束归零 + layoutIfNeeded
+    FLEXingRuleActionReclaimFrame = 11,       // frame 归零 + layoutIfNeeded
+    FLEXingRuleActionReclaimRowHeight = 12,   // 列表行高代理返回 0
     // L1（数据层）
-    FLEXingRuleActionFilterAdItems,         // 过滤数组里的广告条目（按 isAd 等字段）
+    FLEXingRuleActionFilterAdItems = 13,      // 过滤数组里的广告条目（按 isAd 等字段）
     // L1（扩展）
-    FLEXingRuleActionAutoCleanAdSubviews,   // 布局后清扫广告子视图（hook layoutSubviews/didMoveToSuperview）
-    FLEXingRuleActionPersistentHidden,      // 持久隐藏（类级 layoutSubviews 钩子，抗复用）
-    FLEXingRuleActionBlockAdHosts,          // 网络层按域名拦截广告请求 + H5 注入（实验性）
+    FLEXingRuleActionAutoCleanAdSubviews = 14, // 布局后清扫广告子视图（hook layoutSubviews/didMoveToSuperview）
+    FLEXingRuleActionPersistentHidden = 15,    // 持久隐藏（类级 layoutSubviews 钩子，抗复用）
+    FLEXingRuleActionBlockAdHosts = 16,        // 网络层按域名拦截广告请求 + H5 注入（实验性）
     // 广告优先级决策层新增（批次 1~3 分别接通，批次 0 仅新增枚举值，不改变分发行为）
-    FLEXingRuleActionSkipAdInsertion,       // L1·拦截广告插入点条件跳过（F0）
-    FLEXingRuleActionInvokeAdFinish,        // L1·调用原实现后触发已验证的结束/跳过 selector（S2）
-    FLEXingRuleActionCollapseAdCell,        // L2·已确认广告 cell 的受控高度坍陷（F5）
-    FLEXingRuleActionHideWebAd,             // L1·按 CSS 选择器隐藏 WKWebView DOM 广告（虚拟类，插件内手动创建）
+    FLEXingRuleActionSkipAdInsertion = 17,     // L1·拦截广告插入点条件跳过（F0）
+    FLEXingRuleActionInvokeAdFinish = 18,      // L1·调用原实现后触发已验证的结束/跳过 selector（S2）
+    FLEXingRuleActionCollapseAdCell = 19,      // L2·已确认广告 cell 的受控高度坍陷（F5）
+    FLEXingRuleActionHideWebAd = 20,           // L1·按 CSS 选择器隐藏 WKWebView DOM 广告（虚拟类，插件内手动创建）
 };
 
 // L1 值类型（returnValue / setArgument 时使用）

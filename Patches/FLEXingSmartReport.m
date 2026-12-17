@@ -116,7 +116,10 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
                         fromObject:(id)object
                           maxDepth:(NSInteger)maxDepth
                               seen:(NSMutableSet<NSValue *> *)seen
-                            budget:(NSInteger *)budget;
+                            budget:(NSInteger *)budget
+                           binding:(NSString *)binding
+                          distance:(NSInteger)distance
+                    bindingByClass:(NSMutableDictionary<NSString *, NSDictionary *> *)bindingByClass;
 + (BOOL)_isUsableEnvironmentClass:(NSString *)className;
 @end
 
@@ -305,11 +308,63 @@ static NSString *FLEXingRuleActionDisplayText(FLEXingRuleAction action) {
         [merged addObject:candidate];
     }
 
+    // ── 元素绑定 + 用途 + 控制力：统一打分，再按「同家族同一用途」去重 ──
+    for (FLEXingMethodCandidate *candidate in merged) {
+        if (candidate.bindingText.length == 0) {
+            // 类链候选：superclassDepth = 0 就是选中元素自身，越往上离元素越远。
+            candidate.bindingText = candidate.superclassDepth <= 0
+                ? @"选中元素自身"
+                : [NSString stringWithFormat:@"选中元素父类（%ld 层）", (long)candidate.superclassDepth];
+            candidate.bindingDistance = MIN(MAX(candidate.superclassDepth, 0), 5);
+        }
+        if (candidate.effectText.length == 0) {
+            candidate.effectText =
+                [FLEXingAdControlHeuristics effectTextForSelector:candidate.selector
+                                                           action:candidate.suggestedAction];
+        }
+        if (candidate.controlText.length == 0) {
+            candidate.controlText =
+                [FLEXingAdControlHeuristics controlTextForSelector:candidate.selector
+                                                      typeEncoding:candidate.typeEncoding];
+        }
+        // 综合分 = 角色基础分 35% + 元素绑定 40 + 用途 30 + 控制力 15，封顶 100。
+        CGFloat base = MIN(MAX(candidate.score, 0), 100) * 0.35;
+        CGFloat evidence = MAX(0, 40 - 7 * MIN(MAX(candidate.bindingDistance, 0), 5));
+        NSInteger effectRank = [FLEXingAdControlHeuristics effectRankForSelector:candidate.selector
+                                                                         action:candidate.suggestedAction];
+        CGFloat effect = MAX(0, 30 - 6 * effectRank);
+        NSInteger controlRank = [FLEXingAdControlHeuristics controlRankForSelector:candidate.selector
+                                                                      typeEncoding:candidate.typeEncoding];
+        CGFloat control = controlRank == 0 ? 15 : (controlRank == 1 ? 10 : 4);
+        candidate.priorityScore = MIN(100, base + evidence + effect + control);
+        candidate.score = candidate.priorityScore;
+    }
+
     [merged sortUsingComparator:^NSComparisonResult(FLEXingMethodCandidate *a,
                                                     FLEXingMethodCandidate *b) {
-        if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+        if (a.priorityScore != b.priorityScore) {
+            return a.priorityScore > b.priorityScore ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if (a.bindingDistance != b.bindingDistance) {
+            return a.bindingDistance < b.bindingDistance ? NSOrderedAscending : NSOrderedDescending;
+        }
         return [a.className compare:b.className];
     }];
+
+    // 同一 SDK 家族 + 同一用途最多保留 2 条，避免「同分行、只差类名」的一长串候选。
+    NSMutableArray<FLEXingMethodCandidate *> *deduped =
+        [NSMutableArray arrayWithCapacity:merged.count];
+    NSMutableDictionary<NSString *, NSNumber *> *familyEffectCounts = [NSMutableDictionary dictionary];
+    for (FLEXingMethodCandidate *candidate in merged) {
+        NSString *family = [FLEXingAdControlHeuristics classNameFamilyKey:candidate.className];
+        if (family.length == 0) family = (candidate.className ?: @"").lowercaseString;
+        NSString *dedupeKey = [NSString stringWithFormat:@"%@|%@", family, candidate.effectText ?: @""];
+        NSInteger kept = [familyEffectCounts[dedupeKey] integerValue];
+        if (kept >= 2) continue;
+        familyEffectCounts[dedupeKey] = @(kept + 1);
+        [deduped addObject:candidate];
+    }
+    merged = deduped;
 
     for (FLEXingMethodCandidate *candidate in merged) {
         FLEXingRule *probe = [FLEXingRule newLocalRuleForBundle:report.bundleID];
@@ -862,11 +917,25 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
     return YES;
 }
 
+/// 记录「这个类是从哪来的」：只保留更近的一次绑定，避免同一类被更远的来源覆盖。
++ (void)_recordEnvironmentBinding:(NSMutableDictionary<NSString *, NSDictionary *> *)map
+                        className:(NSString *)className
+                             text:(NSString *)text
+                         distance:(NSInteger)distance {
+    if (!map || className.length == 0) return;
+    NSDictionary *existing = map[className];
+    if (existing && [existing[@"distance"] integerValue] <= distance) return;
+    map[className] = @{@"text": text ?: @"", @"distance": @(distance)};
+}
+
 + (void)_collectEnvironmentClasses:(NSMutableOrderedSet<NSString *> *)out
                         fromObject:(id)object
                           maxDepth:(NSInteger)maxDepth
                               seen:(NSMutableSet<NSValue *> *)seen
-                            budget:(NSInteger *)budget {
+                            budget:(NSInteger *)budget
+                           binding:(NSString *)binding
+                          distance:(NSInteger)distance
+                    bindingByClass:(NSMutableDictionary<NSString *, NSDictionary *> *)bindingByClass {
     if (!object || maxDepth < 0 || *budget <= 0 || out.count >= 48) return;
     if ([object isKindOfClass:NSNumber.class] || [object isKindOfClass:NSString.class] ||
         [object isKindOfClass:NSNull.class]) {
@@ -885,28 +954,42 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
         for (id item in array) {
             if (inspected++ >= 3) break;
             [self _collectEnvironmentClasses:out fromObject:item
-                                    maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                    maxDepth:maxDepth - 1 seen:seen budget:budget
+                                     binding:binding distance:distance bindingByClass:bindingByClass];
         }
         return;
     }
     if ([object isKindOfClass:NSDictionary.class]) return;
 
     NSString *className = NSStringFromClass([object class]);
-    if ([self _isUsableEnvironmentClass:className]) [out addObject:className];
+    if ([self _isUsableEnvironmentClass:className]) {
+        [out addObject:className];
+        [self _recordEnvironmentBinding:bindingByClass className:className text:binding distance:distance];
+    }
 
     // 列表 / 表格的 dataSource、delegate 往往才是数据层根节点。
     if ([object isKindOfClass:UITableView.class]) {
         UITableView *tableView = (UITableView *)object;
+        NSString *listName = className ?: @"UITableView";
         [self _collectEnvironmentClasses:out fromObject:tableView.dataSource
-                                maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                maxDepth:maxDepth - 1 seen:seen budget:budget
+                                 binding:[NSString stringWithFormat:@"列表的 dataSource（%@）", listName]
+                                distance:distance + 1 bindingByClass:bindingByClass];
         [self _collectEnvironmentClasses:out fromObject:tableView.delegate
-                                maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                maxDepth:maxDepth - 1 seen:seen budget:budget
+                                 binding:[NSString stringWithFormat:@"列表的 delegate（%@）", listName]
+                                distance:distance + 1 bindingByClass:bindingByClass];
     } else if ([object isKindOfClass:UICollectionView.class]) {
         UICollectionView *collectionView = (UICollectionView *)object;
+        NSString *listName = className ?: @"UICollectionView";
         [self _collectEnvironmentClasses:out fromObject:collectionView.dataSource
-                                maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                maxDepth:maxDepth - 1 seen:seen budget:budget
+                                 binding:[NSString stringWithFormat:@"列表的 dataSource（%@）", listName]
+                                distance:distance + 1 bindingByClass:bindingByClass];
         [self _collectEnvironmentClasses:out fromObject:collectionView.delegate
-                                maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                maxDepth:maxDepth - 1 seen:seen budget:budget
+                                 binding:[NSString stringWithFormat:@"列表的 delegate（%@）", listName]
+                                distance:distance + 1 bindingByClass:bindingByClass];
     }
 
     // 响应链上的页面控制器。
@@ -916,7 +999,11 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
         while (responder && hops++ < 10) {
             if ([responder isKindOfClass:UIViewController.class]) {
                 NSString *vcName = NSStringFromClass([responder class]);
-                if ([self _isUsableEnvironmentClass:vcName]) [out addObject:vcName];
+                if ([self _isUsableEnvironmentClass:vcName]) {
+                    [out addObject:vcName];
+                    [self _recordEnvironmentBinding:bindingByClass className:vcName
+                                               text:@"页面控制器（响应链）" distance:distance + 1];
+                }
             }
             responder = responder.nextResponder;
         }
@@ -925,6 +1012,7 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
     if (maxDepth <= 0) return;
 
     // 常见模型 / 数据源字段。
+    NSString *derivedBinding = [NSString stringWithFormat:@"%@ · 关联对象", binding ?: @"环境对象"];
     NSArray<NSString *> *keys = @[
         @"data", @"model", @"viewModel", @"item", @"entity", @"dataModel",
         @"adModel", @"adInfo", @"adData", @"currentModel", @"cellModel",
@@ -940,7 +1028,9 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
         }
         if (!value || value == object) continue;
         [self _collectEnvironmentClasses:out fromObject:value
-                                maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                maxDepth:maxDepth - 1 seen:seen budget:budget
+                                 binding:derivedBinding distance:distance + 1
+                          bindingByClass:bindingByClass];
     }
 
     // 对象型 ivar：找出没有通过 KVC 暴露的 adManager / request / model。
@@ -970,7 +1060,9 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
             }
             if (!value || value == object) continue;
             [self _collectEnvironmentClasses:out fromObject:value
-                                    maxDepth:maxDepth - 1 seen:seen budget:budget];
+                                    maxDepth:maxDepth - 1 seen:seen budget:budget
+                                     binding:derivedBinding distance:distance + 1
+                              bindingByClass:bindingByClass];
         }
         free(ivars);
         cursor = class_getSuperclass(cursor);
@@ -986,28 +1078,51 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
     NSMutableSet<NSValue *> *seenObjects = [NSMutableSet set];
     NSInteger budget = 80;
 
+    NSMutableDictionary<NSString *, NSDictionary *> *bindingByClass = [NSMutableDictionary dictionary];
+
     // 先沿父链收集宿主 cell / 列表，并把列表的 dataSource、delegate 拉进来。
     // 信息流的根几乎都在这一层，而不是选中的广告视图本身。
     UIView *cursor = view;
     NSInteger hops = 0;
-    while (cursor && hops++ < 15) {
+    while (cursor && hops < 15) {
         NSString *name = NSStringFromClass([cursor class]);
-        if ([self _isUsableEnvironmentClass:name]) [classNames addObject:name];
+        if ([self _isUsableEnvironmentClass:name]) {
+            [classNames addObject:name];
+            NSString *text;
+            if (hops == 0) {
+                text = @"选中元素自身";
+            } else if ([cursor isKindOfClass:UITableView.class] ||
+                       [cursor isKindOfClass:UICollectionView.class]) {
+                text = [NSString stringWithFormat:@"宿主列表（%@）", name];
+            } else {
+                text = [NSString stringWithFormat:@"祖先容器（%ld 层）", (long)hops];
+            }
+            [self _recordEnvironmentBinding:bindingByClass className:name text:text distance:hops];
+        }
 
         if ([cursor isKindOfClass:UITableView.class]) {
             UITableView *tableView = (UITableView *)cursor;
             [self _collectEnvironmentClasses:classNames fromObject:tableView.dataSource
-                                    maxDepth:1 seen:seenObjects budget:&budget];
+                                    maxDepth:1 seen:seenObjects budget:&budget
+                                     binding:[NSString stringWithFormat:@"宿主列表的 dataSource（%@）", name]
+                                    distance:hops + 1 bindingByClass:bindingByClass];
             [self _collectEnvironmentClasses:classNames fromObject:tableView.delegate
-                                    maxDepth:1 seen:seenObjects budget:&budget];
+                                    maxDepth:1 seen:seenObjects budget:&budget
+                                     binding:[NSString stringWithFormat:@"宿主列表的 delegate（%@）", name]
+                                    distance:hops + 1 bindingByClass:bindingByClass];
         } else if ([cursor isKindOfClass:UICollectionView.class]) {
             UICollectionView *collectionView = (UICollectionView *)cursor;
             [self _collectEnvironmentClasses:classNames fromObject:collectionView.dataSource
-                                    maxDepth:1 seen:seenObjects budget:&budget];
+                                    maxDepth:1 seen:seenObjects budget:&budget
+                                     binding:[NSString stringWithFormat:@"宿主列表的 dataSource（%@）", name]
+                                    distance:hops + 1 bindingByClass:bindingByClass];
             [self _collectEnvironmentClasses:classNames fromObject:collectionView.delegate
-                                    maxDepth:1 seen:seenObjects budget:&budget];
+                                    maxDepth:1 seen:seenObjects budget:&budget
+                                     binding:[NSString stringWithFormat:@"宿主列表的 delegate（%@）", name]
+                                    distance:hops + 1 bindingByClass:bindingByClass];
         }
         cursor = cursor.superview;
+        hops++;
     }
 
     // 最近的复用 cell：它的 model / viewModel 通常带 isAd 字段。
@@ -1019,12 +1134,17 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
         cell = cell.superview;
     }
     if (cell) {
+        NSString *cellName = NSStringFromClass([cell class]);
         [self _collectEnvironmentClasses:classNames fromObject:cell
-                                maxDepth:1 seen:seenObjects budget:&budget];
+                                maxDepth:1 seen:seenObjects budget:&budget
+                                 binding:[NSString stringWithFormat:@"宿主 Cell（%@）", cellName]
+                                distance:MAX(1, hops) bindingByClass:bindingByClass];
     }
 
     [self _collectEnvironmentClasses:classNames fromObject:view
-                            maxDepth:2 seen:seenObjects budget:&budget];
+                            maxDepth:2 seen:seenObjects budget:&budget
+                             binding:@"选中元素的属性 / ivar" distance:1
+                      bindingByClass:bindingByClass];
 
     NSMutableArray<FLEXingMethodCandidate *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seenMethods = [NSMutableSet set];
@@ -1049,6 +1169,7 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
             if ([seenMethods containsObject:key]) continue;
             [seenMethods addObject:key];
 
+            NSDictionary *binding = bindingByClass[className];
             FLEXingMethodCandidate *candidate = [FLEXingMethodCandidate new];
             candidate.className = suggestion.className;
             candidate.ownerClassName = suggestion.className;
@@ -1065,6 +1186,14 @@ static NSString *FLEXingEnvironmentReturnTypeName(NSString *encoding) {
             candidate.suggestedArgumentIndex = suggestion.argumentIndex;
             candidate.returnTypeName =
                 FLEXingEnvironmentReturnTypeName(suggestion.typeEncoding);
+            candidate.bindingText = binding[@"text"] ?: @"环境对象";
+            candidate.bindingDistance = binding ? [binding[@"distance"] integerValue] : 6;
+            candidate.effectText =
+                [FLEXingAdControlHeuristics effectTextForSelector:candidate.selector
+                                                           action:candidate.suggestedAction];
+            candidate.controlText =
+                [FLEXingAdControlHeuristics controlTextForSelector:candidate.selector
+                                                      typeEncoding:candidate.typeEncoding];
             [result addObject:candidate];
 
             if (result.count >= 80) break;

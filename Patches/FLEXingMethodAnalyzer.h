@@ -51,6 +51,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// 评分维度明细（展示用）。
 @property (nonatomic, copy, nullable) NSString *scoreBreakdown;
 
+/// ── 智能识别中心「方法候选」排序证据（2.3.35）──
+/// 这条候选绑定到当前选中元素的哪一层：例如「选中元素自身」「宿主列表的 dataSource」
+/// 「cell 的 model 对象」「祖先容器（2 层）」。空表示没有收集到绑定来源。
+@property (nonatomic, copy, nullable) NSString *bindingText;
+/// 绑定距离：0 = 选中元素自身；越大表示离选中元素越远，排序时证据越弱。
+@property (nonatomic) NSInteger bindingDistance;
+/// 用途：这条方法能把广告怎么样（阻止创建 / 不展示 / 删条目 / 倒计时归零 / 只隐藏）。
+@property (nonatomic, copy, nullable) NSString *effectText;
+/// 控制力：能不能控制该元素显示、控制到什么程度（条目 / 展示 / 仅视觉隐藏）。
+@property (nonatomic, copy, nullable) NSString *controlText;
+/// 综合排序分（元素绑定 + 用途 + 控制力，0~100）。score 会被同步成这个值，供旧排序与角标复用。
+@property (nonatomic) CGFloat priorityScore;
+
 /// 规则联动（由识别报告 / 选择器回填）。
 @property (nonatomic) BOOL hasRule;
 @property (nonatomic) BOOL ruleEnabled;

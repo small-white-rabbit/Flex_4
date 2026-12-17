@@ -905,47 +905,6 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
             return FLEXingViewApplyResultUnrecoverable;
         }
 
-        case FLEXingRuleActionFinishCountdown: {
-            // 2026-12-09（方案 §3 S2→S1）：先让 App 自己的开屏定时器走完 / 调结束回调，
-            // 让 App 原生地收尾进首页；都没命中才回退到旧的 4 个 selector 猜测。
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSString *layer = nil;
-                if (FLEXingLaunchAdTerminatorFinishSplash(view, &layer)) {
-                    FLEXingTraceLaunch(@"rule.finishcountdown.layer", layer ?: @"?");
-                    return;
-                }
-                SEL selectors[] = {
-                    NSSelectorFromString(@"finishCountdown"),
-                    NSSelectorFromString(@"skipCountdown"),
-                    NSSelectorFromString(@"closeAd"),
-                    NSSelectorFromString(@"skipAd"),
-                };
-                for (NSUInteger i = 0; i < sizeof(selectors)/sizeof(SEL); i++) {
-                    if ([view respondsToSelector:selectors[i]]) {
-                        // 安全调用，不用 performSelector（静态分析警告）
-                        ((void(*)(id,SEL))[view methodForSelector:selectors[i]])(view, selectors[i]);
-                        break;
-                    }
-                }
-            });
-            rule.installStatus = @"installed";
-            return FLEXingViewApplyResultSuccess;
-        }
-
-        case FLEXingRuleActionActivateControl: {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                // 找第一个 UIButton 或 UIControl 子视图并发送 touchUpInside
-                for (UIView *sub in view.subviews) {
-                    if ([sub isKindOfClass:UIControl.class]) {
-                        [(UIControl *)sub sendActionsForControlEvents:UIControlEventTouchUpInside];
-                        break;
-                    }
-                }
-            });
-            rule.installStatus = @"installed";
-            return FLEXingViewApplyResultSuccess;
-        }
-
         // ── L3：约束归零 ───────────────────────────────────────────────────────
 
         case FLEXingRuleActionReclaimConstraints: {
