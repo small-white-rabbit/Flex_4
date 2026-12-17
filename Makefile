@@ -279,6 +279,15 @@ before-package::
 			&& echo "OK: Info.plist version -> $$version"; \
 	fi
 
+# 版本号防漂移：README 顶部版本徽章是 shields.io 静态徽章，不会自动跟随 control，
+# 忘了改就会一直显示旧版本（GitHub 首页看着像没发版）。只告警不失败。
+before-package::
+	@version=$$(grep '^Version:' "$(CURDIR)/control" | awk '{print $$2}'); \
+	badge=$$(grep -o 'badge/version-[0-9A-Za-z._-]*' "$(CURDIR)/README.md" 2>/dev/null | head -1 | sed 's#badge/version-##'); \
+	if [ -n "$$version" ] && [ -n "$$badge" ] && [ "$$badge" != "$$version" ]; then \
+		echo "WARNING: README 版本徽章是 $$badge，但 control 是 $$version；请把 README 第 6 行改为 $$version"; \
+	fi
+
 # 兜底：若 roothide 修改版 Theos 没有把 CODESIGN_FLAGS 带进 App 的链接/签名步骤，
 # App 会以普通沙盒身份运行，写 jbroot 下 Preferences 必然失败。打包前再签一次，
 # 确保 platform-application / no-sandbox 一定写进二进制（CI 会用 ldid -e 校验）。
