@@ -43,6 +43,7 @@ static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPrev
 
     self.title = @"导入预览";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.estimatedRowHeight = 62.0;
 
     self.existingRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
     self.conflictIndexes = [self buildConflictIndexes];
@@ -176,7 +177,8 @@ static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPrev
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    return 62.0;
+    // 副标题两行 + 大字号辅助功能下 62pt 不够，交给自适应行高。
+    return UITableViewAutomaticDimension;
 }
 
 #pragma mark - Import

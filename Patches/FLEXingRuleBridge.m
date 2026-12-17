@@ -36,6 +36,43 @@ static void FLEXingApplyUniformAppearanceToPresented(UIViewController *vc) {
     }
 }
 
+/// 说明性表头：宽度必须跟 tableView 的真实宽度走。用 UIScreen 宽度在 iPad /
+/// 分屏 / 旋转 / formSheet 下会算矮，表头文字就会压到第一行上。
+static UIView *FLEXingRuleBridgeMakeInfoHeader(NSString *text, UILabel **outLabel) {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text ?: @"";
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    label.textColor = UIColor.secondaryLabelColor;
+    label.numberOfLines = 0;
+    UIView *container = [[UIView alloc] init];
+    [container addSubview:label];
+    if (outLabel) *outLabel = label;
+    return container;
+}
+
+/// 按当前表格宽度重排表头。tableView 的 header 高度是在赋值那一刻被记住的，
+/// 只在宽度真正变化时重新赋值，既避免布局死循环，也保证旋转后高度重算。
+static void FLEXingRuleBridgeLayoutInfoHeader(UITableView *tableView,
+                                              UILabel *label,
+                                              CGFloat width,
+                                              CGFloat *lastWidth) {
+    if (!tableView || !label) return;
+    CGFloat safeWidth = width > 0 ? width : CGRectGetWidth(tableView.bounds);
+    if (safeWidth <= 0) return;
+    if (lastWidth && fabs(*lastWidth - safeWidth) < 0.5) return;
+    if (lastWidth) *lastWidth = safeWidth;
+
+    CGFloat textWidth = MAX(1.0, safeWidth - 40.0);
+    CGSize fit = [label sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)];
+    CGFloat textHeight = MAX(24.0, ceil(fit.height));
+
+    UIView *container = label.superview;
+    if (!container) return;
+    label.frame = CGRectMake(20, 10, textWidth, textHeight);
+    container.frame = CGRectMake(0, 0, safeWidth, textHeight + 20.0);
+    tableView.tableHeaderView = container;
+}
+
 @class FLEXingChildViewItem;
 
 @interface FLEXingRuleBridge ()
@@ -107,6 +144,8 @@ static void FLEXingApplyUniformAppearanceToPresented(UIViewController *vc) {
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
 /// 记录上一次"是否已全选"，避免拖选过程中反复改写工具栏按钮标题导致重排。
 @property (nonatomic, assign) BOOL lastAllSelected;
+@property (nonatomic, strong) UILabel *infoHeaderLabel;
+@property (nonatomic, assign) CGFloat infoHeaderWidth;
 @end
 
 @implementation FLEXingChildViewPickerController
@@ -119,20 +158,14 @@ static void FLEXingApplyUniformAppearanceToPresented(UIViewController *vc) {
                              target:self action:@selector(_cancel)];
 
     // 说明排序口径，避免用户以为列表被随机打乱。
-    UILabel *header = [[UILabel alloc] init];
-    header.text = @"按可疑度从高到低排序：分数越高越可能是广告 / 弹窗 / 无用元素；缩进表示真实层级。标注「同类×N」的条目按类名隐藏会连带其它同类，请用「仅此处」。";
-    header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    header.textColor = UIColor.secondaryLabelColor;
-    header.numberOfLines = 0;
-
-    CGFloat width = UIScreen.mainScreen.bounds.size.width - 40;
-    CGSize textSize = [header sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
-    header.frame = CGRectMake(20, 10, width, textSize.height);
-
-    UIView *headerContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width,
-                                                                       textSize.height + 20)];
-    [headerContainer addSubview:header];
+    UILabel *headerLabel = nil;
+    UIView *headerContainer = FLEXingRuleBridgeMakeInfoHeader(
+        @"按可疑度从高到低排序：分数越高越可能是广告 / 弹窗 / 无用元素；缩进表示真实层级。标注「同类×N」的条目按类名隐藏会连带其它同类，请用「仅此处」。",
+        &headerLabel);
+    self.infoHeaderLabel = headerLabel;
     self.tableView.tableHeaderView = headerContainer;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 64.0;
 
     // ─── 批量选择 ────────────────────────────────────────────────────────────
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
@@ -178,6 +211,14 @@ static void FLEXingApplyUniformAppearanceToPresented(UIViewController *vc) {
     }
     // navigationController 此刻才挂上，重新应用一次导航栏/工具栏的独立 appearance。
     FLEXingApplyUniformAppearance(self);
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // 首屏 / 旋转 / 分屏后按真实宽度重算表头，防止说明文字压住第一行。
+    FLEXingRuleBridgeLayoutInfoHeader(self.tableView, self.infoHeaderLabel,
+                                      CGRectGetWidth(self.tableView.bounds),
+                                      &_infoHeaderWidth);
 }
 
 - (void)_cancel {
@@ -314,7 +355,10 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     cell.indentationWidth = 12.0;
     cell.textLabel.textColor = UIColor.labelColor;
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    // 位置 / 标记串较长：允许两行并交给自适应行高，避免第二行被 44pt 行高裁掉。
+    cell.detailTextLabel.numberOfLines = 2;
 
     if (self.items.count == 0) {
         cell.indentationLevel = 0;
@@ -435,6 +479,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 @property (nonatomic, strong) UIBarButtonItem *addSelectedItem;
 /// 记录上一次"是否已全选"，避免拖选过程中反复改写工具栏按钮标题导致重排。
 @property (nonatomic, assign) BOOL lastAllSelected;
+@property (nonatomic, strong) UILabel *infoHeaderLabel;
+@property (nonatomic, assign) CGFloat infoHeaderWidth;
 @end
 
 @implementation FLEXingSmartMethodPickerController
@@ -446,7 +492,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
                              target:self action:@selector(_cancel)];
 
-    UILabel *header = [[UILabel alloc] init];
     NSString *base = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；isAd 这类广告标记 getter 会建议返回 NO（条目不再被当成广告）；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter；过滤广告条目用于信息流数据数组（按 isAd/adType 识别）。";
     NSString *prefix = self.customTitle.length > 0
         ? [NSString stringWithFormat:
@@ -454,18 +499,15 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             (unsigned long)self.candidates.count]
         : [NSString stringWithFormat:@"共 %lu 条候选，按相关度降序排列。\n\n",
             (unsigned long)self.candidates.count];
-    header.text = [prefix stringByAppendingString:base];
-    header.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    header.textColor = UIColor.secondaryLabelColor;
-    header.numberOfLines = 0;
 
-    CGFloat width = UIScreen.mainScreen.bounds.size.width - 40;
-    CGSize textSize = [header sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)];
-    header.frame = CGRectMake(20, 10, width, textSize.height);
-    UIView *headerContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width,
-                                                                       textSize.height + 20)];
-    [headerContainer addSubview:header];
+    UILabel *headerLabel = nil;
+    UIView *headerContainer = FLEXingRuleBridgeMakeInfoHeader(
+        [prefix stringByAppendingString:base], &headerLabel);
+    self.infoHeaderLabel = headerLabel;
     self.tableView.tableHeaderView = headerContainer;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    // 副标题允许两行（建议 + 原因 + 类名），固定 44pt 会把第二行压到下一行上。
+    self.tableView.estimatedRowHeight = 72.0;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     self.tableView.allowsMultipleSelection = NO;
 
@@ -553,6 +595,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self.navigationController setToolbarHidden:YES animated:NO];
     }
     FLEXingApplyUniformAppearance(self);
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // 说明文字按真实表格宽度重算，避免 formSheet / 旋转后表头变矮压住第一行。
+    FLEXingRuleBridgeLayoutInfoHeader(self.tableView, self.infoHeaderLabel,
+                                      CGRectGetWidth(self.tableView.bounds),
+                                      &_infoHeaderWidth);
 }
 
 - (void)_cancel {
@@ -665,6 +715,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                       reuseIdentifier:@"SmartMethodCell"];
     }
     cell.textLabel.textColor = UIColor.labelColor;
+    // 方法名通常很长：中间截断保留前缀（+ / -）与选择器尾部，避免只看得到开头。
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.detailTextLabel.numberOfLines = 2;
     cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];

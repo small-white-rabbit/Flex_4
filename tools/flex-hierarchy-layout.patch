@@ -1,0 +1,79 @@
+diff --git a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m
+index d41154a..0585eee 100644
+--- a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m
++++ b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewController.m
+@@ -11,6 +11,7 @@
+ #import "NSMapTable+FLEX_Subscripting.h"
+ #import "FLEXUtility.h"
+ #import "FLEXHierarchyTableViewCell.h"
++#import "FLEXScopeCarousel.h"
+ #import "FLEXObjectExplorerViewController.h"
+ #import "FLEXObjectExplorerFactory.h"
+ #import "FLEXResources.h"
+@@ -86,8 +87,11 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyScope) {
+     self.searchBarDebounceInterval = kFLEXDebounceInstant;
+     self.automaticallyShowsSearchBarCancelButton = NO;
+     if (self.showScopeBar) {
+-        self.searchController.searchBar.showsScopeBar = YES;
+-        self.searchController.searchBar.scopeButtonTitles = @[@"Full Hierarchy", @"Views at Tap"];
++        // FlexPatch：原生 searchBar scope bar 会把导航栏撑高，iOS 15 下表格
++        // 前几行会被压到 scope bar 下面。改用 FLEX 自带的 carousel（放在表头），
++        // 导航栏高度保持不变，层级列表和筛选条不再重叠。
++        self.showsCarousel = YES;
++        self.carousel.items = @[@"Full Hierarchy", @"Views at Tap"];
+         self.selectedScope = FLEXHierarchyScopeViewsAtTap;
+     }
+     
+@@ -163,11 +167,14 @@ typedef NS_ENUM(NSUInteger, FLEXHierarchyScope) {
+ 
+     // 选中视图可能来自「Full Hierarchy」（不在点击处的视图链里），或搜索框里
+     // 还残留着上次的关键词。这两种情况下 displayedViews 都不包含它，原生实现
+-    // 会直接放弃定位。这里直接改 searchBar 属性，不走 selectedScope setter，
+-    // 避免触发 updateSearchResults: → trySelectCellForSelectedView 递归。
++    // 会直接放弃定位。切换 scope 时先摘掉 carousel 回调，避免
++    // updateSearchResults: → trySelectCellForSelectedView 递归。
+     if (selectedViewIndex == NSNotFound && self.showScopeBar &&
+         self.selectedScope == FLEXHierarchyScopeViewsAtTap) {
+-        self.searchController.searchBar.selectedScopeButtonIndex = FLEXHierarchyScopeFullHierarchy;
++        void (^changed)(NSInteger) = self.carousel.selectedIndexChangedAction;
++        self.carousel.selectedIndexChangedAction = nil;
++        self.carousel.selectedIndex = FLEXHierarchyScopeFullHierarchy;
++        self.carousel.selectedIndexChangedAction = changed;
+         [self updateDisplayedViews];
+         selectedViewIndex = [self.displayedViews indexOfObjectIdenticalTo:selected];
+     }
+diff --git a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m
+index 8b6dda1..c6c54c3 100644
+--- a/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m
++++ b/Classes/ViewHierarchy/TreeExplorer/FLEXHierarchyTableViewCell.m
+@@ -118,8 +118,11 @@
+     CGFloat maxWidth = CGRectGetMaxX(bounds);
+     maxWidth -= (hideCheckerView ? kContentPadding : (kViewColorIndicatorSize + kContentPadding * 2));
+     
++    // FlexPatch：层级很深时缩进会超过内容宽度，负的 label 宽度会让文字互相压住。
++    CGFloat depthWidth = MIN((CGFloat)self.viewDepth * kDepthIndicatorWidthMultiplier,
++                             CGRectGetWidth(bounds) * 0.45);
+     CGRect depthIndicatorFrame = self.depthIndicatorView.frame = CGRectMake(
+-        kContentPadding, 0, self.viewDepth * kDepthIndicatorWidthMultiplier, CGRectGetHeight(bounds)
++        kContentPadding, 0, depthWidth, CGRectGetHeight(bounds)
+     );
+     
+     // Circle goes after depth, and its center Y = textLabel's center Y
+@@ -133,7 +136,7 @@
+     CGRect textLabelFrame = self.textLabel.frame;
+     CGFloat textOriginX = CGRectGetMaxX(circleFrame) + kContentPadding;
+     textLabelFrame.origin.x = textOriginX;
+-    textLabelFrame.size.width = maxWidth - textOriginX;
++    textLabelFrame.size.width = MAX(0.f, maxWidth - textOriginX);
+     self.textLabel.frame = textLabelFrame;
+     
+     // detailTextLabel leading edge lines up with the circle, and the
+@@ -141,7 +144,7 @@
+     CGRect detailTextLabelFrame = self.detailTextLabel.frame;
+     CGFloat detailOriginX = circleFrame.origin.x;
+     detailTextLabelFrame.origin.x = detailOriginX;
+-    detailTextLabelFrame.size.width = maxWidth - detailOriginX;
++    detailTextLabelFrame.size.width = MAX(0.f, maxWidth - detailOriginX);
+     self.detailTextLabel.frame = detailTextLabelFrame;
+     
+     // Checker pattern view starts after the padding after the max X of textLabel,

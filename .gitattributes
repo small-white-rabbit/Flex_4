@@ -1,0 +1,3 @@
+# 补丁文件必须保持 LF：CI / Windows 检出时若被转成 CRLF，git apply 会因上下文不匹配失败。
+*.patch text eol=lf
+.gitattributes text eol=lf

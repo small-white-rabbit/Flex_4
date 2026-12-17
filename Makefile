@@ -28,6 +28,14 @@ ifneq ($(wildcard $(FLEX_SNAPSHOT_FIX_PATCH)),)
 $(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_SNAPSHOT_FIX_PATCH) >/dev/null 2>&1 || true)
 endif
 
+# 层级树页：searchBar 原生 scope bar 会撑高导航栏，iOS 15 下表格前几行被压在
+# scope bar 下面。改用 FLEX 自带 carousel（表头）承载 Full Hierarchy / Views at Tap，
+# 并修正深层级缩进为负宽度时文字互相压住的问题。
+FLEX_HIERARCHY_LAYOUT_PATCH := $(CURDIR)/tools/flex-hierarchy-layout.patch
+ifneq ($(wildcard $(FLEX_HIERARCHY_LAYOUT_PATCH)),)
+$(shell git -C $(CURDIR)/libflex/FLEX apply --check $(FLEX_HIERARCHY_LAYOUT_PATCH) >/dev/null 2>&1 && git -C $(CURDIR)/libflex/FLEX apply $(FLEX_HIERARCHY_LAYOUT_PATCH) >/dev/null 2>&1 || true)
+endif
+
 # 3D 层级页：超宽视图截图超过 Metal 纹理上限（16384px）导致 SceneKit 断言闪退，
 # 截图倍率按最长边 4096px 收敛；同时把该页工具栏「…」菜单汉化。
 FLEX_SNAPSHOT_TEXTURE_PATCH := $(CURDIR)/tools/flex-snapshot-texture-i18n.patch

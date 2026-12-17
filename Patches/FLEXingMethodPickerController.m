@@ -321,6 +321,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
 @property (nonatomic, assign) NSUInteger searchGeneration;
 @property (nonatomic, strong) dispatch_queue_t searchQueue;
 @property (nonatomic, strong) UISearchController *searchController;
+/// 搜索范围切换：放在 titleView，避免 UISearchBar scope 撑高导航栏后压住表格内容。
+@property (nonatomic, strong) UISegmentedControl *scopeControl;
 // 批量选择：正常态「取消 / 批量选择」，批量态「退出批量 / 添加选中（N）」
 @property (nonatomic, strong) UIBarButtonItem *cancelItem;
 @property (nonatomic, strong) UIBarButtonItem *batchItem;
@@ -387,15 +389,22 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     _searchController.hidesNavigationBarDuringPresentation = NO;
     _searchController.searchBar.placeholder = @"类名 / 方法名搜索（空格分层）";
     _searchController.searchBar.delegate = self;
-    // 搜索范围：类 / 组合 / 方法。默认「组合」保持旧行为（输入即同时搜类和方法）。
-    _searchController.searchBar.scopeButtonTitles = @[@"类", @"组合", @"方法"];
-    _searchController.searchBar.selectedScopeButtonIndex = FLEXingPickerSearchModeCombined;
-    _searchController.searchBar.showsScopeBar = YES;
-    self.searchMode = FLEXingPickerSearchModeCombined;
-    [self _syncSearchBarPlaceholder];
     self.navigationItem.searchController = _searchController;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
+
+    // 搜索范围：类 / 组合 / 方法。默认「组合」保持旧行为（输入即同时搜类和方法）。
+    // 不放在 searchBar.scopeButtonTitles：scope bar 会把导航栏撑高，表格首行容易被压住。
+    _scopeControl = [[UISegmentedControl alloc] initWithItems:@[@"类", @"组合", @"方法"]];
+    _scopeControl.selectedSegmentIndex = FLEXingPickerSearchModeCombined;
+    _scopeControl.apportionsSegmentWidthsByContent = NO;
+    [_scopeControl addTarget:self
+                      action:@selector(_scopeChanged:)
+            forControlEvents:UIControlEventValueChanged];
+    _scopeControl.frame = CGRectMake(0, 0, 176, 32);
+    self.navigationItem.titleView = _scopeControl;
+    self.searchMode = FLEXingPickerSearchModeCombined;
+    [self _syncSearchBarPlaceholder];
 
     // 异步加载类列表（objc_copyClassList 在大型 App 里有几千个类，放后台）
     [self _loadClassesAsync];
@@ -443,6 +452,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     [self.tableView setEditing:YES animated:YES];
     self.navigationItem.leftBarButtonItem  = self.exitBatchItem;
     self.navigationItem.rightBarButtonItem = self.addSelectedItem;
+    // 批量态需要显示「批量选择」标题，先把范围切换控件收起来。
+    self.navigationItem.titleView = nil;
     self.title = @"批量选择";
     [self.tableView reloadData];
     [self _updateBatchState];
@@ -458,6 +469,7 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     self.navigationItem.leftBarButtonItem  = self.cancelItem;
     self.navigationItem.rightBarButtonItem = self.batchItem;
     self.title = @"选择类 / 方法";
+    self.navigationItem.titleView = self.scopeControl;
     [self.tableView reloadData];
     [self _updateBatchState];
 }
@@ -627,8 +639,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     self.searchController.searchBar.placeholder = placeholder;
 }
 
-- (void)searchBar:(UISearchBar *)searchBar selectedScopeButtonIndexDidChange:(NSInteger)selectedScope {
-    FLEXingPickerSearchMode mode = (FLEXingPickerSearchMode)selectedScope;
+- (void)_scopeChanged:(UISegmentedControl *)sender {
+    FLEXingPickerSearchMode mode = (FLEXingPickerSearchMode)sender.selectedSegmentIndex;
     if (mode == self.searchMode) return;
     self.searchMode = mode;
     [self _syncSearchBarPlaceholder];

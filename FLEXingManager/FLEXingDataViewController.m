@@ -40,6 +40,9 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     self.title = @"导入导出";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    // 副标题允许两行：默认 44pt 行高会把第二行裁掉并压到下一行上。
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 64.0;
 
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(pullToRefresh) forControlEvents:UIControlEventValueChanged];

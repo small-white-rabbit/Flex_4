@@ -472,11 +472,13 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     cell.accessoryView = toggle;
 }
 
-- (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 1) {
         return [FLEXingRuleDisplayCell rowHeight];
     }
-    return 44.0;
+    // 条件摘要等行允许两行副标题：固定 44pt 会把第二行裁掉甚至压到下一行上，
+    // 交给自适应行高按内容撑开。
+    return UITableViewAutomaticDimension;
 }
 
 - (void)_ruleSwitchChanged:(FLEXingRuleListSwitch *)sender {
