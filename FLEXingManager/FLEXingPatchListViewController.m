@@ -210,6 +210,9 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 /// 上次重建列表时的上下文，用于判断返回列表时是否真的需要 reloadData。
 @property (nonatomic, copy) NSString *lastBuiltSelectedBundleID;
 @property (nonatomic, copy) NSString *lastBuiltQuery;
+/// 上次重建时的规则内容指纹。必须用指纹而不是对象比较：store 返回的是同一批对象，
+/// 原地改置顶等字段后两个数组内容恒等，会被误判为「没变化」而跳过重排。
+@property (nonatomic, copy) NSString *lastBuiltRulesFingerprint;
 // 长按分组头拖动排序
 @property (nonatomic, strong) UILongPressGestureRecognizer *sectionReorderGesture;
 @property (nonatomic, copy) NSString *draggingSectionBundleID;
@@ -1147,12 +1150,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
 - (BOOL)rulesContentUnchanged:(NSArray<FLEXingRule *> *)newRules {
     if (newRules.count != self.allRules.count) return NO;
-    for (NSUInteger i = 0; i < newRules.count; i++) {
-        if (![[newRules[i] toDictionary] isEqualToDictionary:[self.allRules[i] toDictionary]]) {
-            return NO;
-        }
-    }
-    return YES;
+    NSString *fingerprint = FLEXingRuleChangeFingerprint(newRules);
+    return (self.lastBuiltRulesFingerprint == fingerprint ||
+            [self.lastBuiltRulesFingerprint isEqualToString:fingerprint]);
 }
 
 /// reloadData 之后把滚动位置钳制回原来的 offset，避免列表跳回顶部或错位。
@@ -1458,6 +1458,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     self.sections = sections;
     [self.tableView reloadData];
+    self.lastBuiltRulesFingerprint =
+        FLEXingRuleChangeFingerprint([[FLEXingRuleStore sharedStore] allLocalRules] ?: @[]);
     self.lastBuiltSelectedBundleID = self.selectedBundleID;
     self.lastBuiltQuery = self.query;
     [self updateSummary];
@@ -2777,6 +2779,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *rules = group[FLEXingRulesKey];
     if (indexPath.row >= (NSInteger)rules.count) return nil;
     FLEXingRule *rule = rules[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
 
     UIContextualAction *deleteAction = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleDestructive
@@ -2794,8 +2797,12 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         FLEXingRule *current = [store localRuleWithUUID:rule.ruleUUID] ?: rule;
         current.pinned = !current.pinned;
         [store saveLocalRule:current error:nil];
-        [self reloadRules];
         completionHandler(YES);
+        // 置顶会改变行排序：先让左滑收起，再整表重排，否则 reloadData 在滑动态
+        // 会打断收尾，行停在原位置，只有手动刷新才看到置顶。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf reloadRulesFromStorePreservingScroll:YES];
+        });
     }];
     pinAction.backgroundColor = UIColor.systemOrangeColor;
 
