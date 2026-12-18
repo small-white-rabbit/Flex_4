@@ -202,7 +202,7 @@ static NSSet<NSString *> *FLEXingCloseMethodNames(void) {
         // closeAd/skipAd 一套命名，这两类真实入口一个都命中不了，备用跳过因此完全失效。
         // 仍限定「广告类对象 + 精确名 + 无参 + 非禁用词」，绝不改成前缀匹配。
         @"tapSkip", @"tapToSkip", @"skipTap", @"closeAdView", @"removeSplashView",
-        @"skipSplashView", @"dismissSplashView", @"removeAdView", @"closeIconTap"]]); });
+        @"skipSplashView", @"dismissSplashView", @"removeAdView", @"closeIconTap"]]; });
     return set;
 }
 static NSArray<NSString *> *FLEXingStrongKeywords(void) {
