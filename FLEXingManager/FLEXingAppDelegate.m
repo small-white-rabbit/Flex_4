@@ -131,7 +131,66 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [FLEXingAppEnumerator installedApplications];
     });
+
+    // 「用 FLEXing 打开」冷启动：文件 URL 从 launchOptions 进来（此时不会回调
+    // application:openURL:options:）。等首帧布局完成后再切页，避免根控制器还没建好。
+    NSURL *launchFileURL = launchOptions[UIApplicationLaunchOptionsURLKey];
+    if ([launchFileURL isKindOfClass:NSURL.class] && launchFileURL.isFileURL) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self openImportedFileURL:launchFileURL];
+        });
+    }
     return YES;
+}
+
+#pragma mark - 「用 FLEXing 打开」文件
+
+- (BOOL)application:(UIApplication *)application
+            openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    if (!url.isFileURL) return NO;
+    [self openImportedFileURL:url];
+    return YES;
+}
+
+/// 文件默认进「导入导出」页的文件导入链路（解析 → 预览 → 勾选写入），
+/// 而不是让用户再去分享收件箱里手动找。
+- (void)openImportedFileURL:(NSURL *)url {
+    if (!url.isFileURL) return;
+
+    // 冷启动时同一个文件可能既出现在 launchOptions 又回调 openURL，
+    // 用短时间窗去重，避免一次打开推出两层导入预览。
+    static NSString *lastPath = nil;
+    static CFAbsoluteTime lastTime = 0;
+    NSString *path = url.path ?: @"";
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (path.length && [path isEqualToString:lastPath] && now - lastTime < 2.0) return;
+    lastPath = path;
+    lastTime = now;
+
+    UIViewController *root = self.window.rootViewController;
+    if (![root isKindOfClass:FLEXingTabBarController.class]) return;
+    FLEXingTabBarController *tabBar = (FLEXingTabBarController *)root;
+
+    void (^beginImport)(void) = ^{
+        // 有弹窗时先收起，否则预览页会推在被遮挡的导航栈里，看起来像「没反应」。
+        UIViewController *presented = tabBar.presentedViewController;
+        if (presented) {
+            [presented dismissViewControllerAnimated:NO completion:^{
+                [tabBar openImportForFileURL:url];
+            }];
+            return;
+        }
+        [tabBar openImportForFileURL:url];
+    };
+
+    // 冷启动 / 从后台唤起时先等激活转场结束再切页推预览，避免布局中间态。
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+        beginImport();
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), beginImport);
+    }
 }
 
 @end

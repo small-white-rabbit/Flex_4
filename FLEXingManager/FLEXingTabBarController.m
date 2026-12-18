@@ -62,4 +62,22 @@
     return navigationController;
 }
 
+- (void)openImportForFileURL:(NSURL *)url {
+    if (!url.isFileURL) return;
+
+    // 冷启动时四页控制器要到 viewDidLoad 才建好，先强制加载再切页。
+    [self loadViewIfNeeded];
+    self.selectedIndex = 2;
+
+    UINavigationController *navigation = (UINavigationController *)self.selectedViewController;
+    if (![navigation isKindOfClass:UINavigationController.class]) return;
+
+    // 回到页根再推预览，避免预览叠在之前打开的详情页上找不回去。
+    [navigation popToRootViewControllerAnimated:NO];
+
+    UIViewController *root = navigation.viewControllers.firstObject;
+    if (![root isKindOfClass:FLEXingDataViewController.class]) return;
+    [(FLEXingDataViewController *)root importExternalFileAtURL:url];
+}
+
 @end

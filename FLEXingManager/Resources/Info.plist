@@ -10,6 +10,26 @@
 	<string>FLEXingManager</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.github.devnoname120.flexing.manager</string>
+	<!-- 「用 FLEXing 打开」注册：声明可接收规则 JSON / plist / 文本，
+	     文件管理器或其它 App 的「打开方式」里才会出现 FLEXing。 -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>FLEXing 规则文件</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.json</string>
+				<string>com.apple.property-list</string>
+				<string>public.plain-text</string>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -17,9 +37,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.3.47</string>
+	<string>2.3.48</string>
 	<key>CFBundleVersion</key>
-	<string>2.3.47</string>
+	<string>2.3.48</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>

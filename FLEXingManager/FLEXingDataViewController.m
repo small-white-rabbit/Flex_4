@@ -102,6 +102,24 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     // 用户取消，无需提示。
 }
 
+/// 「用 FLEXing 打开」：系统把文件送进本 App（通常是容器的 Documents/Inbox），
+/// 读取后直接复用文件导入的解析 → 预览链路。
+- (void)importExternalFileAtURL:(NSURL *)url {
+    if (!url.isFileURL) return;
+
+    BOOL accessing = [url startAccessingSecurityScopedResource];
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (accessing) [url stopAccessingSecurityScopedResource];
+
+    if (!data) {
+        [self showAlert:@"读取失败"
+                 message:[NSString stringWithFormat:@"无法读取「%@」。", url.lastPathComponent ?: @"文件"]];
+        return;
+    }
+    [self reloadData];
+    [self importJSONData:data sourceName:url.lastPathComponent ?: @"文件"];
+}
+
 - (void)importJSONData:(NSData *)data sourceName:(NSString *)sourceName {
     NSError *error = nil;
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];

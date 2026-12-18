@@ -12,4 +12,8 @@
 #import <UIKit/UIKit.h>
 
 @interface FLEXingTabBarController : UITabBarController
+
+/// 「用 FLEXing 打开」文件：切到「导入导出」页并把文件交给该页的文件导入链路。
+- (void)openImportForFileURL:(NSURL *)url;
+
 @end
