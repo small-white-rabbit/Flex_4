@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#requirements)
-[![Version](https://img.shields.io/badge/version-2.3.51-green)](https://github.com/small-white-rabbit/Flex_4/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.3.52-green)](https://github.com/small-white-rabbit/Flex_4/releases/latest)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 **FLEX4 UI inspection × Flex3-style runtime method hooks × ad blocking — a jailbroken iOS tweak with its own manager app.**
@@ -384,6 +384,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 - **自动学习 + 自动纠错**：开关打开期间每次验证成功都把坐标追加进历史（`hist`，归一化坐标 + 屏幕尺寸 + 方向，最多 12 个点），打偏坐标永不固化。下次冷启动按历史决定怎么走：位置几乎不变 → 记忆与识别交替（`mf` 连续 3 次记忆后强制 1 次纯识别核对）；位置隔几次变一次 → 在历史里找 2~4 的周期并预测下一点；找不到规律 → 只用识别，不按记忆盲点。识别通道始终全程兜底，新坐标自动追加，位置变化可自愈。
 - 关闭这个 App 的开关会自动清除它已学习的位置（`FLEXingClearAdSkipLearnedPoint` 逐个容器文件删除该 bundle 的键），不再需要手动「清除已学习的位置」入口。诊断页 `adskip.learned.*` trace 可核对 decide / probe / unstable / tap / save / miss。
 - **自研广告 SDK 开屏的跳过入口（2.3.51）**：七猫（`com.yueyou.cyreader`）开屏走自研 `QMAd`（`QMAd.YYSplashWindow` / `QMAd.YYSplashRootVC` / `QMAd.YYSkipTimerView`），跳过入口是 `QMAd.YYSkipTimerView - tapSkip`（0 参 void），而旧关闭方法白名单只有 `closeAd/skipAd` 一套命名，`tapSkip` 与 `JADSplashView - removeSplashView` 都命中不了，导致关闭方法通道完全失效。现在白名单补齐 `tapSkip / tapToSkip / skipTap / removeSplashView / skipSplashView / dismissSplashView / closeAdView / removeAdView / closeIconTap`，并沿父类链最多 4 层查找继承来的关闭方法；候选表对广告类名里带 skip / close 的视图（`QMAd.YYSkipTimerView` / `QMAd.YYAdCloseView` / `QMAd.CloseIconView`）不设 30 个候选上限。S1 评分在拥有者类本身命中开屏命名时也认可 `close/dismiss/finish/skip/remove/hide/end` 结束词（不再要求 selector 里也带 splash/ad）；S2 定时器 target 白名单加入 `*skiptimer* / *skipbutton* / *adclose* / *closeicon* / *splashbutton*`，action 白名单加入 `skip / count`，可快进 `tapSkip` 类倒计时定时器；S0 增加 `QMAdSDK.QMSplashAd / QMAd.YYQMSplashAd / QXMAdSDK.QMSplashAd / QMAd.YYSplashAdLoader / QMAd.YYSplashVirtuallyAdLoader / QXMAdSDK.QXMAdLoader / QMAppAd.YYAdLaunchBridge` 的 `loadAd / loadAdData / loadSplashAd` 探测（类或方法不存在自动跳过）。
+- **OCR 像素兜底真正生效（2.3.52）**：七猫冷启动固定有两个 `UITextEffectsWindow`（层级高于 Normal），旧扫描把系统浮层窗口当提升层级广告窗口跑完三阶段，OCR 的 5 次进程内预算每轮被空烧 2 次，开屏出来时已经没 OCR 了；现在 `TrySkipVisibleLaunchAd` 跳过 `FLEXingScoutIsSystemOverlayWindow`（TextEffects / Keyboard / StatusBar / Shim / FLEX）。OCR 命中后的坐标此前被丢弃（把 `hitTest` 视图交给统一触发链，合成触摸与 HID 都落在 hitView 中心，自绘开屏的 hitView 是整屏画布，等于点在广告画面中央）；现在新增按坐标触发链 `FLEXingScoutRunSkipTriggerChainAtPoint`：命中点下可交互控件 target → 按 OCR 坐标合成触摸 → 关闭方法 → 按 OCR 坐标投 HID，学习点位也改记 OCR 文字坐标而不是 hitView 中心。阶段 3 门禁补上 `hasFullScreenAdOverlay`（主窗口铺满整屏的开屏容器没有可读文案时此前进不了 OCR），截图改 `afterScreenUpdates:YES`，OCR 上限 8 次并新增 `adskip.ocr.run` 诊断 trace。
 
 ---
 

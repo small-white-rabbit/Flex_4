@@ -86,7 +86,7 @@
 
 // 触发后验证登记（实现在「启动期事件钩子」段之前，供网页跳过脚本的异步回调使用，
 // 避免 H5 已点中却要等满 10 秒窗口）。
-static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel);
+static BOOL FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel);
 // 实现在「位置记忆抢跑」段；pending 验证要用它判断开屏广告上下文是否消失。
 static BOOL FLEXingScoutHasLaunchAdContext(void);
 
@@ -371,7 +371,8 @@ static BOOL FLEXingScoutTextMatchesAdSkip(NSString *text, BOOL adContext) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         strip = [NSMutableCharacterSet decimalDigitCharacterSet];
-        [strip addCharactersInString:@" \t\r\n:|/"];
+        [strip formUnionWithCharacterSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [strip addCharactersInString:@":|/"];
     });
     NSString *clean = [[text.lowercaseString componentsSeparatedByCharactersInSet:strip]
                        componentsJoinedByString:@""];
@@ -822,9 +823,10 @@ static BOOL FLEXingScoutLoadVisionClasses(Class *outHandler, Class *outRequest) 
 /// 全程 @try 兜住；OCR 每窗口每轮最多一次、进程内总次数有上限，命中首个严格文案即停。
 static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint) {
     if (!window || window.hidden || window.alpha <= 0.01) return NO;
-    // 截图 + OCR 开销大：整个冷启动窗口内最多跑 5 次，避免 33 轮定时器反复截图。
+    // 截图 + OCR 开销大：整个冷启动窗口内最多跑 8 次，避免 33 轮定时器反复截图。
+    // 旧值 5 会在系统浮层窗口（UITextEffectsWindow 等）上被空跑耗尽，真正开屏窗口没机会。
     static NSInteger ocrRuns = 0;
-    if (ocrRuns >= 5) return NO;
+    if (ocrRuns >= 8) return NO;
     Class handlerCls = Nil, requestCls = Nil;
     if (!FLEXingScoutLoadVisionClasses(&handlerCls, &requestCls)) return NO;
 
@@ -833,13 +835,17 @@ static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint
         CGSize size = window.bounds.size;
         if (size.width < 1 || size.height < 1) return NO;
         // 主线程截图，使用 drawViewHierarchyInRect:afterScreenUpdates:。
+        // afterScreenUpdates:YES：开屏可能刚 addSubview 尚未渲染，NO 拍到的是上一帧空白。
         UIGraphicsBeginImageContextWithOptions(size, NO, 0);
-        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
         UIImage *snapshot = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
         CGImageRef cg = snapshot.CGImage;
         if (!cg) return NO;
         ocrRuns++;
+        FLEXingTraceLaunch(@"adskip.ocr.run",
+            [NSString stringWithFormat:@"%@ #%ld",
+             NSStringFromClass(window.class) ?: @"?", (long)ocrRuns]);
 
         // KVC 设属性，避免编译期依赖 Vision 头文件。
         id request = [[requestCls alloc] init];
@@ -1137,6 +1143,28 @@ static const NSInteger kFLEXingMaxTerminatorAttempts = 4;
 static BOOL gFLEXingLaunchSkipArmed = NO;
 static NSTimeInterval gFLEXingLaunchSkipArmedAt = 0;
 
+/// 窗口坐标 → 屏幕坐标（窗口 frame.origin 必须补上，HID / 学习点共用）。
+static CGPoint FLEXingScoutScreenPointFromWindowPoint(UIWindow *w, CGPoint c) {
+    CGPoint screen = [w convertPoint:c toView:nil];
+    screen.x += w.frame.origin.x;
+    screen.y += w.frame.origin.y;
+    return screen;
+}
+
+/// 登记 pending 的屏幕坐标。越界坐标不学习：避免把误判位置固化成下一次的抢跑点。
+static BOOL FLEXingScoutSetPendingScreenPoint(CGPoint screen) {
+    CGRect bounds = UIScreen.mainScreen.bounds;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return NO;
+    if (screen.x < 0 || screen.y < 0 ||
+        screen.x > bounds.size.width || screen.y > bounds.size.height) return NO;
+    gFLEXingPendingScreenPoint = screen;
+    gFLEXingPendingScreenSize = bounds.size;
+    gFLEXingPendingOrientation = UIApplication.sharedApplication.statusBarOrientation;
+    gFLEXingPendingBundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    gFLEXingPendingPointValid = YES;
+    return YES;
+}
+
 /// 把锚点视图中心换算成屏幕坐标。窗口 frame.origin 必须补上（HID 通道同样换算）。
 static void FLEXingScoutCapturePendingPoint(UIView *anchor) {
     // 每次登记都重算：同一 pending 周期内会换通道重试，最后一次触发点才是真正
@@ -1146,19 +1174,7 @@ static void FLEXingScoutCapturePendingPoint(UIView *anchor) {
     if (!w) return;
     CGRect r = [anchor convertRect:anchor.bounds toView:w];
     CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
-    CGPoint screen = [w convertPoint:c toView:nil];
-    screen.x += w.frame.origin.x;
-    screen.y += w.frame.origin.y;
-    CGRect bounds = UIScreen.mainScreen.bounds;
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
-    // 越界坐标不学习：避免把误判位置固化成下一次的抢跑点。
-    if (screen.x < 0 || screen.y < 0 ||
-        screen.x > bounds.size.width || screen.y > bounds.size.height) return;
-    gFLEXingPendingScreenPoint = screen;
-    gFLEXingPendingScreenSize = bounds.size;
-    gFLEXingPendingOrientation = UIApplication.sharedApplication.statusBarOrientation;
-    gFLEXingPendingBundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    gFLEXingPendingPointValid = YES;
+    FLEXingScoutSetPendingScreenPoint(FLEXingScoutScreenPointFromWindowPoint(w, c));
 }
 
 // 历史点位上限：周期预测最多看 4 步，12 条足够覆盖 3 轮完整循环。
@@ -1304,10 +1320,10 @@ static void FLEXingScoutResetPendingCycle(void) {
 }
 
 /// 登记一次「已发起触发」。同一帧内多次命中只算一次，避免钩子一帧内刷满尝试次数。
-static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
-    if (gFLEXingLaunchSkipFired) return;
+static BOOL FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
+    if (gFLEXingLaunchSkipFired) return NO;
     NSTimeInterval now = FLEXingProcessElapsedSinceLaunch();
-    if (now - gFLEXingPendingLastRegisterAt < 0.10) return;
+    if (now - gFLEXingPendingLastRegisterAt < 0.10) return NO;
     gFLEXingPendingLastRegisterAt = now;
     gFLEXingPendingTries++;
     NSString *c = channel ?: @"?";
@@ -1323,6 +1339,7 @@ static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
         [NSString stringWithFormat:@"channel=%@ tries=%ld cls=%@",
          c, (long)gFLEXingPendingTries,
          anchor ? NSStringFromClass(anchor.class) : @"none"]);
+    return YES;
 }
 
 /// 结束信号层（S1/S2）登记：不占点击通道的 6 次尝试预算，也不更新 0.10s 注册限流，
@@ -1768,6 +1785,49 @@ static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
     return NO;
 }
 
+/// OCR 命中点专用触发链：坐标来自像素文字框中心，必须按坐标投触摸 / HID。
+/// 旧实现把 OCR 点 hitTest 出的视图当普通候选交给 RunSkipTriggerChain，合成触摸与
+/// HID 都落在「hitView 中心」——自绘开屏的 hitView 常是整屏画布，中心是广告主体，
+/// 等于没点；1.6.7 原本按 OCR 坐标投 HID 的兜底在改成统一触发链时被丢掉了。
+/// 通道顺序：命中点处可交互控件 target → 坐标合成触摸 → 关闭方法对象 → 坐标 HID。
+static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInWindow,
+                                                   UIWindow *window, NSString *prefix) {
+    if (!hit || !window) return NO;
+    CGPoint onScreen = FLEXingScoutScreenPointFromWindowPoint(window, pointInWindow);
+    NSString *channel = nil;
+    if (!FLEXingScoutChannelFamilyTried(@"target")) {
+        UIView *target = nil;
+        UIView *cursor = hit;
+        NSInteger depth = 0;
+        while (cursor && depth++ < 4) {
+            if (([cursor isKindOfClass:UIControl.class] && ((UIControl *)cursor).enabled) ||
+                cursor.gestureRecognizers.count > 0) { target = cursor; break; }
+            if (cursor == window) break;
+            cursor = cursor.superview;
+        }
+        if (target && FLEXingScoutTriggerSkipTarget(target))
+            channel = [prefix stringByAppendingString:@"target"];
+    }
+    if (!channel && !FLEXingScoutChannelFamilyTried(@"touch") &&
+        FLEXingScoutDirectTouchesOnView(hit, pointInWindow)) {
+        channel = [prefix stringByAppendingString:@"touch"];
+    }
+    if (!channel && !FLEXingScoutChannelFamilyTried(@"close") &&
+        FLEXingScoutTryCloseAdObject(hit)) {
+        channel = [prefix stringByAppendingString:@"close"];
+    }
+    if (!channel && !FLEXingScoutChannelFamilyTried(@"hid") &&
+        FLEXingScoutHIDTapAtScreenPoint(onScreen)) {
+        channel = [prefix stringByAppendingString:@"hid"];
+    }
+    if (!channel) return NO;
+    if (!FLEXingScoutRegisterPendingSkip(hit, channel)) return NO;
+    // OCR 通道的学习点必须是 OCR 命中的文字坐标：hitView 中心是整屏画布中心，
+    // 写进去下次抢跑就会点在广告画面正中间。
+    FLEXingScoutSetPendingScreenPoint(onScreen);
+    return YES;
+}
+
 /// 延迟队列消费：视图已入窗，重读全通道文本并跑触发链。
 static BOOL FLEXingScoutTrySkipHookedViewNow(UIView *view, NSString *text) {
     if (!FLEXingScoutHooksActive() || !view || !view.window || text.length == 0) return NO;
@@ -2022,7 +2082,10 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         if (![window isKindOfClass:UIWindow.class]) continue;
         if (window.hidden || window.alpha <= 0.01) continue;
         NSString *windowClass = NSStringFromClass(window.class) ?: @"";
-        if ([windowClass hasPrefix:@"FLEX"]) continue;
+        // 键盘 / 文本特效 / 状态栏等系统浮层窗口不是开屏（七猫冷启动时有两个
+        // UITextEffectsWindow，层级还高于 Normal）：旧实现把它们当提升层级广告窗口跑完
+        // 三阶段，OCR 的 5 次进程内预算每轮被它们空烧 2 次，开屏真出来时已经没 OCR 了。
+        if (FLEXingScoutIsSystemOverlayWindow(window)) continue;
         BOOL elevatedWindow = window.windowLevel > UIWindowLevelNormal + 0.5;
         BOOL adClassWindow = FLEXingScoutIsAdRelatedClassName(windowClass);
         // 注入类通道（合成触摸 / HID / 调关闭方法）只允许在「开屏自己的窗口」里做：
@@ -2174,27 +2237,28 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         }
 
         // 阶段 3：像素兜底。不再限死「提升层级 / 广告类名窗口」——只要窗口有广告
-        // 信号、提升层级、广告类名，或阶段 2 见过右上角小按钮，就跑一次 OCR。
-        // 函数内部有进程内 5 次硬上限 + 严格文案门禁，不会 33 轮反复截图。
+        // 信号、提升层级、广告类名、铺满整屏的开屏容器，或阶段 2 见过右上角小按钮，就跑一次 OCR。
+        // 函数内部有进程内硬上限 + 严格文案门禁，不会 33 轮反复截图。
+        // 补 hasFullScreenAdOverlay：开屏盖在 Normal 主窗、跳过按钮画成像素时没有可读
+        // 文案，windowAdSignal / elevatedWindow / adClassWindow / sawCorner 全是 NO，
+        // 旧门禁把这种情况的 OCR 直接挡掉（等于兜底永远轮不到）。
         BOOL sawCorner = NO;
         for (UIView *v in candidates) {
             if (FLEXingScoutIsSkipCornerView(v, window)) { sawCorner = YES; break; }
         }
         if (!triggered && mayInject &&
-            (windowAdSignal || elevatedWindow || adClassWindow || sawCorner)) {
+            (windowAdSignal || elevatedWindow || adClassWindow || hasFullScreenAdOverlay || sawCorner)) {
             CGPoint ocrPoint = CGPointZero;
             if (FLEXingScoutOCRSkipPointInWindow(window, &ocrPoint)) {
                 textCandidates++;
-                UIView *hit = [window hitTest:ocrPoint withEvent:nil];
-                if (hit) {
-                    UIView *target = FLEXingScoutSkipTarget(hit, window);
-                    if (!target) target = FLEXingScoutInteractiveTargetAtText(hit, window);
-                    FLEXingTraceLaunch(@"adskip.ocr.hit",
-                        [NSString stringWithFormat:@"cls=%@ @%.0f,%.0f",
-                         NSStringFromClass(hit.class) ?: @"?", ocrPoint.x, ocrPoint.y]);
-                    if (FLEXingScoutRunSkipTriggerChain(hit, target, window, @"ocr."))
-                        triggered = YES;
-                }
+                UIView *hit = [window hitTest:ocrPoint withEvent:nil] ?: window;
+                FLEXingTraceLaunch(@"adskip.ocr.hit",
+                    [NSString stringWithFormat:@"cls=%@ @%.0f,%.0f",
+                     NSStringFromClass(hit.class) ?: @"?", ocrPoint.x, ocrPoint.y]);
+                // 必须按 OCR 坐标触发：hitView 常是整屏自绘画布，用它当候选会把
+                // 合成触摸 / HID 打在画布中心（广告画面），跳过按钮纹丝不动。
+                if (FLEXingScoutRunSkipTriggerChainAtPoint(hit, ocrPoint, window, @"ocr."))
+                    triggered = YES;
             }
         }
     }
