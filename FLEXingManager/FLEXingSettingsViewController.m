@@ -17,6 +17,25 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/stat.h>
 
+/// 编译日期：__DATE__ 形如 "Dec 18 2026"（个位日期会带两个空格，如 "Dec  8 2026"），
+/// 统一转成 YYYY.MM.DD。用编译期宏而不是写死常量，每次重新编译会自动带上当天日期。
+static NSString *FLEXingBuildDateString(void) {
+    NSArray<NSString *> *months = @[@"Jan", @"Feb", @"Mar", @"Apr", @"May", @"Jun",
+                                    @"Jul", @"Aug", @"Sep", @"Oct", @"Nov", @"Dec"];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in [@(__DATE__) componentsSeparatedByString:@" "]) {
+        if (part.length) [parts addObject:part];
+    }
+    NSUInteger monthIndex = parts.count > 0 ? [months indexOfObject:parts[0]] : NSNotFound;
+    NSInteger month = monthIndex == NSNotFound ? 0 : (NSInteger)monthIndex + 1;
+    NSString *day = parts.count > 1 ? parts[1] : @"";
+    NSString *year = parts.count > 2 ? parts[2] : @"";
+    if (month > 0) {
+        return [NSString stringWithFormat:@"%@.%02ld.%02ld", year, (long)month, (long)day.integerValue];
+    }
+    return year.length ? year : @"未知";
+}
+
 #pragma mark - 注入诊断页
 // roothide 的 App 级「tweak 注入」开关可以单独关闭某个 App 的注入：此时注入器
 // 根本不加载 tweak（不崩溃、不报错、没有任何日志），改插件侧配置无效。
@@ -375,6 +394,9 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     [super viewDidLoad];
     self.title = @"设置";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    // 「关于 → 版本」副标题是两行（版本 + 编译信息），让行高跟着内容走。
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 44;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -666,7 +688,9 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     if (indexPath.row == 0) {
         NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知";
         cell.textLabel.text = @"版本";
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"FLEXing Manager %@ · FlexPatch", version];
+        cell.detailTextLabel.text = [NSString stringWithFormat:
+            @"FLEXing Manager %@ · FlexPatch\nbuild by Rabbit(%@)", version, FLEXingBuildDateString()];
+        cell.detailTextLabel.numberOfLines = 2;
     } else {
         cell.textLabel.text = @"使用说明";
         cell.detailTextLabel.text = @"完整功能说明、操作步骤与常见问题";
