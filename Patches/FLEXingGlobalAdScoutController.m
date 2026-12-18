@@ -1693,24 +1693,21 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
     // 避免「只记一个点，模板一换就永远点空」。
     NSMutableArray<NSValue *> *candidatePoints =
         [NSMutableArray arrayWithObject:[NSValue valueWithCGPoint:screen]];
-    if ([rawHistory isKindOfClass:NSArray.class]) {
-        for (NSInteger i = (NSInteger)rawHistory.count - 1; i >= 0 && candidatePoints.count < 3; i--) {
-            id item = rawHistory[(NSUInteger)i];
-            if (!FLEXingScoutPointMatchesScreen(item, bounds.size, currentOri)) continue;
-            NSNumber *hx = item[FLEXingAdSkipPointKeyNX];
-            NSNumber *hy = item[FLEXingAdSkipPointKeyNY];
-            if (![hx respondsToSelector:@selector(doubleValue)] ||
-                ![hy respondsToSelector:@selector(doubleValue)]) continue;
-            CGPoint hp = CGPointMake(hx.doubleValue * bounds.size.width,
-                                     hy.doubleValue * bounds.size.height);
-            BOOL dup = NO;
-            for (NSValue *existing in candidatePoints) {
-                CGPoint ep = existing.CGPointValue;
-                if (fabs(ep.x - hp.x) <= bounds.size.width * 0.05 &&
-                    fabs(ep.y - hp.y) <= bounds.size.height * 0.05) { dup = YES; break; }
-            }
-            if (!dup) [candidatePoints addObject:[NSValue valueWithCGPoint:hp]];
+    for (NSInteger i = (NSInteger)history.count - 1; i >= 0 && candidatePoints.count < 3; i--) {
+        NSDictionary *item = history[(NSUInteger)i];
+        NSNumber *hx = item[FLEXingAdSkipPointKeyNX];
+        NSNumber *hy = item[FLEXingAdSkipPointKeyNY];
+        if (![hx respondsToSelector:@selector(doubleValue)] ||
+            ![hy respondsToSelector:@selector(doubleValue)]) continue;
+        CGPoint hp = CGPointMake(hx.doubleValue * bounds.size.width,
+                                 hy.doubleValue * bounds.size.height);
+        BOOL dup = NO;
+        for (NSValue *existing in candidatePoints) {
+            CGPoint ep = existing.CGPointValue;
+            if (fabs(ep.x - hp.x) <= bounds.size.width * 0.05 &&
+                fabs(ep.y - hp.y) <= bounds.size.height * 0.05) { dup = YES; break; }
         }
+        if (!dup) [candidatePoints addObject:[NSValue valueWithCGPoint:hp]];
     }
 
     UIApplication *app = UIApplication.sharedApplication;
