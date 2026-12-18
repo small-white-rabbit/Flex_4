@@ -68,10 +68,11 @@ static void _flexpatch_image_added(const struct mach_header *mh, intptr_t slide)
 static NSTimeInterval gFLEXingLaunchSkipWatcherMark = 0;
 static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
     if (bundleID.length == 0) return;
-    // 备用跳过也是「规则」的一种：首页总开关写下的 PatchesEnabled=NO 必须同时
-    // 停掉它，否则只开了备用跳过的 App 在关闭开关后仍会扫描 / 合成点击。
-    BOOL enabled = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID)
-        && FLEXingIsPatchesEnabled(bundleID);
+    // 备用跳过是独立的单 App 开关：只开它、关掉 FLEX 面板与去广告 / Hook 规则时
+    // 也要工作（Tweak.xm 里为此专门保留了只走 installForCurrentBundle 的分支）。
+    // 这里绝不能再叠加 FLEXingIsPatchesEnabled 门禁——首页总开关会写下
+    // PatchesEnabled=NO，叠加后开关明明开着也会被直接拦死，表现就是「没任何效果」。
+    BOOL enabled = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID);
     // 无论是否启动都落一条 trace：过去无从区分「开关没读到」与「扫描没跑」，
     // 现在诊断页能直接看到这两个 App 有没有被判定为开启。
     FLEXingTraceLaunch(enabled ? @"adskip.config.enabled" : @"adskip.config.disabled",

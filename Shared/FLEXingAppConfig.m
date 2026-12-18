@@ -20,6 +20,15 @@ static NSString * const kDefaultHookEngine     = @"DefaultHookEngine";
 static NSString * const kDefaultLoadTrigger    = @"DefaultExplorerLoadTrigger";
 // 启动广告备用跳过：只有 Applications[bundleID] 级开关，没有 root 总开关。
 static NSString * const kAdSkipFallback         = @"AdSkipFallbackEnabled";
+static NSString * const kAdSkipFallbackUpdated  = @"AdSkipFallbackUpdated";
+// 注入进程写不了共享 Preferences（沙盒）：探索页快捷开关的覆盖记录落在目标 App 容器里。
+// 记录字段：Bundle / Enabled / Updated；与共享 override 按 Updated 时间戳取新者生效。
+static NSString * const FLEXingAdSkipOverrideFile =
+    @"com.github.devnoname120.flexing.adskipoverride.plist";
+static NSString * const kAdSkipOverrideBundle  = @"Bundle";
+static NSString * const kAdSkipOverrideEnabled = @"Enabled";
+static NSString * const kAdSkipOverrideUpdated = @"Updated";
+static NSString * const kAdSkipOverrideCleared = @"Cleared"; // 注入侧「恢复默认」标记（共享 override 清不掉时按时间戳压住它）
 // 自定义域名拦截：root 级名单 + 总开关。默认空名单、关闭。
 static NSString * const kCustomBlockedHosts     = @"CustomBlockedHosts";
 static NSString * const kCustomDomainBlock      = @"CustomDomainBlockEnabled";
@@ -73,27 +82,32 @@ static void FLEXingBackupCorruptedPreferencesIfNeeded(void) {
 }
 
 static BOOL _saveBundleKey(NSString *bundleID, NSString *key, id value) {
-    FLEXingBackupCorruptedPreferencesIfNeeded();
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *apps  = prefs[kApplicationsKey];
-    if (![apps isKindOfClass:NSMutableDictionary.class]) {
-        apps = [NSMutableDictionary dictionary];
-        prefs[kApplicationsKey] = apps;
-    }
-    NSMutableDictionary *app = [apps[bundleID] mutableCopy] ?: [NSMutableDictionary dictionary];
-    app[key] = value;
-    apps[bundleID] = app;
+    // 读全量 → 改一个键 → 写全量必须作为整体串行，否则与其它线程/队列（如离开设置页
+    // 时的 FLEXingSaveSettingsForBundle）并发会互相覆盖，丢掉刚开启的备用跳过等配置。
+    BOOL ok = NO;
+    @synchronized (FLEXingPreferencesTransactionLock()) {
+        FLEXingBackupCorruptedPreferencesIfNeeded();
+        NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+        NSMutableDictionary *apps  = prefs[kApplicationsKey];
+        if (![apps isKindOfClass:NSMutableDictionary.class]) {
+            apps = [NSMutableDictionary dictionary];
+            prefs[kApplicationsKey] = apps;
+        }
+        NSMutableDictionary *app = [apps[bundleID] mutableCopy] ?: [NSMutableDictionary dictionary];
+        app[key] = value;
+        apps[bundleID] = app;
 
-    NSError *err = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
-                                                              format:NSPropertyListBinaryFormat_v1_0
-                                                             options:0
-                                                               error:&err];
-    if (!data) {
-        NSLog(@"[FlexPatch] AppConfig 写入失败（序列化）：%@", err.localizedDescription);
-        return NO;
+        NSError *err = nil;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                                  format:NSPropertyListBinaryFormat_v1_0
+                                                                 options:0
+                                                                   error:&err];
+        if (!data) {
+            NSLog(@"[FlexPatch] AppConfig 写入失败（序列化）：%@", err.localizedDescription);
+            return NO;
+        }
+        ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
     }
-    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
     if (ok) {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -105,20 +119,23 @@ static BOOL _saveBundleKey(NSString *bundleID, NSString *key, id value) {
 }
 
 static BOOL _saveRootKey(NSString *key, id value) {
-    FLEXingBackupCorruptedPreferencesIfNeeded();
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    prefs[key] = value;
+    BOOL ok = NO;
+    @synchronized (FLEXingPreferencesTransactionLock()) {
+        FLEXingBackupCorruptedPreferencesIfNeeded();
+        NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+        prefs[key] = value;
 
-    NSError *err = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
-                                                              format:NSPropertyListBinaryFormat_v1_0
-                                                             options:0
-                                                               error:&err];
-    if (!data) {
-        NSLog(@"[FlexPatch] AppConfig 写入失败（序列化）：%@", err.localizedDescription);
-        return NO;
+        NSError *err = nil;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                                  format:NSPropertyListBinaryFormat_v1_0
+                                                                 options:0
+                                                                   error:&err];
+        if (!data) {
+            NSLog(@"[FlexPatch] AppConfig 写入失败（序列化）：%@", err.localizedDescription);
+            return NO;
+        }
+        ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
     }
-    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
     if (ok) {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -221,10 +238,79 @@ FLEXingExplorerLoadTrigger FLEXingGetDefaultExplorerLoadTrigger(void) {
 // ─── 启动广告备用跳过（按 App 开关，跨进程共享）───────────────────────────────
 // 它比「识别到广告直接隐藏」慢一层，只作为可选备用路径，且绝不落盘成常驻规则。
 
+/// 目标 App 容器里的备用跳过覆盖记录（探索页快捷开关在注入沙盒里只能写这里）。
+/// 管理 App 下会扫全部可见容器，注入进程下只扫本进程容器（同一份代码）。
+static NSDictionary *_adSkipContainerOverrideRecord(NSString *bundleIdentifier) {
+    NSDictionary *best = nil;
+    double bestTS = -1.0;
+    for (NSString *path in FLEXingAppContainerPreferencePaths(FLEXingAdSkipOverrideFile)) {
+        NSDictionary *rec = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![rec isKindOfClass:NSDictionary.class]) continue;
+        NSString *owner = rec[kAdSkipOverrideBundle];
+        if (![owner isKindOfClass:NSString.class] || ![owner isEqualToString:bundleIdentifier]) continue;
+        BOOL cleared = [rec[kAdSkipOverrideCleared] boolValue];
+        if (!cleared && ![rec[kAdSkipOverrideEnabled] isKindOfClass:NSNumber.class]) continue;
+        double ts = [rec[kAdSkipOverrideUpdated] respondsToSelector:@selector(doubleValue)]
+            ? [rec[kAdSkipOverrideUpdated] doubleValue] : 0.0;
+        if (!best || ts >= bestTS) { best = rec; bestTS = ts; }
+    }
+    return best;
+}
+
+static BOOL _adSkipWriteContainerRecord(NSString *bundleIdentifier, NSDictionary *fields) {
+    NSString *path = FLEXingAppContainerPreferencePaths(FLEXingAdSkipOverrideFile).firstObject;
+    if (![fields isKindOfClass:NSDictionary.class] || fields.count == 0 || path.length == 0) return NO;
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableDictionary *rec = [fields mutableCopy];
+    rec[kAdSkipOverrideBundle]  = bundleIdentifier;
+    rec[kAdSkipOverrideUpdated] = @([NSDate date].timeIntervalSince1970);
+    BOOL ok = [rec writeToFile:path atomically:YES];
+    if (ok) {
+        [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @(0644)}
+                                        ofItemAtPath:path error:nil];
+    }
+    return ok;
+}
+
+static BOOL _adSkipWriteContainerOverride(NSString *bundleIdentifier, BOOL enabled) {
+    return _adSkipWriteContainerRecord(bundleIdentifier, @{kAdSkipOverrideEnabled: @(enabled)});
+}
+
+static BOOL _adSkipWriteContainerClear(NSString *bundleIdentifier) {
+    return _adSkipWriteContainerRecord(bundleIdentifier, @{kAdSkipOverrideCleared: @YES});
+}
+
+/// 删除容器里的覆盖记录（注入进程只有本容器；管理 App 会扫全部容器，用于「恢复默认」）。
+static void _adSkipRemoveContainerOverrides(NSString *bundleIdentifier) {
+    for (NSString *path in FLEXingAppContainerPreferencePaths(FLEXingAdSkipOverrideFile)) {
+        NSDictionary *rec = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![rec isKindOfClass:NSDictionary.class]) continue;
+        NSString *owner = rec[kAdSkipOverrideBundle];
+        if (![owner isKindOfClass:NSString.class] || ![owner isEqualToString:bundleIdentifier]) continue;
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }
+}
+
 NSNumber *FLEXingGetAdSkipFallbackOverride(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return nil;
-    id value = _appDict(bundleIdentifier)[kAdSkipFallback];
-    return [value isKindOfClass:NSNumber.class] ? value : nil;
+    NSDictionary *app = _appDict(bundleIdentifier);
+    NSNumber *shared = [app[kAdSkipFallback] isKindOfClass:NSNumber.class] ? app[kAdSkipFallback] : nil;
+    double sharedTS = [app[kAdSkipFallbackUpdated] respondsToSelector:@selector(doubleValue)]
+        ? [app[kAdSkipFallbackUpdated] doubleValue] : 0.0;
+
+    // 探索页快捷开关只能把覆盖写进目标 App 容器（注入进程写共享 plist 必失败）；
+    // 管理 App 写共享 override 时带 Updated 时间戳，两边按时间戳取新者生效。
+    NSDictionary *containerRec = _adSkipContainerOverrideRecord(bundleIdentifier);
+    if (containerRec) {
+        double containerTS = [containerRec[kAdSkipOverrideUpdated] respondsToSelector:@selector(doubleValue)]
+            ? [containerRec[kAdSkipOverrideUpdated] doubleValue] : 0.0;
+        if (!shared || containerTS > sharedTS) {
+            if ([containerRec[kAdSkipOverrideCleared] boolValue]) return nil;
+            return containerRec[kAdSkipOverrideEnabled];
+        }
+    }
+    return shared;
 }
 
 BOOL FLEXingIsAdSkipFallbackEnabledForBundle(NSString *bundleIdentifier) {
@@ -358,16 +444,20 @@ BOOL FLEXingClearAdSkipLearnedPoint(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return NO;
     // 1) 共享表里的历史记录（旧版本写入路径）一并删掉，避免容器已删除、共享快照
     //    却把旧坐标带回来。不是每条记录都还在共享表里，所以「本来就没有」不算失败。
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy];
-    BOOL sharedChanged = NO;
-    if ([shared isKindOfClass:NSMutableDictionary.class] && shared[bundleIdentifier]) {
-        [shared removeObjectForKey:bundleIdentifier];
-        sharedChanged = YES;
-        if (shared.count) prefs[kAdSkipLearnedPoints] = shared;
-        else [prefs removeObjectForKey:kAdSkipLearnedPoints];
+    //    与其它偏好写入共用事务锁，避免扫描容器期间被其他线程写偏好覆盖。
+    BOOL ok = YES;
+    @synchronized (FLEXingPreferencesTransactionLock()) {
+        NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+        NSMutableDictionary *shared = [prefs[kAdSkipLearnedPoints] mutableCopy];
+        BOOL sharedChanged = NO;
+        if ([shared isKindOfClass:NSMutableDictionary.class] && shared[bundleIdentifier]) {
+            [shared removeObjectForKey:bundleIdentifier];
+            sharedChanged = YES;
+            if (shared.count) prefs[kAdSkipLearnedPoints] = shared;
+            else [prefs removeObjectForKey:kAdSkipLearnedPoints];
+        }
+        ok = sharedChanged ? _adSkipWriteShared(prefs) : YES;
     }
-    BOOL ok = sharedChanged ? _adSkipWriteShared(prefs) : YES;
 
     // 2) 学习记录落在各 App 容器里：逐个容器文件删掉这个 bundle 的键。
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -503,7 +593,21 @@ BOOL FLEXingSaveDefaultExplorerLoadTrigger(FLEXingExplorerLoadTrigger trigger) {
 
 BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled) {
     if (bundleIdentifier.length == 0) return NO;
-    BOOL ok = _saveBundleKey(bundleIdentifier, kAdSkipFallback, @(enabled));
+#ifdef FLEXING_MANAGER_APP
+    // 管理 App：写共享配置并带上时间戳；读取侧与容器覆盖记录按时间戳比新旧。
+    BOOL ok = NO;
+    @synchronized (FLEXingPreferencesTransactionLock()) {
+        ok = _saveBundleKey(bundleIdentifier, kAdSkipFallback, @(enabled));
+        if (ok) {
+            _saveBundleKey(bundleIdentifier, kAdSkipFallbackUpdated,
+                           @([NSDate date].timeIntervalSince1970));
+        }
+    }
+#else
+    // 注入进程写共享 Preferences 会被沙盒拒绝（探索页快捷开关就属于这条路径）：
+    // 改存本 App 容器覆盖文件，下次冷启动由 FLEXingGetAdSkipFallbackOverride 读回。
+    BOOL ok = _adSkipWriteContainerOverride(bundleIdentifier, enabled);
+#endif
     // 关闭即清除：不留旧坐标给下次冷启动，重新打开时从识别开始重新学习。
     if (!enabled) FLEXingClearAdSkipLearnedPoint(bundleIdentifier);
     return ok;
@@ -511,26 +615,44 @@ BOOL FLEXingSaveAdSkipFallbackOverride(NSString *bundleIdentifier, BOOL enabled)
 
 BOOL FLEXingClearAdSkipFallbackOverride(NSString *bundleIdentifier) {
     if (bundleIdentifier.length == 0) return NO;
-    NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *apps = prefs[kApplicationsKey];
-    if (![apps isKindOfClass:NSDictionary.class]) return YES; // 本就没有覆盖
-    NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
-    if (!app || ![app objectForKey:kAdSkipFallback]) return YES;
-    [app removeObjectForKey:kAdSkipFallback];
-    NSMutableDictionary *mutableApps = [apps mutableCopy];
-    mutableApps[bundleIdentifier] = app;
-    prefs[kApplicationsKey] = mutableApps;
+    BOOL ok = YES;
+#ifdef FLEXING_MANAGER_APP
+    BOOL sharedChanged = NO;
+    @synchronized (FLEXingPreferencesTransactionLock()) {
+        NSMutableDictionary *prefs = FLEXingLoadMutablePreferences();
+        NSMutableDictionary *apps = prefs[kApplicationsKey];
+        if ([apps isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary *app = [apps[bundleIdentifier] mutableCopy];
+            if (app && ([app objectForKey:kAdSkipFallback] || [app objectForKey:kAdSkipFallbackUpdated])) {
+                [app removeObjectForKey:kAdSkipFallback];
+                [app removeObjectForKey:kAdSkipFallbackUpdated];
+                NSMutableDictionary *mutableApps = [apps mutableCopy];
+                mutableApps[bundleIdentifier] = app;
+                prefs[kApplicationsKey] = mutableApps;
 
-    NSError *err = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
-                                                              format:NSPropertyListBinaryFormat_v1_0
-                                                             options:0 error:&err];
-    if (!data) return NO;
-    BOOL ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (ok) {
+                NSError *err = nil;
+                NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
+                                                                          format:NSPropertyListBinaryFormat_v1_0
+                                                                         options:0 error:&err];
+                if (data) {
+                    ok = [data writeToFile:FLEXingPreferencesPath() atomically:YES];
+                    sharedChanged = ok;
+                } else {
+                    ok = NO;
+                }
+            }
+        }
+    }
+    if (sharedChanged) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
             (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, YES);
     }
+    // 容器覆盖记录一并清掉，避免「恢复默认」后旧容器记录按时间戳把值带回来。
+    _adSkipRemoveContainerOverrides(bundleIdentifier);
+#else
+    // 注入进程清不掉共享 override：写一条更新的「已恢复默认」标记压住它。
+    ok = _adSkipWriteContainerClear(bundleIdentifier);
+#endif
     return ok;
 }
 

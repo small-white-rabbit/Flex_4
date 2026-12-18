@@ -539,6 +539,13 @@ NSDictionary *FLEXingLoadPreferences(void) {
     return [preferences isKindOfClass:NSDictionary.class] ? preferences : @{};
 }
 
+NSRecursiveLock *FLEXingPreferencesTransactionLock(void) {
+    static NSRecursiveLock *lock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ lock = [NSRecursiveLock new]; });
+    return lock;
+}
+
 NSMutableDictionary *FLEXingLoadMutablePreferences(void) {
     NSDictionary *preferences = FLEXingLoadPreferences();
     NSMutableDictionary *mutablePreferences = [preferences mutableCopy];
@@ -610,30 +617,33 @@ BOOL FLEXingSaveSettingsForBundle(NSString *bundleIdentifier, BOOL enabled, BOOL
         return NO;
     }
 
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
-    NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy];
-    if (!applications) {
-        applications = [NSMutableDictionary dictionary];
+    BOOL saved = NO;
+    @synchronized (FLEXingPreferencesTransactionLock()) {
+        NSMutableDictionary *preferences = FLEXingLoadMutablePreferences();
+        NSMutableDictionary *applications = [preferences[FLEXingApplicationsKey] mutableCopy];
+        if (!applications) {
+            applications = [NSMutableDictionary dictionary];
+        }
+
+        // 合并写入而不是整块替换：PatchesEnabled / ExplorerEnabled / HookEngine /
+        // ExplorerLoadTrigger / AdSkipFallbackEnabled 等 FlexPatch 字段也存放在同一个
+        // App 字典里，直接替换会把这些配置抹掉。
+        id existingSettings = applications[bundleIdentifier];
+        NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
+            ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
+        settings[FLEXingEnabledKey] = @(enabled);
+        settings[FLEXingAutoShowKey] = @(autoShow);
+        settings[FLEXingAdjustmentsKey] = adjustments ?: @"";
+        settings[FLEXingUpdatedKey] = @([[NSDate date] timeIntervalSince1970]);
+        applications[bundleIdentifier] = settings;
+
+        preferences[FLEXingApplicationsKey] = applications;
+
+        NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+
+        saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
     }
-
-    // 合并写入而不是整块替换：PatchesEnabled / ExplorerEnabled / HookEngine /
-    // ExplorerLoadTrigger 等 FlexPatch 字段也存放在同一个 App 字典里，直接替换会
-    // 把这些配置抹掉。
-    id existingSettings = applications[bundleIdentifier];
-    NSMutableDictionary *settings = [existingSettings isKindOfClass:NSDictionary.class]
-        ? [existingSettings mutableCopy] : [NSMutableDictionary dictionary];
-    settings[FLEXingEnabledKey] = @(enabled);
-    settings[FLEXingAutoShowKey] = @(autoShow);
-    settings[FLEXingAdjustmentsKey] = adjustments ?: @"";
-    settings[FLEXingUpdatedKey] = @([[NSDate date] timeIntervalSince1970]);
-    applications[bundleIdentifier] = settings;
-
-    preferences[FLEXingApplicationsKey] = applications;
-
-    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-
-    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
     if (saved) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)FLEXingPreferencesChangedNotification, NULL, NULL, true);
     }

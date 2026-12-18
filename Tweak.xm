@@ -976,6 +976,13 @@ static void FLEXingInstallRuleViewHooksOnce(void) {
         HBLogInfo(@"[FlexPatch] 未启用 FLEX UI，已按补丁开关安装规则（%@）", currentBundleIdentifier);
     }
 
+    // 备用跳过是独立路径：上面的 FLEX / 规则分支之外（例如勾了 FLEX UI 但 libFLEX
+    // 没加载成功且规则未开），只要本 App 开了备用跳过，也要确保 installer 被调用
+    // 一次把 watcher 武装起来（installer 内部幂等，前面已走过不会重复执行）。
+    if (currentBundleAllowsAdSkipFallback) {
+        [[FLEXingRuleInstaller sharedInstaller] installForCurrentBundle];
+    }
+
 #if TARGET_OS_SIMULATOR
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!isFLEXingManagerProcess() && initialized && manager && show) {

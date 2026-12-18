@@ -42,6 +42,10 @@ NSArray<NSString *> *FLEXingRootPrefixCandidates(void);
 
 NSString *FLEXingPreferencesPath(void);
 NSDictionary *FLEXingLoadPreferences(void);
+/// 共享偏好读-改-写事务锁（可重入）。同一进程内多个线程/队列写偏好时，必须用
+/// `@synchronized(FLEXingPreferencesTransactionLock())` 包住整个「读全量 → 改键 →
+/// 写全量」，否则并发写入会互相覆盖（如开关后台落盘与离开页面时保存并发）。
+NSRecursiveLock *FLEXingPreferencesTransactionLock(void);
 
 // ─── 启动链路追踪（注入诊断）──────────────────────────────────────────────
 // tweak 若被注入器静默拒载，宿主进程不崩溃、不报错、不产生任何日志。因此 %ctor
