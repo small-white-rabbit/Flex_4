@@ -195,7 +195,14 @@ static NSSet<NSString *> *FLEXingCloseMethodNames(void) {
     static NSSet *set; static dispatch_once_t once;
     dispatch_once(&once, ^{ set = [NSSet setWithArray:@[@"closeAd", @"closeSelf", @"dismissAd", @"dismissSelf",
         @"skipAd", @"hideAd", @"removeAd", @"closeInterstitial", @"dismissInterstitial", @"closeSplash",
-        @"dismissSplash", @"skipSplash"]]; });
+        @"dismissSplash", @"skipSplash",
+        // 2026-12-19 七猫（com.yueyou.cyreader）实测：自研 QMAd 开屏跳过入口是
+        // QMAd.YYSkipTimerView 的 0 参 tapSkip（分析包 candidateSelectors 亦把它列为
+        // 结束候选）；JADSplashView 的实际关闭方法是 removeSplashView。之前白名单只有
+        // closeAd/skipAd 一套命名，这两类真实入口一个都命中不了，备用跳过因此完全失效。
+        // 仍限定「广告类对象 + 精确名 + 无参 + 非禁用词」，绝不改成前缀匹配。
+        @"tapSkip", @"tapToSkip", @"skipTap", @"closeAdView", @"removeSplashView",
+        @"skipSplashView", @"dismissSplashView", @"removeAdView", @"closeIconTap"]]); });
     return set;
 }
 static NSArray<NSString *> *FLEXingStrongKeywords(void) {

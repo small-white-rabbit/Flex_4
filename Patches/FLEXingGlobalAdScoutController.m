@@ -1044,24 +1044,35 @@ static BOOL FLEXingScoutTryCloseAdObject(UIView *view) {
                            [name hasPrefix:@"NS"] || [name hasPrefix:@"_NS"];
         if (!systemClass && FLEXingScoutIsAdRelatedClassName(name) &&
             ![fired containsObject:cursor]) {
-            unsigned int count = 0;
-            Method *methods = class_copyMethodList(object_getClass(cursor), &count);
+            // 沿父类链找（最多 4 层，遇系统类停）：tapSkip / removeSplashView 这类
+            // 跳过入口常定义在 QMAd 的公共基类上，只看当前类会漏掉继承来的方法。
             SEL hit = NULL;
-            for (unsigned int i = 0; i < count; i++) {
-                SEL sel = method_getName(methods[i]);
-                NSString *m = NSStringFromSelector(sel);
-                if (![FLEXingScoutCloseMethodNames() containsObject:m]) continue;
-                if (method_getNumberOfArguments(methods[i]) != 2) continue;  // 只接受无参方法
-                NSString *lower = m.lowercaseString;
-                BOOL banned = NO;
-                for (NSString *b in FLEXingScoutBannedMethodTokens()) {
-                    if ([lower containsString:b]) { banned = YES; break; }
+            Class cls = object_getClass(cursor);
+            NSInteger classDepth = 0;
+            while (cls && classDepth++ < 4) {
+                NSString *cname = NSStringFromClass(cls) ?: @"";
+                if ([cname hasPrefix:@"UI"] || [cname hasPrefix:@"_UI"] ||
+                    [cname hasPrefix:@"NS"] || [cname hasPrefix:@"_NS"]) break;
+                unsigned int count = 0;
+                Method *methods = class_copyMethodList(cls, &count);
+                for (unsigned int i = 0; i < count; i++) {
+                    SEL sel = method_getName(methods[i]);
+                    NSString *m = NSStringFromSelector(sel);
+                    if (![FLEXingScoutCloseMethodNames() containsObject:m]) continue;
+                    if (method_getNumberOfArguments(methods[i]) != 2) continue;  // 只接受无参方法
+                    NSString *lower = m.lowercaseString;
+                    BOOL banned = NO;
+                    for (NSString *b in FLEXingScoutBannedMethodTokens()) {
+                        if ([lower containsString:b]) { banned = YES; break; }
+                    }
+                    if (banned) continue;
+                    hit = sel;
+                    break;
                 }
-                if (banned) continue;
-                hit = sel;
-                break;
+                free(methods);
+                if (hit) break;
+                cls = class_getSuperclass(cls);
             }
-            free(methods);
             if (hit) {
                 [fired addObject:cursor];
                 @try { ((void (*)(id, SEL))objc_msgSend)(cursor, hit); }
@@ -2054,10 +2065,16 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
 
             BOOL skipWord = FLEXingScoutTextMatchesAdSkip(text, NO);
             BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
+            // 广告类名里带 skip/close 的视图是跳过/关闭入口（如 QMAd.YYSkipTimerView、
+            // QMAd.YYAdCloseView、QMAd.CloseIconView）：哪怕没有文案也不是右上角几何，
+            // 也必须进候选表走关闭方法通道，不能被 30 个广告类名候选挤掉。
+            NSString *lowerClass = className.lowercaseString;
+            BOOL actionLikeClass = adClass &&
+                ([lowerClass containsString:@"skip"] || [lowerClass containsString:@"close"]);
             // 跳过文字 / 右上角按钮是主通道，不受 30 个候选上限影响：先巡到的广告类名
             // 视图再多，也不能把真正的跳过按钮挤出候选表。
             if (view != window) {
-                if (skipWord || corner) [candidates addObject:view];
+                if (skipWord || corner || actionLikeClass) [candidates addObject:view];
                 else if (adClass && candidates.count < kLaunchSkipMaxCandidates)
                     [candidates addObject:view];
             }

@@ -325,6 +325,14 @@ static NSArray<NSDictionary *> *FLEXingLATBuiltinSplashEntries(void) {
     for (NSString *c in @[@"MSSplashAd", @"MSAdSplash", @"JADSplashView", @"SigmobSplashAd",
                           @"MTGSplashAD", @"MiAdSplashAd", @"PPSSplashAdLoader", @"BeiZiSplash"]) add(c, @"loadAd", 3);
     add(@"CSJSplashView", @"isAdValid", 1);
+    // 七猫小说（com.yueyou.cyreader）自研 QMAd / QXMAdSDK 开屏加载入口（按名字精确探测，
+    // 类或方法不存在时 FLEXingLATInstallEntry 直接跳过，零副作用）。此前 S0 只有第三方
+    // SDK 条目，这类自研 SDK 的开屏只能等 watcher 点击链兜底。
+    for (NSString *c in @[@"QMAdSDK.QMSplashAd", @"QMAd.YYQMSplashAd", @"QXMAdSDK.QMSplashAd",
+                          @"QMAd.YYSplashAdLoader", @"QMAd.YYSplashVirtuallyAdLoader",
+                          @"QXMAdSDK.QXMAdLoader", @"QMAppAd.YYAdLaunchBridge"]) {
+        for (NSString *s in @[@"loadAd", @"loadAdData", @"loadSplashAd"]) add(c, s, 3);
+    }
     return out;
 }
 
@@ -547,10 +555,26 @@ void FLEXingLaunchAdTerminatorTeardown(void) {
 static BOOL FLEXingLATTimerActionLooksCountdown(NSString *action) {
     if (action.length == 0) return NO;
     NSString *lower = action.lowercaseString;
-    for (NSString *t in @[@"countdown", @"tick", @"remain", @"left", @"time", @"timer", @"second", @"sec"]) {
+    // skip / count 覆盖七猫自研开屏的 tapSkip / skipTimerTick / countTimer 命名；
+    // 这些 timer 的 target 还必须命中开屏类或专用跳过视图（见下方 target 判定）。
+    for (NSString *t in @[@"countdown", @"count", @"tick", @"remain", @"left", @"time", @"timer",
+                          @"second", @"sec", @"skip"]) {
         if ([lower containsString:t]) return YES;
     }
     return NO;
+}
+
+/// S2 的 target 白名单：开屏类本体，或明确属于开屏跳过 / 关闭控件的类
+/// （QMAd.YYSkipTimerView、QMAd.YYAdCloseView、QMAd.CloseIconView、QXMAdSDK.QMSkipTimerView）。
+/// 只认这些命名，普通业务定时器不会被 fire。
+static BOOL FLEXingLATTimerTargetLikelySplash(id target) {
+    if (!target) return NO;
+    NSString *cn = NSStringFromClass(object_getClass(target)) ?: @"";
+    if (FLEXingLaunchAdTerminatorClassLooksLaunch(cn)) return YES;
+    NSString *lower = cn.lowercaseString;
+    return [lower containsString:@"skiptimer"] || [lower containsString:@"skipbutton"] ||
+           [lower containsString:@"adclose"] || [lower containsString:@"closeicon"] ||
+           [lower containsString:@"splashbutton"];
 }
 
 /// 从一段文本里取倒计时数字（"5s" / "3 秒" / "00:05"），不像倒计时返回 -1。
@@ -670,8 +694,7 @@ static NSInteger FLEXingLATFireSplashTimers(NSOrderedSet *owners) {
         id target = [gLATTimerTargets objectForKey:t];
         if (!t.isValid || !target) continue;
         NSString *action = [gLATTimerActions objectForKey:t];
-        BOOL looksLaunch = FLEXingLaunchAdTerminatorClassLooksLaunch(
-            NSStringFromClass(object_getClass(target)));
+        BOOL looksLaunch = FLEXingLATTimerTargetLikelySplash(target);
         BOOL related = [owners containsObject:target] || looksLaunch;
         if (!related) continue;
         // 有 action 的必须过倒计时白名单；拿不到 action 的只接受开屏类 target。
@@ -746,7 +769,8 @@ static NSOrderedSet *FLEXingLATOwnersForAnchor(UIView *anchor, NSMapTable *deleg
     return owners;
 }
 
-static NSInteger FLEXingLATScoreEndSelector(NSString *name, BOOL isDelegate, BOOL isAppDelegate) {
+static NSInteger FLEXingLATScoreEndSelector(NSString *name, BOOL isDelegate, BOOL isAppDelegate,
+                                            BOOL ownerLooksLaunch) {
     NSString *lower = name.lowercaseString;
     if ([lower hasPrefix:@"_"] || [lower hasPrefix:@"."] || [lower hasPrefix:@"add"]) return 0;
     for (NSString *bad in @[@"will", @"should", @"can", @"layout", @"dealloc", @"load", @"request",
@@ -755,7 +779,12 @@ static NSInteger FLEXingLATScoreEndSelector(NSString *name, BOOL isDelegate, BOO
                             @"track", @"report", @"log", @"stat", @"cancelprevious"]) {
         if ([lower containsString:bad]) return 0;
     }
-    BOOL subject = [lower containsString:@"splash"] || [lower containsString:@"launch"] ||
+    // 2026-12-19：主语证据放宽到「拥有者类本身就是开屏类」。七猫自研开屏的
+    // QMAd.YYSplashRootVC / QMAd.YYSplashWindow 的结束方法叫 skip / close / dismiss /
+    // finish，selector 里不带 splash/ad 字样，旧口径只看 selector 会把它们全判 0 分，
+    // S1 永远调不到。拥有者类已经过 ClassLooksLaunch 判定，仍只认结束词 + 无/对象参数。
+    BOOL subject = ownerLooksLaunch ||
+                   [lower containsString:@"splash"] || [lower containsString:@"launch"] ||
                    [lower containsString:@"advert"] || [lower containsString:@"startad"] ||
                    [lower containsString:@"spad"] || FLEXingLATHasAdWord(name.UTF8String) ||
                    [lower hasPrefix:@"ad"];
@@ -790,6 +819,8 @@ static NSInteger FLEXingLATInvokeEndMethods(NSOrderedSet *owners, NSMapTable *de
         BOOL isAppDelegate = (owner == appDelegate);
         id adObject = [delegateOf objectForKey:owner];
         Class cls = object_getClass(owner);
+        BOOL ownerLooksLaunch = FLEXingLaunchAdTerminatorClassLooksLaunch(
+            NSStringFromClass(cls) ?: @"");
         SEL best = NULL; NSInteger bestScore = 0; unsigned int bestArgc = 0;
         NSInteger guard = 0;
         while (cls && guard++ < 4 && !FLEXingLATIsSystemClassName(class_getName(cls))) {
@@ -804,7 +835,8 @@ static NSInteger FLEXingLATInvokeEndMethods(NSOrderedSet *owners, NSMapTable *de
                 NSString *name = NSStringFromSelector(method_getName(methods[i]));
                 // AppDelegate 只认带开屏/广告主语或进主页语义的方法，2 参回调只给 delegate。
                 if (argc == 4 && !isDelegate && !isAppDelegate) continue;
-                NSInteger score = FLEXingLATScoreEndSelector(name, isDelegate, isAppDelegate);
+                NSInteger score = FLEXingLATScoreEndSelector(name, isDelegate, isAppDelegate,
+                                                             ownerLooksLaunch);
                 if (score > bestScore) { bestScore = score; best = method_getName(methods[i]); bestArgc = argc - 2; }
             }
             free(methods);

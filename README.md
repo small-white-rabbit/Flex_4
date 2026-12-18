@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#requirements)
-[![Version](https://img.shields.io/badge/version-2.3.50-green)](https://github.com/small-white-rabbit/Flex_4/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.3.51-green)](https://github.com/small-white-rabbit/Flex_4/releases/latest)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 **FLEX4 UI inspection × Flex3-style runtime method hooks × ad blocking — a jailbroken iOS tweak with its own manager app.**
@@ -247,7 +247,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 
   **占位收回后不再「又出现」**：空白占位塌陷收回后再度出现，根因是 F6 行记录有三条会被瞬时状态误删的路径（删掉记录等于把刚收掉的行还原成空白、下一轮再收一次）：条目由多变少时不再整批清空，只删「新下标已越界」的记录；`reloadData` / 数据源重建 / 切频道读到 0 个分区这类瞬时空快照先跳过本轮校验，等非空快照再验；被规则藏掉的广告在素材刷新或 cell 复用重绑时闪现一帧可见，不再当成「内容回来了」，只有可见内容里出现广告类视图时才保留坍陷并刷新记录存活时间。
 
-  **关闭开关立即还原规则效果**：撤销授权不只卸载规则表与还原方法 IMP，还遍历窗口树把已经写在视图实例上的 `hidden` / `alpha` / 交互状态按原值还原、并撤销占位坍陷（规则隐藏前记录原值，兜底隐藏模块同样登记）；否则仍留在屏幕上的旧视图继续保持被规则改过的样子。备用跳过也纳入 `PatchesEnabled` 闸门，总开关关闭后不再扫描或合成点击。
+  **关闭开关立即还原规则效果**：撤销授权不只卸载规则表与还原方法 IMP，还遍历窗口树把已经写在视图实例上的 `hidden` / `alpha` / 交互状态按原值还原、并撤销占位坍陷（规则隐藏前记录原值，兜底隐藏模块同样登记）；否则仍留在屏幕上的旧视图继续保持被规则改过的样子。备用跳过是独立的单 App 开关（2.3.49 起已脱离 `PatchesEnabled` 闸门与首页总开关），只有该 App 的备用跳过开关关闭时才会停止扫描与合成点击。
 
   **首页总开关与网络遗留状态**：首页 App 开关是真正的总开关，同时写入 `Enabled`（FLEX UI）与 `PatchesEnabled`（规则），两者都开启才显示「已启用」；关闭后 FLEX 和规则都停止准入，有规则的 App 仍保留在首页便于重新开启。部分 App 曾因 FLEX 的 `+load` 读取宿主里遗留的 `com.flex.FLEXNetworkObserver.enableOnLaunch=YES` 而持续安装网络钩子导致无网络；现在在首次 `dlopen(libFLEX)` 前一次性清为 NO 并用独立标记保证只清一次，不删除 FLEX 网络功能，之后手动开关不受影响。
 
@@ -383,6 +383,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 - 命中后进入 pending 验证：下一轮复核锚点是否真的消失，确认成功才收尾并换族重试，打偏一次不会永久停掉后续识别。**WKWebView 启动 3 秒内绝不 `evaluateJavaScript:`**，这段窗口靠 OCR + HID 覆盖。
 - **自动学习 + 自动纠错**：开关打开期间每次验证成功都把坐标追加进历史（`hist`，归一化坐标 + 屏幕尺寸 + 方向，最多 12 个点），打偏坐标永不固化。下次冷启动按历史决定怎么走：位置几乎不变 → 记忆与识别交替（`mf` 连续 3 次记忆后强制 1 次纯识别核对）；位置隔几次变一次 → 在历史里找 2~4 的周期并预测下一点；找不到规律 → 只用识别，不按记忆盲点。识别通道始终全程兜底，新坐标自动追加，位置变化可自愈。
 - 关闭这个 App 的开关会自动清除它已学习的位置（`FLEXingClearAdSkipLearnedPoint` 逐个容器文件删除该 bundle 的键），不再需要手动「清除已学习的位置」入口。诊断页 `adskip.learned.*` trace 可核对 decide / probe / unstable / tap / save / miss。
+- **自研广告 SDK 开屏的跳过入口（2.3.51）**：七猫（`com.yueyou.cyreader`）开屏走自研 `QMAd`（`QMAd.YYSplashWindow` / `QMAd.YYSplashRootVC` / `QMAd.YYSkipTimerView`），跳过入口是 `QMAd.YYSkipTimerView - tapSkip`（0 参 void），而旧关闭方法白名单只有 `closeAd/skipAd` 一套命名，`tapSkip` 与 `JADSplashView - removeSplashView` 都命中不了，导致关闭方法通道完全失效。现在白名单补齐 `tapSkip / tapToSkip / skipTap / removeSplashView / skipSplashView / dismissSplashView / closeAdView / removeAdView / closeIconTap`，并沿父类链最多 4 层查找继承来的关闭方法；候选表对广告类名里带 skip / close 的视图（`QMAd.YYSkipTimerView` / `QMAd.YYAdCloseView` / `QMAd.CloseIconView`）不设 30 个候选上限。S1 评分在拥有者类本身命中开屏命名时也认可 `close/dismiss/finish/skip/remove/hide/end` 结束词（不再要求 selector 里也带 splash/ad）；S2 定时器 target 白名单加入 `*skiptimer* / *skipbutton* / *adclose* / *closeicon* / *splashbutton*`，action 白名单加入 `skip / count`，可快进 `tapSkip` 类倒计时定时器；S0 增加 `QMAdSDK.QMSplashAd / QMAd.YYQMSplashAd / QXMAdSDK.QMSplashAd / QMAd.YYSplashAdLoader / QMAd.YYSplashVirtuallyAdLoader / QXMAdSDK.QXMAdLoader / QMAppAd.YYAdLaunchBridge` 的 `loadAd / loadAdData / loadSplashAd` 探测（类或方法不存在自动跳过）。
 
 ---
 
