@@ -716,7 +716,10 @@ static NSInteger FLEXingLATFireSplashTimers(NSOrderedSet *owners) {
             if (before < 0) continue;              // 屏上没有倒计时可核对：保留旧上限
             NSInteger after = FLEXingLATVisibleCountdownValue();
             if (after < 0) break;                  // 倒计时消失 = 大概率已收尾
-            if (after >= before) break;            // 没变小 = 不是倒计时定时器，别再点
+            if (after >= before) {                 // 没变小 = 不是倒计时定时器，这次 fire 不算成功
+                fired--;
+                break;
+            }
             before = after;
         }
     }
