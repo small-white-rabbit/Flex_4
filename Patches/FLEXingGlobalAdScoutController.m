@@ -1277,7 +1277,22 @@ static BOOL FLEXingScoutChannelFamilyTried(NSString *family) {
     return c.length > 0 && [c containsString:family];
 }
 
-/// 登记一次「已发起触发」。同一轮内多次命中只算一次，避免钩子一帧内刷满尝试次数。
+/// 清空当前 pending 周期（不结束 watcher）：一轮通道都试过但广告仍在时，下一轮
+/// 从通道链第一族重新开始，而不是把整个 10 秒观察窗口永久判死。
+static void FLEXingScoutResetPendingCycle(void) {
+    gFLEXingPendingAnchor = nil;
+    gFLEXingPendingChannel = nil;
+    gFLEXingPendingTries = 0;
+    gFLEXingPendingPointValid = NO;
+    gFLEXingPendingScreenPoint = (CGPoint){0, 0};
+    gFLEXingPendingScreenSize = (CGSize){0, 0};
+    gFLEXingPendingOrientation = 0;
+    gFLEXingPendingBundleID = nil;
+    gFLEXingPendingHadAdContext = NO;
+    gFLEXingPendingGoneSince = 0;
+}
+
+/// 登记一次「已发起触发」。同一帧内多次命中只算一次，避免钩子一帧内刷满尝试次数。
 static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
     if (gFLEXingLaunchSkipFired) return;
     NSTimeInterval now = FLEXingProcessElapsedSinceLaunch();
@@ -1297,11 +1312,23 @@ static void FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel) {
         [NSString stringWithFormat:@"channel=%@ tries=%ld cls=%@",
          c, (long)gFLEXingPendingTries,
          anchor ? NSStringFromClass(anchor.class) : @"none"]);
-    // 连续 6 次换通道仍未消失：放弃，避免占满整个 10 秒窗口空转。
-    if (gFLEXingPendingTries >= kFLEXingMaxPendingTries) {
-        gFLEXingLaunchSkipFired = YES;
-        FLEXingTraceLaunch(@"adskip.giveup", gFLEXingPendingChannel);
-    }
+}
+
+/// 结束信号层（S1/S2）登记：不占点击通道的 6 次尝试预算，也不更新 0.10s 注册限流，
+/// 避免 S1/S2 反复触发把点击通道的预算与节流全部挤掉。
+static void FLEXingScoutRegisterTerminatorPending(UIView *anchor, NSString *channel) {
+    if (gFLEXingLaunchSkipFired) return;
+    NSString *c = channel ?: @"term.?";
+    gFLEXingPendingChannel = gFLEXingPendingChannel.length
+        ? [gFLEXingPendingChannel stringByAppendingFormat:@"+%@", c] : c;
+    if (anchor && !gFLEXingPendingAnchor) gFLEXingPendingAnchor = anchor;
+    if (anchor) FLEXingScoutCapturePendingPoint(anchor);
+    if (!gFLEXingPendingHadAdContext && NSThread.isMainThread &&
+        FLEXingScoutHasLaunchAdContext()) gFLEXingPendingHadAdContext = YES;
+    FLEXingTraceLaunch(@"adskip.pending",
+        [NSString stringWithFormat:@"channel=%@ tries=%ld cls=%@",
+         c, (long)gFLEXingPendingTries,
+         anchor ? NSStringFromClass(anchor.class) : @"none"]);
 }
 
 /// 窗口类名是否属于系统输入 / 提示窗口（键盘、文本特效、状态栏等），这类提升层级窗口不算开屏。
@@ -1419,6 +1446,10 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
             }
         }
         gFLEXingPendingGoneSince = 0;
+        if (gFLEXingPendingTries >= kFLEXingMaxPendingTries) {
+            FLEXingTraceLaunch(@"adskip.giveup", gFLEXingPendingChannel);
+            FLEXingScoutResetPendingCycle();
+        }
         return NO;
     }
     if (gone && !gFLEXingPendingFlushing) {
@@ -1435,6 +1466,14 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
         FLEXingScoutPersistLearnedPoint(gFLEXingPendingChannel);
         gFLEXingLaunchSkipFired = YES;
         return YES;
+    }
+    // 一轮 6 次通道尝试后广告仍在：只重置本轮 pending，让下一轮从通道链重新来，
+    // 而不是把整个 10 秒窗口（33 轮扫描）以「已成功」收尾。旧实现这里直接置
+    // fired=YES + disarm，广告还在屏上 watcher 就已经停了，表现就是「没任何效果」。
+    if (gFLEXingPendingTries >= kFLEXingMaxPendingTries) {
+        FLEXingTraceLaunch(@"adskip.giveup", gFLEXingPendingChannel);
+        FLEXingScoutResetPendingCycle();
+        return NO;
     }
     FLEXingTraceLaunch(@"adskip.retry",
         [NSString stringWithFormat:@"channel=%@ tries=%ld visible=YES",
@@ -1722,6 +1761,8 @@ static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
 static BOOL FLEXingScoutTrySkipHookedViewNow(UIView *view, NSString *text) {
     if (!FLEXingScoutHooksActive() || !view || !view.window || text.length == 0) return NO;
     if (view.hidden || view.alpha <= 0.01) return NO;
+    // 已确认广告消失、正在等 0.5 秒稳定复核：不再叠加触发。
+    if (gFLEXingPendingGoneSince > 0) return NO;
     NSString *cls = NSStringFromClass(view.class) ?: @"";
     if ([cls hasPrefix:@"FLEX"]) return NO;
     UIWindow *window = view.window;
@@ -1931,6 +1972,8 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
     // 才返回 YES 让观察器收尾。旧版「发起一次 sendActions 就永久停」会在打偏后
     // 让稍后真正出现的跳过按钮再无人处理——这是「压根没跳过」和「等很久」的放大器。
     if (FLEXingScoutValidatePendingSkip()) return YES;
+    // 广告已经消失、正在等 0.5 秒稳定确认：这一轮别再扫描、别再叠加点击。
+    if (gFLEXingPendingGoneSince > 0) return NO;
 
     // 关闭方法每次调用都允许尝试一次（探索页清扫时也会重置，互不干扰）。
     FLEXingScoutResetCloseFired();
@@ -2011,8 +2054,13 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
 
             BOOL skipWord = FLEXingScoutTextMatchesAdSkip(text, NO);
             BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
-            if (view != window && (skipWord || corner || adClass) &&
-                candidates.count < kLaunchSkipMaxCandidates) [candidates addObject:view];
+            // 跳过文字 / 右上角按钮是主通道，不受 30 个候选上限影响：先巡到的广告类名
+            // 视图再多，也不能把真正的跳过按钮挤出候选表。
+            if (view != window) {
+                if (skipWord || corner) [candidates addObject:view];
+                else if (adClass && candidates.count < kLaunchSkipMaxCandidates)
+                    [candidates addObject:view];
+            }
 
             // 主窗口里也允许注入的唯一条件：存在「铺满整屏 + 带广告/跳过语义」的
             // 开屏容器（国内 App 常把开屏直接盖在主 window 上）。信息流里的横幅
@@ -2058,7 +2106,11 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                 gFLEXingTerminatorAttempts++;
                 if (FLEXingLaunchAdTerminatorFinishSplash(anchorView, &layer)) {
                     FLEXingTraceLaunch(@"adskip.layer", layer ?: @"?");
-                    FLEXingScoutRegisterPendingSkip(anchorView, [@"term." stringByAppendingString:layer ?: @"?"]);
+                    // 结束信号层本轮已发起 → 不叠加点击（避免同一轮双触发），但登记
+                    // 走独立通道：不占点击预算、不限流。旧实现在这里占掉一次 6 次
+                    // pending 预算，4 次 S1/S2 之后只剩 2 次点击机会就提前结束 watcher。
+                    FLEXingScoutRegisterTerminatorPending(anchorView,
+                        [@"term." stringByAppendingString:layer ?: @"?"]);
                     triggered = YES;
                 }
             }
@@ -2094,7 +2146,8 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                     triggered = YES;
                     break;
                 }
-            } else if (mayInject && FLEXingScoutIsAdRelatedClassName(className) &&
+            } else if (mayInject && !FLEXingScoutChannelFamilyTried(@"close") &&
+                       FLEXingScoutIsAdRelatedClassName(className) &&
                        FLEXingScoutTryCloseAdObject(view)) {
                 // 无跳过文案时的旁证通道：广告类名指纹 + 白名单关闭方法。
                 FLEXingScoutRegisterPendingSkip(view, @"scan.close");
