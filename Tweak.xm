@@ -693,6 +693,32 @@ static void FLEXingReclaimKeyForFLEXIfNeeded(UIWindow *newKeyWindow) {
         }
     }
 
+    // FLEX 内部各页顶部被导航栏切掉：宿主 App 可以通过 UIAppearance 把 UIScrollView
+    // 的 contentInsetAdjustmentBehavior 全局设成 Never（分析包的类方法列表看不到这种
+    // 设置）。FLEX 的类详情 / 组件详情 / 规则列表 / 方法搜索等页面都会继承这个值，
+    // 内容便从导航栏后面开始排。这里统一覆盖 FLEX 窗口内的所有滚动视图，不逐页补丁；
+    // 只把 Never 恢复成系统默认 Automatic，正常 App 的 FLEX 页面完全不受影响。
+    if ([self isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *scrollView = (UIScrollView *)self;
+        if (scrollView.contentInsetAdjustmentBehavior == UIScrollViewContentInsetAdjustmentNever) {
+            scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
+            static BOOL insetRestoreTraced = NO;
+            if (!insetRestoreTraced) {
+                insetRestoreTraced = YES;
+                FLEXingTraceLaunch(@"flex.scrollview.inset-restored",
+                    NSStringFromClass(object_getClass(scrollView)) ?: @"?");
+            }
+            // 首次入窗时系统可能已经按「无内边距」把 offset 停在 0；等本轮布局拿到
+            // adjustedContentInset 后，只纠正仍处于这个初始位置的视图，不影响滚动位置。
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!scrollView.window || scrollView.contentOffset.y != 0) return;
+                CGFloat top = scrollView.adjustedContentInset.top;
+                if (top <= 0) return;
+                [scrollView setContentOffset:CGPointMake(scrollView.contentOffset.x, -top) animated:NO];
+            });
+        }
+    }
+
     if ([self isKindOfClass:[UINavigationBar class]]) {
         FLEXingStyleNavigationBar((UINavigationBar *)self);
     } else if ([self isKindOfClass:[UIToolbar class]]) {
