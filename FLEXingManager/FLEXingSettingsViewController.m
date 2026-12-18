@@ -17,8 +17,6 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/stat.h>
 
-static NSString * const FLEXingGitHubRepository = @"small-white-rabbit/Flex_4";
-
 #pragma mark - 注入诊断页
 // roothide 的 App 级「tweak 注入」开关可以单独关闭某个 App 的注入：此时注入器
 // 根本不加载 tweak（不崩溃、不报错、没有任何日志），改插件侧配置无效。
@@ -556,7 +554,7 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
         case 1: return 1;
         case 2: return 3;
         case 3: return 5;   // 本地规则文件 / 偏好设置文件 / 规则检查 / 命中条件自检 / 注入诊断
-        case 4: return 3;
+        case 4: return 2;   // 版本 / 使用说明
         default: return 0;
     }
 }
@@ -669,12 +667,6 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
         NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知";
         cell.textLabel.text = @"版本";
         cell.detailTextLabel.text = [NSString stringWithFormat:@"FLEXing Manager %@ · FlexPatch", version];
-    } else if (indexPath.row == 1) {
-        cell.textLabel.text = @"GitHub 仓库";
-        cell.detailTextLabel.text = FLEXingGitHubRepository;
-        cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else {
         cell.textLabel.text = @"使用说明";
         cell.detailTextLabel.text = @"完整功能说明、操作步骤与常见问题";
@@ -721,24 +713,11 @@ static NSString *FLEXingDiagnosticsDisplayNameForBundle(NSString *bundleIdentifi
     }
 
     if (indexPath.section == 4) {
-        if (indexPath.row == 1) [self openGitHubRepository];
-        else if (indexPath.row == 2) {
+        if (indexPath.row == 1) {
             [self.navigationController pushViewController:[[FLEXingUsageViewController alloc] init]
                                                  animated:YES];
         }
     }
-}
-
-#pragma mark - GitHub
-
-- (void)openURLString:(NSString *)urlString {
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (!url) return;
-    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
-}
-
-- (void)openGitHubRepository {
-    [self openURLString:[NSString stringWithFormat:@"https://github.com/%@", FLEXingGitHubRepository]];
 }
 
 @end
