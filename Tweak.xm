@@ -215,6 +215,7 @@ static id FLEX4BetaPerformNoArg(id target, NSString *selectorName) {
 // ─── FlexPatch 新模块启动（集中在此，%ctor 只调用一次）────────────────────────
 static void FLEXingInstallExplorerQuickAddHook(void);
 static void FLEXingInstallExplorerFilterHook(void);
+static void FLEXingInstallFLEXWindowLayoutHooks(void);
 
 static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
     // 1. 启动守卫检查 + 规则安装（installForCurrentBundle 内部处理守卫、安装、markStable）
@@ -247,6 +248,9 @@ static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
 
     // 5.1 类详情顶部筛选（全部 / 方法），同样依赖 libFLEX 已载入
     FLEXingInstallExplorerFilterHook();
+
+    // 5.2 FLEX 窗口顶部安全区 / key 归属修复（依赖 libFLEX 已载入）
+    FLEXingInstallFLEXWindowLayoutHooks();
 
     // 6. 独立 App 发起的「在目标 App 中选取元素」：自动打开 FLEX 选取器
     if (FLEXingConsumeElementPickRequestForBundle(bundleID)) {
@@ -305,6 +309,9 @@ extern "C" void FLEXingFLEXUIDidBecomeAvailable(void) {
         return;
     }
     FLEXingInstallFLEXUIHooksOnce();
+    // 运行中才延迟载入 FLEX 的路径（LazyLoadController）也要补上窗口安全区修复，
+    // 内部 dispatch_once，重复调用无副作用。
+    FLEXingInstallFLEXWindowLayoutHooks();
     for (UIWindow *window in UIApplication.sharedApplication.windows) {
         FLEXingAttachEntryGestureToWindowIfNeeded(window);
     }
@@ -326,13 +333,35 @@ static UIWindow *FLEXingCurrentFLEXWindow(void) {
     return window;
 }
 
+/// 系统自带的浮层窗口（状态栏 / 键盘 / 文本特效 / 旋转容器 …）判定：类名带这些词
+/// 一律不碰。之前这里直接按「UI / _UI / NS 前缀」整体跳过，等于把窗口压制对
+/// 「裸 UIWindow」完全关掉 —— 而不少广告 SDK 的开屏 / 浮层窗口恰恰就是
+/// [[UIWindow alloc] init] 建出来的，类名就叫 UIWindow，于是永远不会被降级。
+static BOOL FLEXingWindowClassIsSystemOverlay(const char *name) {
+    if (!name || !name[0]) return YES;
+    if (strncmp(name, "FLEX", 4) == 0) return YES;
+    static const char *tokens[] = {
+        "StatusBar", "TextEffects", "Keyboard", "TextAssistant",
+        "ApplicationRotation", "RemoteApplication", "RemoteSheet",
+        "Popover", "AlertControllerShim", "TouchPassThrough",
+    };
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+        if (strstr(name, tokens[i])) return YES;
+    }
+    // 裸 UIWindow 是广告 SDK 最常用的开屏 / 浮层窗口类型，必须放行，
+    // 继续按根视图控制器和子视图类名判定。
+    if (strcmp(name, "UIWindow") == 0) return NO;
+    if (strncmp(name, "_UI", 3) == 0 || strncmp(name, "NS", 2) == 0) return YES;
+    return NO;
+}
+
 /// 是否「启动广告 / 启动页」窗口。FLEX 自己的窗口和系统窗口（状态栏、键盘、
 /// 文本特效等）一律跳过，避免把面板和系统 UI 也压下去。
 static BOOL FLEXingWindowLooksLikeLaunchAd(UIWindow *window) {
     if (!window) return NO;
+    const char *classNameC = class_getName(object_getClass(window));
+    if (FLEXingWindowClassIsSystemOverlay(classNameC)) return NO;
     NSString *className = NSStringFromClass(object_getClass(window)) ?: @"";
-    if ([className hasPrefix:@"FLEX"] || [className hasPrefix:@"UI"] ||
-        [className hasPrefix:@"_UI"] || [className hasPrefix:@"NS"]) return NO;
     if (FLEXingLaunchAdTerminatorClassLooksLaunch(className)) return YES;
 
     // 部分 SDK 用普通 UIWindow + 开屏 VC：再看根 VC / 最上层 modal 的类名。
@@ -393,6 +422,90 @@ static void FLEXingDemoteLaunchAdWindowsAboveFLEX(void) {
     }
 }
 
+// ─── FLEX 面板顶部：安全区兜底 + key window 归属 ───────────────────────────────
+// 现象：个别宿主 App（例如 YYReader）里，FLEX 的类详情页 / FlexPatch 规则页 /
+// 方法选择页顶部会被状态栏和刘海压住；换 App 不复现，关掉全部规则也一样。
+// 链路：FLEXWindow 的顶部适配完全依赖 `_canAffectStatusBarAppearance`（实现是
+// shouldAffectStatusBarAppearance → isKeyWindow）。宿主 App 自己的开屏 / 广告 /
+// 浮层窗口随时会 makeKeyAndVisible 抢回 key，FLEX 窗口一旦不是 key，
+// safeAreaInsets.top 就退化成 0，导航栏、搜索框、分段控件所在的一条落到状态栏底下；
+// FLEXWindow.pointInside 只接管工具栏，那一条的点击又落到状态栏窗口上，表现就是
+// 「盖住且点不动」。规则引擎不参与，所以全关规则也照旧。
+// 修法：① FLEX 窗口的 safeAreaInsets.top 不低于状态栏高度；② 展示工具页期间被
+// 抢走 key 就夺回来（FLEXWindow.makeKeyWindow 会顺带记下 previousKeyWindow）。
+
+/// 当前场景顶部应该留出的高度：状态栏高度（含刘海），拿不到时退化为其它非 FLEX
+/// 窗口的顶部安全区。返回 0 表示宿主隐藏了状态栏且没有任何窗口留过顶部。
+static CGFloat FLEXingRequiredTopSafeInsetForFLEXWindow(UIWindow *window) {
+    // 查询别的窗口 safeAreaInsets 可能触发一轮布局（进而回到 FLEX 窗口的
+    // safeAreaInsets）：加一道重入闸，避免无限递归。
+    static BOOL computing = NO;
+    if (computing) return 0;
+    computing = YES;
+    CGFloat top = 0;
+    if (@available(iOS 13.0, *)) {
+        UIStatusBarManager *statusBar = window.windowScene.statusBarManager;
+        if (statusBar && !statusBar.statusBarHidden) {
+            top = CGRectGetHeight(statusBar.statusBarFrame);
+        }
+    } else {
+        top = CGRectGetHeight(UIApplication.sharedApplication.statusBarFrame);
+    }
+    if (top < 0.5) {
+        for (UIWindow *other in UIApplication.sharedApplication.windows) {
+            if (other == window || other.hidden || other.alpha < 0.01) continue;
+            if (FLEXingIsFLEXWindow(other)) continue;
+            top = MAX(top, other.safeAreaInsets.top);
+        }
+    }
+    computing = NO;
+    return top;
+}
+
+/// 真机定位用：FLEX 窗口的 key 归属 / 顶部安全区 / 是否展示工具页写进 trace。
+/// 只在状态变化时记一条，避免窗口频繁切换时刷爆日志。
+static void FLEXingTraceFLEXWindowState(NSString *event) {
+    UIWindow *flexWindow = FLEXingCurrentFLEXWindow();
+    if (!flexWindow) return;
+    NSString *detail = [NSString stringWithFormat:@"key=%@ top=%.1f level=%.0f presented=%@",
+        flexWindow.isKeyWindow ? @"YES" : @"NO",
+        (double)flexWindow.safeAreaInsets.top,
+        (double)flexWindow.windowLevel,
+        flexWindow.rootViewController.presentedViewController ? @"YES" : @"NO"];
+    static NSString *lastDetail = nil;
+    static CFAbsoluteTime lastTime = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastDetail && [lastDetail isEqualToString:detail] && now - lastTime < 3.0) return;
+    lastDetail = detail;
+    lastTime = now;
+    FLEXingTraceLaunch(event, detail);
+}
+
+/// 宿主 App 的窗口成为 key 时：面板正在展示工具页就抢回 key。
+/// 只显示工具栏时不打扰宿主输入，这与 FLEX 自己 presentViewController 的做法一致。
+static void FLEXingReclaimKeyForFLEXIfNeeded(UIWindow *newKeyWindow) {
+    static BOOL reclaiming = NO;
+    static CFAbsoluteTime lastReclaim = 0;
+    if (reclaiming || !newKeyWindow) return;
+
+    UIWindow *flexWindow = FLEXingCurrentFLEXWindow();
+    if (!flexWindow || flexWindow == newKeyWindow) return;
+    if (!flexWindow.rootViewController.presentedViewController) return;
+    if (flexWindow.isKeyWindow) return;
+    // 比 FLEX 还高的浮层（alert / 键盘 / 系统弹窗）是用户正在交互的对象，不抢。
+    if (newKeyWindow.windowLevel >= flexWindow.windowLevel) return;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // 宿主反复 makeKeyAndVisible（开屏 / 浮层重试）时按 0.5s 去抖，避免打乒乓。
+    if (now - lastReclaim < 0.5) return;
+
+    reclaiming = YES;
+    lastReclaim = now;
+    [flexWindow makeKeyWindow];
+    reclaiming = NO;
+    FLEXingTraceFLEXWindowState(@"flex.key.reclaim");
+}
+
 %group FLEXingUI
 %hook UIWindow
 - (BOOL)_shouldCreateContextAsSecure {
@@ -430,9 +543,16 @@ static void FLEXingDemoteLaunchAdWindowsAboveFLEX(void) {
         });
         // 面板先出现、广告后出现时（或广告窗口已经存在）统一压一次。
         FLEXingDemoteLaunchAdWindowsAboveFLEX();
+        FLEXingTraceFLEXWindowState(@"flex.key.owned");
     } else {
         // 广告窗口自己成为 key：把它压到 FLEX 之下，避免盖住功能栏。
         FLEXingDemoteLaunchAdWindowAboveFLEX(self);
+        // 宿主窗口抢走 key 后 FLEX 窗口顶部安全区会退化成 0（导航栏压到状态栏下），
+        // 正在展示工具页时把 key 夺回来。
+        if (FLEXingCurrentFLEXWindow() && FLEXingCurrentFLEXWindow() != self) {
+            FLEXingTraceFLEXWindowState(@"flex.key.stolen");
+        }
+        FLEXingReclaimKeyForFLEXIfNeeded(self);
     }
 
     FLEXingAttachEntryGestureToWindowIfNeeded(self);
@@ -456,6 +576,7 @@ static void FLEXingDemoteLaunchAdWindowsAboveFLEX(void) {
     if (FLEXingIsFLEXWindow(self)) {
         gFLEXingFLEXWindow = self;
         FLEXingDemoteLaunchAdWindowsAboveFLEX();
+        FLEXingTraceFLEXWindowState(@"flex.window.shown");
     } else {
         FLEXingDemoteLaunchAdWindowAboveFLEX(self);
     }
@@ -1113,6 +1234,84 @@ static void FLEXingInstallExplorerFilterHook(void) {
                                         (IMP)FLEXingExplorerMakeSectionsHook, "@@:",
                                         &gFLEXingOrigExplorerMakeSections);
         HBLogInfo(@"[FlexPatch] 已挂载类详情「全部 / 方法」筛选");
+    });
+}
+
+// ─── FLEX 窗口：顶部安全区兜底 / 被抢 key 后夺回 ─────────────────────────────
+static IMP gFLEXingOrigFLEXWindowSafeAreaInsets = NULL;
+static IMP gFLEXingOrigFLEXWindowCanBecomeKey = NULL;
+static IMP gFLEXingOrigFLEXWindowPrivateCanBecomeKey = NULL;
+
+static UIEdgeInsets FLEXingFLEXWindowSafeAreaInsetsHook(id self, SEL _cmd) {
+    UIEdgeInsets insets = gFLEXingOrigFLEXWindowSafeAreaInsets
+        ? ((UIEdgeInsets (*)(id, SEL))gFLEXingOrigFLEXWindowSafeAreaInsets)(self, _cmd)
+        : UIEdgeInsetsZero;
+    // 正常情况（FLEX 窗口是 key）顶部已经有状态栏高度，直接返回，布局热路径零开销。
+    if (insets.top >= 20.0) return insets;
+
+    CGFloat required = FLEXingRequiredTopSafeInsetForFLEXWindow((UIWindow *)self);
+    if (required <= insets.top + 0.5) return insets;
+
+    CGFloat original = insets.top;
+    insets.top = required;
+    static CGFloat lastOriginal = -1;
+    if (lastOriginal < 0 || original < lastOriginal - 0.5 || original > lastOriginal + 0.5) {
+        lastOriginal = original;
+        FLEXingTraceLaunch(@"flex.safearea.fixed",
+            [NSString stringWithFormat:@"top=%.1f→%.1f key=%@ level=%.0f",
+                (double)original, (double)required,
+                [(UIWindow *)self isKeyWindow] ? @"YES" : @"NO",
+                (double)((UIWindow *)self).windowLevel]);
+    }
+    return insets;
+}
+
+static BOOL FLEXingFLEXWindowCanBecomeKeyHook(id self, SEL _cmd) {
+    UIWindow *window = (UIWindow *)self;
+    // 展示工具页期间必须允许成为 key：宿主抢走 key 后 FLEXWindow.resignKeyWindow
+    // 会清空 previousKeyWindow，delegate 的判定随之变成 NO，之后再也夺不回 key。
+    if (!window.isHidden && window.rootViewController.presentedViewController) return YES;
+    return gFLEXingOrigFLEXWindowCanBecomeKey
+        ? ((BOOL (*)(id, SEL))gFLEXingOrigFLEXWindowCanBecomeKey)(self, _cmd) : YES;
+}
+
+static BOOL FLEXingFLEXWindowPrivateCanBecomeKeyHook(id self, SEL _cmd) {
+    UIWindow *window = (UIWindow *)self;
+    if (!window.isHidden && window.rootViewController.presentedViewController) return YES;
+    return gFLEXingOrigFLEXWindowPrivateCanBecomeKey
+        ? ((BOOL (*)(id, SEL))gFLEXingOrigFLEXWindowPrivateCanBecomeKey)(self, _cmd) : YES;
+}
+
+static void FLEXingInstallFLEXWindowLayoutHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class flexWindowClass = objc_getClass("FLEXWindow");
+        if (!flexWindowClass) {
+            HBLogInfo(@"[FlexPatch] FLEXWindow 未找到，跳过面板顶部安全区修复");
+            return;
+        }
+
+        // FLEXWindow 在 +initialize 里用 class_addMethod 补 `_canAffectStatusBarAppearance` /
+        // `_canBecomeKeyWindow` 两个私有方法，先发一条消息把 +initialize 触发掉，
+        // 才能把这两个实现一起换掉。
+        [(id)flexWindowClass class];
+
+        Method safeArea = class_getInstanceMethod([UIWindow class], @selector(safeAreaInsets));
+        FLEXingReplaceOwnInstanceMethod(flexWindowClass, @selector(safeAreaInsets),
+                                        (IMP)FLEXingFLEXWindowSafeAreaInsetsHook,
+                                        safeArea ? method_getTypeEncoding(safeArea) : "{UIEdgeInsets=dddd}@:",
+                                        &gFLEXingOrigFLEXWindowSafeAreaInsets);
+
+        Method canBecomeKey = class_getInstanceMethod([UIWindow class], @selector(canBecomeKeyWindow));
+        const char *canBecomeKeyTypes = canBecomeKey ? method_getTypeEncoding(canBecomeKey) : "B@:";
+        FLEXingReplaceOwnInstanceMethod(flexWindowClass, @selector(canBecomeKeyWindow),
+                                        (IMP)FLEXingFLEXWindowCanBecomeKeyHook, canBecomeKeyTypes,
+                                        &gFLEXingOrigFLEXWindowCanBecomeKey);
+        FLEXingReplaceOwnInstanceMethod(flexWindowClass, NSSelectorFromString(@"_canBecomeKeyWindow"),
+                                        (IMP)FLEXingFLEXWindowPrivateCanBecomeKeyHook, canBecomeKeyTypes,
+                                        &gFLEXingOrigFLEXWindowPrivateCanBecomeKey);
+
+        HBLogInfo(@"[FlexPatch] 已挂载 FLEX 窗口顶部安全区修复");
     });
 }
 
