@@ -823,12 +823,18 @@ static BOOL FLEXingScoutLoadVisionClasses(Class *outHandler, Class *outRequest) 
 /// 全程 @try 兜住；OCR 每窗口每轮最多一次、进程内总次数有上限，命中首个严格文案即停。
 static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint) {
     if (!window || window.hidden || window.alpha <= 0.01) return NO;
-    // 截图 + OCR 开销大：整个冷启动窗口内最多跑 8 次，避免 33 轮定时器反复截图。
-    // 旧值 5 会在系统浮层窗口（UITextEffectsWindow 等）上被空跑耗尽，真正开屏窗口没机会。
+    // 截图 + OCR 开销大：整个冷启动窗口内最多跑 12 次，且两次之间至少隔 0.5 秒。
+    // 旧实现没有间隔又不区分失败帧：开屏刚挂出来还是空白帧时几轮就把次数烧光，
+    // 等真正出现跳过文案反而没 OCR 可用。摊到 10 秒窗口内，早/晚出现的开屏都能兜到。
     static NSInteger ocrRuns = 0;
-    if (ocrRuns >= 8) return NO;
+    static NSTimeInterval lastOcrAt = -10.0;
+    if (ocrRuns >= 12) return NO;
+    NSTimeInterval ocrNow = FLEXingProcessElapsedSinceLaunch();
+    if (ocrNow - lastOcrAt < 0.5) return NO;
     Class handlerCls = Nil, requestCls = Nil;
     if (!FLEXingScoutLoadVisionClasses(&handlerCls, &requestCls)) return NO;
+    lastOcrAt = ocrNow;
+    ocrRuns++;
 
     BOOL found = NO;
     @try {
@@ -842,7 +848,6 @@ static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint
         UIGraphicsEndImageContext();
         CGImageRef cg = snapshot.CGImage;
         if (!cg) return NO;
-        ocrRuns++;
         FLEXingTraceLaunch(@"adskip.ocr.run",
             [NSString stringWithFormat:@"%@ #%ld",
              NSStringFromClass(window.class) ?: @"?", (long)ocrRuns]);
@@ -1407,6 +1412,27 @@ static BOOL FLEXingScoutSplashStillActive(void) {
             [stack removeLastObject];
             visited++;
             if (v.hidden || v.alpha <= 0.01) continue;
+            // 铺满窗口 ≥70% 的广告 / 开屏类容器仍可见：即使没有可读文案，也说明开屏没结束。
+            // 旧实现只认 topVC / 窗口类名 / 倒计时文案，锚点恰好是会被倒计时刷新的临时视图时，
+            // validate 会把「锚点消失」误判成「广告已消失」并提前收尾 watcher，表现为
+            // 有时成功、有时没反应、有时快有时慢。
+            if (v != w) {
+                NSString *vcls = NSStringFromClass(v.class) ?: @"";
+                if (FLEXingScoutIsAdRelatedClassName(vcls) ||
+                    FLEXingLaunchAdTerminatorClassLooksLaunch(vcls)) {
+                    BOOL ancestorVisible = YES;
+                    UIView *p = v;
+                    while (p && p != w) {
+                        if (p.hidden || p.alpha <= 0.01) { ancestorVisible = NO; break; }
+                        p = p.superview;
+                    }
+                    if (ancestorVisible && w.bounds.size.width > 0 && w.bounds.size.height > 0) {
+                        CGRect r = [v convertRect:v.bounds toView:w];
+                        if (r.size.width >= w.bounds.size.width * 0.70 &&
+                            r.size.height >= w.bounds.size.height * 0.70) return YES;
+                    }
+                }
+            }
             NSString *t = FLEXingScoutTextFromView(v);
             if (t.length > 0) {
                 if (FLEXingScoutIsCountdownText(t)) countdown = YES;
@@ -1528,9 +1554,11 @@ static BOOL FLEXingScoutHasLaunchAdContext(void) {
     if (!app) return NO;
     for (UIWindow *w in app.windows) {
         if (w.hidden || w.alpha <= 0.01) continue;
-        NSString *cls = NSStringFromClass(w.class) ?: @"";
-        if ([cls hasPrefix:@"FLEX"]) continue;
-        if (w.windowLevel > UIWindowLevelNormal + 0.5) return YES;
+        // 系统输入 / 提示窗口（键盘、UITextEffectsWindow 等）层级高于 Normal 但绝不是开屏。
+        // 旧实现把它们当成「提升层级 = 有广告上下文」，导致 HasLaunchAdContext 整个进程
+        // 恒为 YES：记忆抢跑在开屏出现前就会拿首页右上角控件当跳过按钮点下去；
+        // pending 的「广告上下文消失」补偿判据也永远不成立。
+        if (FLEXingScoutIsSystemOverlayWindow(w)) continue;
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithArray:w.subviews];
         NSInteger visited = 0;
         while (stack.count > 0 && visited < 40) {
@@ -1652,8 +1680,10 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
     }];
     for (UIWindow *w in windows) {
         if (w.hidden || w.alpha <= 0.01) continue;
+        // 系统浮层窗口（UITextEffectsWindow 等）永远在屏上且覆盖全屏，不跳过的话
+        // 记忆坐标最先打到它们身上，命中任意普通视图都失败，抢跑永远无效。
+        if (FLEXingScoutIsSystemOverlayWindow(w)) continue;
         NSString *cls = NSStringFromClass(w.class) ?: @"";
-        if ([cls hasPrefix:@"FLEX"]) continue;
         CGPoint inWindow = CGPointMake(screen.x - w.frame.origin.x,
                                        screen.y - w.frame.origin.y);
         if (!CGRectContainsPoint(w.bounds, inWindow)) continue;
@@ -1661,7 +1691,22 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
         if (!hit || hit == w) continue;
         BOOL corner = FLEXingScoutIsSkipCornerView(hit, w);
         BOOL skipWord = FLEXingScoutTextContainsAdSkipWord(FLEXingScoutTextFromView(hit));
-        if (!corner && !skipWord) {
+        // 只凭「右上角小按钮几何」就点太宽：学习点落到首页右上角搜索 / 会员按钮时
+        // 也会命中 corner，点进去就是替用户乱点，还可能把 anchor 拖走让 watcher
+        // 误判广告消失。要求跳过文案，或所在窗口 / 命中祖先确实是广告 / 开屏类。
+        BOOL hitAdClass = NO;
+        UIView *cursorHit = hit;
+        NSInteger hitDepth = 0;
+        while (cursorHit && cursorHit != w && hitDepth++ < 4) {
+            NSString *hc = NSStringFromClass(cursorHit.class) ?: @"";
+            if (FLEXingScoutIsAdRelatedClassName(hc) ||
+                FLEXingScoutClassLooksLaunchRelated(hc)) { hitAdClass = YES; break; }
+            cursorHit = cursorHit.superview;
+        }
+        BOOL winsAd = w.windowLevel > UIWindowLevelNormal + 0.5 ||
+                      FLEXingScoutIsAdRelatedClassName(cls) ||
+                      FLEXingScoutClassLooksLaunchRelated(cls);
+        if (!skipWord && !(corner && (winsAd || hitAdClass))) {
             FLEXingTraceLaunch(@"adskip.learned.miss",
                 [NSString stringWithFormat:@"cls=%@ 不是跳过按钮形态，放弃抢跑",
                  NSStringFromClass(hit.class) ?: @"?"]);
