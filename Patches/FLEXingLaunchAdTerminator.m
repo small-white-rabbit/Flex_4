@@ -334,6 +334,16 @@ static NSArray<NSDictionary *> *FLEXingLATBuiltinSplashEntries(void) {
                           @"QXMAdSDK.QXMAdLoader", @"QMAppAd.YYAdLaunchBridge"]) {
         for (NSString *s in @[@"loadAd", @"loadAdData", @"loadSplashAd"]) add(c, s, 3);
     }
+    // 优量汇（GDT）：七猫这类聚合 App 会预加载开屏（GDTSplashAdPreloadManager），
+    // 冷启动只调展示入口。旧表只有 loadAd / loadAdAndShowInWindow: 等加载方法，
+    // 展示方法不在表里 → 广告照常出现，只能退到备用跳过的点击链；而优量汇跳过视图
+    // 是自绘 + 点击反作弊，逻辑点击经常无效，表现就是「只有优量汇的广告跳不过去」。
+    // 这些条目按名字精确探测，类/方法不在场直接跳过，零副作用。
+    for (NSString *c in @[@"GDTSplashAd", @"GDTSplashAdImp", @"GDTSplashMediator",
+                          @"GDTSplashAdPreloadManager", @"GDTSplashViewController"]) {
+        for (NSString *s in @[@"showAd", @"showAdInWindow:", @"showSplashAd",
+                              @"showView", @"loadSplash", @"show", @"showInWindow:"]) add(c, s, 3);
+    }
     return out;
 }
 
@@ -486,6 +496,30 @@ static void FLEXingLATMarkPending(NSArray<NSString *> *tiers) {
 
 #pragma mark - 安装 / 卸载
 
+// 第三方广告 SDK 可能是按需加载的动态 framework：S0 首次安装时类还没注册，
+// 需要在启动早期几个时间点重试未装上的条目。只走 objc_getClass +
+// class_copyMethodList（不触发消息转发 / +initialize 抢跑），且已装条目由
+// FLEXingLATInstalledKeys 去重；teardown 后不再装钩。
+static BOOL gLATRetryCancelled = NO;
+static void FLEXingLATScheduleEntryRetry(NSArray<NSDictionary *> *pending, NSInteger attempt) {
+    if (gLATRetryCancelled || gLATS0Disabled || attempt >= 4 || pending.count == 0) return;
+    const NSTimeInterval delays[4] = {0.4, 1.2, 2.5, 4.0};
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[attempt] * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gLATRetryCancelled || gLATS0Disabled) return;
+        NSMutableArray<NSDictionary *> *left = [NSMutableArray array];
+        for (NSDictionary *e in pending) {
+            if (!FLEXingLATInstallEntry(e, @"S0.retry")) [left addObject:e];
+        }
+        if (left.count) {
+            FLEXingLATNote(@"launchterm.s0.retry",
+                [NSString stringWithFormat:@"第 %ld 次重试，仍缺 %lu 条", (long)(attempt + 1),
+                 (unsigned long)left.count]);
+            FLEXingLATScheduleEntryRetry(left, attempt + 1);
+        }
+    });
+}
+
 void FLEXingLaunchAdTerminatorInstallForBundle(NSString *bundleID) {
     if (bundleID.length == 0) return;
     if (!NSThread.isMainThread) {
@@ -494,15 +528,21 @@ void FLEXingLaunchAdTerminatorInstallForBundle(NSString *bundleID) {
     }
     static BOOL downgradeChecked = NO;
     if (!downgradeChecked) { downgradeChecked = YES; FLEXingLATApplyDowngrade(); }
+    gLATRetryCancelled = NO;
 
     NSMutableArray<NSString *> *armed = [NSMutableArray array];
     if (!gLATS0Disabled) {
         NSMutableArray *entries = [NSMutableArray arrayWithArray:FLEXingLATBuiltinSplashEntries()];
         [entries addObjectsFromArray:FLEXingExternalLexiconSplashEntriesForBundle(bundleID)];
         NSInteger n = 0;
-        for (NSDictionary *e in entries) if (FLEXingLATInstallEntry(e, @"S0")) n++;
+        NSMutableArray<NSDictionary *> *pending = [NSMutableArray array];
+        for (NSDictionary *e in entries) {
+            if (FLEXingLATInstallEntry(e, @"S0")) n++;
+            else [pending addObject:e];
+        }
         gLATS0Installed += n;
         if (gLATS0Installed > 0) [armed addObject:@"s0"];
+        if (pending.count) FLEXingLATScheduleEntryRetry(pending, 0);
     }
     if (!gLATStrongDisabled) {
         NSInteger n = 0;
@@ -544,6 +584,7 @@ void FLEXingLaunchAdTerminatorTeardown(void) {
         return;
     }
     FLEXingLATRestore(NO);
+    gLATRetryCancelled = YES;
     gLATTimerArmed = NO;
     gLATS0Installed = 0;
     gLATStrongInstalled = 0;
