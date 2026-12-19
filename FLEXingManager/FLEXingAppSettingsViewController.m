@@ -13,6 +13,8 @@
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingHitStats.h"
+#import "../Patches/FLEXingRuleAudit.h"
+#import "FLEXingRuleCleanupViewController.h"
 
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
@@ -41,11 +43,12 @@ static NSString *FLEXingTargetAppShortVersion(NSString *bundleIdentifier) {
     return [fallback isKindOfClass:NSString.class] && fallback.length > 0 ? fallback : nil;
 }
 
-// 分区顺序：基本控制 → Hook/加载 → 规则 → 备注。
+// 分区顺序：基本控制 → Hook/加载 → 规则清理 → 规则 → 备注。
 // Hook 引擎与加载时机决定规则如何生效，所以放在规则列表上方。
 typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     FLEXingAppSettingsSectionControl = 0,
     FLEXingAppSettingsSectionLaunch,
+    FLEXingAppSettingsSectionRuleCleanup,
     FLEXingAppSettingsSectionRules,
     FLEXingAppSettingsSectionNotes,
 };
@@ -250,6 +253,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                   versionReview:[self.versionReviewRuleIDs containsObject:rule.ruleUUID]
                         editing:self.tableView.isEditing];
     }
+    [self refreshRuleCleanupRowIfNeeded];
 }
 
 #pragma mark - 自动保存
@@ -556,6 +560,52 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 }
 
+/// 「清理未成功规则」入口的候选数：重复规则 + 装不上 + 等待中 + 未上报。
+/// 与清理页的默认勾选口径一致（已装载·待触发不算失败，不计入）。
+- (NSUInteger)ruleCleanupCandidateCount {
+    if (self.rules.count == 0 || self.hitStatsByBundle == nil) return 0;
+    NSSet<NSString *> *duplicateExtras = FLEXingRuleDuplicateExtraUUIDs(self.rules);
+    NSUInteger count = 0;
+    for (FLEXingRule *rule in self.rules) {
+        if (!rule.enabled) continue;
+        if ([duplicateExtras containsObject:rule.ruleUUID]) { count++; continue; }
+        FLEXingRuleInstallOutcome outcome = FLEXingRuleAuditInstallOutcomeForStatus(rule.installStatus);
+        if (outcome == FLEXingRuleInstallOutcomeFailed ||
+            outcome == FLEXingRuleInstallOutcomeWaiting ||
+            outcome == FLEXingRuleInstallOutcomeUnknown) {
+            count++;
+        }
+    }
+    return count;
+}
+
+- (NSString *)ruleCleanupRowDetailText {
+    if (self.rules.count == 0) return @"暂无规则";
+    if (self.hitStatsByBundle == nil) return @"正在读取安装状态…";
+    NSUInteger count = [self ruleCleanupCandidateCount];
+    return count > 0 ? [NSString stringWithFormat:@"可清理 %lu 条", (unsigned long)count]
+                     : @"暂无未成功规则";
+}
+
+- (void)configureRuleCleanupCell:(UITableViewCell *)cell {
+    BOOL ready = (self.rules.count > 0 && self.hitStatsByBundle != nil);
+    NSUInteger count = ready ? [self ruleCleanupCandidateCount] : 0;
+    cell.textLabel.text = @"清理未成功规则";
+    cell.textLabel.textColor = ready ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
+    cell.detailTextLabel.text = [self ruleCleanupRowDetailText];
+    cell.detailTextLabel.textColor = count > 0 ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
+    cell.accessoryType = ready ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    cell.selectionStyle = ready ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+}
+
+- (void)refreshRuleCleanupRowIfNeeded {
+    NSIndexPath *indexPath = [NSIndexPath indexPathForRow:0
+                                              inSection:FLEXingAppSettingsSectionRuleCleanup];
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+    if (!cell) return;
+    [self configureRuleCleanupCell:cell];
+}
+
 /// 命中统计跨进程读取要扫全部 App 容器，放后台；读完后只刷新可见规则行。
 - (void)loadHitStatsIfNeeded {
     if (self.hitStatsByBundle || self.loadingHitStats) return;
@@ -589,6 +639,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
                                 versionReview:[strongSelf.versionReviewRuleIDs containsObject:rule.ruleUUID]
                                       editing:strongSelf.tableView.isEditing];
             }
+            [strongSelf refreshRuleCleanupRowIfNeeded];
         });
     });
 }
@@ -906,7 +957,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -916,6 +967,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             // 0 引擎 / 1 加载时机 / 2 备用跳过（开启即自动学习）/ 3 列表占位自愈
             return 4;
         }
+        case FLEXingAppSettingsSectionRuleCleanup: return 1;
         case FLEXingAppSettingsSectionRules:   return MAX(self.rules.count, (NSUInteger)1);
         case FLEXingAppSettingsSectionNotes:   return 1;
         default: return 0;
@@ -926,6 +978,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     switch (section) {
         case FLEXingAppSettingsSectionControl: return @"基本控制";
         case FLEXingAppSettingsSectionLaunch:  return @"Hook 与加载";
+        case FLEXingAppSettingsSectionRuleCleanup: return @"规则清理";
         case FLEXingAppSettingsSectionRules: {
             if (self.rules.count == 0) return @"规则";
             if (self.versionReviewRuleIDs.count > 0) {
@@ -1039,6 +1092,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             self.placeholderHealSwitch.on = self.cachedHealEffectiveOn;
             cell.accessoryView = self.placeholderHealSwitch;
         }
+        return cell;
+    }
+
+    if (indexPath.section == FLEXingAppSettingsSectionRuleCleanup) {
+        [self configureRuleCleanupCell:cell];
         return cell;
     }
 
@@ -1198,12 +1256,37 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
            indexPath.row < (NSInteger)self.rules.count;
 }
 
+- (void)openRuleCleanupPage {
+    if (self.rules.count == 0) {
+        [self showAlertWithTitle:@"暂无可清理的规则"
+                         message:@"当前 App 还没有本地规则。"];
+        return;
+    }
+    if (self.hitStatsByBundle == nil) {
+        [self loadHitStatsIfNeeded];
+        [self showAlertWithTitle:@"正在读取安装状态"
+                         message:@"需要先读取目标 App 上报的装载状态，请稍候再点一次。"];
+        return;
+    }
+    NSString *bundleID = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
+    NSString *appName = self.applicationInfo[FLEXingAppNameKey] ?: self.title;
+    FLEXingRuleCleanupViewController *cleanup =
+        [[FLEXingRuleCleanupViewController alloc] initWithBundleID:bundleID
+                                                           appName:appName
+                                                             rules:self.rules];
+    [self.navigationController pushViewController:cleanup animated:YES];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (tableView.isEditing) {
         [self updateBatchButtonsState];
         return;
     }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == FLEXingAppSettingsSectionRuleCleanup) {
+        [self openRuleCleanupPage];
+        return;
+    }
     if (indexPath.section == FLEXingAppSettingsSectionLaunch && indexPath.row == 2) {
         [self showAlertWithTitle:@"启动广告备用跳过"
                          message:@"本 App 开关，没有全局总开关。\n\n开启后，冷启动 10 秒内跳过文字一出现就即时拦截，另有每 0.3 秒一次的兜底扫描；同时默认自动学习跳过按钮位置：\n· 位置几乎不变：记忆与识别交替（连续 3 次记忆后走 1 次识别核对）；\n· 位置隔几次变一次：按历史找 2~4 的周期并预测下一个位置；\n· 找不到规律：只用识别，不按记忆盲点。\n\n关闭开关会自动清除本 App 已学习的位置。不落盘为常驻规则。"];

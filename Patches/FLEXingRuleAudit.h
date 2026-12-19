@@ -90,6 +90,26 @@ BOOL FLEXingRuleAuditStatusIsInstalled(NSString * _Nullable status);
 BOOL FLEXingRuleAuditStatusIsWaiting(NSString * _Nullable status);
 BOOL FLEXingRuleAuditStatusIsFailure(NSString * _Nullable status);
 
+/// 安装结果归类（管理 App「清理未成功规则」按类别批量停用 / 删除）：
+///   Installed  已安装（installed / installedForward）
+///   Pending    已装载 · 待触发（pending；随本轮装载等待视图/调用触发，不算失败）
+///   Waiting    等待中（类未加载 / 等页面出现 / 需重启 / 未校验）
+///   Failed     装不上（方法不存在 / Hook 失败 / 签名不符 / 不支持等明确失败）
+///   Unknown    未上报（无状态：App 未运行过 / 规则未被本轮引擎装载）
+typedef NS_ENUM(NSInteger, FLEXingRuleInstallOutcome) {
+    FLEXingRuleInstallOutcomeInstalled = 0,
+    FLEXingRuleInstallOutcomePending,
+    FLEXingRuleInstallOutcomeWaiting,
+    FLEXingRuleInstallOutcomeFailed,
+    FLEXingRuleInstallOutcomeUnknown,
+};
+FLEXingRuleInstallOutcome FLEXingRuleAuditInstallOutcomeForStatus(NSString * _Nullable status);
+
+/// 同一 L1 方法（className + selector + isClassMethod）在引擎里只会安装第一条
+/// （幂等键不含动作/值）。这里返回「多余重复记录」的 ruleUUID 集合：
+/// 每组保留已安装的那条（没有则保留列表第一条），其余视为重复待清理。
+FOUNDATION_EXPORT NSSet<NSString *> *FLEXingRuleDuplicateExtraUUIDs(NSArray<FLEXingRule *> * _Nullable rules);
+
 /// 是否建议「待复查 / 停用」：跨 App 版本持续无效，或样本足够但无效占多数。
 /// 只做建议，不会自动修改规则；页面提供一键停用入口。
 BOOL FLEXingRuleAuditEntryShouldRetire(NSDictionary * _Nullable entry);

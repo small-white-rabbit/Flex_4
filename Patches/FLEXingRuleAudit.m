@@ -139,6 +139,46 @@ BOOL FLEXingRuleAuditStatusIsFailure(NSString *status) {
     return YES;
 }
 
+FLEXingRuleInstallOutcome FLEXingRuleAuditInstallOutcomeForStatus(NSString *status) {
+    if (![status isKindOfClass:[NSString class]] || status.length == 0)
+        return FLEXingRuleInstallOutcomeUnknown;
+    if (FLEXingRuleAuditStatusIsInstalled(status)) return FLEXingRuleInstallOutcomeInstalled;
+    if ([status isEqualToString:@"pending"]) return FLEXingRuleInstallOutcomePending;
+    if (FLEXingRuleAuditStatusIsWaiting(status)) return FLEXingRuleInstallOutcomeWaiting;
+    if ([status isEqualToString:@"disabled"]) return FLEXingRuleInstallOutcomeUnknown;
+    if (FLEXingRuleAuditStatusIsFailure(status)) return FLEXingRuleInstallOutcomeFailed;
+    return FLEXingRuleInstallOutcomeUnknown;
+}
+
+NSSet<NSString *> *FLEXingRuleDuplicateExtraUUIDs(NSArray<FLEXingRule *> *rules) {
+    NSMutableDictionary<NSString *, NSMutableArray<FLEXingRule *> *> *groups = [NSMutableDictionary dictionary];
+    for (FLEXingRule *rule in rules ?: @[]) {
+        if (!rule.enabled || rule.layer != FLEXingRuleLayerL1) continue;
+        if (rule.ruleUUID.length == 0) continue;
+        NSString *key = [NSString stringWithFormat:@"%d|%@|%@",
+                         rule.isClassMethod ? 1 : 0,
+                         rule.className ?: @"", rule.selector ?: @""];
+        NSMutableArray<FLEXingRule *> *group = groups[key];
+        if (!group) {
+            group = [NSMutableArray array];
+            groups[key] = group;
+        }
+        [group addObject:rule];
+    }
+    NSMutableSet<NSString *> *extras = [NSMutableSet set];
+    for (NSArray<FLEXingRule *> *group in groups.allValues) {
+        if (group.count <= 1) continue;
+        FLEXingRule *keeper = group.firstObject;
+        for (FLEXingRule *rule in group) {
+            if (FLEXingRuleAuditStatusIsInstalled(rule.installStatus)) { keeper = rule; break; }
+        }
+        for (FLEXingRule *rule in group) {
+            if (rule != keeper) [extras addObject:rule.ruleUUID];
+        }
+    }
+    return [extras copy];
+}
+
 /// 注入状态短词：规则检查列表第二行与徽标都用它，避免只看到「未判定」却不知道
 /// 规则到底有没有被装进目标 App。
 NSString *FLEXingRuleAuditInstallStatusShortText(NSString *status, BOOL enabled) {
