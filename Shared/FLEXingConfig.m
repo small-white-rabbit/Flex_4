@@ -181,21 +181,26 @@ static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
     return formatter;
 }
 
-// 追加写之前检查文件大小：trace 只追加不裁剪会无限增长，长期使用后诊断页读取变慢。
-// 超过 512KB 时保留最后 200KB，避免丢掉最近的启动现场。
-// 2.3.61：改为**按行边界**裁剪并写一条 `trace.trimmed` 标记行。旧实现按字节截断，
-// 会把某行切成半行、把某次启动的 `ctor.reached` 裁掉，读取侧只能把后面的
-// `launch.summary` 当成孤儿或错挂到上一次启动；现在先丢弃第一个换行前的半行，
-// 并在新文件开头记录丢弃字节数，读侧可识别「这里有历史被裁掉」。
+// 2.3.63：trace 按「记录条数」封顶，防止文件随启动次数持续增长。
+// 之前只在超过 512KB 时按字节裁到 200KB：小设备/长期使用前会在 0~512KB 之间无界增长，
+// 且裁剪只按体积不按条数，单次启动（10~20 行）能保留多少历史不可控。
+// 现在：默认保留最近 FLEXingLaunchTraceMaxLines 行（约 25 次冷启动），硬上限 256KB；
+// 每次追加前只读文件尾部窗口做行数判定（通常 <100KB，一次 read），未超限零改动返回；
+// 超限时按整行边界保留最后 N 行，文件开头写一条 `trace.trimmed` 标记行（含丢弃/保留
+// 的行数与字节数），读侧跳过该标记不当作启动步骤。
+static const NSUInteger FLEXingLaunchTraceMaxLines = 400;    // 触发阈值：超过即裁剪
+static const NSUInteger FLEXingLaunchTraceKeepLines = 300;   // 触发后保留：留 100 行余量，避免每次追加都重写
+static const off_t FLEXingLaunchTraceMaxBytes = 256 * 1024;
+
 static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
     if (!fsPath) return;
     struct stat st;
     if (stat(fsPath, &st) != 0) return;
-    const off_t maxSize = 512 * 1024;
-    const off_t keepSize = 200 * 1024;
-    if (st.st_size <= maxSize) return;
+    if (st.st_size <= 0) return;
 
-    off_t start = st.st_size > keepSize ? st.st_size - keepSize : 0;
+    // 只读尾部窗口（最多 256KB）：包含全部历史或至少覆盖保留行数。
+    const size_t window = 256 * 1024;
+    off_t start = st.st_size > (off_t)window ? st.st_size - (off_t)window : 0;
     int readFD = open(fsPath, O_RDONLY);
     if (readFD < 0) return;
     if (lseek(readFD, start, SEEK_SET) == (off_t)-1) {
@@ -215,19 +220,59 @@ static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
         total += (size_t)n;
     }
     close(readFD);
+    if (total == 0) {
+        free(buffer);
+        return;
+    }
 
-    // 丢弃从中间读起的半行：找到第一个换行，从它后面开始保留。
-    size_t contentStart = 0;
-    while (contentStart < total && buffer[contentStart] != '\n') contentStart++;
-    if (contentStart < total) contentStart++;   // 跳过换行本身
-    size_t keptBytes = contentStart < total ? total - contentStart : 0;
+    // 统计窗口内的换行数（末尾无换行的半行按最后一行计）。
+    size_t lineCount = 0;
+    for (size_t i = 0; i < total; i++) {
+        if (buffer[i] == '\n') lineCount++;
+    }
+    if (total > 0 && buffer[total - 1] != '\n') lineCount++;
+
+    BOOL overBytes = st.st_size > FLEXingLaunchTraceMaxBytes;
+    BOOL overLines = (start > 0) || lineCount > FLEXingLaunchTraceMaxLines;
+    if (!overBytes && !overLines) {
+        free(buffer);
+        return;
+    }
+
+    // 从末尾倒着数 KeepLines 个换行，确定保留区起点（保证从整行开始）；
+    // 留出 MaxLines - KeepLines 的余量，裁剪后要再积累 100 行才会触发下一次重写。
+    size_t keepStart = 0;
+    if (overLines && lineCount > FLEXingLaunchTraceMaxLines) {
+        size_t seen = 0;
+        size_t i = total;
+        while (i > 0) {
+            i--;
+            if (buffer[i] == '\n') {
+                if (seen == FLEXingLaunchTraceKeepLines) {
+                    keepStart = i + 1;
+                    break;
+                }
+                seen++;
+            }
+        }
+    }
+    // 末尾无换行时上面的计数会把最后半行多算一行，这里不需要额外修正：宁可多留一行。
+    if (keepStart >= total) keepStart = total;
+
+    size_t droppedLines = 0;
+    for (size_t i = 0; i < keepStart; i++) {
+        if (buffer[i] == '\n') droppedLines++;
+    }
+    size_t keptLines = lineCount > droppedLines ? lineCount - droppedLines : 0;
+    size_t keptBytes = total - keepStart;
 
     NSString *marker = [NSString stringWithFormat:
-        @"%@ | pid=%d | bundle=%@ | proc=%@ | trace.trimmed | droppedBytes=%lld keptBytes=%zu\n",
+        @"%@ | pid=%d | bundle=%@ | proc=%@ | trace.trimmed | droppedLines=%zu keptLines=%zu droppedBytes=%lld keptBytes=%zu\n",
         [FLEXingLaunchTraceFormatter() stringFromDate:[NSDate date]],
         getpid(),
         NSBundle.mainBundle.bundleIdentifier ?: @"(none)",
         NSProcessInfo.processInfo.processName ?: @"(none)",
+        droppedLines, keptLines,
         (long long)(st.st_size - (off_t)keptBytes), keptBytes];
     const char *markerBytes = marker.UTF8String;
 
@@ -245,7 +290,7 @@ static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
             }
         }
         if (markerOK && keptBytes > 0) {
-            size_t offset = contentStart;
+            size_t offset = keepStart;
             while (offset < total) {
                 ssize_t n = write(writeFD, buffer + offset, total - offset);
                 if (n <= 0) break;
@@ -542,29 +587,34 @@ NSString *FLEXingLaunchTraceWriteTestReport(void) {
     NSMutableString *report = [NSMutableString string];
     NSFileManager *fileManager = [NSFileManager defaultManager];
 
-    [report appendFormat:@"当前进程：%@ (pid=%d) 诊断 trace=恒开（2.3.62 起忽略历史开关）\n",
+    [report appendFormat:@"管理 App：%@ (pid=%d) · trace 记录=恒开\n",
      NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid()];
+    [report appendFormat:@"单文件上限：%lu 行 / %lldKB；超出后按行裁剪保留最近 %lu 行并写 trace.trimmed 标记\n",
+     (unsigned long)FLEXingLaunchTraceMaxLines, (long long)(FLEXingLaunchTraceMaxBytes / 1024),
+     (unsigned long)FLEXingLaunchTraceKeepLines];
 
+    // 写入自检：这里只测管理 App 自己的落盘路径，不读文件内容（不存在的路径不再打印
+    // 噪音式的「读错误=no such file」），用 stat 拿大小。
+    [report appendString:@"\n【写入路径自检（仅管理 App 自身进程，不代表目标 App）】\n"];
     for (NSString *path in FLEXingLaunchTraceWritePaths()) {
         if (path.length == 0) {
-            [report appendString:@"· (路径解析为空)\n"];
+            [report appendString:@"  · (路径解析为空)\n"];
             continue;
         }
         BOOL exists = [fileManager fileExistsAtPath:path];
-        NSError *readError = nil;
-        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&readError];
+        NSDictionary *attributes = exists ? [fileManager attributesOfItemAtPath:path error:nil] : nil;
+        unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
         int failure = 0;
         BOOL writable = FLEXingTestLaunchTraceWritable(path, &failure);
-        [report appendFormat:@"· %@\n    存在=%@ 现有字节=%lu 可写=%@",
-         path, exists ? @"YES" : @"NO", (unsigned long)data.length,
-         writable ? @"YES" : @"NO"];
-        if (!writable) {
-            [report appendFormat:@" errno=%d (%s)", failure, strerror(failure)];
+        NSString *state = nil;
+        if (exists) {
+            state = writable ? @"可写" : [NSString stringWithFormat:@"不可写 errno=%d (%s)", failure, strerror(failure)];
+        } else {
+            state = writable ? @"不存在（可新建）" : [NSString stringWithFormat:@"不存在且不可新建 errno=%d (%s)", failure, strerror(failure)];
         }
-        if (readError) {
-            [report appendFormat:@" 读错误=%@", readError.localizedDescription];
-        }
-        [report appendString:@"\n"];
+        [report appendFormat:@"  %@", path];
+        if (exists) [report appendFormat:@" · %lluB", size];
+        [report appendFormat:@"\n    → %@\n", state];
     }
 
 #ifdef FLEXING_MANAGER_APP
@@ -574,19 +624,21 @@ NSString *FLEXingLaunchTraceWriteTestReport(void) {
     for (NSString *prefPath in containerPrefPaths) {
         if ([fileManager fileExistsAtPath:prefPath]) existingContainerTraces++;
     }
-    [report appendFormat:@"\n容器发现：NSHomeDirectory=%@\n"
-     @"· 候选容器路径=%lu 个，其中已存在 trace 文件=%lu 个\n",
-     NSHomeDirectory(), (unsigned long)containerPrefPaths.count,
-     (unsigned long)existingContainerTraces];
+    [report appendFormat:@"\n【容器发现】候选容器 %lu 个 · 其中已有 trace 文件 %lu 个\n  NSHomeDirectory=%@\n",
+     (unsigned long)containerPrefPaths.count, (unsigned long)existingContainerTraces, NSHomeDirectory()];
 #endif
 
-    // 读侧候选：确认管理 App 到底能从哪里读到内容。
-    [report appendString:@"\n读侧候选（仅列出实际存在 trace 的文件）：\n"];
+    // 读侧实际可读到的文件（只 stat，不读内容，页面上另有清单）。
+    NSUInteger readableFiles = 0;
+    unsigned long long readableBytes = 0;
     for (NSString *path in FLEXingLaunchTraceCandidatePaths()) {
         if (![fileManager fileExistsAtPath:path]) continue;
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        [report appendFormat:@"· %@ → %lu bytes\n", path, (unsigned long)data.length];
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:path error:nil];
+        readableFiles++;
+        readableBytes += [attributes[NSFileSize] unsignedLongLongValue];
     }
+    [report appendFormat:@"\n【读侧】可读到的 trace 文件 %lu 个 · 合计 %lluB\n",
+     (unsigned long)readableFiles, readableBytes];
     return report;
 }
 

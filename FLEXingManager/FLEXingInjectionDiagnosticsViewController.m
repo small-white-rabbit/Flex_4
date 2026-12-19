@@ -220,6 +220,8 @@ static NSArray<NSDictionary *> *FLEXingDiagBuildSessions(NSArray<NSString *> *sn
             if (!row) continue;
             NSString *event = row[@"event"] ?: @"";
             NSString *detail = row[@"detail"] ?: @"";
+            // 2.3.63：裁剪标记行不是启动步骤，也不归属任何一次启动会话
+            if ([event isEqualToString:@"trace.trimmed"]) continue;
             NSString *lineKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@",
                                  row[@"bundle"] ?: @"", row[@"time"] ?: @"", row[@"pid"] ?: @"", event, detail];
             if ([seenLines containsObject:lineKey]) continue;   // 同一行被重复读到
@@ -584,22 +586,92 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *report = FLEXingLaunchTraceWriteTestReport() ?: @"（自检不可用）";
         NSArray<NSString *> *snippets = FLEXingLaunchTraceFileSnippets();
+        NSInteger sessionCount = (NSInteger)FLEXingDiagFinalizeSessions(FLEXingDiagBuildSessions(snippets)).count;
+
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSCharacterSet *newlines = [NSCharacterSet newlineCharacterSet];
+        NSMutableArray<NSDictionary *> *files = [NSMutableArray array];
+        unsigned long long totalSize = 0;
+        for (NSString *snippet in snippets) {
+            if (![snippet isKindOfClass:NSString.class]) continue;
+            NSString *path = @"(未知路径)";
+            NSString *body = snippet;
+            NSRange headerEnd = [snippet rangeOfString:@" ---\n"];
+            if ([snippet hasPrefix:@"--- "] && headerEnd.location != NSNotFound) {
+                path = [snippet substringWithRange:NSMakeRange(4, headerEnd.location - 4)];
+                body = [snippet substringFromIndex:NSMaxRange(headerEnd)];
+            }
+            NSDictionary *attributes = [fileManager attributesOfItemAtPath:path error:nil];
+            unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
+            totalSize += size;
+            NSDate *modified = [attributes[NSFileModificationDate] isKindOfClass:NSDate.class]
+                ? attributes[NSFileModificationDate] : [NSDate distantPast];
+            [files addObject:@{
+                @"path": path,
+                @"body": body ?: @"",
+                @"size": @(size),
+                @"modified": modified,
+            }];
+        }
+        [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [b[@"modified"] compare:a[@"modified"]];
+        }];
+
+        NSDateFormatter *formatter = [NSDateFormatter new];
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+
         NSMutableString *out = [NSMutableString string];
-        [out appendString:@"═══ 写入路径自检（管理 App 自身进程）═══\n"];
-        [out appendString:@"只测管理 App 自己的落盘路径，不代表目标 App；目标 trace 落在各 App 容器，本页从各容器枚举读取。\n"];
-        [out appendString:@"每条都「可写=NO」= 管理 App 落盘失败；目标 App 无记录请看各容器是否有 trace 文件。\n\n"];
+        [out appendFormat:@"刷新时间：%@\n", [formatter stringFromDate:[NSDate date]]];
+
+        [out appendString:@"\n【一、概览】\n"];
+        [out appendFormat:@"启动记录（识别出的启动会话）：%ld 条\n", (long)sessionCount];
+        [out appendFormat:@"trace 文件：%lu 个 · 合计 %.1f KB（每文件只读末尾 64KB 用于解析）\n",
+         (unsigned long)files.count, (double)totalSize / 1024.0];
+        [out appendString:@"启动 trace 恒开，无需开关；单文件超 400 行或 256KB 自动裁剪并保留最近 300 行。\n"];
+
+        [out appendString:@"\n【二、路径自检】\n"];
         [out appendString:report];
-        [out appendFormat:@"\n═══ 启动 trace 原始日志（各文件最近 64KB）═══\n"];
-        if (snippets.count == 0) {
-            [out appendString:@"（没有任何 trace 文件）\n"];
+
+        [out appendString:@"\n【三、trace 文件（按修改时间倒序）】\n"];
+        if (files.count == 0) {
+            [out appendString:@"（没有任何 trace 文件：目标 App 冷启动过才会产生）\n"];
         } else {
-            for (NSString *snippet in snippets) {
-                [out appendString:snippet];
-                if (![snippet hasSuffix:@"\n"]) [out appendString:@"\n"];
+            for (NSDictionary *file in files) {
+                [out appendFormat:@"· %@ · %.1f KB\n  %@\n",
+                 [formatter stringFromDate:file[@"modified"]],
+                 [file[@"size"] doubleValue] / 1024.0,
+                 file[@"path"]];
             }
         }
-        [out appendFormat:@"\n═══ 日志位置 ═══\n%@\n/tmp/com.github.devnoname120.flexing.launchtrace.log\n各 App 容器：Library/Preferences/com.github.devnoname120.flexing.launchtrace.log（兜底 tmp/）\n",
+
+        // 原始日志只展示最近 3 个文件的末尾 30 行：避免整屏倾泻，完整内容仍在各文件里。
+        [out appendString:@"\n【四、原始日志（最近 3 个文件 · 每个末尾 30 行）】\n"];
+        if (files.count == 0) {
+            [out appendString:@"（无）\n"];
+        }
+        NSUInteger shown = 0;
+        for (NSDictionary *file in files) {
+            if (shown >= 3) break;
+            NSArray<NSString *> *lines = [file[@"body"] componentsSeparatedByCharactersInSet:newlines];
+            NSMutableArray<NSString *> *nonEmpty = [NSMutableArray array];
+            for (NSString *line in lines) {
+                if (line.length) [nonEmpty addObject:line];
+            }
+            if (nonEmpty.count == 0) continue;
+            NSInteger take = (NSInteger)MIN((NSUInteger)30, nonEmpty.count);
+            [out appendFormat:@"--- %@（末尾 %ld 行）---\n", file[@"path"], (long)take];
+            for (NSInteger i = (NSInteger)nonEmpty.count - take; i < (NSInteger)nonEmpty.count; i++) {
+                [out appendFormat:@"%@\n", nonEmpty[(NSUInteger)i]];
+            }
+            shown++;
+        }
+        if (files.count > 3) {
+            [out appendFormat:@"\n（其余 %lu 个文件省略，完整日志见对应路径）\n", (unsigned long)(files.count - 3)];
+        }
+        [out appendFormat:@"\n【日志位置】\n共享路径：%@\n/tmp/com.github.devnoname120.flexing.launchtrace.log\n各 App 容器：Library/Preferences/com.github.devnoname120.flexing.launchtrace.log（兜底 tmp/）\n",
             FLEXingLaunchTracePath() ?: @"(未知)"];
+
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
@@ -837,7 +909,7 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     if (indexPath.section == troubleshootSection) {
         cell.textLabel.text = @"原始日志 / 写入路径自检";
         cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.detailTextLabel.text = @"查看各容器最近 64KB trace、路径自检与日志位置";
+        cell.detailTextLabel.text = @"概览、路径自检、trace 文件清单与最近原始日志";
         cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
