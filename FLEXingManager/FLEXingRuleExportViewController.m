@@ -35,6 +35,8 @@
 @property (nonatomic, copy) NSString *query;
 /// 默认 YES：导出全部本地规则
 @property (nonatomic) BOOL exportAll;
+/// gzip 压缩导出（.json.gz），默认 NO；规则字段与中文说明重复度高，压缩后通常只有 1/10。
+@property (nonatomic) BOOL compressExport;
 /// 「仅指定 App」模式下已勾选的 bundleID 集合；空串是合法的「未知应用」分组
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedBundleIDs;
 @property (nonatomic, strong) UISearchController *searchController;
@@ -52,6 +54,7 @@
         _appNames = @{};
         _query = @"";
         _exportAll = YES;
+        _compressExport = NO;
         _selectedBundleIDs = [NSMutableSet set];
     }
     return self;
@@ -253,7 +256,7 @@
 - (void)exportTapped {
     if (self.exportAll) {
         if (self.allRules.count == 0) return;
-        if (self.onExport) self.onExport(nil, nil, (NSInteger)self.allRules.count);
+        if (self.onExport) self.onExport(nil, nil, (NSInteger)self.allRules.count, self.compressExport);
         return;
     }
     NSArray<NSString *> *bundleIDs = [self orderedSelectedBundleIDs];
@@ -262,31 +265,40 @@
     if (count == 0) return;
     NSString *appName = bundleIDs.count == 1
         ? [self displayNameForBundle:bundleIDs.firstObject] : nil;
-    if (self.onExport) self.onExport(bundleIDs, appName, (NSInteger)count);
+    if (self.onExport) self.onExport(bundleIDs, appName, (NSInteger)count, self.compressExport);
+}
+
+- (void)compressSwitchChanged:(UISwitch *)sender {
+    self.compressExport = sender.isOn;
 }
 
 #pragma mark - Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    // 「全部」时不需要 App 列表，选择框保持最简。
-    return self.exportAll ? 1 : 2;
+    // 0 导出范围 / 1 导出选项 / 2 选择 App（「全部」时不需要 App 列表）。
+    return self.exportAll ? 2 : 3;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 2;
+    if (section == 1) return 1;
     return self.filteredGroups.count > 0 ? (NSInteger)self.filteredGroups.count : 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"导出范围";
+    if (section == 1) return @"导出选项";
     return @"选择 App（仅含已有本地规则的 App，可多选）";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return [NSString stringWithFormat:
-                @"共 %lu 条本地规则，分布在 %lu 个 App。导出内容仍是 JSON 顶层规则数组，与「从文件导入规则」完全兼容，可原样导回。",
+                @"共 %lu 条本地规则，分布在 %lu 个 App。导出为紧凑 JSON 顶层规则数组（省略默认字段，导入端自动补齐，读回值不变），与「从文件导入规则」完全兼容，可原样导回。",
                 (unsigned long)self.allRules.count, (unsigned long)self.groups.count];
+    }
+    if (section == 1) {
+        return @"开启后输出 .json.gz：规则字段与说明文字重复度高，体积通常只有原来的 1/10 左右；Flex 导入时按文件头自动解压，其它工具需先解压再读。";
     }
     return @"点选一个或多个 App 即可导出它们的规则合集；只选一个时文件名会带上 App 名称，多选时带上数量。";
 }
@@ -297,6 +309,7 @@
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RuleExportCell"];
     }
     cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.textLabel.numberOfLines = 1;
@@ -315,6 +328,17 @@
             cell.detailTextLabel.text = @"勾选一个或多个 App，导出它们的规则合集";
             cell.accessoryType = self.exportAll ? UITableViewCellAccessoryNone : UITableViewCellAccessoryCheckmark;
         }
+        return cell;
+    }
+
+    if (indexPath.section == 1) {
+        cell.textLabel.text = @"gzip 压缩（.json.gz）";
+        cell.detailTextLabel.text = @"体积约 1/10 · Flex 导入自动解压";
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.on = self.compressExport;
+        [toggle addTarget:self action:@selector(compressSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
         return cell;
     }
 
@@ -344,6 +368,7 @@
         if (exportAll != self.exportAll) [self setExportAllMode:exportAll];
         return;
     }
+    if (indexPath.section == 1) return;
 
     if (self.filteredGroups.count == 0) return;
     FLEXingRuleExportAppGroup *group = self.filteredGroups[(NSUInteger)indexPath.row];

@@ -154,6 +154,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingPatchListViewController.m \
 	FLEXingManager/FLEXingDataViewController.m \
 	FLEXingManager/FLEXingRuleExportViewController.m \
+	FLEXingManager/FLEXingRuleExporter.m \
 	FLEXingManager/FLEXingImportPreviewViewController.m \
 	FLEXingManager/FLEXingSettingsViewController.m \
 	FLEXingManager/FLEXingAppsViewController.m \
@@ -180,6 +181,8 @@ FLEXingManager_FILES = \
 # CoreImage：FLEXingCIContextGuard 需要 kCIContextUseSoftwareRenderer 常量与
 # CIContext 类符号（分享面板「更多」闪退修复）。系统公共框架，全机型可用。
 FLEXingManager_FRAMEWORKS = UIKit Foundation CoreFoundation CoreImage
+# zlib：导出 gzip 压缩（.json.gz）与导入自动解压（FLEXingRuleExporter）。
+FLEXingManager_LDFLAGS += -lz
 FLEXingManager_CFLAGS += -DFLEXING_MANAGER_APP=1 -fobjc-arc -w -IShared -IPatches -IFLEXingManager
 FLEXingManager_INSTALL_PATH = /Applications
 FLEXingManager_RESOURCE_DIRS = FLEXingManager/Resources

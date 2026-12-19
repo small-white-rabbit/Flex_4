@@ -7,6 +7,7 @@
 #import "FLEXingAppsViewController.h"
 #import "FLEXingAppWheelView.h"
 #import "FLEXingAppIconLoader.h"
+#import "FLEXingRuleExporter.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
 #import "../Shared/FLEXingUIStyle.h"
@@ -2231,14 +2232,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
 
-    NSMutableArray *dictionaries = [NSMutableArray arrayWithCapacity:rules.count];
-    for (FLEXingRule *rule in rules) {
-        [dictionaries addObject:[rule toDictionary]];
-    }
     NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:dictionaries
-                                                   options:NSJSONWritingPrettyPrinted
-                                                     error:&error];
+    // 与「导入导出」页共用同一份紧凑导出（省略默认字段 + 不缩进），体积约为原来的一半。
+    NSData *data = FLEXingRuleExportJSONData(rules, &error);
     if (!data) {
         [self showAlert:@"导出失败" message:error.localizedDescription ?: @"规则序列化失败。"];
         return;

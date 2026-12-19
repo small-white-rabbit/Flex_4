@@ -6,6 +6,7 @@
 #import "FLEXingDataViewController.h"
 #import "FLEXingImportPreviewViewController.h"
 #import "FLEXingRuleExportViewController.h"
+#import "FLEXingRuleExporter.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingNoticePanel.h"
@@ -121,6 +122,15 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 }
 
 - (void)importJSONData:(NSData *)data sourceName:(NSString *)sourceName {
+    // 导出文件可能是 gzip（.json.gz）：按魔数自动识别并解压；不是 gzip 原样返回。
+    NSError *gunzipError = nil;
+    NSData *payload = FLEXingGunzipIfNeeded(data, &gunzipError);
+    if (!payload) {
+        [self showAlert:@"解压失败" message:gunzipError.localizedDescription ?: @"压缩文件损坏。"];
+        return;
+    }
+    data = payload;
+
     NSError *error = nil;
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
     if (!json) {
@@ -186,28 +196,9 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     [self.navigationController pushViewController:preview animated:YES];
 }
 
-/// 把给定规则序列化为 JSON（顶层数组，结构与导入端完全一致）；空数组返回 nil。
+/// 把给定规则序列化为导出用 JSON（顶层数组，紧凑字段 + 不缩进，与导入端完全一致）；空数组返回 nil。
 - (NSData *)exportJSONDataForRules:(NSArray<FLEXingRule *> *)rules error:(NSError **)outError {
-    if (rules.count == 0) {
-        if (outError) {
-            *outError = [NSError errorWithDomain:@"FLEXingRuleExport"
-                                           code:1
-                                       userInfo:@{NSLocalizedDescriptionKey: @"所选范围内没有可导出的本地规则。"}];
-        }
-        return nil;
-    }
-
-    NSMutableArray *dictionaries = [NSMutableArray arrayWithCapacity:rules.count];
-    for (FLEXingRule *rule in rules) {
-        [dictionaries addObject:[rule toDictionary]];
-    }
-
-    NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:dictionaries
-                                                   options:NSJSONWritingPrettyPrinted
-                                                     error:&error];
-    if (!data && outError) *outError = error;
-    return data;
+    return FLEXingRuleExportJSONData(rules, outError);
 }
 
 /// 点击「导出本地规则」：先弹出范围选择页。
@@ -224,12 +215,16 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
         [[FLEXingRuleExportViewController alloc] initWithLocalRules:rules];
     __weak typeof(self) weakSelf = self;
     picker.onExport = ^(NSArray<NSString *> * _Nullable bundleIDs,
-                        NSString * _Nullable appName, NSInteger count) {
+                        NSString * _Nullable appName,
+                        NSInteger count,
+                        BOOL gzipCompressed) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         // 先收起选择页，再由本页调起分享面板，避免从正在 dismiss 的控制器上 present。
         [strongSelf dismissViewControllerAnimated:YES completion:^{
-            [strongSelf exportRulesWithBundleIDs:bundleIDs appName:appName];
+            [strongSelf exportRulesWithBundleIDs:bundleIDs
+                                          appName:appName
+                                   gzipCompressed:gzipCompressed];
         }];
     };
 
@@ -241,8 +236,10 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 
 /// bundleIDs == nil 表示导出全部（空串是「未知应用」分组，仍属于指定范围）。
 /// 重新读磁盘取最新规则，按范围过滤后生成 JSON 文件并调起系统分享。
+/// gzipCompressed = YES 时输出 .json.gz（导入端按魔数自动解压）。
 - (void)exportRulesWithBundleIDs:(nullable NSArray<NSString *> *)bundleIDs
-                         appName:(nullable NSString *)appName {
+                         appName:(nullable NSString *)appName
+                  gzipCompressed:(BOOL)gzipCompressed {
     [[FLEXingRuleStore sharedStore] reloadFromDisk];
     NSArray<FLEXingRule *> *allRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];
     NSArray<FLEXingRule *> *rules = allRules;
@@ -265,19 +262,29 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
         [self showAlert:@"导出失败" message:error.localizedDescription ?: @"序列化失败。"];
         return;
     }
+    NSString *fileExtension = @"json";
+    if (gzipCompressed) {
+        NSData *compressed = FLEXingGzipCompress(data);
+        if (!compressed) {
+            [self showAlert:@"导出失败" message:@"gzip 压缩失败，请关闭压缩后重试。"];
+            return;
+        }
+        data = compressed;
+        fileExtension = @"json.gz";
+    }
 
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     formatter.dateFormat = @"yyyyMMdd-HHmm";
     NSString *stamp = [formatter stringFromDate:[NSDate date]];
     NSString *fileName;
     if (!bundleIDs) {
-        fileName = [NSString stringWithFormat:@"FLEXingRules-%@.json", stamp];
+        fileName = [NSString stringWithFormat:@"FLEXingRules-%@.%@", stamp, fileExtension];
     } else if (bundleIDs.count == 1) {
-        fileName = [NSString stringWithFormat:@"FLEXingRules-%@-%@.json",
-                    FLEXingExportFileSlug(appName, bundleIDs.firstObject), stamp];
+        fileName = [NSString stringWithFormat:@"FLEXingRules-%@-%@.%@",
+                    FLEXingExportFileSlug(appName, bundleIDs.firstObject), stamp, fileExtension];
     } else {
-        fileName = [NSString stringWithFormat:@"FLEXingRules-%lu个应用-%@.json",
-                    (unsigned long)bundleIDs.count, stamp];
+        fileName = [NSString stringWithFormat:@"FLEXingRules-%lu个应用-%@.%@",
+                    (unsigned long)bundleIDs.count, stamp, fileExtension];
     }
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
 
@@ -322,7 +329,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"导入会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标规则自动合并去重，并保留本地的启停与置顶状态。导出默认包含全部本地规则，也可多选指定 App 只导出它们的规则；导出后可选「系统分享面板」或「存储到文件」，系统面板点「更多」若在本机闪退，请改用「存储到文件」。其它 App 分享进来的内容会先落在「分享收件箱」。";
+    return @"导入会先进入预览页，可逐条勾选后再写入；同 UUID 或同目标规则自动合并去重，并保留本地的启停与置顶状态。导出默认包含全部本地规则，也可多选指定 App 只导出它们的规则；导出为紧凑 JSON（省掉默认字段，导入端自动补齐，与原规则读回一致），也可在导出页开启 gzip 压缩（.json.gz，体积约 1/10，导入时自动解压）。导出后可选「系统分享面板」或「存储到文件」，系统面板点「更多」若在本机闪退，请改用「存储到文件」。其它 App 分享进来的内容会先落在「分享收件箱」。";
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -348,10 +355,10 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
         cell.detailTextLabel.text = @"支持规则 JSON，也支持 Flex3 patches.plist 文本";
     } else if (indexPath.row == 1) {
         cell.textLabel.text = @"从文件导入规则";
-        cell.detailTextLabel.text = @"选择 .json / .plist 规则文件";
+        cell.detailTextLabel.text = @"选择 .json / .json.gz / .plist 规则文件";
     } else if (indexPath.row == 2) {
         cell.textLabel.text = @"导出本地规则（文件）";
-        cell.detailTextLabel.text = @"默认导出全部，也可多选指定 App 的规则";
+        cell.detailTextLabel.text = @"默认导出全部，也可多选指定 App；可选 gzip 压缩";
     } else if (indexPath.row == 3) {
         cell.textLabel.text = @"复制规则 JSON 到剪贴板";
         cell.detailTextLabel.text = @"复制全部本地规则，适合直接粘贴到聊天或文本编辑";
@@ -431,11 +438,12 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
 
     NSString *extension = path.pathExtension.lowercaseString;
     BOOL importable = [extension isEqualToString:@"json"]
+                   || [extension isEqualToString:@"gz"]
                    || [extension isEqualToString:@"plist"]
                    || [extension isEqualToString:@"txt"];
     if (!importable) {
         FLEXingShowNotice(@"文件已保存",
-                          [NSString stringWithFormat:@"这里只导入 .json / .plist 规则文件和 .txt 文本。\n\n文件位置：\n%@", path]);
+                          [NSString stringWithFormat:@"这里只导入 .json / .json.gz / .plist 规则文件和 .txt 文本。\n\n文件位置：\n%@", path]);
         return;
     }
 
