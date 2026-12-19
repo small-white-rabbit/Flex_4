@@ -224,10 +224,21 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
     // 不装规则、不启后台扫描、不注册窗口监听；运行中授权后再靠热重载恢复。
     if (!FLEXingIsBundleAdmittedForPatches(bundleID)) {
         NSLog(@"[FlexPatch] %@ 未在「应用加载」里授权或已关闭规则，跳过全部规则安装", bundleID);
-        // 1.9.16：未授权是「保存规则后热重载没反应」最常见的原因 —— 规则根本没装。
-        //         给一句清晰结论，诊断页一眼就能定位。
-        FLEXingTraceLaunch(@"launch.summary",
-            [NSString stringWithFormat:@"已跳过：未在「应用加载」里授权去广告 / Hook 规则（%@）", bundleID]);
+        // 2.3.61：只开「开屏处理（备用跳过）」、没开 FLEX / 补丁的 App 也会走到这里——
+        // 上面的 watcher 已经武装，旧文案仍写「已跳过：未授权」会把实际在跑的备用跳过
+        // 说成被跳过。这里单独判出来：注入成功，只是仅备用跳过、0 条规则。
+        BOOL adskipOnly = FLEXingIsAdSkipFallbackEnabledForBundle(bundleID) &&
+                          !FLEXingIsBundleEnabled(bundleID);
+        if (adskipOnly) {
+            FLEXingTraceLaunch(@"launch.summary", @"注入成功：仅启用开屏备用跳过（0 条规则）");
+            FLEXingTraceLaunchResult(@"adskip", 0, 0, 0, 0, 1);
+        } else {
+            // 1.9.16：未授权是「保存规则后热重载没反应」最常见的原因 —— 规则根本没装。
+            //         给一句清晰结论，诊断页一眼就能定位。
+            FLEXingTraceLaunch(@"launch.summary",
+                [NSString stringWithFormat:@"已跳过：未在「应用加载」里授权去广告 / Hook 规则（%@）", bundleID]);
+            FLEXingTraceLaunchResult(@"unauthorized", 0, 0, 0, 0, 0);
+        }
         // 与热重载的撤销分支共用同一份停机清单（含命中统计、海报拦截、自愈），
         // 以前这里只停两个模块，剩下几个要等到重启才自然消失。
         [self _teardownAllModules];
@@ -253,6 +264,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         // 1.9.16：安全模式下规则全停，热重载也不会真正加载规则，诊断页明确标「已暂停」。
         FLEXingTraceLaunch(@"launch.summary",
             [NSString stringWithFormat:@"已暂停：安全模式（连续崩溃，已自动暂停 %@ 的全部规则）", bundleID]);
+        FLEXingTraceLaunchResult(@"safemode", 0, 0, 0, 0, 0);
         // 幂等停机：安全模式必须在「什么都不改宿主」的状态下运行。
         [[FLEXingPlaceholderHealer sharedHealer] stop];
         [[FLEXingFeedAdHider sharedHider] stop];
@@ -305,6 +317,7 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
         //         运行中新增规则会热重载生效。诊断页要与「注入失败」区分开。
         FLEXingTraceLaunch(@"launch.summary",
             [NSString stringWithFormat:@"注入成功：%@ 暂无启用规则（保存规则后会热重载）", bundleID]);
+        FLEXingTraceLaunchResult(@"ok", 0, 0, 0, 0, 0);
         // 1.7.30：没有规则时没有任何行该被自愈收掉。除了不启动，还要主动停掉
         // —— 运行中把规则删光时，之前启动的守护会把整个列表的空白行一直收下去。
         [[FLEXingPlaceholderHealer sharedHealer] stop];
@@ -447,6 +460,8 @@ static dispatch_queue_t FLEXingRuleReloadQueue(void) {
             (unsigned long)snapshot.rules.count,
             (long)l1Success, (long)l1Failed,
             (unsigned long)l2l3Rules.count]);
+    FLEXingTraceLaunchResult(@"ok", (NSInteger)snapshot.rules.count, (NSInteger)l1Success,
+                             (NSInteger)l1Failed, (NSInteger)l2l3Rules.count, 0);
     FLEXingTraceLaunch(@"install.done", @"constructor install finished");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{

@@ -183,6 +183,10 @@ static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
 
 // 追加写之前检查文件大小：trace 只追加不裁剪会无限增长，长期使用后诊断页读取变慢。
 // 超过 512KB 时保留最后 200KB，避免丢掉最近的启动现场。
+// 2.3.61：改为**按行边界**裁剪并写一条 `trace.trimmed` 标记行。旧实现按字节截断，
+// 会把某行切成半行、把某次启动的 `ctor.reached` 裁掉，读取侧只能把后面的
+// `launch.summary` 当成孤儿或错挂到上一次启动；现在先丢弃第一个换行前的半行，
+// 并在新文件开头记录丢弃字节数，读侧可识别「这里有历史被裁掉」。
 static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
     if (!fsPath) return;
     struct stat st;
@@ -211,17 +215,44 @@ static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
         total += (size_t)n;
     }
     close(readFD);
-    if (total > 0) {
-        int writeFD = open(fsPath, O_WRONLY | O_TRUNC, 0666);
-        if (writeFD >= 0) {
+
+    // 丢弃从中间读起的半行：找到第一个换行，从它后面开始保留。
+    size_t contentStart = 0;
+    while (contentStart < total && buffer[contentStart] != '\n') contentStart++;
+    if (contentStart < total) contentStart++;   // 跳过换行本身
+    size_t keptBytes = contentStart < total ? total - contentStart : 0;
+
+    NSString *marker = [NSString stringWithFormat:
+        @"%@ | pid=%d | bundle=%@ | proc=%@ | trace.trimmed | droppedBytes=%lld keptBytes=%zu\n",
+        [FLEXingLaunchTraceFormatter() stringFromDate:[NSDate date]],
+        getpid(),
+        NSBundle.mainBundle.bundleIdentifier ?: @"(none)",
+        NSProcessInfo.processInfo.processName ?: @"(none)",
+        (long long)(st.st_size - (off_t)keptBytes), keptBytes];
+    const char *markerBytes = marker.UTF8String;
+
+    int writeFD = open(fsPath, O_WRONLY | O_TRUNC, 0666);
+    if (writeFD >= 0) {
+        BOOL markerOK = NO;
+        if (markerBytes) {
+            size_t markerLength = strlen(markerBytes);
             size_t offset = 0;
+            markerOK = YES;
+            while (offset < markerLength) {
+                ssize_t n = write(writeFD, markerBytes + offset, markerLength - offset);
+                if (n <= 0) { markerOK = NO; break; }
+                offset += (size_t)n;
+            }
+        }
+        if (markerOK && keptBytes > 0) {
+            size_t offset = contentStart;
             while (offset < total) {
                 ssize_t n = write(writeFD, buffer + offset, total - offset);
                 if (n <= 0) break;
                 offset += (size_t)n;
             }
-            close(writeFD);
         }
+        close(writeFD);
     }
     free(buffer);
 }
@@ -366,6 +397,25 @@ void FLEXingTraceLaunch(NSString *event, NSString *detail) {
     }
 }
 
+NSString *FLEXingCurrentLaunchID(void) {
+    static NSString *launchID = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        launchID = [NSString stringWithFormat:@"%d-%08x", getpid(), arc4random()];
+    });
+    return launchID;
+}
+
+void FLEXingTraceLaunchResult(NSString *status, NSInteger rules, NSInteger l1Ok,
+                              NSInteger l1Fail, NSInteger l2l3, NSInteger adskip) {
+    NSString *detail = [NSString stringWithFormat:
+        @"launch=%@ status=%@ rules=%ld l1_ok=%ld l1_fail=%ld l2l3=%ld adskip=%ld",
+        FLEXingCurrentLaunchID(),
+        status.length ? status : @"unknown",
+        (long)rules, (long)l1Ok, (long)l1Fail, (long)l2l3, (long)adskip];
+    FLEXingTraceLaunch(@"launch.result", detail);
+}
+
 static NSArray<NSString *> *FLEXingLaunchTraceCandidatePaths(void) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     void (^add)(NSString *) = ^(NSString *path) {
@@ -431,6 +481,44 @@ NSString *FLEXingLaunchTraceContents(void) {
     const NSUInteger limit = 240 * 1024;
     if (combined.length > limit) return [combined substringFromIndex:combined.length - limit];
     return combined;
+}
+
+NSArray<NSString *> *FLEXingLaunchTraceFileSnippets(void) {
+    NSMutableArray<NSString *> *snippets = [NSMutableArray array];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    const NSUInteger maxBytesPerFile = 64 * 1024;
+    for (NSString *path in FLEXingLaunchTraceCandidatePaths()) {
+        if (![fileManager fileExistsAtPath:path]) continue;
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:path error:nil];
+        unsigned long long fileSize = [attributes[NSFileSize] unsignedLongLongValue];
+        NSData *data = nil;
+        if (fileSize > maxBytesPerFile) {
+            // 只读文件尾部：先按字节定位到尾部 64KB，再丢弃第一行半行，保证从整行开始。
+            NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+            if (!handle) continue;
+            @try {
+                [handle seekToFileOffset:fileSize - maxBytesPerFile];
+                data = [handle readDataToEndOfFile];
+            } @catch (NSException *exception) {
+                data = nil;
+            }
+            [handle closeFile];
+            if (!data.length) continue;
+            const char *bytes = data.bytes;
+            NSUInteger i = 0;
+            while (i < data.length && bytes[i] != '\n') i++;
+            if (i < data.length) i++;   // 跳过换行本身
+            if (i >= data.length) continue;
+            data = [data subdataWithRange:NSMakeRange(i, data.length - i)];
+        } else {
+            data = [NSData dataWithContentsOfFile:path];
+        }
+        if (!data.length) continue;
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (text.length == 0) continue;
+        [snippets addObject:[NSString stringWithFormat:@"--- %@ ---\n%@", path, text]];
+    }
+    return snippets;
 }
 
 BOOL FLEXingClearLaunchTrace(void) {

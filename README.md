@@ -3,7 +3,7 @@
 [![Build roothide DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-roothide-deb.yml)
 [![Build rootless DEB](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml/badge.svg)](https://github.com/small-white-rabbit/Flex_4/actions/workflows/build-rootless-deb.yml)
 [![Platform](https://img.shields.io/badge/platform-iOS%2015%2B-blue)](#requirements)
-[![Version](https://img.shields.io/badge/version-2.3.60-green)](https://github.com/small-white-rabbit/Flex_4/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.3.61-green)](https://github.com/small-white-rabbit/Flex_4/releases/latest)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](Licenses/FLEXing_LICENSE)
 
 **FLEX4 UI inspection × Flex3-style runtime method hooks × ad blocking — a jailbroken iOS tweak with its own manager app.**
@@ -259,7 +259,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 
   **跨语言符号链接**：`.m`（C 链接）与 `.xm`（C++ 链接）跨编译单元引用自由函数时，声明与定义需要 `extern "C"` 包裹，否则名字修饰不一致导致 undefined symbols。已对 `FLEXingShowNotice` / `FLEXingShowConfirm`、`FLEXingSetPatchRulesActive`、`FLEXingFLEXUIDidBecomeAvailable`、`FLEXingInstallStatusBarEntryHooksOnce` 等跨语言引用统一处理，写法与 `FLEXingConfig.h` / `FLEXingAppConfig.h` 一致；`FLEXingProcessIdentity.h` 全是 `static inline`（不产生外部符号）。
 
-  **采集页与诊断的几处修正**：采集页进度定时器用 `timerWithTimeInterval:`（不自动入 RunLoop）只手动加一次 CommonModes，避免 default 与滚动 tracking 下每周期触发两次让「已用时」走得飞快、20 秒上限提前命中。海报拦截 `shouldSuppressViewController` 装在 `UIViewController` 上、每次 present 都判，改用 `class_getName` 的 C 字符串做大小写不敏感子串匹配（类名是纯 ASCII），热路径零分配。启动诊断 trace 默认开启，写入各 App 容器供排查；管理 App 设置不再提供注入诊断 / 命中条件自检入口。
+  **采集页与诊断的几处修正**：采集页进度定时器用 `timerWithTimeInterval:`（不自动入 RunLoop）只手动加一次 CommonModes，避免 default 与滚动 tracking 下每周期触发两次让「已用时」走得飞快、20 秒上限提前命中。海报拦截 `shouldSuppressViewController` 装在 `UIViewController` 上、每次 present 都判，改用 `class_getName` 的 C 字符串做大小写不敏感子串匹配（类名是纯 ASCII），热路径零分配。启动诊断 trace 默认开启，写入各 App 容器供排查；管理 App「设置 → 数据与诊断 → 注入诊断」按每次冷启动显示启动结果（时间 / App / 是否成功 / 规则条数）。
 
   **注入范围、Hook 写法与越狱兼容**：`Tweak.xm` / `SpringBoard.xm` 的 `%hook` 全部收进 `%group`，`%ctor` 第一条语句判分享进程并直接返回，其余钩子只在通过准入门禁后由幂等的 `…HooksOnce` 函数 `%init`（重复 `%init` 会让 `%orig` 指向自身而无限递归），FLEX 延迟载入路径也走这些入口。WKWebView init 替换放在 `+initialize` 之后的 `armHooksIfAllowed`，进程范围（`.appex` / `PlugIns` / `.xpc` / 未授权 bundle）由 `Shared/FLEXingProcessIdentity.h` 统一判定，注入侧与管理侧共用语义。热重载与停机全部回主线程：规则重载后台只读盘 + 分类、主线程翻转钩子，`FLEXingPullPosterGuard` / `FLEXingPlaceholderHealer` / `FLEXingViewEngine` 的 stop / 还原钩子自动切主线程；钩子入口把原始 IMP 读进局部变量再调用，持久规则查表放进 `_lock`。注入进程绝不 read-modify-write 共享偏好：启动日志、元素选取消费、启动守卫状态都写本进程容器 `~/Library/Preferences/`，安全模式带 10 分钟自动过期（`safeModeEnteredAt`），避免沙盒里首次写失败被当成反复崩溃锁死。Hook 写法上，`OBJC_ASSOCIATION_ASSIGN` 裸挂视图改弱引用盒，`object_getIvar` 解引用改 KVC + `@try`，给类装方法先 `class_addMethod` 再替换、绝不改到父类，广告 SDK 预设校验用 `class_copyMethodList` 沿父链比对（不触发 `+initialize`），dyld 新镜像回调去抖 0.3 秒、挂起规则不设重试上限。越狱兼容上，`postinst` 优先 `uicache -p /Applications/FLEXingManager.app` 精确注册（失败才回退 `-a`），`lsd` / `SpringBoard` 用 SIGTERM 而非 `-9`，探测 `JBROOT`、每步失败原因打到 stderr；`Makefile` 打包前核对 `control` 的 `Architecture` 与 scheme 一致。
 
@@ -294,7 +294,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 
 ### 诊断与稳定性
 
-- **注入诊断（文件）**：`%ctor` 在启动链各退出点写 trace，trace 落在各 App 自己的沙盒容器（`Library/Preferences`，兜底容器 `tmp`），按 `ctor.reached` / `skip.*` / `adskip.*` 判定。管理 App 设置不再展示注入诊断与命中条件自检页（纯开发自检 / 静态视图），启动 trace 仍照常写入各容器供日志排查。
+- **注入诊断（每次冷启动的启动结果）**：`%ctor` 在启动链各退出点写 trace，trace 落在各 App 自己的沙盒容器（`Library/Preferences`，兜底容器 `tmp`）。管理 App「设置 → 数据与诊断 → 注入诊断」把每个 App 的每次冷启动汇总成一行结果：**时间（14:05）· App 名 · 状态 · 规则条数**（如 `14:05 高德地图 ✅ 注入成功 · 规则 3 条`），顶部是今日概览（注入成功 / 跳过 / 中断），按天分组、全局按时间倒序；**已跳过默认折叠**（可一键展开）。点开一行看本次启动的 L1 成功 / 未装上、L2-L3 注册、规则总数以及按耗时排列的启动步骤（`ctor.reached` → `guard.process` → `settings` → `install.rules.loaded` → `install.l1.done` → `install.view.done` → `launch.summary` → `launch.result` → `install.stable`）。写入侧除旧 `launch.summary` 中文结论（原样保留以兼容旧日志）外，追加机器可读的 `launch.result` 行（`launch=<id> status=ok rules=3 l1_ok=2 l1_fail=0 l2l3=1 adskip=0`），并用同一条 `launch=<id>` 在 `ctor.reached` 里给本次启动打标；读侧优先用 `launch.result`，没有时回退解析旧 `launch.summary`；日志裁剪改为按行边界并写 `trace.trimmed` 标记。仅开「开屏处理（备用跳过）」的 App 判为 `注入成功 · 仅开屏备用跳过`，不再误显示「未授权」。原始日志（各文件最近 64KB）与写入路径自检收在页尾「排查」。
 - **路径诊断**：查看规则 / 偏好文件的实际落盘路径、容器规则文件自检、从目标 App 容器导入规则、清理或重建诊断文件。
 - trace、规则、学习坐标都由注入进程写**本进程容器** `Library/Preferences/`，管理 App 扫描全部容器读取；不会 read-modify-write 共享 plist 覆盖管理 App 刚写的配置。
 - 启动窗口统一使用 `FLEXingProcessElapsedSinceLaunch()`（`mach_absolute_time` + constructor 基准），不使用 `NSProcessInfo.systemUptime`（设备开机时长）。
@@ -309,7 +309,7 @@ BSD-3-Clause，第三方组件许可见 [Licenses](Licenses)。仅用于调试�
 - **应用设置**：FLEX 状态、自动打开 FLEX、Hook 引擎策略、FLEX UI 加载时机、单 App 备用跳过开关（开启即自动学习位置，关闭即清除）、单 App 列表占位自愈开关、该应用全部规则、备注；右上角「+」直接启动目标 App。这两个开关没有全局总开关。
 - **测试台**：顶部 App 图标滚轮只列出有规则的 App，首次进入停在最后一条规则所属的 App；**正中间的图标才是选中项**，App 多时首尾相接循环滚动，少时整组居中对称平铺；再点一次已选中的图标直接启动该 App。此后按**规则内容指纹**实时感知「哪个 App 的规则刚变过」并自动切过去（无论变动来自本页、应用设置页、导入还是目标 App 内新建），概况行会说明「已自动切到本 App」几秒；搜索中 / 多选编辑中不抢焦点。滚轮下方有可收起的 FLEX 快速开关（与首页的 FLEX 状态共用配置）。下方的规则列表只显示该 App 的规则，默认展开；导航栏搜索框常驻且只在当前选中 App 的规则内检索，切换 App 会清空关键词——**当前 App 0 命中但其它 App 有命中时**，空态会直接列出那些 App，点一行就切过去且保留当前关键词。每个 App 分组头右侧的「…」菜单可**收纳该组 / 倒序显示规则 / 删除该 App 未置顶规则（保留置顶规则）**：倒序时非置顶规则按添加倒序排列（最新加的排最前，置顶仍固定最上），带勾选态且自动记忆，下次进入沿用。左滑规则可**创建副本或删除**，置顶也在左滑菜单里（置顶行浅橙底），长按复制规则 JSON。多选沿用 iOS 原生交互（两指拖动 / 编辑态沿勾选框滑选）。
 - **导入导出**：从剪贴板 / 文件（支持 `.json.gz`，自动解压）/ Flex3 补丁 plist / 目标 App 沙盒 / **分享收件箱**导入，导出为文件或复制 JSON 到剪贴板；导出统一为紧凑 JSON（省略与缺省值相同的字段、不缩进，读回值不变，约为完整字段 + 缩进的一半），导出范围选择页可开启 gzip 压缩输出 `.json.gz`（体积约 1/10，导入时按文件头自动解压）；导出后可走系统分享面板或「存储到文件」，见 [分享](#分享share-extension-与三通道导出)。
-- **设置**：默认规则（Hook 引擎、FLEX UI 加载时机）、应用列表、数据与诊断（本地规则 / 偏好文件路径、**规则检查（含自动清理）**）、关于（版本、使用说明）。启动广告备用跳过 / 列表占位自愈不再有全局总开关，只在单 App 设置里开关；广告类族记忆不再有单独分区与入口（公共资料库自动积累）。
+- **设置**：默认规则（Hook 引擎、FLEX UI 加载时机）、应用列表、数据与诊断（本地规则 / 偏好文件路径、**规则检查（含自动清理）**、**注入诊断（每次冷启动的启动结果与规则条数）**）、关于（版本、使用说明）。启动广告备用跳过 / 列表占位自愈不再有全局总开关，只在单 App 设置里开关；广告类族记忆不再有单独分区与入口（公共资料库自动积累）。
 
 ---
 
@@ -388,6 +388,7 @@ F6 接管的是「**已看不见的行，把行高收掉**」，它不负责隐�
 - **消除备用跳过的时快时慢 / 偶发失效（2.3.53）**：`HasLaunchAdContext` 与位置记忆抢跑此前都没有跳过系统浮层窗口，`UITextEffectsWindow` 层级高于 Normal 且常驻全屏，导致「有开屏广告上下文」整个进程恒为 YES；一旦学习过坐标，0.12 秒抢跑会拿学习点打到系统浮层或首页右上角控件（`corner` 几何判定会把首页搜索 / 会员图标也当成跳过小按钮），抢跑失败/误点会占用 pending 轮次甚至把 watcher 提前确认收尾。现在两处都跳过 `FLEXingScoutIsSystemOverlayWindow`，且抢跑除跳过文案外还要求所在窗口是提升层级/广告类窗口，或命中视图（含 4 层父链）是广告/开屏类；`ValidatePendingSkip` 的 S3 判据补「铺满窗口 ≥70% 的广告/开屏类容器仍可见 → 开屏仍在」，避免锚点恰好是倒计时会重建的临时标签时被误判广告已消失而提前 disarm（下一次启动又正常的间歇性）。OCR 改为 0.5 秒间隔 + 窗口内 12 次上限，不再在开屏空白帧阶段把次数烧光导致稍后出现跳过文案时无 OCR 可用。
 - **按识别结果排优先级 + 多点位/策略记忆 + 扩大 OCR 配额（2.3.54）**：触发顺序改为由识别结果决定——① 位置记忆（多点位校验后抢跑）；② 找到明确跳过 / 关闭组件 → 直接点（手势 target / 合成触摸 / 白名单关闭方法 / HID），不再让结束信号层在前 4 轮无条件抢先空转；③ 没点到组件时按「是否识别到倒计时 + 上次成功通道记忆」排结束信号层与 OCR 的先后；④ 跳过计时（S2）只统计真正让倒计时递减的 fire，打空不再虚报成功拖慢后续轮次。位置记忆除最新 / 周期预测点外，额外校验最近 2 个不重复历史点位，抢跑上限 2→3 次；成功通道写入 `ch` 作为下次的策略提示。OCR 配额从 12 次/0.5 秒间隔提升到 30 次/0.12 秒间隔（≈每个 0.3 秒轮次都允许 OCR）。
 - **修复备用跳过的「频闪」与「5 秒倒计时后自动进入」（2.3.55）**：七猫每次冷启动竞价到的开屏模板不同（自研 QMSplashView / 第三方聚合 / 倒计时圆环），旧实现有三处会把成功拖成失败或把跳过打成闪烁：① `FLEXingScoutTriggerSkipTarget` 对 `UIControl` 同时 `sendActions` 又直接投 `touchesEnded`，手势分支也补投合成触摸——跳过被触发两次，第一次已开始退场、第二次落在退场动画/底层页面上，就是「广告频闪后进入」；② 触发后下一轮（0.3s 后）不等动画落定就立刻换下一族（target→touch→close→HID）或再调 S1/S2，退场动画被反复打断；现在加 0.45 秒效果等待期（扫描、事件钩子、S3 结束层统一遵守），退场期间不再叠加触发；③ 右上角跳过按钮只显示秒数（「5」/「5s」）没有「跳过/关闭」字样时，文本路径与 OCR 都不认；像素 OCR、候选排序与 `TryCloseAdObject` 都补上「广告上下文 + 右上角倒计时」判定。另外候选改为按「显式跳过文案 > 关闭文案 > 可交互角落按钮（含倒计时角标）> 广告类名关闭方法」排序，同分取面积更小者；整轮 6 次通道全失败过的锚点记入弱引用失败表，后续扫描换下一个候选（不再死磕排在前面的误判容器），全失败后再清空重来；阶段 2b 只在「本次看到可读倒计时且上次不是靠 OCR 成功」时让结束层优先，其余情况先 OCR；事件钩子增加开屏上下文校验（非提升层级/广告/开屏窗口、无广告祖先链且无广告上下文的「跳过」不触发）。诊断 trace 新增 `adskip.ocr.text ... cornerCountdown=`、`adskip.skiptext score=`、`adskip.failed.reset`。
+- **注入诊断改造：启动结果页 + 结构化 `launch.result`（2.3.61）**：把注入诊断做成每次冷启动自动产出的启动结果页（不做独立观察项）——行样式 `14:05 高德地图 ✅ 注入成功 · 规则 3 条`，按打开后才看 L1 成功 / 未装上、L2-L3 注册与本次启动步骤。Phase 1（只改读侧，旧日志立即生效）：诊断页拆为独立 `FLEXingInjectionDiagnosticsViewController`，重新接回「设置 → 数据与诊断」；跨 App 全局按时间倒序、按天分组（今天 / 昨天 / MM-dd），默认折叠已跳过（顶部可展开并显示计数），顶部今日概览，原始日志与写入路径自检收进页尾「排查」；每容器只读尾部 64KB 按行对齐，不再把所有容器拼成一份再整体截断；多路径重复文件/重复行去重，旧 `launch.summary` 7 种文案全部兼容并可反解规则条数。Phase 2（写入侧，向后兼容）：`ctor.reached` 详情追加 `launch=<id>`；新增 `launch.result` 行（`status=ok/adskip/unauthorized/safemode/not_enabled/non_ui/manager` 与 `rules/l1_ok/l1_fail/l2l3/adskip`），旧 `launch.summary` 原样保留；仅开「开屏处理（备用跳过）」的 App 改判 `注入成功 · 仅开屏备用跳过`（不再误写「未授权」）；日志裁剪改按行边界并在开头写 `trace.trimmed`（丢弃字节数）标记行。读侧优先 `launch.result`、缺失时回退解析旧中文长句；不涉及规则 schema / 准入 / hook 改动。
 - **导出 JSON 体积优化：紧凑字段 + 可选 gzip（2.3.60）**：2.3.16 的紧凑序列化此前只用于落盘，导出仍是完整字段 + `PrettyPrinted`（实测 2277 条规则 2.31MB）。现在所有规则导出（「导入导出」页的导出文件与复制到剪贴板、测试台分组菜单的单 App 导出）统一走 `FLEXingRuleExporter`：与落盘共用 `compactDictionary`（省略 `enabled` / `installPhase` / `scope` / `singleHookOwner` / `recoverable` / `isClassMethod` / `abiValidated` / `argumentIndex` / `sameClassIndex` / `needsVersionReview` / `adType` / `strategyRank` / `detectionConfidence` / `executionSafety` / `verificationResult` 等与 `fromDictionary` 缺省值相同的字段，读回值一致，旧客户端同样按缺省值还原）+ 不缩进、不转义斜杠，同一份 2277 条样本降到 1.20MB（-48%）。导出范围选择页新增「gzip 压缩（.json.gz）」开关：规则字段与全局探索写的中文说明重复度很高，gzip -9 后只有约 130KB（-94%）；导入端（从文件、用 FLEXing 打开、分享收件箱）按 gzip 魔数自动解压，并设 128MB 解压上限防压缩炸弹；普通 JSON 原样走原链路。单条「复制规则 JSON」保持完整字段 + 缩进，方便直接贴给 AI 当格式样例。
 - **备用跳过与规则同时命中启动广告的仲裁 + 广告记忆改公共资料库（2.3.59）**：① 规则（隐藏 / 透明 / 移除 / 持久隐藏）命中开屏本体、顶层开屏 VC 或开屏窗口时打统一标记：备用跳过立即让路，不再点击、OCR 或按记忆抢跑，也不把规则的效果记成自己跳成功或固化坐标；只补一次 S1/S2 结束信号（规则只藏视图时 App 仍在等倒计时）。② 规则动作「触发结束（InvokeAdFinish）」与 S1 结束层共用已结束对象登记，同一对象只调一次结束方法，避免双 dismiss / 双回调。③ 开屏 S0 与 L1 规则钩到同一个方法时改走统一 `FLEXingHookRegistry` 安装与卸载，不再互相覆盖。④ 广告类族记忆改为跨 App 公共资料库：管理 App 启动 / 回前台把各 App 记忆里的强标识类（Swift 模块限定名 / 已知 SDK 前缀 / 数据层硬证据）汇总到共享 `adlibrary.plist`，注入 App 只读并与本地记忆合并判定，本 App 白名单始终优先；去掉了设置「记忆」分区与「广告类族记忆」管理页。
 - **规则检查加入自动清理（2.3.58）**：规则检查页右上角新增「清理」菜单：①「自动清理无效规则（N）」汇总启用中且检查结果有足够反证的规则（连续多版本无效 / 无效占多数 / 方法层疑似无效 / 视图层无效占多数），确认框列出规则名与原因后可选择「仅停用（推荐）」或「删除规则」，并同步移除对应审核与命中记录；弃用的旧动作仍只标注不纳入自动清理。②「清理已删除规则的残留记录」按规则库有效 UUID 剔除孤儿记录。③「清空检查记录」清空当前范围（当前 App 或全部 App）的审核与命中数据，规则本身不变。设置「数据与诊断」去掉静态的「命中条件自检」与长期无变化的「注入诊断」入口，只保留规则/偏好设置文件路径与规则检查；底层启动 trace 写入保持不变。
@@ -615,7 +616,7 @@ Flex_4/
 先检查越狱环境是否对该 App **关闭了 tweak 注入**：roothide 的 App 级「tweak 注入」开关一旦把目标 App 勾上（禁用 / 排除），注入器根本不会把任何 tweak 加载进该进程，`dlopen` 都不执行，所以不崩溃、不报错、也没有任何日志。这与 FLEX 面板、规则逻辑、`FLEXing.plist` 的 Filter 都无关，改插件侧配置无法解决，需要在 roothide 里取消对该 App 的勾选，再从后台彻底退出并重新打开 App。
 
 **启动 trace 在哪里 / 怎么判定注入失败？**
-管理 App 设置不再提供注入诊断页；trace 仍由 `%ctor` 写到各 App 自己的沙盒容器 `Library/Preferences/com.github.devnoname120.flexing.launchtrace.log`（兜底容器 `tmp`）。排查时用文件工具或脚本查看目标 App 容器里的 trace：看到 `ctor.reached` + `ctor.done` 说明 tweak 已进进程；`skip.*` 表示 tweak 已进进程但在某一步主动退出（原因写在同行 detail）；只有 `ctor.reached` 没有后续则多半在启动链中途崩溃；完全没有 `ctor.reached` 时考虑注入器层被拒（roothide App 级开关 / 反注入 / `__RESTRICT`）或诊断总开关被关闭。
+打开「FLEXing → 设置 → 数据与诊断 → 注入诊断」，首屏就是每次冷启动的结果行（时间 · App · 注入成功·规则条数 / 已跳过 / 注入中断）。点开一行看本次启动步骤，最后停在 `ctor.reached` 说明启动链中途崩溃；列表里完全没有某个 App 的记录，说明 tweak 没进该进程，先查 roothide 是否对其关闭了 tweak 注入（或诊断总开关被关闭）；页面底部「排查」里有各容器最近 64KB 原始 trace、路径自检与日志位置。trace 文件位于各 App 容器 `Library/Preferences/com.github.devnoname120.flexing.launchtrace.log`（兜底容器 `tmp`）。
 
 **备用跳过没生效 / 跳过位置不准？**
 确认这个 App 的开关已打开、从后台彻底退出后冷启动；在启动 trace 日志里看 `adskip.config.*` / `adskip.hooks.*` / `adskip.scan.*` / `adskip.learned.*`。只有**确认广告消失**后才会记录坐标，打偏不会固化；位置记忆会自动学习与纠错（连续不稳定就退回只用识别），需要从头学时把开关关掉再打开即可（关闭即清除学习记录）。
@@ -641,7 +642,7 @@ Flex_4/
 已由 `tools/flex-snapshot-nil-fix.patch` 在构建期修复；请确认使用最新构建，且 CI 的「Verify build-time patches were applied」步骤通过。
 
 **如何排查规则保存位置？**
-打开「FLEXing → 设置 → 数据与诊断」，可查看本地规则文件路径、偏好设置文件路径，并进入规则检查（含自动清理无效规则与残留记录）。
+打开「FLEXing → 设置 → 数据与诊断」，可查看本地规则文件路径、偏好设置文件路径，并进入规则检查（含自动清理无效规则与残留记录）或注入诊断（每次冷启动的时间 / App / 是否成功 / 规则条数，点开看明细与步骤）。
 
 ---
 

@@ -157,6 +157,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingRuleExporter.m \
 	FLEXingManager/FLEXingImportPreviewViewController.m \
 	FLEXingManager/FLEXingSettingsViewController.m \
+	FLEXingManager/FLEXingInjectionDiagnosticsViewController.m \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
 	FLEXingManager/FLEXingUsageViewController.m \

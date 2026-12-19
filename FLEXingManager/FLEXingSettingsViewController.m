@@ -5,6 +5,7 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingUsageViewController.h"
+#import "FLEXingInjectionDiagnosticsViewController.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
@@ -226,7 +227,7 @@ static NSString *FLEXingBuildDateString(void) {
     switch (section) {
         case 0: return 2;   // Hook 引擎策略 / FLEX UI 加载时机
         case 1: return 3;   // 显示系统应用 / 添加应用 / 全部关闭
-        case 2: return 3;   // 本地规则文件 / 偏好设置文件 / 规则检查
+        case 2: return 4;   // 本地规则文件 / 偏好设置文件 / 规则检查 / 注入诊断
         case 3: return 2;   // 版本 / 使用说明
         default: return 0;
     }
@@ -307,6 +308,13 @@ static NSString *FLEXingBuildDateString(void) {
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
                 break;
+            case 3:
+                cell.textLabel.text = @"注入诊断";
+                cell.detailTextLabel.text = @"每次冷启动的注入结果：时间 / App / 是否成功 / 规则条数";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+                break;
             default:
                 break;
         }
@@ -345,6 +353,11 @@ static NSString *FLEXingBuildDateString(void) {
         else if (indexPath.row == 2) {
             [self.navigationController pushViewController:
                 [[FLEXingRuleAuditViewController alloc] initWithBundleIdentifier:nil]
+                                             animated:YES];
+        }
+        else if (indexPath.row == 3) {
+            [self.navigationController pushViewController:
+                [[FLEXingInjectionDiagnosticsViewController alloc] init]
                                              animated:YES];
         }
         return;

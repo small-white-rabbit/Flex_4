@@ -53,7 +53,20 @@ NSRecursiveLock *FLEXingPreferencesTransactionLock(void);
 // 不依赖 FLEX 面板、不读写共享 plist，也不怕多进程并发覆盖。
 NSString *FLEXingLaunchTracePath(void);
 void FLEXingTraceLaunch(NSString *event, NSString *detail);
+/// 本次进程启动的唯一标识（`pid-随机串`）。写入 `ctor.reached` 与 `launch.result`，
+/// 读侧用它把同一次冷启动的 trace 行归组：日志被裁剪丢掉 `ctor.reached` 时，
+/// 仍能凭 `launch.result` 里的标识恢复这条启动记录，而不是错挂到上一次启动。
+NSString *FLEXingCurrentLaunchID(void);
+/// 结构化启动结论（`launch.result` 行）：在旧 `launch.summary` 之外追加一行机器可读结果，
+/// 旧 `launch.summary` 原样保留以兼容旧日志/旧解析。
+/// status：ok / adskip / unauthorized / safemode / not_enabled / non_ui / manager。
+void FLEXingTraceLaunchResult(NSString *status, NSInteger rules, NSInteger l1Ok,
+                              NSInteger l1Fail, NSInteger l2l3, NSInteger adskip);
 NSString *FLEXingLaunchTraceContents(void);
+/// 读侧：逐个候选文件取尾部（单文件最多 64KB、按行边界对齐），返回按文件分开的文本段
+/// （含 `--- path ---` 头）。旧 `FLEXingLaunchTraceContents` 把所有容器拼成一份再整体
+/// 截断，跨 App 时只留下路径顺序末尾的 App；诊断页改用本接口后各 App 记录都能保留。
+NSArray<NSString *> *FLEXingLaunchTraceFileSnippets(void);
 BOOL FLEXingClearLaunchTrace(void);
 /// 1.7.32（审查 F1-4）：注入诊断 trace 总开关。默认开；关闭后注入侧不再往任何
 /// App 容器写 trace 文件（含设置 / 信息等未准入进程）。进程内缓存，运行中切换
