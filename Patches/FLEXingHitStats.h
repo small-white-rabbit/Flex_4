@@ -27,6 +27,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 管理 App 侧：一次扫描全部容器，返回 bundleID → (ruleUUID → @{count,last})。
 + (NSDictionary<NSString *, NSDictionary<NSString *, NSDictionary<NSString *, id> *> *> *)loadAllStats;
 
+/// 清掉指定 UUID 的命中记录（属于该 bundle 的落盘文件），返回清理条数。
++ (NSUInteger)removeStatsForUUIDs:(NSArray<NSString *> *)uuids forBundle:(NSString *)bundleID;
+
+/// 清理不在 validUUIDs 里的残留命中记录。
++ (NSUInteger)pruneStatsNotInUUIDs:(NSSet<NSString *> *)validUUIDs forBundle:(NSString *)bundleID;
+
 /// 把 CFAbsoluteTime 命中时间换算成「刚刚 / N 分钟前」。
 + (NSString *)ageTextForLastHit:(NSTimeInterval)lastHitTime;
 

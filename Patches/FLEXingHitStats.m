@@ -183,4 +183,86 @@ static NSDictionary<NSString *, id> *FLEXingHitEntryFrom(NSDictionary *entry,
     return [NSString stringWithFormat:@"%ld 天前", (long)(delta / 86400)];
 }
 
+// ─── 清理残留命中记录（规则已删除 / 主动清理）──────────────────────────────
+
+static NSArray<NSString *> *FLEXingHitStatsCandidatePaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    void (^add)(NSString *) = ^(NSString *path) {
+        if (path.length > 0 && ![paths containsObject:path]) [paths addObject:path];
+    };
+    NSString *library = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,
+                                                             NSUserDomainMask, YES) firstObject];
+    if (library.length > 0) {
+        add([[library stringByAppendingPathComponent:@"Preferences"]
+             stringByAppendingPathComponent:kFLEXingHitFileName]);
+    }
+    for (NSString *rulePath in [FLEXingRuleStore applicationContainerRulePaths] ?: @[]) {
+        NSString *directory = [rulePath stringByDeletingLastPathComponent];
+        add([directory stringByAppendingPathComponent:kFLEXingHitFileName]);
+    }
+    return paths;
+}
+
+static NSUInteger FLEXingHitStatsRewriteForBundle(NSString *bundleID,
+                                                  BOOL (^shouldRemove)(NSString *uuid)) {
+    if (bundleID.length == 0 || !shouldRemove) return 0;
+    NSMutableSet<NSString *> *removed = [NSMutableSet set];
+    for (NSString *path in FLEXingHitStatsCandidatePaths()) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) continue;
+        NSDictionary *payload = nil;
+        @try {
+            payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        } @catch (__unused NSException *exception) {
+            payload = nil;
+        }
+        if (![payload isKindOfClass:[NSDictionary class]]) continue;
+        if (![payload[@"bundleIdentifier"] isEqualToString:bundleID]) continue;
+        NSDictionary *hits = payload[@"hits"];
+        if (![hits isKindOfClass:[NSDictionary class]]) continue;
+
+        NSMutableDictionary *kept = [NSMutableDictionary dictionary];
+        BOOL changed = NO;
+        for (NSString *uuid in hits) {
+            id entry = hits[uuid];
+            if (shouldRemove(uuid)) {
+                [removed addObject:uuid];
+                changed = YES;
+            } else if (entry) {
+                kept[uuid] = entry;
+            }
+        }
+        if (!changed) continue;
+
+        NSMutableDictionary *updated = [payload mutableCopy];
+        updated[@"hits"] = [kept copy];
+        updated[@"updatedAt"] = @([[NSDate date] timeIntervalSince1970]);
+        NSData *out = nil;
+        @try {
+            out = [NSJSONSerialization dataWithJSONObject:updated options:0 error:nil];
+        } @catch (__unused NSException *exception) {
+            out = nil;
+        }
+        if (out && [out writeToFile:path atomically:YES]) {
+            chmod(path.fileSystemRepresentation, 0666);
+        }
+    }
+    return removed.count;
+}
+
++ (NSUInteger)removeStatsForUUIDs:(NSArray<NSString *> *)uuids forBundle:(NSString *)bundleID {
+    NSSet<NSString *> *targets = [NSSet setWithArray:(uuids ?: @[])];
+    if (targets.count == 0) return 0;
+    return FLEXingHitStatsRewriteForBundle(bundleID, ^BOOL(NSString *uuid) {
+        return [targets containsObject:uuid];
+    });
+}
+
++ (NSUInteger)pruneStatsNotInUUIDs:(NSSet<NSString *> *)validUUIDs forBundle:(NSString *)bundleID {
+    NSSet<NSString *> *valid = validUUIDs ?: [NSSet set];
+    return FLEXingHitStatsRewriteForBundle(bundleID, ^BOOL(NSString *uuid) {
+        return ![valid containsObject:uuid];
+    });
+}
+
 @end

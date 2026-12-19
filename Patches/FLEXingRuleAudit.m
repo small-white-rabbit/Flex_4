@@ -173,6 +173,38 @@ BOOL FLEXingRuleAuditEntryShouldRetire(NSDictionary *entry) {
     return samples >= 5 && ineffective >= 3 && ineffective > effective;
 }
 
+BOOL FLEXingRuleAuditRuleShouldAutoClean(FLEXingRule *rule, NSDictionary *entry) {
+    if (!rule || !rule.enabled) return NO;
+    // 兼容第一：弃用的旧动作只标「⚠ 旧动作」由用户自己取舍，不纳入自动清理。
+    if (FLEXingRuleActionIsSuperseded(rule.action)) return NO;
+    if (![entry isKindOfClass:[NSDictionary class]]) return NO;
+    if (FLEXingRuleAuditEntryShouldRetire(entry)) return YES;
+    if (FLEXingRuleAuditMethodVerdict(entry) == FLEXingMethodEffectVerdictSuspectIneffective) return YES;
+    NSInteger samples = [entry[@"samples"] integerValue];
+    NSInteger ineffective = [entry[@"ineffective"] integerValue];
+    NSInteger effective = [entry[@"effective"] integerValue];
+    return samples >= 3 && ineffective >= 2 && ineffective > effective;
+}
+
+NSString *FLEXingRuleAuditAutoCleanReason(NSDictionary *entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return @"";
+    if (FLEXingRuleAuditEntryShouldRetire(entry)) {
+        NSInteger badRuns = [entry[@"badRuns"] integerValue];
+        if (badRuns >= 2) return [NSString stringWithFormat:@"连续 %ld 个版本无效", (long)badRuns];
+        return @"无效占多数，建议停用";
+    }
+    if (FLEXingRuleAuditMethodVerdict(entry) == FLEXingMethodEffectVerdictSuspectIneffective) {
+        return @"方法层疑似无效";
+    }
+    NSInteger samples = [entry[@"samples"] integerValue];
+    NSInteger ineffective = [entry[@"ineffective"] integerValue];
+    NSInteger effective = [entry[@"effective"] integerValue];
+    if (samples >= 3 && ineffective >= 2 && ineffective > effective) {
+        return [NSString stringWithFormat:@"视图层无效 %ld/%ld", (long)ineffective, (long)samples];
+    }
+    return @"";
+}
+
 /// 当前 App 版本：用于把「持续无效」按版本计数，避免同一次运行里重复累加。
 static NSString *FLEXingAuditAppVersion(void) {
     NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
@@ -1260,6 +1292,83 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     }
 }
 
+static NSUInteger FLEXingAuditRewriteRecordsForBundle(NSString *bundleID,
+                                                      BOOL (^shouldRemove)(NSString *uuid)) {
+    if (bundleID.length == 0 || !shouldRemove) return 0;
+    NSMutableSet<NSString *> *removed = [NSMutableSet set];
+
+    if ([bundleID isEqualToString:FLEXingAuditCurrentBundleID()]) {
+        [FLEXingAuditLock() lock];
+        NSArray<NSString *> *keys = [FLEXingAuditEntries().allKeys copy];
+        for (NSString *uuid in keys) {
+            if (!shouldRemove(uuid)) continue;
+            [FLEXingAuditEntries() removeObjectForKey:uuid];
+            [FLEXingAuditSampleCounts() removeObjectForKey:uuid];
+            [removed addObject:uuid];
+        }
+        [FLEXingAuditLock() unlock];
+        if (removed.count > 0) FLEXingAuditScheduleFlush();
+    }
+
+    for (NSString *path in FLEXingAppContainerPreferencePaths(FLEXingRuleAuditFileName)) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) continue;
+        NSDictionary *payload = nil;
+        @try {
+            payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        } @catch (__unused NSException *exception) {
+            payload = nil;
+        }
+        if (![payload isKindOfClass:[NSDictionary class]]) continue;
+        if (![payload[@"bundleIdentifier"] isEqualToString:bundleID]) continue;
+        NSDictionary *rules = payload[@"rules"];
+        if (![rules isKindOfClass:[NSDictionary class]]) continue;
+
+        NSMutableDictionary *kept = [NSMutableDictionary dictionary];
+        BOOL changed = NO;
+        for (NSString *uuid in rules) {
+            id entry = rules[uuid];
+            if (shouldRemove(uuid)) {
+                [removed addObject:uuid];
+                changed = YES;
+            } else if (entry) {
+                kept[uuid] = entry;
+            }
+        }
+        if (!changed) continue;
+
+        NSMutableDictionary *updated = [payload mutableCopy];
+        updated[@"rules"] = [kept copy];
+        updated[@"updatedAt"] = @([[NSDate date] timeIntervalSince1970]);
+        NSData *out = nil;
+        @try {
+            out = [NSJSONSerialization dataWithJSONObject:updated options:0 error:nil];
+        } @catch (__unused NSException *exception) {
+            out = nil;
+        }
+        if (out && [out writeToFile:path atomically:YES]) {
+            chmod(path.fileSystemRepresentation, 0666);
+        }
+    }
+    return removed.count;
+}
+
++ (NSUInteger)removeRecordsForUUIDs:(NSArray<NSString *> *)uuids forBundle:(NSString *)bundleID {
+    NSSet<NSString *> *targets = [NSSet setWithArray:(uuids ?: @[])];
+    if (targets.count == 0 || bundleID.length == 0) return 0;
+    return FLEXingAuditRewriteRecordsForBundle(bundleID, ^BOOL(NSString *uuid) {
+        return [targets containsObject:uuid];
+    });
+}
+
++ (NSUInteger)pruneRecordsNotInUUIDs:(NSSet<NSString *> *)validUUIDs forBundle:(NSString *)bundleID {
+    if (bundleID.length == 0) return 0;
+    NSSet<NSString *> *valid = validUUIDs ?: [NSSet set];
+    return FLEXingAuditRewriteRecordsForBundle(bundleID, ^BOOL(NSString *uuid) {
+        return ![valid containsObject:uuid];
+    });
+}
+
 + (NSString *)detailTextForRule:(FLEXingRule *)rule
                           entry:(NSDictionary *)entry
                        hitCount:(NSInteger)hitCount {
@@ -1528,6 +1637,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 /// 全部 App 模式：@[ @{@"bundle": ..., @"uuid": ..., @"entry": ...} ]
 @property (nonatomic, copy) NSArray<NSDictionary *> *crossAppRows;
 @property (nonatomic, assign) BOOL showingAllApps;
+@property (nonatomic, strong) UIBarButtonItem *cleanupItem;
 - (void)reloadAll;
 - (void)reloadSingleApp;
 - (void)reloadCrossApp;
@@ -1537,6 +1647,12 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
 - (void)decorateBadge:(UITableViewCell *)cell entry:(NSDictionary *)entry enabled:(BOOL)enabled;
 - (NSString *)overviewText;
 - (void)shareTapped:(id)sender;
+- (NSArray<NSDictionary *> *)autoCleanupCandidates;
+- (void)rebuildCleanupMenu;
+- (void)promptAutoCleanup;
+- (void)promptCleanOrphanRecords;
+- (void)promptClearRecords;
+- (void)applyCleanupCandidates:(NSArray<NSDictionary *> *)candidates deleteRules:(BOOL)deleteRules;
 @end
 
 @implementation FLEXingRuleAuditViewController
@@ -1576,7 +1692,11 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
                                                                           target:self
                                                                           action:@selector(shareTapped:)];
     FLEXingStyleBarButtonItem(share, nil);
-    self.navigationItem.rightBarButtonItem = share;
+
+    self.cleanupItem = [[UIBarButtonItem alloc] initWithTitle:@"清理" style:UIBarButtonItemStylePlain
+                                                        target:nil action:nil];
+    FLEXingStyleBarButtonItem(self.cleanupItem, nil);
+    self.navigationItem.rightBarButtonItems = @[share, self.cleanupItem];
 
     [self reloadAll];
 }
@@ -1587,6 +1707,7 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     } else {
         [self reloadSingleApp];
     }
+    [self rebuildCleanupMenu];
     [self.tableView reloadData];
     [self.refreshControl endRefreshing];
 }
@@ -2032,6 +2153,217 @@ static void FLEXingAuditMergeEntry(NSMutableDictionary *merged,
     FLEXingRuleAuditDetailViewController *detail =
         [[FLEXingRuleAuditDetailViewController alloc] initWithText:text];
     [self.navigationController pushViewController:detail animated:YES];
+}
+
+#pragma mark - 自动清理
+
+- (NSArray<NSDictionary *> *)autoCleanupCandidates {
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    if (self.showingAllApps) {
+        for (NSDictionary *row in self.crossAppRows) {
+            id ruleObj = row[@"rule"];
+            if (![ruleObj isKindOfClass:[FLEXingRule class]]) continue;
+            FLEXingRule *rule = (FLEXingRule *)ruleObj;
+            NSDictionary *entry = [row[@"entry"] isKindOfClass:[NSDictionary class]] ? row[@"entry"] : @{};
+            if (!FLEXingRuleAuditRuleShouldAutoClean(rule, entry)) continue;
+            [candidates addObject:@{ @"rule": rule, @"entry": entry,
+                                     @"bundle": [row[@"bundle"] isKindOfClass:[NSString class]] ? row[@"bundle"] : @"" }];
+        }
+    } else {
+        for (FLEXingRule *rule in self.rules) {
+            NSString *uuid = rule.ruleUUID ?: @"";
+            NSDictionary *entry = [self displayEntryForUUID:uuid fallback:self.entries[uuid]] ?: @{};
+            if (!FLEXingRuleAuditRuleShouldAutoClean(rule, entry)) continue;
+            [candidates addObject:@{ @"rule": rule, @"entry": entry,
+                                     @"bundle": rule.bundleIdentifier ?: @"" }];
+        }
+    }
+    return candidates;
+}
+
+- (void)rebuildCleanupMenu {
+    NSUInteger count = [self autoCleanupCandidates].count;
+    __weak typeof(self) weakSelf = self;
+
+    UIAction *clean = [UIAction actionWithTitle:[NSString stringWithFormat:@"自动清理无效规则（%lu）",
+                                                 (unsigned long)count]
+                                          image:nil identifier:nil
+                                        handler:^(__unused UIAction *action) {
+        [weakSelf promptAutoCleanup];
+    }];
+    UIAction *orphan = [UIAction actionWithTitle:@"清理已删除规则的残留记录"
+                                           image:nil identifier:nil
+                                         handler:^(__unused UIAction *action) {
+        [weakSelf promptCleanOrphanRecords];
+    }];
+    UIAction *clear = [UIAction actionWithTitle:@"清空检查记录"
+                                          image:nil identifier:nil
+                                        handler:^(__unused UIAction *action) {
+        [weakSelf promptClearRecords];
+    }];
+    clear.attributes = UIMenuElementAttributesDestructive;
+
+    self.cleanupItem.menu = [UIMenu menuWithTitle:@"清理" children:@[clean, orphan, clear]];
+}
+
+- (void)promptAutoCleanup {
+    NSArray<NSDictionary *> *candidates = [self autoCleanupCandidates];
+    if (candidates.count == 0) {
+        FLEXingShowNotice(@"没有可清理的规则",
+                          @"当前没有「持续无效 / 疑似无效」的启用规则。空白类问题交给列表占位自愈，旧动作规则请自行取舍。");
+        return;
+    }
+
+    NSMutableString *detail = [NSMutableString string];
+    const NSUInteger kMaxShow = 8;
+    NSUInteger shown = candidates.count > kMaxShow ? kMaxShow : candidates.count;
+    for (NSUInteger i = 0; i < shown; i++) {
+        NSDictionary *item = candidates[i];
+        FLEXingRule *rule = item[@"rule"];
+        NSString *name = rule.name.length > 0 ? rule.name
+                       : (rule.className.length > 0 ? rule.className : (rule.ruleUUID ?: @"—"));
+        NSString *reason = FLEXingRuleAuditAutoCleanReason(item[@"entry"]);
+        [detail appendFormat:@"· %@ — %@\n", name, reason.length > 0 ? reason : @"检查无效"];
+    }
+    if (candidates.count > shown) {
+        [detail appendFormat:@"… 其余 %lu 条\n", (unsigned long)(candidates.count - shown)];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"发现 %lu 条无效规则", (unsigned long)candidates.count]
+                         message:detail
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"仅停用（推荐）" style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf applyCleanupCandidates:candidates deleteRules:NO];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除规则" style:UIAlertActionStyleDestructive
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf applyCleanupCandidates:candidates deleteRules:YES];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)applyCleanupCandidates:(NSArray<NSDictionary *> *)candidates deleteRules:(BOOL)deleteRules {
+    if (candidates.count == 0) return;
+    NSMutableArray<NSString *> *uuids = [NSMutableArray array];
+    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+    for (NSDictionary *item in candidates) {
+        FLEXingRule *rule = item[@"rule"];
+        if (rule.ruleUUID.length > 0 && ![uuids containsObject:rule.ruleUUID]) [uuids addObject:rule.ruleUUID];
+        NSString *bundle = item[@"bundle"];
+        if (bundle.length > 0) [bundles addObject:bundle];
+    }
+    if (uuids.count == 0) return;
+
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    if (deleteRules) {
+        NSError *error = nil;
+        if (![store deleteLocalRulesWithUUIDs:uuids error:&error]) {
+            FLEXingShowNotice(@"清理失败", error.localizedDescription ?: @"规则文件写入失败，未删除任何规则。");
+            return;
+        }
+    } else {
+        NSUInteger changed = [store applyEnabled:NO toRulesWithUUIDs:uuids];
+        if (changed == 0) {
+            FLEXingShowNotice(@"没有改动", @"这些规则已经处于停用状态。");
+            [self reloadAll];
+            return;
+        }
+        [store schedulePersistAfter:0.2 completion:^(BOOL success, NSError *error) {
+            if (!success) {
+                FLEXingShowNotice(@"保存失败", error.localizedDescription ?: @"停用状态未写入规则文件。");
+            }
+        }];
+    }
+
+    for (NSString *bundle in bundles) {
+        [FLEXingRuleAudit removeRecordsForUUIDs:uuids forBundle:bundle];
+        [FLEXingHitStats removeStatsForUUIDs:uuids forBundle:bundle];
+    }
+    [self reloadAll];
+    FLEXingShowNotice(deleteRules ? @"已删除" : @"已停用",
+                      [NSString stringWithFormat:@"已处理 %lu 条无效规则，对应检查记录一并移除。",
+                       (unsigned long)uuids.count]);
+}
+
+- (void)promptCleanOrphanRecords {
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *validByBundle = [NSMutableDictionary dictionary];
+    void (^ensure)(NSString *) = ^(NSString *bundle) {
+        if (bundle.length == 0) return;
+        if (!validByBundle[bundle]) validByBundle[bundle] = [NSMutableSet set];
+    };
+
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    if (self.showingAllApps) {
+        for (NSDictionary *row in self.crossAppRows) {
+            NSString *bundle = [row[@"bundle"] isKindOfClass:[NSString class]] ? row[@"bundle"] : @"";
+            ensure(bundle);
+        }
+        for (FLEXingRule *rule in [store allLocalRules] ?: @[]) {
+            if (rule.bundleIdentifier.length == 0) continue;
+            ensure(rule.bundleIdentifier);
+            if (rule.ruleUUID.length > 0) [validByBundle[rule.bundleIdentifier] addObject:rule.ruleUUID];
+        }
+    } else {
+        NSString *bundle = self.bundleIdentifier ?: FLEXingAuditCurrentBundleID();
+        ensure(bundle);
+        for (FLEXingRule *rule in [store localRulesForBundle:bundle] ?: @[]) {
+            if (rule.ruleUUID.length > 0) [validByBundle[bundle] addObject:rule.ruleUUID];
+        }
+    }
+
+    NSUInteger removed = 0;
+    for (NSString *bundle in validByBundle) {
+        NSSet<NSString *> *valid = validByBundle[bundle];
+        removed += [FLEXingRuleAudit pruneRecordsNotInUUIDs:valid forBundle:bundle];
+        removed += [FLEXingHitStats pruneStatsNotInUUIDs:valid forBundle:bundle];
+    }
+    [self reloadAll];
+    if (removed > 0) {
+        FLEXingShowNotice(@"已清理失效记录",
+                          [NSString stringWithFormat:@"移除了 %lu 条已删除规则留下的检查 / 命中记录。",
+                           (unsigned long)removed]);
+    } else {
+        FLEXingShowNotice(@"没有失效记录", @"检查记录与当前规则库一致。");
+    }
+}
+
+- (void)promptClearRecords {
+    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+    if (self.showingAllApps) {
+        for (NSDictionary *row in self.crossAppRows) {
+            id bundle = row[@"bundle"];
+            if ([bundle isKindOfClass:[NSString class]] && [bundle length] > 0) [bundles addObject:bundle];
+        }
+    } else {
+        NSString *bundle = self.bundleIdentifier ?: FLEXingAuditCurrentBundleID();
+        if (bundle.length > 0) [bundles addObject:bundle];
+    }
+    if (bundles.count == 0) {
+        FLEXingShowNotice(@"没有检查记录", @"当前没有可清空的规则检查数据。");
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"清空检查记录"
+                         message:[NSString stringWithFormat:@"将清除 %@ 的规则检查与命中记录，规则本身不受影响。",
+                                  self.showingAllApps ? @"全部 App" : (self.bundleIdentifier ?: @"当前 App")]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive
+                                            handler:^(__unused UIAlertAction *action) {
+        for (NSString *bundle in bundles) {
+            [FLEXingRuleAudit resetForBundle:bundle];
+            [FLEXingHitStats pruneStatsNotInUUIDs:[NSSet set] forBundle:bundle];
+        }
+        [weakSelf reloadAll];
+        FLEXingShowNotice(@"已清空", @"规则检查与命中记录已清除。");
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - 分享
