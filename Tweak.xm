@@ -271,7 +271,7 @@ static void FLEXingBootstrapNewModules(NSString *bundleID, id flexManager) {
 // UIKit 进程（SpringBoard、设置/信息等系统 App、分享面板宿主）。现在全部进组，
 // 由 %ctor 在准入门禁之后显式 %init：
 //   · FLEXingUI   —— FLEX 面板相关（窗口手势、状态栏入口、sheet 半高、FLEX 窗口外观归一）；
-//   · FLEXingRules—— L2/L3 元素规则的 didMoveToSuperview 热路径，运行中授权时按需补装。
+//   · FLEXingRules—— L2/L3 元素规则的 didMoveToSuperview / didMoveToWindow 热路径，运行中授权时按需补装。
 // 每组只能 %init 一次（重复 %init 会让 %orig 链指向自己的钩子 → 无限递归），
 // 统一经 FLEXingInstall*HooksOnce 安装。
 static void FLEXingInstallFLEXUIHooksOnce(void);
@@ -729,16 +729,36 @@ static void FLEXingReclaimKeyForFLEXIfNeeded(UIWindow *newKeyWindow) {
 %end
 %end // FLEXingUI
 
-// ─── L2/L3 元素规则：视图进入父视图时匹配 class 并应用 ────────────────────────
+// ─── L2/L3 元素规则：视图进入父视图 / 窗口时匹配 class 并应用 ──────────────────
 // 之前 FLEXingViewEngine 只把 L2/L3 规则登记为 deferredRules，却没有触发点，
 // 导致「隐藏元素 / 透明 / 移除交互」这类规则永远不生效。这里在 UIView 的
 // didMoveToSuperview 上做一次廉价匹配（仅在目标 App 且存在规则时执行）。
+//
+// 2.3.87：补 didMoveToWindow。弹窗 / 浮层广告常常先在离屏状态把整棵子树建好，
+// 再一次性 addSubview 到 UIWindow；子视图的 didMoveToSuperview 发生在 window
+// 仍为 nil 时，带 windowClass 的精确规则会被 matchesView: 拒绝，之后整窗挂载
+// 只会给子树发 didMoveToWindow，规则就永远漏掉（典型如任务完成弹窗里残留的
+// 白色广告底座 UIView）。入窗时整棵子树都会收到 didMoveToWindow，在这里补一次
+// 匹配；只处理 self.window != nil（离窗不处理），守卫与 didMoveToSuperview 一致。
 %group FLEXingRules
 %hook UIView
 - (void)didMoveToSuperview {
     %orig;
 
     if (!flexpatchRulesActive || self.superview == nil) {
+        return;
+    }
+    FLEXingViewEngine *engine = [FLEXingViewEngine sharedEngine];
+    if (!engine.hasDeferredRules) {
+        return;
+    }
+    [engine applyDeferredRulesToView:self];
+}
+
+- (void)didMoveToWindow {
+    %orig;
+
+    if (!flexpatchRulesActive || self.window == nil) {
         return;
     }
     FLEXingViewEngine *engine = [FLEXingViewEngine sharedEngine];
