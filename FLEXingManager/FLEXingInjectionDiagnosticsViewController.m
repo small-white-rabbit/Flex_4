@@ -625,9 +625,6 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     UITableView *_tableView;
     UILabel *_summaryLabel;
     UIButton *_skippedToggleButton;
-    UILabel *_recordLabel;
-    UISwitch *_recordSwitch;
-    BOOL _recordingEnabled;
     BOOL _loading;
     BOOL _showSkipped;
     NSArray<NSDictionary *> *_sessions;
@@ -669,31 +666,6 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     [_skippedToggleButton addTarget:self action:@selector(toggleSkipped) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:_skippedToggleButton];
 
-    // 2.3.62：把「记录启动结果（trace）」总开关放回页面头部。
-    // 1.7.32 的旧开关在 2.3.0 重构设置页时连同 UI 一起删了，但注入侧仍读共享偏好
-    // FLEXingDiagnosticsEnabled：曾被关过的设备会静默地一条 trace 都不写，诊断页永远是
-    // 「暂无启动记录」且没有入口恢复（2.3.61 真机实测踩中：诊断开关=OFF、721 个容器 0 个文件）。
-    _recordLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _recordLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _recordLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    _recordLabel.numberOfLines = 2;
-    _recordLabel.textColor = UIColor.labelColor;
-    _recordLabel.text = @"记录启动结果（trace）";
-    [_recordLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
-                                                  forAxis:UILayoutConstraintAxisHorizontal];
-    [header addSubview:_recordLabel];
-
-    _recordSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
-    _recordSwitch.translatesAutoresizingMaskIntoConstraints = NO;
-    _recordSwitch.onTintColor = UIColor.systemGreenColor;
-    [_recordSwitch addTarget:self action:@selector(toggleRecording:)
-            forControlEvents:UIControlEventValueChanged];
-    [_recordSwitch setContentHuggingPriority:UILayoutPriorityRequired
-                                     forAxis:UILayoutConstraintAxisHorizontal];
-    [_recordSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired
-                                                    forAxis:UILayoutConstraintAxisHorizontal];
-    [header addSubview:_recordSwitch];
-
     _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     _tableView.translatesAutoresizingMaskIntoConstraints = NO;
     _tableView.dataSource = self;
@@ -714,19 +686,13 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
         [_skippedToggleButton.topAnchor constraintEqualToAnchor:_summaryLabel.bottomAnchor constant:2],
         [_skippedToggleButton.leadingAnchor constraintEqualToAnchor:_summaryLabel.leadingAnchor],
         [_skippedToggleButton.trailingAnchor constraintLessThanOrEqualToAnchor:header.trailingAnchor constant:-20],
-        [_recordSwitch.topAnchor constraintEqualToAnchor:_skippedToggleButton.bottomAnchor constant:4],
-        [_recordSwitch.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-20],
-        [_recordSwitch.bottomAnchor constraintEqualToAnchor:header.bottomAnchor constant:-8],
-        [_recordLabel.leadingAnchor constraintEqualToAnchor:_summaryLabel.leadingAnchor],
-        [_recordLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_recordSwitch.leadingAnchor constant:-8],
-        [_recordLabel.centerYAnchor constraintEqualToAnchor:_recordSwitch.centerYAnchor],
+        [_skippedToggleButton.bottomAnchor constraintEqualToAnchor:header.bottomAnchor constant:-6],
         [_tableView.topAnchor constraintEqualToAnchor:header.bottomAnchor],
         [_tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [_tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
 
-    [self updateRecordingUI];
     [self reloadData];
 }
 
@@ -749,39 +715,10 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
             if (!strongSelf) return;
             strongSelf->_loading = NO;
             strongSelf->_sessions = sessions;
-            [strongSelf updateRecordingUI];
             [strongSelf rebuildSections];
             [strongSelf->_tableView reloadData];
         });
     });
-}
-
-/// 同步头部开关与文案：关闭时橙色说明「不会产生新记录」。
-- (void)updateRecordingUI {
-    _recordingEnabled = FLEXingDiagnosticsEnabled();
-    _recordSwitch.on = _recordingEnabled;
-    if (_recordingEnabled) {
-        _recordLabel.text = @"记录启动结果（trace）· 已开启";
-        _recordLabel.textColor = UIColor.secondaryLabelColor;
-    } else {
-        _recordLabel.text = @"记录启动结果（trace）· 已关闭，所有 App 都不会写 trace";
-        _recordLabel.textColor = UIColor.systemOrangeColor;
-    }
-}
-
-/// 写共享偏好 FLEXingDiagnosticsEnabled（注入侧下次冷启动读取；本进程缓存同步刷新）。
-- (void)toggleRecording:(UISwitch *)sender {
-    FLEXingSetDiagnosticsEnabled(sender.isOn);
-    [self updateRecordingUI];
-    [self rebuildSections];
-    [_tableView reloadData];
-    if (sender.isOn) {
-        FLEXingShowNotice(@"已开启启动记录",
-                          @"从后台彻底退出目标 App 再重新打开，回到本页刷新即可看到本次启动结果。");
-    } else {
-        FLEXingShowNotice(@"已关闭启动记录",
-                          @"之后不会再写入新的启动 trace；已有记录保留。");
-    }
 }
 
 - (void)rebuildSections {
@@ -908,14 +845,8 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     }
 
     if ([self showingPlaceholder]) {
-        if (!_recordingEnabled) {
-            cell.textLabel.text = @"启动记录已关闭";
-            cell.textLabel.textColor = UIColor.systemOrangeColor;
-            cell.detailTextLabel.text = @"「记录启动结果（trace）」开关当前是关闭的，所有 App 都不会写启动 trace（旧版本设置里关过后入口被移除，会一直停写）。打开上方开关，再从后台彻底退出目标 App 并重新打开，回本页刷新即可看到结果。";
-        } else {
-            cell.textLabel.text = @"暂无启动记录";
-            cell.detailTextLabel.text = @"彻底退出目标 App 后重新打开，再回本页刷新；并确认目标 App 已在「应用加载」里授权。页面底部「排查」可看各容器是否有 trace 文件与写入路径自检。";
-        }
+        cell.textLabel.text = @"暂无启动记录";
+        cell.detailTextLabel.text = @"启动 trace 恒开，无需开关。彻底退出目标 App 后重新打开，再回本页刷新；并确认目标 App 已在「应用加载」里授权。页面底部「排查」可看各容器是否有 trace 文件与写入路径自检。";
         cell.detailTextLabel.numberOfLines = 0;
         return cell;
     }
@@ -960,7 +891,6 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
 
 - (void)copyVisibleList {
     NSMutableString *text = [NSMutableString stringWithString:@"注入诊断（启动结果）\n"];
-    [text appendFormat:@"记录启动结果：%@\n", _recordingEnabled ? @"已开启" : @"已关闭（不写新 trace）"];
     if (_summaryLabel.text.length) [text appendFormat:@"%@\n", _summaryLabel.text];
     if (_sections.count == 0) {
         [text appendString:@"（暂无可见启动记录）\n"];

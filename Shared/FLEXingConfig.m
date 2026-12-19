@@ -303,48 +303,17 @@ static NSObject *FLEXingLaunchTraceStateLock(void) {
     return lock;
 }
 
-// 1.7.32（审查 F1-4）：注入诊断 trace 总开关。默认开（保持现有诊断能力与诊断页可用）。
-// 关掉后 FLEXingTraceLaunch 立即返回，不再往任何 App 容器写 trace 文件 —— 设置 / 信息
-// 等未准入进程也不会多出 trace 文件；已准入进程的 trace 也一并停写。
-// 进程内缓存：首次调用读一次共享偏好，之后零 IO；运行中切换下次冷启动生效（与其它
-// 偏好的进程内缓存策略一致，见 F2-12）。沙盒 App 读不到共享偏好时按默认开处理。
-static NSString * const FLEXingDiagnosticsEnabledKey = @"FLEXingDiagnosticsEnabled";
-static BOOL gFLEXingDiagnosticsLoaded = NO;
-static BOOL gFLEXingDiagnosticsEnabled = YES;
-
+// 2.3.62：注入诊断 trace 恒开。
+// 1.7.32（审查 F1-4）曾有总开关并写共享偏好 FLEXingDiagnosticsEnabled；2.3.0 重构
+// 设置页时开关连 UI 一起删除，但注入侧仍在读这个键。曾把它关过的设备从此所有 App
+// 都一条 trace 不写（真机实测：诊断开关=OFF、721 个候选容器 0 个 trace 文件），而
+// 页面上已没有入口再打开。现在彻底忽略该历史键，永不因为偏好而停写。
 BOOL FLEXingDiagnosticsEnabled(void) {
-    @synchronized (FLEXingLaunchTraceStateLock()) {
-        if (gFLEXingDiagnosticsLoaded) return gFLEXingDiagnosticsEnabled;
-        gFLEXingDiagnosticsLoaded = YES;
-        NSDictionary *prefs = FLEXingLoadPreferences();
-        id v = prefs[FLEXingDiagnosticsEnabledKey];
-        gFLEXingDiagnosticsEnabled = [v isKindOfClass:[NSNumber class]] ? [v boolValue] : YES;
-        return gFLEXingDiagnosticsEnabled;
-    }
-}
-
-void FLEXingSetDiagnosticsEnabled(BOOL enabled) {
-    NSMutableDictionary *preferences = FLEXingLoadMutablePreferences() ?: [NSMutableDictionary dictionary];
-    preferences[FLEXingDiagnosticsEnabledKey] = @(enabled);
-    NSString *directory = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:directory
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    BOOL saved = [preferences writeToFile:FLEXingPreferencesPath() atomically:YES];
-    if (saved) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)FLEXingPreferencesChangedNotification,
-                                             NULL, NULL, true);
-    }
-    // 同步刷新本进程缓存：Manager 切完开关后再进诊断页要立刻看到最新状态。
-    @synchronized (FLEXingLaunchTraceStateLock()) {
-        gFLEXingDiagnosticsEnabled = enabled;
-        gFLEXingDiagnosticsLoaded = YES;
-    }
+    return YES;
 }
 
 void FLEXingTraceLaunch(NSString *event, NSString *detail) {
-    // 诊断开关关闭：零 IO，直接返回（审查 F1-4）。
-    if (!FLEXingDiagnosticsEnabled()) return;
+    // 诊断 trace 恒开（2.3.62）：不再检查历史开关，保证每次冷启动都有记录。
     NSCharacterSet *newlines = [NSCharacterSet newlineCharacterSet];
     NSString *cleanEvent = [[event ?: @"event" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
     NSString *cleanDetail = [[detail ?: @"" componentsSeparatedByCharactersInSet:newlines] componentsJoinedByString:@" "];
@@ -573,9 +542,8 @@ NSString *FLEXingLaunchTraceWriteTestReport(void) {
     NSMutableString *report = [NSMutableString string];
     NSFileManager *fileManager = [NSFileManager defaultManager];
 
-    [report appendFormat:@"当前进程：%@ (pid=%d) 诊断开关=%@\n",
-     NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid(),
-     FLEXingDiagnosticsEnabled() ? @"ON" : @"OFF"];
+    [report appendFormat:@"当前进程：%@ (pid=%d) 诊断 trace=恒开（2.3.62 起忽略历史开关）\n",
+     NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid()];
 
     for (NSString *path in FLEXingLaunchTraceWritePaths()) {
         if (path.length == 0) {

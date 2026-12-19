@@ -68,11 +68,11 @@ NSString *FLEXingLaunchTraceContents(void);
 /// 截断，跨 App 时只留下路径顺序末尾的 App；诊断页改用本接口后各 App 记录都能保留。
 NSArray<NSString *> *FLEXingLaunchTraceFileSnippets(void);
 BOOL FLEXingClearLaunchTrace(void);
-/// 1.7.32（审查 F1-4）：注入诊断 trace 总开关。默认开；关闭后注入侧不再往任何
-/// App 容器写 trace 文件（含设置 / 信息等未准入进程）。进程内缓存，运行中切换
-/// 下次冷启动生效。
+/// 2.3.62：注入诊断 trace 恒开。1.7.32 的「注入诊断 trace」总开关在 2.3.0 重构
+/// 设置页时随 UI 一起删除，但注入侧还在读共享偏好里的旧值——曾被关过的设备从此
+/// 所有 App 都静默不写 trace（诊断页永远「暂无启动记录」）。现在不再读取/写入
+/// 该偏好，函数仅为兼容旧调用点保留，恒返回 YES。
 BOOL FLEXingDiagnosticsEnabled(void);
-void FLEXingSetDiagnosticsEnabled(BOOL enabled);
 /// 诊断页专用：逐条列出 trace 候选路径的「存在 / 可写 / errno」。
 /// 让「一条 trace 都没写成功」与「tweak 根本没注入」两种情况能被区分开。
 NSString *FLEXingLaunchTraceWriteTestReport(void);
