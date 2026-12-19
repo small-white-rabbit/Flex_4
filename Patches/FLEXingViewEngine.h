@@ -15,18 +15,18 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
     FLEXingViewApplyResultUnsupportedAction,// 阶段1不支持的动作
     FLEXingViewApplyResultConstraintShared, // 约束被共享，拒绝回收
     FLEXingViewApplyResultUnrecoverable,    // 不可恢复动作，需重启
-    FLEXingViewApplyResultProtectedTarget,  // 目标是页面根视图 / 系统转场容器，禁止隐藏类动作
+    FLEXingViewApplyResultProtectedTarget,  // 旧版结构容器保护返回值（现仅创建时提醒，运行时不再拦截，保留兼容）
 };
 
 @interface FLEXingViewEngine : NSObject
 
 + (instancetype)sharedEngine;
 
-/// 该视图是否属于「隐藏 / 透明 / 禁用交互 / 移除」的禁区：**主界面窗口里**的页面
+/// 该视图是否属于「隐藏 / 透明 / 禁用交互 / 移除」时需要提醒的风险目标：**主界面窗口里**的页面
 /// （UIViewController）根视图与 UIKit 转场 / 容器视图（UITransitionView / UIDropShadowView /
 /// UILayoutContainerView / UINavigationTransitionView / UIViewControllerWrapperView）。
-/// 对它们做隐藏类动作不会让页面消失——承载它们的转场层仍停留在窗口最上层并吞掉全部触摸，
-/// 表现就是「画面还在但整页点不动」。规则引擎运行时与规则生成端都以此为准。
+/// 对它们做隐藏类动作可能让整页内容不可见或完全点不动，但规则可随时关闭/删除恢复，
+/// 因此只在创建规则时二次确认提醒；运行时不再拦截，全局清扫自动生成规则时仍以此跳过。
 /// 明确放行：UIWindow 自身（隐藏整窗不会留下吞触摸层，是独立开屏窗口屏蔽的主力手段）
 /// 与独立开屏 / 广告窗口内部的视图（主界面在另一个窗口）。
 + (BOOL)isProtectedInteractionContainer:(UIView *)view;
@@ -60,8 +60,8 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 /// 当前是否有待匹配的 L2/L3 规则（用于 UIView 热路径的廉价短路）
 @property (nonatomic, readonly) BOOL hasDeferredRules;
 
-/// 视图进入父视图时调用：匹配 className 并应用动作。
-/// 由 Tweak 侧 hook UIView -didMoveToSuperview 触发；同一视图对同一规则只应用一次。
+/// 视图进入父视图 / 窗口时调用：匹配 className 并应用动作。
+/// 由 Tweak 侧 hook UIView -didMoveToSuperview / -didMoveToWindow 触发；同一视图对同一规则只应用一次。
 - (void)applyDeferredRulesToView:(UIView *)view;
 
 /// 回收被隐藏视图的占位空间（主线程安全，内部自动切主线程）。

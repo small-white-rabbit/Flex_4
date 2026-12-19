@@ -85,10 +85,24 @@ static void FLEXingRuleBridgeLayoutInfoHeader(UITableView *tableView,
                             into:(NSMutableArray *)items;
 - (void)_applyElementScoresToItems:(NSMutableArray<FLEXingChildViewItem *> *)items root:(UIView *)root;
 - (FLEXingRule *)_l3ReclaimRuleFromNode:(FLEXingOcclusionNode *)node bundleID:(NSString *)bundleID;
+- (void)_confirmProtectedInteractionContainerWithMessage:(NSString *)message
+                                                   host:(UIViewController *)host
+                                                proceed:(void (^)(void))proceed;
+- (void)_commitQuickRuleUnguarded:(FLEXingRule *)rule
+                       sourceView:(UIView *)view
+                             host:(UIViewController *)host;
 - (void)_commitQuickRulePair:(NSArray<FLEXingRule *> *)rules
                   sourceView:(UIView *)view
                  reclaimView:(UIView *)reclaimView
                         host:(UIViewController *)host;
+- (void)_commitQuickRulePairUnguarded:(NSArray<FLEXingRule *> *)rules
+                           sourceView:(UIView *)view
+                          reclaimView:(UIView *)reclaimView
+                                 host:(UIViewController *)host;
+- (void)_commitBatchRulesForViewsUnguarded:(NSArray<UIView *> *)views
+                                    action:(FLEXingRuleAction)action
+                                  rootView:(UIView *)root
+                                      host:(UIViewController *)host;
 - (void)_presentBatchActionSheetForViews:(NSArray<UIView *> *)views
                                 rootView:(UIView *)root
                                     host:(UIViewController *)host;
@@ -1575,23 +1589,51 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     return rule;
 }
 
+- (void)_confirmProtectedInteractionContainerWithMessage:(NSString *)message
+                                                   host:(UIViewController *)host
+                                                proceed:(void (^)(void))proceed {
+    NSString *body = message.length > 0 ? message :
+        @"当前选中的是页面根视图或系统转场容器：隐藏 / 透明 / 禁用交互 / 移除可能让整页内容不可见或完全点不动。\n\n仍要添加吗？规则可随时在规则列表关闭或删除，恢复很容易。";
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"FlexPatch" message:body
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"仍然添加"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        if (proceed) proceed();
+    }]];
+    [self _presentSafely:alert onHost:host];
+}
+
 - (void)_commitQuickRule:(FLEXingRule *)rule sourceView:(UIView *)view host:(UIViewController *)host {
     if (!rule) return;
 
-    // 结构容器保护：页面根视图 / 系统转场容器绝不能被落盘成隐藏 / 透明 / 禁用交互 / 移除规则。
-    // 这类规则当场看不出问题（页面此刻被藏掉了），但结构签名（如 UITransitionView>Window +
-    // 同类序号 0）会被之后任意同位置的普通 UIView 模态页根视图复用 —— 根视图被藏、转场层
-    // 仍在最上层吞触摸，整页从此点不动。引擎侧还有运行时兜底，这里在创建时就直接拦住。
+    // 结构容器保护改为「提醒 + 二次确认」：页面根视图 / 系统转场容器隐藏后可能让整页
+    // 不可见或点不动，但规则可随时关闭/删除恢复，不再硬拦（否则旧规则/子控制器根视图
+    // 等合理目标也会被一刀切拒掉）。
     BOOL structuralAction = (rule.action == FLEXingRuleActionHidden ||
                              rule.action == FLEXingRuleActionAlphaZero ||
                              rule.action == FLEXingRuleActionDisableInteraction ||
                              rule.action == FLEXingRuleActionRemoveFromSuperview ||
                              rule.action == FLEXingRuleActionPersistentHidden);
     if (view && structuralAction && [FLEXingViewEngine isProtectedInteractionContainer:view]) {
-        [self _showAlert:@"当前选中的是页面根视图或系统转场容器：隐藏 / 透明 / 禁用交互 / 移除会让整页内容不可见或完全点不动。\n\n请改用视图选择器选中广告元素本身（不要选页面容器或承载页面的大 UIView）。"
-                    host:host];
+        __weak typeof(self) weakSelf = self;
+        [self _confirmProtectedInteractionContainerWithMessage:nil host:host proceed:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf _commitQuickRuleUnguarded:rule sourceView:view host:host];
+        }];
         return;
     }
+
+    [self _commitQuickRuleUnguarded:rule sourceView:view host:host];
+}
+
+- (void)_commitQuickRuleUnguarded:(FLEXingRule *)rule sourceView:(UIView *)view host:(UIViewController *)host {
+    if (!rule) return;
 
     rule.enabled = YES;
 
@@ -1660,9 +1702,9 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
                         host:(UIViewController *)host {
     if (rules.count == 0) return;
 
-    // 结构容器保护（同 _commitQuickRule）：组合里的 L2 隐藏类动作同样不得落在页面根视图 /
-    // 系统转场容器上，否则会把整页变成不可点击的隐形遮罩。
+    // 结构容器保护（同 _commitQuickRule）：只做二次确认提醒，用户确认后照常落盘。
     if (view && [FLEXingViewEngine isProtectedInteractionContainer:view]) {
+        BOOL hasStructuralAction = NO;
         for (FLEXingRule *rule in rules) {
             if (rule.layer != FLEXingRuleLayerL2) continue;
             if (rule.action == FLEXingRuleActionHidden ||
@@ -1670,12 +1712,32 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
                 rule.action == FLEXingRuleActionDisableInteraction ||
                 rule.action == FLEXingRuleActionRemoveFromSuperview ||
                 rule.action == FLEXingRuleActionPersistentHidden) {
-                [self _showAlert:@"当前选中的是页面根视图或系统转场容器：隐藏 / 透明 / 禁用交互 / 移除会让整页内容不可见或完全点不动。\n\n请改用视图选择器选中广告元素本身（不要选页面容器或承载页面的大 UIView）。"
-                            host:host];
-                return;
+                hasStructuralAction = YES;
+                break;
             }
         }
+        if (hasStructuralAction) {
+            __weak typeof(self) weakSelf = self;
+            [self _confirmProtectedInteractionContainerWithMessage:nil host:host proceed:^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf _commitQuickRulePairUnguarded:rules
+                                              sourceView:view
+                                             reclaimView:reclaimView
+                                                    host:host];
+            }];
+            return;
+        }
     }
+
+    [self _commitQuickRulePairUnguarded:rules sourceView:view reclaimView:reclaimView host:host];
+}
+
+- (void)_commitQuickRulePairUnguarded:(NSArray<FLEXingRule *> *)rules
+                           sourceView:(UIView *)view
+                          reclaimView:(UIView *)reclaimView
+                                 host:(UIViewController *)host {
+    if (rules.count == 0) return;
 
     NSString *bundleID = rules.firstObject.bundleIdentifier
         ?: (NSBundle.mainBundle.bundleIdentifier ?: @"");
@@ -1777,6 +1839,43 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
                              host:(UIViewController *)host {
     if (views.count == 0) return;
 
+    // 结构容器保护改为「提醒 + 二次确认」：命中时先提示风险，用户确认后照常落盘；
+    // 不再静默跳过，避免多选里包含子控制器根视图等合理目标时规则莫名缺失。
+    BOOL hidingAction = (action == FLEXingRuleActionHidden ||
+                         action == FLEXingRuleActionAlphaZero ||
+                         action == FLEXingRuleActionDisableInteraction ||
+                         action == FLEXingRuleActionRemoveFromSuperview);
+    NSUInteger protectedCount = 0;
+    if (hidingAction) {
+        for (UIView *view in views) {
+            if (view && [FLEXingViewEngine isProtectedInteractionContainer:view]) protectedCount++;
+        }
+    }
+    if (protectedCount > 0) {
+        NSString *message = [NSString stringWithFormat:
+            @"所选 %lu 个元素中有 %lu 个是页面根视图或系统转场容器：隐藏 / 透明 / 禁用交互 / 移除可能让整页内容不可见或完全点不动。\n\n仍要添加吗？规则可随时在规则列表关闭或删除，恢复很容易。",
+            (unsigned long)views.count, (unsigned long)protectedCount];
+        __weak typeof(self) weakSelf = self;
+        [self _confirmProtectedInteractionContainerWithMessage:message host:host proceed:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf _commitBatchRulesForViewsUnguarded:views
+                                                     action:action
+                                                   rootView:root
+                                                       host:host];
+        }];
+        return;
+    }
+
+    [self _commitBatchRulesForViewsUnguarded:views action:action rootView:root host:host];
+}
+
+- (void)_commitBatchRulesForViewsUnguarded:(NSArray<UIView *> *)views
+                                     action:(FLEXingRuleAction)action
+                                   rootView:(UIView *)root
+                                       host:(UIViewController *)host {
+    if (views.count == 0) return;
+
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
     NSArray<FLEXingRule *> *existingRules =
         [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID];
@@ -1793,13 +1892,6 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
     for (UIView *view in views) {
         if (!view) { skippedCount++; continue; }
-        // 页面根视图 / 系统转场容器不参与批量隐藏类规则（理由见 _commitQuickRule）。
-        if ((action == FLEXingRuleActionHidden || action == FLEXingRuleActionAlphaZero ||
-             action == FLEXingRuleActionDisableInteraction) &&
-            [FLEXingViewEngine isProtectedInteractionContainer:view]) {
-            skippedCount++;
-            continue;
-        }
 
         // 祖先也被选中时，子元素规则是冗余的（祖先隐藏/移除后子元素自然消失）。
         BOOL ancestorSelected = NO;
