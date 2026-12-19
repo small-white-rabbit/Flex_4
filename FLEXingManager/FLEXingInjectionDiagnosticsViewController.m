@@ -2,11 +2,11 @@
 //  FLEXingInjectionDiagnosticsViewController.m
 //  FLEXingManager
 //
-//  Phase 1（2.3.61）：只改读侧——解析各 App 容器里的启动 trace，按「每次冷启动一条结果」展示：
-//    行：14:05  高德地图    ✅ 注入成功 · 规则 3 条
-//    点开：L1/L2-L3 分项数字 + 本次启动的步骤时间线
-//  Phase 2（2.3.61）：写入侧在旧 launch.summary 之外追加机器可读的 launch.result 行；
-//    读取优先用 launch.result，没有时回退解析旧 launch.summary 中文长句。
+//  2.3.61：只改读侧——解析各 App 容器里的启动 trace，按「每次冷启动一条结果」展示；
+//    写入侧在旧 launch.summary 之外追加机器可读的 launch.result 行，读取优先 launch.result，
+//    没有时回退解析旧 launch.summary 中文长句。
+//  2.3.64：列表行改为单行排版——时间（精确到秒）· App · 结论（注入成功 · 规则 N 条）同一排，
+//    点开看 L1/L2-L3 分项数字 + 本次启动的步骤时间线。
 //
 
 #import "FLEXingInjectionDiagnosticsViewController.h"
@@ -56,12 +56,13 @@ static NSDate *FLEXingDiagParseTraceDate(NSString *timeText) {
     return fixed;
 }
 
+/// 2.3.64：列表时间精确到秒（HH:mm:ss），trace 本身带毫秒但列表只展示到秒。
 static NSString *FLEXingDiagClockLabel(NSDate *date) {
-    if (![date isKindOfClass:NSDate.class]) return @"--:--";
+    if (![date isKindOfClass:NSDate.class]) return @"--:--:--";
     NSDateFormatter *formatter = [NSDateFormatter new];
     formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    formatter.dateFormat = @"HH:mm";
-    return [formatter stringFromDate:date] ?: @"--:--";
+    formatter.dateFormat = @"HH:mm:ss";
+    return [formatter stringFromDate:date] ?: @"--:--:--";
 }
 
 static NSString *FLEXingDiagDayTitle(NSDate *date) {
@@ -688,6 +689,99 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
 
 @end
 
+#pragma mark - 启动结果行（时间到秒 · App · 结论 同一排）
+
+/// 2.3.64：列表行从「系统 subtitle 两行（HH:mm App / 结论）」改为自定义单行：
+///   [14:05:32]  [高德地图]  [注入成功 · 规则 3 条]            ›
+/// 时间用等宽数字、次要色，固定不压缩；App 名半粗体；结论按状态着色（成功绿 / 中断橙 / 跳过灰）。
+/// 宽度不够时先截断 App 名、优先保住结论文案（已跳过·原因等关键信息）。
+@interface FLEXingDiagSessionCell : UITableViewCell
+- (void)configureWithSession:(NSDictionary *)session;
+@end
+
+@implementation FLEXingDiagSessionCell {
+    UILabel *_timeLabel;
+    UILabel *_appLabel;
+    UILabel *_statusLabel;
+}
+
++ (UILabel *)diagLabelWithFont:(UIFont *)font {
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.font = font;
+    label.numberOfLines = 1;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    return label;
+}
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+
+    _timeLabel = [self.class diagLabelWithFont:[UIFont monospacedDigitSystemFontOfSize:13
+                                                                              weight:UIFontWeightMedium]];
+    _timeLabel.textColor = UIColor.secondaryLabelColor;
+    [_timeLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_timeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                 forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIFont *appFont = [[UIFontMetrics defaultMetrics]
+        scaledFontForFont:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]];
+    _appLabel = [self.class diagLabelWithFont:appFont];
+    _appLabel.textColor = UIColor.labelColor;
+    _appLabel.adjustsFontForContentSizeCategory = YES;
+    // App 名先让位：超长状态文案（如「已跳过 · 未授权（去广告 / Hook 规则）」）优先完整显示。
+    [_appLabel setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    [_appLabel setContentCompressionResistancePriority:(UILayoutPriorityDefaultHigh - 1)
+                                                forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIFont *statusFont = [[UIFontMetrics defaultMetrics]
+        scaledFontForFont:[UIFont systemFontOfSize:14 weight:UIFontWeightMedium]];
+    _statusLabel = [self.class diagLabelWithFont:statusFont];
+    _statusLabel.textColor = UIColor.secondaryLabelColor;
+    _statusLabel.adjustsFontForContentSizeCategory = YES;
+    [_statusLabel setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    [_statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh
+                                                   forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_timeLabel, _appLabel, _statusLabel]];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisHorizontal;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 8;
+    [self.contentView addSubview:stack];
+
+    UILayoutGuide *margins = self.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:13],
+        [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-13],
+        [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48],
+    ]];
+    return self;
+}
+
+- (void)configureWithSession:(NSDictionary *)session {
+    _timeLabel.text = FLEXingDiagClockLabel(session[@"date"]);
+    _appLabel.text = session[@"appName"] ?: @"未知 App";
+    _statusLabel.text = session[@"headline"] ?: @"";
+
+    NSString *category = session[@"category"];
+    if ([category isEqualToString:FLEXingDiagCategorySuccess]) {
+        _statusLabel.textColor = UIColor.systemGreenColor;
+    } else if ([category isEqualToString:FLEXingDiagCategoryInterrupted]) {
+        _statusLabel.textColor = UIColor.systemOrangeColor;
+    } else {
+        _statusLabel.textColor = UIColor.secondaryLabelColor;
+    }
+
+    self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    self.selectionStyle = UITableViewCellSelectionStyleDefault;
+}
+
+@end
+
 #pragma mark - 注入诊断页
 
 @interface FLEXingInjectionDiagnosticsViewController () <UITableViewDataSource, UITableViewDelegate>
@@ -743,7 +837,7 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     _tableView.dataSource = self;
     _tableView.delegate = self;
     _tableView.rowHeight = UITableViewAutomaticDimension;
-    _tableView.estimatedRowHeight = 58;
+    _tableView.estimatedRowHeight = 48;
     _tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     [self.view addSubview:_tableView];
 
@@ -926,21 +1020,13 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     NSArray<NSDictionary *> *rows = _sections[(NSUInteger)indexPath.section][@"sessions"];
     if (indexPath.row >= (NSInteger)rows.count) return cell;
     NSDictionary *session = rows[(NSUInteger)indexPath.row];
-    cell.textLabel.text = [NSString stringWithFormat:@"%@  %@",
-                           FLEXingDiagClockLabel(session[@"date"]), session[@"appName"] ?: @"未知 App"];
-    cell.detailTextLabel.text = session[@"headline"] ?: @"";
-    cell.detailTextLabel.numberOfLines = 1;
-    NSString *category = session[@"category"];
-    if ([category isEqualToString:FLEXingDiagCategorySuccess]) {
-        cell.detailTextLabel.textColor = UIColor.systemGreenColor;
-    } else if ([category isEqualToString:FLEXingDiagCategoryInterrupted]) {
-        cell.detailTextLabel.textColor = UIColor.systemOrangeColor;
-    } else {
-        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    FLEXingDiagSessionCell *sessionCell = [tableView dequeueReusableCellWithIdentifier:@"DiagnosticsSessionCell"];
+    if (!sessionCell) {
+        sessionCell = [[FLEXingDiagSessionCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                    reuseIdentifier:@"DiagnosticsSessionCell"];
     }
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    return cell;
+    [sessionCell configureWithSession:session];
+    return sessionCell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
