@@ -152,6 +152,7 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingAppIconLoader.m \
 	FLEXingManager/FLEXingAppWheelView.m \
 	FLEXingManager/FLEXingPatchListViewController.m \
+	FLEXingManager/FLEXingActionMenu.m \
 	FLEXingManager/FLEXingDataViewController.m \
 	FLEXingManager/FLEXingRuleExportViewController.m \
 	FLEXingManager/FLEXingRuleExporter.m \
