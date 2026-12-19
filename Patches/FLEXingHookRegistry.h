@@ -37,6 +37,11 @@ IMP _Nullable FLEXingHookRegistryInstall(Method _Nullable method, Class cls, SEL
 /// 返回 NO 表示自己不在链顶（已标记 revoked，等链顶离开时再跳过），或没有登记。
 BOOL FLEXingHookRegistryRestore(Class cls, SEL sel, BOOL isClassMethod, NSString *owner);
 
+/// 该 (class, selector) 是否已有存活的钩子链（例如开屏 S0 / 转发引擎先装了钩）。
+/// 规则引擎遇到已有链时改走 FLEXingHookRegistryInstall，避免直写 IMP 盖掉对方，
+/// 卸载时也只摘自己的 owner。
+BOOL FLEXingHookRegistryHasLiveChain(Class cls, SEL sel, BOOL isClassMethod);
+
 /// 诊断：链数量、多 owner 冲突数量与明细、当前登记项。
 NSDictionary<NSString *, id> *FLEXingHookRegistryDiagnostics(void);
 

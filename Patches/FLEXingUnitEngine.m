@@ -12,6 +12,8 @@
 #import "FLEXingViewEngine.h"
 #import "FLEXingForwardEngine.h"
 #import "FLEXingRuleAudit.h"
+#import "FLEXingHookRegistry.h"
+#import "FLEXingLaunchAdTerminator.h"
 #import "../Shared/FLEXingAppConfig.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -48,6 +50,8 @@ static inline NSString *idempotentKey(NSString *cls, NSString *sel, BOOL isCls) 
 /// HookRegistry，不能直接 method_setImplementation（否则仲裁链错位）。
 @property (nonatomic)         BOOL      isForward;
 @property (nonatomic, copy, nullable) NSString *forwardOwner;
+/// 经 HookRegistry 仲裁安装时的 owner（已有 S0 / 转发链时走这条路），卸载只摘自己。
+@property (nonatomic, copy, nullable) NSString *registryOwner;
 @end
 
 @implementation FLEXingUnitRecord
@@ -594,13 +598,24 @@ static NSString *FLEXingForwardHint(NSString *forwardReason) {
 
     // 安装 hook，保存原 IMP
     IMP originalIMP = NULL;
+    NSString *registryOwner = nil;
 
-    if (MSHookMessageEx != NULL) {
-        // ElleKit / Substrate 路径
-        MSHookMessageEx(lookupClass, sel, newIMP, &originalIMP);
-    } else {
-        // 降级：method_setImplementation
-        originalIMP = method_setImplementation(method, newIMP);
+    // 该 selector 已经有钩子链（开屏 S0 / 转发引擎装过）：必须走统一仲裁安装，
+    // 不能直写 IMP —— 否则会盖掉对方，之后任一方卸载都会把另一方的钩子一起抹掉。
+    if (FLEXingHookRegistryHasLiveChain(lookupClass, sel, rule.isClassMethod)) {
+        NSString *hookOwner = [NSString stringWithFormat:@"rule.%@", rule.ruleUUID ?: iKey];
+        originalIMP = FLEXingHookRegistryInstall(method, lookupClass, sel,
+                                                 rule.isClassMethod, hookOwner, newIMP);
+        if (originalIMP) registryOwner = hookOwner;
+    }
+    if (!registryOwner) {
+        if (MSHookMessageEx != NULL) {
+            // ElleKit / Substrate 路径
+            MSHookMessageEx(lookupClass, sel, newIMP, &originalIMP);
+        } else {
+            // 降级：method_setImplementation
+            originalIMP = method_setImplementation(method, newIMP);
+        }
     }
 
     // SetArgument 的 IMP 需要调用原实现，把原 IMP 注入回盒子里。
@@ -614,6 +629,7 @@ static NSString *FLEXingForwardHint(NSString *forwardReason) {
     record.selector       = rule.selector;
     record.isClassMethod  = rule.isClassMethod;
     record.originalIMP    = originalIMP;
+    record.registryOwner  = registryOwner;
     record.impHolder      = impHolder;
     record.hitCount       = 0;
     _installed[iKey]      = record;
@@ -1975,13 +1991,20 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
 
         // 安全调用：respondsToSelector 校验 + methodForSelector 取 IMP 直接调用，
         // 不用 performSelector（避免静态分析对不明确选择器的告警）。
+        // 与开屏结束层（S1）共用「已调用结束」登记：同一对象只允许调一次结束方法，
+        // 否则规则和备用跳过同时命中时会把 dismiss / 结束回调调用两遍。
         if ([self respondsToSelector:finishSel]) {
-            IMP finishImp = [self methodForSelector:finishSel];
-            if (finishImp) {
-                ((void (*)(id, SEL))finishImp)(self, finishSel);
-                FLEXingNoteMethodEvent(holder, @"finished", 1, 0, 0);
+            if (FLEXingLaunchAdTerminatorHasEndedObject(self)) {
+                FLEXingNoteMethodEvent(holder, @"finishAlreadyEnded", 1, 0, 0);
             } else {
-                FLEXingNoteMethodEvent(holder, @"finishMissing", 1, 0, 0);
+                IMP finishImp = [self methodForSelector:finishSel];
+                if (finishImp) {
+                    FLEXingLaunchAdTerminatorNoteEndedObject(self);
+                    ((void (*)(id, SEL))finishImp)(self, finishSel);
+                    FLEXingNoteMethodEvent(holder, @"finished", 1, 0, 0);
+                } else {
+                    FLEXingNoteMethodEvent(holder, @"finishMissing", 1, 0, 0);
+                }
             }
         } else {
             FLEXingNoteMethodEvent(holder, @"finishMissing", 1, 0, 0);
@@ -2014,6 +2037,22 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
             Class lookupClass = record.isClassMethod ? object_getClass(targetClass) : targetClass;
             FLEXingForwardEngineUninstall(lookupClass, NSSelectorFromString(record.selector),
                                           record.isClassMethod, record.forwardOwner);
+        }
+        [_installed removeObjectForKey:iKey];
+        [_byUUID removeObjectForKey:rule.ruleUUID];
+        rule.installStatus = nil;
+        [_lock unlock];
+        if (needsReboot) *needsReboot = NO;
+        return YES;
+    }
+
+    // 经 HookRegistry 仲裁安装的：只摘自己的 owner，不覆盖别人的钩子。
+    if (record.registryOwner.length > 0) {
+        Class targetClass = objc_getClass(rule.className.UTF8String);
+        if (targetClass) {
+            Class lookupClass = rule.isClassMethod ? object_getClass(targetClass) : targetClass;
+            FLEXingHookRegistryRestore(lookupClass, NSSelectorFromString(rule.selector),
+                                       rule.isClassMethod, record.registryOwner);
         }
         [_installed removeObjectForKey:iKey];
         [_byUUID removeObjectForKey:rule.ruleUUID];
@@ -2059,6 +2098,15 @@ static id FLEXingFilterAdItems(NSArray *items, NSArray<FLEXingAdFilterKeySpec *>
                 FLEXingForwardEngineUninstall(record.isClassMethod ? object_getClass(c) : c,
                                               NSSelectorFromString(record.selector),
                                               record.isClassMethod, record.forwardOwner);
+            }
+            continue;
+        }
+        if (record.registryOwner.length > 0 && record.className.length > 0 && record.selector.length > 0) {
+            Class c = objc_getClass(record.className.UTF8String);
+            if (c) {
+                Class lc = record.isClassMethod ? object_getClass(c) : c;
+                FLEXingHookRegistryRestore(lc, NSSelectorFromString(record.selector),
+                                           record.isClassMethod, record.registryOwner);
             }
             continue;
         }

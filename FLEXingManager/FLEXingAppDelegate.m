@@ -12,6 +12,7 @@
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
+#import "../Shared/FLEXingAdMemory.h"
 
 // 注入侧把规则写进目标 App 自己的沙盒后只会发 Darwin 通知；本 App 收到就立即导入，
 // 有新增时再广播 App 内通知，让首页 / 测试台 / App 详情页自动刷新（无需手动下拉）。
@@ -25,6 +26,14 @@ static void FLEXingManagerSyncRulesFromContainers(void) {
                                              (__bridge CFStringRef)FLEXingManagerRulesDidSyncNotification,
                                              NULL, NULL, YES);
     }];
+}
+
+/// 广告类族记忆已改成跨 App 的公共资料库：管理 App 启动 / 回前台时把各 App 容器里
+/// 学到的强标识广告类汇总进共享公共库文件（注入 App 只读，不碰共享配置）。
+static void FLEXingManagerSyncAdMemoryPublicLibrary(void) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        FLEXingAdMemorySyncPublicLibrary();
+    });
 }
 
 static void FLEXingManagerRulesChangedCallback(CFNotificationCenterRef center,
@@ -125,6 +134,7 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [FLEXingRuleStore diagnosticDump];
     });
+    FLEXingManagerSyncAdMemoryPublicLibrary();
 
     // 应用枚举要遍历多个 bundle 目录，首次较慢。启动后在后台预热缓存，
     // 用户点「+」进入应用列表时通常已可直接命中，不再等待扫描。
@@ -144,6 +154,11 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
 }
 
 #pragma mark - 「用 FLEXing 打开」文件
+
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    // 目标 App 在后台学习的新记忆，回到管理 App 时汇总进公共资料库。
+    FLEXingManagerSyncAdMemoryPublicLibrary();
+}
 
 - (BOOL)application:(UIApplication *)application
             openURL:(NSURL *)url

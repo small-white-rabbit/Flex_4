@@ -49,6 +49,16 @@ BOOL FLEXingLaunchAdTerminatorFinishSplash(UIView * _Nullable anchor, NSString *
 void FLEXingLaunchAdTerminatorMarkViewHiddenByRule(UIView *view);
 BOOL FLEXingLaunchAdTerminatorViewHiddenByRule(UIView * _Nullable view);
 
+/// 本轮冷启动里规则是否已经对开屏广告做出处置（规则隐藏 / 透明 / 移除命中的是
+/// 开屏本体、顶层开屏 VC 或开屏窗口）：备用跳过看到后不再点击、OCR 或按记忆抢跑，
+/// 也不把规则的效果记成自己跳成功，只补一次 S1/S2 结束信号就收尾。
+BOOL FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd(void);
+
+/// 结束调用登记：规则动作 InvokeAdFinish 与 S1 结束层共用，同一对象只允许调一次
+/// 结束方法，避免双 dismiss / 双回调。
+BOOL FLEXingLaunchAdTerminatorHasEndedObject(id _Nullable object);
+void FLEXingLaunchAdTerminatorNoteEndedObject(id _Nullable object);
+
 /// 类名是否像开屏 / 广告载体（launch 词表 + AD 整词 + SDK 前缀 + 外部情报）。
 BOOL FLEXingLaunchAdTerminatorClassLooksLaunch(NSString * _Nullable className);
 

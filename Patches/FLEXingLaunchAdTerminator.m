@@ -23,6 +23,7 @@ static NSInteger gLATDismissBlocks = 0;
 static NSInteger gLATTimersCaptured = 0;
 static NSInteger gLATTimerFires = 0;
 static NSInteger gLATEndCalls = 0;
+static BOOL gLATRuleHandledLaunch = NO;
 static NSMutableArray<NSString *> *gLATLog;
 static NSString *gLATDowngradeNote;
 static BOOL gLATS0Disabled = NO;
@@ -546,6 +547,7 @@ void FLEXingLaunchAdTerminatorTeardown(void) {
     gLATTimerArmed = NO;
     gLATS0Installed = 0;
     gLATStrongInstalled = 0;
+    gLATRuleHandledLaunch = NO;
 }
 
 #pragma mark - S2：定时器记录
@@ -812,12 +814,26 @@ static NSHashTable *FLEXingLATEndFiredObjects(void) {
     return t;
 }
 
+BOOL FLEXingLaunchAdTerminatorHasEndedObject(id object) {
+    if (!object) return NO;
+    @synchronized ([NSNull null]) {
+        return [FLEXingLATEndFiredObjects() containsObject:object];
+    }
+}
+
+void FLEXingLaunchAdTerminatorNoteEndedObject(id object) {
+    if (!object) return;
+    @synchronized ([NSNull null]) {
+        [FLEXingLATEndFiredObjects() addObject:object];
+    }
+}
+
 static NSInteger FLEXingLATInvokeEndMethods(NSOrderedSet *owners, NSMapTable *delegateOf) {
     id appDelegate = UIApplication.sharedApplication.delegate;
     NSInteger invoked = 0;
     for (id owner in owners) {
         if (invoked >= 2) break;
-        if ([FLEXingLATEndFiredObjects() containsObject:owner]) continue;
+        if (FLEXingLaunchAdTerminatorHasEndedObject(owner)) continue;
         BOOL isDelegate = [delegateOf objectForKey:owner] != nil;
         BOOL isAppDelegate = (owner == appDelegate);
         id adObject = [delegateOf objectForKey:owner];
@@ -846,7 +862,7 @@ static NSInteger FLEXingLATInvokeEndMethods(NSOrderedSet *owners, NSMapTable *de
             cls = class_getSuperclass(cls);
         }
         if (!best) continue;
-        [FLEXingLATEndFiredObjects() addObject:owner];
+        FLEXingLaunchAdTerminatorNoteEndedObject(owner);
         @try {
             if (bestArgc == 0) ((void (*)(id, SEL))objc_msgSend)(owner, best);
             else if (bestArgc == 1) ((void (*)(id, SEL, id))objc_msgSend)(owner, best, adObject);
@@ -876,9 +892,73 @@ BOOL FLEXingLaunchAdTerminatorFinishSplash(UIView *anchor, NSString **outLayer) 
 
 static const void *kFLEXingLATHiddenByRuleKey = &kFLEXingLATHiddenByRuleKey;
 
+/// 只认开屏语义类名（比 ClassLooksLaunch 严格：后者为了装 S0 钩子也接受普通 AD 整词）。
+/// 信息流里的 AdCell / NativeAdView 被规则藏掉时不能被当成「规则处置了开屏」。
+static BOOL FLEXingLATNameLooksLaunch(NSString *name) {
+    if (name.length == 0) return NO;
+    if ([name hasPrefix:@"FLEX"] || [name hasPrefix:@"UI"] || [name hasPrefix:@"_UI"]) return NO;
+    NSString *lower = name.lowercaseString;
+    for (NSString *t in @[@"splash", @"launch", @"openscreen", @"startup", @"startad",
+                          @"startpage", @"startview", @"coldstart", @"welcome", @"kaiping",
+                          @"flash", @"spad"]) {
+        if ([lower containsString:t]) return YES;
+    }
+    return NO;
+}
+
+/// 视图这次被规则处理，是否算「对开屏的处置」：类名像开屏 / 祖先或窗口 / 顶层 VC 是开屏，
+/// 或该视图覆盖 ≥70% 窗口（开屏整屏容器）。只藏页面里某张信息流广告卡片不算，避免
+/// 备用跳过因为一条普通信息流规则就整轮让路。
+static BOOL FLEXingLATViewLooksLikeLaunchHandling(UIView *view) {
+    if (!view || ![view isKindOfClass:UIView.class]) return NO;
+    if (FLEXingLATNameLooksLaunch(NSStringFromClass(view.class))) return YES;
+    UIView *cursor = view.superview;
+    NSInteger depth = 0;
+    while (cursor && depth++ < 6) {
+        if (FLEXingLATNameLooksLaunch(NSStringFromClass(cursor.class))) return YES;
+        cursor = cursor.superview;
+    }
+    UIWindow *window = view.window;
+    if (!window) return NO;
+    if (FLEXingLATNameLooksLaunch(NSStringFromClass(window.class))) return YES;
+    UIViewController *top = window.rootViewController;
+    NSInteger guard = 0;
+    while (top && guard++ < 12) {
+        if (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+            top = top.presentedViewController;
+        } else {
+            break;
+        }
+    }
+    if (top && (FLEXingLATNameLooksLaunch(NSStringFromClass(top.class)) ||
+                FLEXingLaunchAdTerminatorClassLooksLaunch(NSStringFromClass(top.class))) &&
+        top.isViewLoaded && top.view) {
+        // 只有藏在开屏 VC 视图树里的视图才算「处置开屏」：开屏盖在顶层时，后面首页
+        // 信息流里的 AdCell 被规则藏掉不属于开屏处置。
+        UIView *topView = top.view;
+        if (view == topView || [view isDescendantOfView:topView]) return YES;
+    }
+    if (window.bounds.size.width > 0 && window.bounds.size.height > 0) {
+        CGRect r = [view convertRect:view.bounds toView:window];
+        if (r.size.width >= window.bounds.size.width * 0.70 &&
+            r.size.height >= window.bounds.size.height * 0.70) return YES;
+    }
+    return NO;
+}
+
 void FLEXingLaunchAdTerminatorMarkViewHiddenByRule(UIView *view) {
     if (!view) return;
+    // 同一个视图只判定一次：持久隐藏的 layoutSubviews 钩子每轮布局都会走到这里，
+    // 不能把类名 / 窗口遍历放进布局热路径反复执行。
+    if (objc_getAssociatedObject(view, kFLEXingLATHiddenByRuleKey)) return;
     objc_setAssociatedObject(view, kFLEXingLATHiddenByRuleKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!gLATRuleHandledLaunch && FLEXingLATViewLooksLikeLaunchHandling(view)) {
+        gLATRuleHandledLaunch = YES;
+    }
+}
+
+BOOL FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd(void) {
+    return gLATRuleHandledLaunch;
 }
 
 BOOL FLEXingLaunchAdTerminatorViewHiddenByRule(UIView *view) {

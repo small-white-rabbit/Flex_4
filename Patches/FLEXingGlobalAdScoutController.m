@@ -1484,8 +1484,7 @@ static BOOL FLEXingScoutSplashStillActive(void) {
         UIViewController *top = FLEXingScoutTopViewController(w.rootViewController);
         NSString *topCls = top ? NSStringFromClass(top.class) : @"";
         BOOL elevated = w.windowLevel > UIWindowLevelNormal + 0.5;
-        if (FLEXingLaunchAdTerminatorClassLooksLaunch(topCls) &&
-            !FLEXingLaunchAdTerminatorViewHiddenByRule(top.viewIfLoaded)) return YES;
+        if (FLEXingLaunchAdTerminatorClassLooksLaunch(topCls)) return YES;
         if (elevated && FLEXingLaunchAdTerminatorClassLooksLaunch(wcls)) return YES;
         // 屏上倒计时 + 跳过 / 广告文案同窗出现：开屏仍在计时。
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithArray:w.subviews];
@@ -1542,9 +1541,37 @@ static UIView *FLEXingScoutSplashAnchorView(void) {
     return nil;
 }
 
+/// 规则已经处置过开屏（隐藏 / 透明 / 移除命中的是开屏本体 / 顶层开屏 VC / 开屏窗口）：
+/// 备用跳过立即让路——不再点击、OCR 或按记忆抢跑，也不把规则的效果学成跳过坐标；
+/// 只补一次 S1/S2 结束信号（规则只藏视图时 App 往往还在等倒计时），然后收尾。
+static void FLEXingScoutYieldToRuleHandledLaunchAd(NSString *context) {
+    if (gFLEXingLaunchSkipFired) return;
+    FLEXingTraceLaunch(@"adskip.rule.handled", context ?: @"?");
+    UIView *anchor = gFLEXingPendingAnchor;
+    if ((!anchor || !anchor.window) && NSThread.isMainThread) {
+        UIView *fallback = FLEXingScoutSplashAnchorView();
+        if (fallback) anchor = fallback;
+    }
+    if (NSThread.isMainThread && anchor &&
+        gFLEXingTerminatorAttempts < kFLEXingMaxTerminatorAttempts) {
+        gFLEXingTerminatorAttempts++;
+        NSString *layer = nil;
+        if (FLEXingLaunchAdTerminatorFinishSplash(anchor, &layer)) {
+            FLEXingTraceLaunch(@"adskip.layer", layer ?: @"?");
+        }
+    }
+    FLEXingScoutResetPendingCycle();
+    FLEXingScoutMarkLaunchSkipFired();
+}
+
 /// 每轮扫描开头调用：复核上一次触发是否真的让广告容器消失。
 /// 返回 YES 表示可以收尾（已确认成功，或已达尝试上限放弃）。
 static BOOL FLEXingScoutValidatePendingSkip(void) {
+    // 规则已经接管开屏：让路并把决定权交给结束信号层，不学习坐标。
+    if (FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd()) {
+        FLEXingScoutYieldToRuleHandledLaunchAd(@"validate");
+        return YES;
+    }
     if (gFLEXingLaunchSkipFired) return YES;
     if (!gFLEXingPendingChannel) return NO;
     UIView *anchor = gFLEXingPendingAnchor;
@@ -1565,10 +1592,15 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
         // 说明广告走了。打偏时广告仍在，这个条件不会成立，不会固化错误坐标。
         if (!gone && gFLEXingPendingHadAdContext && NSThread.isMainThread &&
             !FLEXingScoutHasLaunchAdContext()) gone = YES;
-        // ads 自己的隐藏类规则把容器藏了 ≠ 广告结束（App 仍在等倒计时）。
-        if (gone && anchor.window && FLEXingLaunchAdTerminatorViewHiddenByRule(anchor)) {
+        // 规则把锚点藏掉 / 移除 ≠ 广告结束（App 可能仍在等倒计时）；
+        // 但此时也不该把规则的效果算成自己跳成功、更不能固化坐标。
+        if (gone && anchor && FLEXingLaunchAdTerminatorViewHiddenByRule(anchor)) {
             FLEXingTraceLaunch(@"adskip.validate.hiddenByRule", NSStringFromClass(anchor.class) ?: @"?");
             gone = NO;
+            if (FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd()) {
+                FLEXingScoutYieldToRuleHandledLaunchAd(@"hiddenByRule");
+                return YES;
+            }
         }
     }
     // S3：视觉上消失还不够，开屏窗口 / 开屏 VC / 倒计时仍在 → 继续走结束信号层。
@@ -1703,6 +1735,8 @@ static NSString *FLEXingScoutLearnedStrategyHint(void) {
 /// + 命中视图必须是右上角小按钮或含跳过文案；只用合成触摸，不投系统级 HID。
 BOOL FLEXingScoutTryLearnedSkipTap(void) {
     if (gFLEXingLaunchSkipFired || !gFLEXingLaunchSkipArmed) return NO;
+    // 规则已处置开屏：不按记忆坐标抢跑，避免点到被规则藏掉的开屏下面。
+    if (FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd()) return NO;
     // 已有 pending 正在验证时不再抢跑：0.12 秒抢跑后 0.3 秒轮次若再投一次会重复点击，
     // 也会让 pending 尝试次数虚增。等下一轮 validate 判定后再决定是否继续。
     if (gFLEXingPendingChannel.length > 0) return NO;
@@ -2107,6 +2141,8 @@ static BOOL FLEXingScoutHookViewHasSplashContext(UIView *view, UIWindow *window)
 /// 延迟队列消费：视图已入窗，重读全通道文本并跑触发链。
 static BOOL FLEXingScoutTrySkipHookedViewNow(UIView *view, NSString *text) {
     if (!FLEXingScoutHooksActive() || !view || !view.window || text.length == 0) return NO;
+    // 规则已经处置开屏：事件钩子不再叠加点击，交给下一次定时轮次收尾。
+    if (FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd()) return NO;
     if (view.hidden || view.alpha <= 0.01) return NO;
     // 已确认广告消失、正在等 0.5 秒稳定复核：不再叠加触发。
     if (gFLEXingPendingGoneSince > 0) return NO;

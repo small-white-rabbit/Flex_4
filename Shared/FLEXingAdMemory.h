@@ -55,8 +55,20 @@ NSDictionary<NSString *, NSNumber *> *FLEXingAdMemoryRejectedClasses(NSString *b
 BOOL FLEXingAdMemoryClearForBundle(NSString *bundleIdentifier);
 
 /// 一次扫描汇总所有 App 的记忆条数：bundleID -> @{ @"ads": N, @"not": M, @"exports": K }。
-/// 供设置页「广告记忆」总览使用，避免按 App 逐个调用时反复枚举全部容器。
+/// 供诊断 / 历史管理页使用，避免按 App 逐个调用时反复枚举全部容器。
 NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *FLEXingAdMemoryAllBundleSummaries(void);
+
+/// 公共广告类资料库（跨 App 共享，像一份公共词库，不再有显式设置入口）：
+/// · 管理 App 把所有 App 记忆里的「强标识类」汇总写入共享文件；
+/// · 注入 App 只读公共库（沙盒写不了共享 Preferences），并与本 App 记忆合并判定；
+/// · 强标识 = Swift 模块限定名（含 "."）、已知广告 SDK 类前缀、或数据层类名硬证据
+///   （source == "name"）；短通用类名只留在本 App 记忆里，避免跨 App 重名误伤；
+/// · 本 App 白名单（「这不是广告」）永远优先于公共库。
+NSString *FLEXingAdMemoryPublicLibraryPath(void);
+NSDictionary<NSString *, NSDictionary *> *FLEXingAdMemoryPublicClasses(void);
+/// 管理 App 调用：把所有 App 容器记忆里的强标识类汇总刷新到公共库。
+/// 公共库是派生缓存：某 App 记忆被清空 / 删除后再次同步会自然缩小。
+BOOL FLEXingAdMemorySyncPublicLibrary(void);
 
 /// 设置页一行文案：「已学 N 个类 / 已排除 M 个」。
 NSString *FLEXingAdMemorySummary(NSString *bundleIdentifier);

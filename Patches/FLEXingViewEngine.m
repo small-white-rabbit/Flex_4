@@ -67,6 +67,9 @@ static void FLEXingApplyRuleHidden(UIView *view) {
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     view.hidden = YES;
+    // 跨模块统一标记：持久隐藏（layoutSubviews 钩子）/ 普通隐藏都要让启动广告复核
+    // 知道「这是规则藏掉的」，备用跳过才不会把它当自己跳成功或白白干等。
+    FLEXingLaunchAdTerminatorMarkViewHiddenByRule(view);
 }
 
 /// 递归还原一个视图子树里所有被规则改过的外观与占位。
@@ -1169,7 +1172,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     [_lock unlock];
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        view.hidden = YES;
+        FLEXingApplyRuleHidden(view);
         FLEXingCollapseSpaceForViewDepth(view, 0);
         // 同 Hidden：固定尺寸布局里行高只认 sizeForItem，必须让自愈立刻记账。
         // 1.9.3：走「规则亲自隐藏」入口，直通确认（省 2 轮观察）。

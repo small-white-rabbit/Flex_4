@@ -5,7 +5,6 @@
 
 #import "FLEXingSettingsViewController.h"
 #import "FLEXingUsageViewController.h"
-#import "FLEXingAdMemoryCenterViewController.h"
 #import "../Patches/FLEXingRuleModel.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingAppConfig.h"
@@ -211,15 +210,14 @@ static NSString *FLEXingBuildDateString(void) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case 0: return @"默认规则";
-        case 1: return @"记忆";
-        case 2: return @"应用列表";
-        case 3: return @"数据与诊断";
-        case 4: return @"关于";
+        case 1: return @"应用列表";
+        case 2: return @"数据与诊断";
+        case 3: return @"关于";
         default: return nil;
     }
 }
@@ -227,10 +225,9 @@ static NSString *FLEXingBuildDateString(void) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return 2;   // Hook 引擎策略 / FLEX UI 加载时机
-        case 1: return 1;
-        case 2: return 3;
-        case 3: return 3;   // 本地规则文件 / 偏好设置文件 / 规则检查
-        case 4: return 2;   // 版本 / 使用说明
+        case 1: return 3;   // 显示系统应用 / 添加应用 / 全部关闭
+        case 2: return 3;   // 本地规则文件 / 偏好设置文件 / 规则检查
+        case 3: return 2;   // 版本 / 使用说明
         default: return 0;
     }
 }
@@ -265,15 +262,6 @@ static NSString *FLEXingBuildDateString(void) {
     }
 
     if (indexPath.section == 1) {
-        cell.textLabel.text = @"广告类族记忆";
-        cell.detailTextLabel.text = @"全局清扫 / 数据层确认的广告类自动记住，可查看与纠错";
-        cell.textLabel.textColor = UIColor.systemBlueColor;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        return cell;
-    }
-
-    if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"显示系统应用";
             if (!self.systemAppsSwitch) {
@@ -300,7 +288,7 @@ static NSString *FLEXingBuildDateString(void) {
         return cell;
     }
 
-    if (indexPath.section == 3) {
+    if (indexPath.section == 2) {
         switch (indexPath.row) {
             case 0:
                 cell.textLabel.text = @"本地规则文件";
@@ -346,18 +334,12 @@ static NSString *FLEXingBuildDateString(void) {
     if (indexPath.section == 0) return;
 
     if (indexPath.section == 1) {
-        [self.navigationController pushViewController:[[FLEXingAdMemoryCenterViewController alloc] init]
-                                             animated:YES];
-        return;
-    }
-
-    if (indexPath.section == 2) {
         if (indexPath.row == 1) [self promptToAddApplication];
         else if (indexPath.row == 2) [self confirmDisableAllApplications];
         return;
     }
 
-    if (indexPath.section == 3) {
+    if (indexPath.section == 2) {
         if (indexPath.row == 0) [self copyPath:[FLEXingRuleStore localRulesPath]];
         else if (indexPath.row == 1) [self copyPath:FLEXingPreferencesPath()];
         else if (indexPath.row == 2) {
@@ -368,7 +350,7 @@ static NSString *FLEXingBuildDateString(void) {
         return;
     }
 
-    if (indexPath.section == 4) {
+    if (indexPath.section == 3) {
         if (indexPath.row == 1) {
             [self.navigationController pushViewController:[[FLEXingUsageViewController alloc] init]
                                                  animated:YES];

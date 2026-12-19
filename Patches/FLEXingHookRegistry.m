@@ -125,6 +125,21 @@ BOOL FLEXingHookRegistryRestore(Class cls, SEL sel, BOOL isClassMethod, NSString
     return YES;
 }
 
+BOOL FLEXingHookRegistryHasLiveChain(Class cls, SEL sel, BOOL isClassMethod) {
+    NSString *key = FLEXingHookKey(cls, sel, isClassMethod);
+    if (key.length == 0) return NO;
+    NSLock *lock = FLEXingHookLock();
+    [lock lock];
+    NSDictionary *chain = FLEXingHookChains()[key];
+    NSArray<FLEXingHookOwner *> *owners = chain[@"owners"];
+    BOOL live = NO;
+    for (FLEXingHookOwner *e in owners) {
+        if (!e.revoked && e.installed) { live = YES; break; }
+    }
+    [lock unlock];
+    return live;
+}
+
 NSDictionary<NSString *, id> *FLEXingHookRegistryDiagnostics(void) {
     NSLock *lock = FLEXingHookLock();
     [lock lock];

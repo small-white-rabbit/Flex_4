@@ -5,16 +5,20 @@
 
 #import "FLEXingAdMemory.h"
 #import "FLEXingAppConfig.h"
+#import "FLEXingConfig.h"
 #import <objc/runtime.h>
 #import <stdint.h>
 
 NSString * const FLEXingAdMemoryFileName =
     @"com.github.devnoname120.flexing.admemory.plist";
+static NSString * const FLEXingAdMemoryPublicFileName =
+    @"com.github.devnoname120.flexing.adlibrary.plist";
 
 static NSString * const kAdMemoryAdsKey     = @"ads";      // className -> {n, src, ts}
 static NSString * const kAdMemoryNotKey     = @"not";      // className -> 判定时刻
 static NSString * const kAdMemoryExportsKey = @"exports";  // selector -> 命中次数
 static NSString * const kAdMemoryTimeKey    = @"ts";
+static NSString * const kAdMemoryPublicClassesKey = @"classes";
 
 // 沿父链找族根的上限。Swift 模块里的广告族通常 3~6 层，12 层足够且不会走到 NSObject。
 static const NSInteger kAdMemoryMaxSuperDepth = 12;
@@ -58,6 +62,10 @@ static NSMutableDictionary<NSString *, NSNumber *> *FLEXingAdMemoryVerdicts(void
 
 /// bundleID -> 该 App 容器根目录（管理 App 专用，按容器元数据里的
 /// MCMMetadataIdentifier 精确匹配）。找不到时返回 nil。
+// 公共库判定集合缓存：每个进程只从共享文件读一次；本地写入 / 管理 App 同步后失效。
+static NSSet<NSString *> *gAdMemoryPublicSet = nil;
+static BOOL gAdMemoryPublicLoaded = NO;
+
 static NSMutableDictionary<NSString *, NSString *> *FLEXingAdMemoryContainers(void) {
     static NSMutableDictionary *map;
     static dispatch_once_t once;
@@ -190,6 +198,7 @@ static void FLEXingAdMemoryInvalidate(NSString *bundleIdentifier) {
     [FLEXingAdMemoryAdSets() removeObjectForKey:bundleIdentifier];
     [FLEXingAdMemoryNotSets() removeObjectForKey:bundleIdentifier];
     [FLEXingAdMemoryVerdicts() removeAllObjects];
+    gAdMemoryPublicLoaded = NO;
     // 记忆变了下所有的「答案表」都要重算：尤其是新确认的族根，
     // 它能让此前判过 NO 的子类靠父链翻成 YES。少了这一步就是「越用越固化」。
     __sync_fetch_and_add(&gAdMemoryGeneration, 1);
@@ -248,6 +257,141 @@ static NSSet<NSString *> *FLEXingAdMemoryNotSet(NSString *bundleIdentifier) {
     return set;
 }
 
+#pragma mark - 公共资料库
+
+NSString *FLEXingAdMemoryPublicLibraryPath(void) {
+    NSString *prefsDir = [FLEXingPreferencesPath() stringByDeletingLastPathComponent];
+    if (prefsDir.length == 0) return @"";
+    return [prefsDir stringByAppendingPathComponent:FLEXingAdMemoryPublicFileName];
+}
+
+/// 强标识类才进公共库：跨 App 共享 class 名最怕重名误伤，所以只收
+/// ① Swift 模块限定名（含 "."）；② 已知广告 SDK 类前缀；③ 数据层类名硬证据。
+/// 短通用名（AdView / AdCell 等）只留本 App 记忆，不跨 App 生效。
+static BOOL FLEXingAdMemoryNameIsStrongIdentity(NSString *className, NSString *source) {
+    if (className.length == 0) return NO;
+    if ([className containsString:@"."]) return YES;
+    if ([source isEqualToString:@"name"]) return YES;
+    static NSArray<NSString *> *prefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        prefixes = @[@"GAD", @"BU", @"PAG", @"CSJ", @"GDT", @"QAD", @"Qad", @"TGGDT",
+                     @"KSAd", @"KSSplash", @"KSFeedAd", @"KSInterstitial", @"KSRewardedVideo",
+                     @"KSRewardVideo", @"KSNativeExpress", @"KSFullscreen", @"KSDrawAd",
+                     @"KSNativeAd", @"KSBannerAd", @"BaiduMob", @"BDM", @"BDNCAdvertise",
+                     @"BDNCSplashAdvertise", @"BDNCUIAdvertises", @"BDNCBUSplashAdvertise",
+                     @"BDNCPrologueAdvertise", @"BDNCMobileLeavesAdvertise", @"BDNCLastAdvertise",
+                     @"BDSplashAdapter", @"BDNativeAdapter", @"BDInterstitialAdapter",
+                     @"BDRewardVideoAdapter", @"BDFullVideoAdapter", @"BDSplashAdLoader",
+                     @"BDAdLoader", @"ALSdk", @"MAAd", @"MAInterstitial", @"MARewarded",
+                     @"MAAdView", @"ALInterstitial", @"ALIncentivized", @"MTG", @"Sigmob",
+                     @"WindAd", @"WindSplash", @"WindReward", @"WindInterstitial", @"WindNative",
+                     @"WindIntersititial", @"SMAd", @"UnityAds", @"UADS", @"IronSource",
+                     @"ISInterstitial", @"ISRewardedVideo", @"ISBanner", @"ISNativeAd",
+                     @"CHB", @"Chartboost", @"IMInterstitial", @"IMBanner", @"IMNative",
+                     @"InMobi", @"Vungle", @"ATInterstitial", @"ATRewarded", @"ATBanner",
+                     @"ATNative", @"ATAdManager", @"ABU", @"GMSplash", @"GMNativeExpress",
+                     @"GMReward", @"GMInterstitial", @"GMNativeAd", @"GMBannerAd",
+                     @"PPS", @"HwAds", @"MiAd", @"QMAd", @"QXMAd", @"QMAppAd", @"HCAD"];
+    });
+    for (NSString *prefix in prefixes) {
+        if ([className hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
+static NSSet<NSString *> *FLEXingAdMemoryPublicAdSet(void) {
+    [FLEXingAdMemoryLock() lock];
+    if (gAdMemoryPublicLoaded) {
+        NSSet<NSString *> *cached = gAdMemoryPublicSet ?: [NSSet set];
+        [FLEXingAdMemoryLock() unlock];
+        return cached;
+    }
+    [FLEXingAdMemoryLock() unlock];
+
+    NSMutableSet<NSString *> *set = [NSMutableSet set];
+    NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:FLEXingAdMemoryPublicLibraryPath()];
+    NSDictionary *classes = [root isKindOfClass:NSDictionary.class] ? root[kAdMemoryPublicClassesKey] : nil;
+    if ([classes isKindOfClass:NSDictionary.class]) {
+        for (NSString *name in classes) {
+            if ([name isKindOfClass:NSString.class]) [set addObject:name];
+        }
+    }
+    NSSet<NSString *> *frozen = [set copy];
+    [FLEXingAdMemoryLock() lock];
+    gAdMemoryPublicSet = frozen;
+    gAdMemoryPublicLoaded = YES;
+    [FLEXingAdMemoryLock() unlock];
+    return frozen;
+}
+
+NSDictionary<NSString *, NSDictionary *> *FLEXingAdMemoryPublicClasses(void) {
+    NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:FLEXingAdMemoryPublicLibraryPath()];
+    NSDictionary *classes = [root isKindOfClass:NSDictionary.class] ? root[kAdMemoryPublicClassesKey] : nil;
+    return [classes isKindOfClass:NSDictionary.class] ? classes : @{};
+}
+
+BOOL FLEXingAdMemorySyncPublicLibrary(void) {
+#ifdef FLEXING_MANAGER_APP
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *merged = [NSMutableDictionary dictionary];
+    for (NSString *path in FLEXingAdMemoryPaths()) {
+        NSDictionary *all = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![all isKindOfClass:NSDictionary.class]) continue;
+        for (NSString *bundleID in all) {
+            if (![bundleID isKindOfClass:NSString.class]) continue;
+            NSDictionary *record = all[bundleID];
+            if (![record isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *ads = record[kAdMemoryAdsKey];
+            if (![ads isKindOfClass:NSDictionary.class]) continue;
+            for (NSString *className in ads) {
+                if (![className isKindOfClass:NSString.class]) continue;
+                NSDictionary *entry = ads[className];
+                if (![entry isKindOfClass:NSDictionary.class]) continue;
+                NSString *src = [entry[@"src"] isKindOfClass:NSString.class] ? entry[@"src"] : @"";
+                if (!FLEXingAdMemoryNameIsStrongIdentity(className, src)) continue;
+                NSMutableDictionary *m = merged[className] ?: [NSMutableDictionary dictionary];
+                NSInteger oldCount = [m[@"n"] integerValue];
+                NSInteger newCount = [entry[@"n"] integerValue];
+                if (!m[@"src"] || newCount > oldCount) m[@"src"] = src;
+                m[@"n"] = @(MAX(oldCount, newCount));
+                id ts = entry[kAdMemoryTimeKey];
+                if (!m[kAdMemoryTimeKey] ||
+                    ([ts respondsToSelector:@selector(doubleValue)] &&
+                     [ts doubleValue] > [m[kAdMemoryTimeKey] doubleValue])) {
+                    m[kAdMemoryTimeKey] = ts ?: @0;
+                }
+                merged[className] = m;
+            }
+        }
+    }
+    NSString *publicPath = FLEXingAdMemoryPublicLibraryPath();
+    if (publicPath.length == 0) return NO;
+    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:publicPath];
+    NSDictionary *existingClasses = [existing isKindOfClass:NSDictionary.class]
+        ? existing[kAdMemoryPublicClassesKey] : nil;
+    if ([existingClasses isKindOfClass:NSDictionary.class] &&
+        [existingClasses isEqualToDictionary:merged]) {
+        return NO;   // 没有变化，不重复写盘
+    }
+    NSString *directory = [publicPath stringByDeletingLastPathComponent];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    [manager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDictionary *payload = @{
+        @"version": @1,
+        @"updated": @([NSDate date].timeIntervalSince1970),
+        kAdMemoryPublicClassesKey: merged,
+    };
+    BOOL ok = [payload writeToFile:publicPath atomically:YES];
+    if (ok) {
+        [manager setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:publicPath error:nil];
+        FLEXingAdMemoryInvalidate(@"");
+    }
+    return ok;
+#else
+    return NO;
+#endif
+}
+
 #pragma mark - 判定
 
 /// 精确 + 沿父链（族根）判定。白名单在任何一层命中都直接否决：
@@ -257,7 +401,8 @@ static BOOL FLEXingAdMemoryVerdict(NSString *bundleIdentifier, NSString *classNa
 
     NSSet *ads = FLEXingAdMemoryAdSet(bundleIdentifier);
     NSSet *not = FLEXingAdMemoryNotSet(bundleIdentifier);
-    if (ads.count == 0 && not.count == 0) return NO;
+    NSSet *publicAds = FLEXingAdMemoryPublicAdSet();
+    if (ads.count == 0 && not.count == 0 && publicAds.count == 0) return NO;
 
     // 缓存键只用类名：本进程只服务一个 App，invalidate 时整表清空，
     // 不必每次判都拼一次 bundleID 字符串（列表刷新会走很多次）。
@@ -267,12 +412,12 @@ static BOOL FLEXingAdMemoryVerdict(NSString *bundleIdentifier, NSString *classNa
     [FLEXingAdMemoryLock() unlock];
     if (cached) return cached.boolValue;
 
+    // 白名单优先级最高：自身或任一祖先被判「这不是广告」都直接否决，
+    // 公共库里别的 App 学到的确认项也不能盖过本 App 的白名单。
     BOOL verdict = NO;
-    if ([not containsObject:className]) {
-        verdict = NO;
-    } else if ([ads containsObject:className]) {
-        verdict = YES;
-    } else {
+    if (![not containsObject:className]) {
+        BOOL whitelistedByAncestor = NO;
+        BOOL coveredByAncestor = NO;
         Class cls = NSClassFromString(className);
         NSInteger guard = 0;
         while (cls && guard++ < kAdMemoryMaxSuperDepth) {
@@ -280,8 +425,16 @@ static BOOL FLEXingAdMemoryVerdict(NSString *bundleIdentifier, NSString *classNa
             if (!cls || cls == [NSObject class]) break;
             NSString *superName = NSStringFromClass(cls);
             if (superName.length == 0) break;
-            if ([not containsObject:superName]) { verdict = NO; break; }
-            if ([ads containsObject:superName]) { verdict = YES; break; }
+            if ([not containsObject:superName]) { whitelistedByAncestor = YES; break; }
+            if ([ads containsObject:superName] || [publicAds containsObject:superName]) {
+                coveredByAncestor = YES;
+                break;
+            }
+        }
+        if (!whitelistedByAncestor &&
+            ([ads containsObject:className] || [publicAds containsObject:className] ||
+             coveredByAncestor)) {
+            verdict = YES;
         }
     }
 
@@ -495,8 +648,9 @@ NSString *FLEXingAdMemoryDiagnostics(NSString *bundleIdentifier) {
         [manager isWritableFileAtPath:[target stringByDeletingLastPathComponent]];
 
     NSMutableString *report = [NSMutableString stringWithFormat:
-        @"记忆文件：%lu 份（可读 %lu 份）\n写入目标：%@\n目录可写：%@\n记忆版本：%llu",
+        @"记忆文件：%lu 份（可读 %lu 份）\n公共库：%lu 个类\n写入目标：%@\n目录可写：%@\n记忆版本：%llu",
         (unsigned long)files, (unsigned long)readable,
+        (unsigned long)FLEXingAdMemoryPublicClasses().count,
         target.lastPathComponent ?: @"(无)", writable ? @"是" : @"否",
         (unsigned long long)FLEXingAdMemoryGeneration()];
     if (bundleIdentifier.length > 0) {
