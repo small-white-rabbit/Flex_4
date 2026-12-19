@@ -671,6 +671,66 @@ static UIView *FLEXingScoutInteractiveTargetAtText(UIView *textView, UIView *sto
     return nil;
 }
 
+/// 造一个「逻辑点击」用的 UIEvent。UIGestureRecognizer 的
+/// touchesBegan:withEvent: / touchesEnded:withEvent: 会从 event 里取 touches 与时间戳，
+/// 传 nil 在部分 SDK 里会直接判无效。UIEvent 没有公开构造器，用 alloc/init + 私有
+/// 字段 KVC，任一步不可用就返回 nil，调用方全程 @try。
+static UIEvent *FLEXingScoutSyntheticEventForTouches(NSSet *touches) {
+    UIEvent *event = nil;
+    @try {
+        Class eventClass = NSClassFromString(@"UIEvent");
+        if (!eventClass) return nil;
+        event = [[eventClass alloc] init];
+        if (!event) return nil;
+    } @catch (__unused NSException *e) { return nil; }
+    @try { [event setValue:touches forKey:@"_touches"]; }
+    @catch (__unused NSException *e) { }
+    @try { [event setValue:@(NSProcessInfo.processInfo.systemUptime) forKey:@"_timestamp"]; }
+    @catch (__unused NSException *e) { }
+    return event;
+}
+
+/// 2.3.79：优量汇 GDT「DL 动态布局」开屏（GDTSplashDLView / GDTDLRootView /
+/// GDTDLLabel / GDTAsyncDrawImageView）是整棵自绘模板树，跳过控件没有任何
+/// UIControl、没有 UITapGestureRecognizer、也没有 tapSkip 之类的关闭方法。
+/// 它只在 GDTDLRootView 上挂一个自定义 UIGestureRecognizer 子类
+/// （GDTSystemGestureRecognizer : UIGestureRecognizer），由
+/// GDTCustomGestureRecognizerDelegate 回调（customGestureRecognizer:endedWithTouches:andEvent:）
+/// 分发 GDTDLRootView 的 doAction: 模板动作。
+/// 这条路径既不从 UIView 的 touchesBegan: 走，也没有 _targets/_action：
+/// 现有 sendActions / 手势 action / 视图链合成触摸三条通道全都打不中它。
+/// 在「备用跳过已武装 + 总闸已放行」的作用域里，把同一次合成触摸按真实顺序
+/// 直接投给祖先链上的第三方自定义手势识别器，等价于系统把 UIEvent 交给它。
+static void FLEXingScoutDeliverTouchesToCustomGestures(UIView *view, NSSet *touches,
+                                                       UIEvent *event, BOOL began) {
+    if (!gFLEXingLaunchSkipArmed || !view || touches.count == 0) return;
+    UIView *cursor = view;
+    NSInteger depth = 0;
+    while (cursor && depth < 10) {
+        for (UIGestureRecognizer *g in cursor.gestureRecognizers ?: @[]) {
+            if (!g.enabled || !g.view) continue;
+            NSString *gc = NSStringFromClass(g.class) ?: @"";
+            // 系统手势（含 _UISystemGestureGateGestureRecognizer）与
+            // UITapGestureRecognizer（已有 target/action 通道）都不在这里投。
+            if ([gc hasPrefix:@"UI"] || [gc hasPrefix:@"_UI"] ||
+                [gc hasPrefix:@"NS"] || [g isKindOfClass:UITapGestureRecognizer.class]) continue;
+            SEL sel = began ? @selector(touchesBegan:withEvent:)
+                            : @selector(touchesEnded:withEvent:);
+            if (![g respondsToSelector:sel]) continue;
+            @try {
+                ((void (*)(id, SEL, NSSet *, UIEvent *))objc_msgSend)(g, sel, touches, event);
+                if (began) {
+                    FLEXingTraceLaunch(@"adskip.dl.gesture",
+                        [NSString stringWithFormat:@"%@ -touchesBegan view=%@",
+                         gc, NSStringFromClass(cursor.class) ?: @"?"]);
+                }
+            } @catch (__unused NSException *e) { }
+        }
+        cursor = cursor.superview;
+        depth++;
+    }
+}
+
 /// 造一个「逻辑点击」的 UITouch 并沿 UIResponder 链投递 touchesBegan/touchesEnded。
 /// 自绘控件的受限触摸路径：部分广告 SDK 的「跳过」
 /// 是自绘按钮——既非 UIControl 也无手势，只在 touchesEnded: 里判断点击，
@@ -709,6 +769,7 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
             ((void (*)(id, SEL, double))objc_msgSend)(touch, setTimestamp,
                                                      NSProcessInfo.processInfo.systemUptime);
         NSSet *touches = [NSSet setWithObject:touch];
+        UIEvent *beganEvent = FLEXingScoutSyntheticEventForTouches(touches);
 
         // phase=Began 先投递一次，再改 Ended 投递：与真实点击序列一致。
         if ([touch respondsToSelector:setPhase])
@@ -721,8 +782,10 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
             cursor = cursor.superview;
             depth++;
         }
+        FLEXingScoutDeliverTouchesToCustomGestures(view, touches, beganEvent, YES);
         if ([touch respondsToSelector:setPhase])
             ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setPhase, UITouchPhaseEnded);
+        UIEvent *endedEvent = FLEXingScoutSyntheticEventForTouches(touches);
         cursor = view;
         depth = 0;
         while (cursor && depth < 8) {
@@ -731,6 +794,7 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
             cursor = cursor.superview;
             depth++;
         }
+        FLEXingScoutDeliverTouchesToCustomGestures(view, touches, endedEvent, NO);
         fired = YES;
     } @catch (__unused NSException *e) { fired = NO; }
     return fired;
@@ -1057,8 +1121,40 @@ static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen, UIView *conte
             ((void (*)(id, SEL, void *))objc_msgSend)(app, handleSel, digitizer);
             CFRelease(digitizer);
             fired = YES;
+
+            // 2.3.79：抬手事件。旧实现只投一个 touch=1 的 digitizer，UIKit 只会
+            // 转成 touchesBegan —— 没有 touchesEnded，UIControl 的 TouchUpInside、
+            // 手势识别器的结束回调、DL 模板的 customGestureRecognizer:endedWithTouches:
+            // 全都不会发生，等于「手指按下不抬起来」。
+            // 优量汇 DL 开屏的跳过动作就挂在结束回调上，这正是 HID 兜底也无效的原因。
+            BOOL ended = NO;
+            @try {
+                FLEXingHIDAbsoluteTime ts2 = (FLEXingHIDAbsoluteTime)mach_absolute_time();
+                FLEXingHIDEventRef up = create(
+                    kCFAllocatorDefault, ts2,
+                    /*transducerType*/ 3, /*index*/ 0, /*identity*/ 0,
+                    /*eventMask*/ 3, /*buttonMask*/ 0,
+                    pointOnScreen.x, pointOnScreen.y, 0.0,
+                    /*tipPressure*/ 0.0, /*barrelPressure*/ 0.0,
+                    /*range*/ 1, /*touch*/ 0, /*options*/ 0);
+                if (up) {
+                    FLEXingHIDEventRef upQuality = finger(
+                        kCFAllocatorDefault, ts2,
+                        /*index*/ 0, /*identity*/ 0, /*eventMask*/ 3,
+                        pointOnScreen.x, pointOnScreen.y, 0.0,
+                        /*tipPressure*/ 0.0, /*twist*/ 0.0, /*range*/ 1.0,
+                        /*touch*/ 0, /*quality*/ 1.0, /*density*/ 1.0,
+                        /*irregularity*/ 0.0, /*majorRadius*/ 5.0,
+                        /*minorRadius*/ 5.0, /*accuracy*/ 0.0, /*options*/ 0);
+                    if (upQuality) append(up, upQuality);
+                    ((void (*)(id, SEL, void *))objc_msgSend)(app, handleSel, up);
+                    CFRelease(up);
+                    ended = YES;
+                }
+            } @catch (__unused NSException *e) { ended = NO; }
             FLEXingTraceLaunch(@"adskip.hid.triggered",
-                [NSString stringWithFormat:@"%.0f,%.0f", pointOnScreen.x, pointOnScreen.y]);
+                [NSString stringWithFormat:@"%.0f,%.0f ended=%@",
+                 pointOnScreen.x, pointOnScreen.y, ended ? @"YES" : @"NO"]);
         }
     } @catch (__unused NSException *e) { fired = NO; }
     return fired;
@@ -1067,7 +1163,10 @@ static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen, UIView *conte
 /// 触发跳过目标：UIControl 走正规 sendActions；手势走 target/action（KVC 私有键）；
 /// 都不行（自绘按钮）时降级为合成触摸——造 UITouch 直接投递 touchesBegan/Ended，
 /// 用于自定义跳过控件的受限触摸补充路径。全程 @try。
-static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
+/// 2.3.79：新增 pointInWindow。跳过文字沿父链找到的交互目标常常是整屏模板画布
+/// （GDTDLRootView 390x729.6），旧实现一律投「target 中心」，这一击落在广告画面
+/// 正中，真正的跳过控件在右上角 (330,88,30,27)，永远点不到。
+static BOOL FLEXingScoutTriggerSkipTargetAtPoint(UIView *target, CGPoint pointInWindow) {
     if (!target || target.hidden || target.alpha <= 0.01) return NO;
     if ([target isKindOfClass:UIControl.class]) {
         UIControl *control = (UIControl *)target;
@@ -1081,8 +1180,7 @@ static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
         if (control.allTargets.count > 0) {
             [control sendActionsForControlEvents:UIControlEventTouchUpInside];
         } else {
-            CGPoint center = CGPointMake(CGRectGetMidX(target.bounds), CGRectGetMidY(target.bounds));
-            FLEXingScoutDirectTouchesOnView(target, [target convertPoint:center toView:target.window]);
+            FLEXingScoutDirectTouchesOnView(target, pointInWindow);
         }
         return YES;
     }
@@ -1110,8 +1208,21 @@ static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
             }
         } @catch (__unused NSException *e) { }
     }
-    // 自绘按钮兜底：没有任何可执行 target 时，直接对视图本身投合成触摸。
-    return FLEXingScoutSyntheticTapOnView(target, target.window);
+    // 自绘按钮兜底：没有任何可执行 target 时，按跳过文字的坐标投合成触摸。
+    // 点处若有盖在文案上的透明控件，改投它；父链上的第三方自定义手势识别器
+    // 由 FLEXingScoutDirectTouchesOnView 一并投递（DL 模板跳过动作的唯一入口）。
+    UIWindow *w = target.window;
+    UIView *hit = w ? [w hitTest:pointInWindow withEvent:nil] : nil;
+    UIView *deliver = (hit && [hit isDescendantOfView:target]) ? hit : target;
+    return FLEXingScoutDirectTouchesOnView(deliver, pointInWindow);
+}
+
+/// 无坐标版本：调用方没有更精确的位置时才用 target 自身中心。
+static BOOL FLEXingScoutTriggerSkipTarget(UIView *target) {
+    if (!target || !target.window) return NO;
+    CGRect r = [target convertRect:target.bounds toView:target.window];
+    return FLEXingScoutTriggerSkipTargetAtPoint(
+        target, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)));
 }
 
 /// 直达通道专用：只触发跳过视图上已注册的手势 target/action，不降级合成触摸。
@@ -2229,7 +2340,8 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
     BOOL fired = NO;
     if ([tapTarget isKindOfClass:UIControl.class] ||
         tapTarget.gestureRecognizers.count > 0) {
-        fired = FLEXingScoutTriggerSkipTarget(tapTarget);
+        // 2.3.79：记忆点就是精确坐标，别再被 tapTarget 中心覆盖掉（整屏画布会漂到中央）。
+        fired = FLEXingScoutTriggerSkipTargetAtPoint(tapTarget, chosenInWindow);
     }
     if (!fired) fired = FLEXingScoutDirectTouchesOnView(tapTarget, chosenInWindow);
     if (fired) {
@@ -2314,10 +2426,13 @@ static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
         NSInteger idx = (NSInteger)((gFLEXingChainCursor + step) % 4);
         NSString *family = nil;
         switch (idx) {
-            case 0:
-                if (target && !FLEXingScoutChannelFamilyTried(@"target") &&
-                    FLEXingScoutTriggerSkipTarget(target)) family = @"target";
+            case 0: {
+                if (!target || FLEXingScoutChannelFamilyTried(@"target")) break;
+                CGRect vr = [view convertRect:view.bounds toView:window];
+                CGPoint vp = CGPointMake(CGRectGetMidX(vr), CGRectGetMidY(vr));
+                if (FLEXingScoutTriggerSkipTargetAtPoint(target, vp)) family = @"target";
                 break;
+            }
             case 1:
                 if (!FLEXingScoutChannelFamilyTried(@"touch") &&
                     FLEXingScoutSyntheticTapOnView(view, window)) family = @"touch";
@@ -2384,7 +2499,8 @@ static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInW
                         if (cursor == window) break;
                         cursor = cursor.superview;
                     }
-                    if (target && FLEXingScoutTriggerSkipTarget(target)) family = @"target";
+                    if (target && FLEXingScoutTriggerSkipTargetAtPoint(target, pointInWindow))
+                        family = @"target";
                 }
                 break;
             }
@@ -3432,10 +3548,26 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                     textCandidates++;
                     UIView *target = FLEXingScoutSkipTarget(view, window);
                     if (!target) target = FLEXingScoutInteractiveTargetAtText(view, window);
+                    // 2.3.79 诊断：把父链上的第三方自定义手势类名写进 trace，
+                    // 下次抓日志即可确认 DL 模板手势路径是否存在，不用再猜。
+                    NSString *gestName = @"-";
+                    UIView *gc = view;
+                    NSInteger gd = 0;
+                    while (gc && gd++ < 10 && [gestName isEqualToString:@"-"]) {
+                        for (UIGestureRecognizer *g in gc.gestureRecognizers ?: @[]) {
+                            NSString *n = NSStringFromClass(g.class) ?: @"";
+                            if ([n hasPrefix:@"UI"] || [n hasPrefix:@"_UI"] ||
+                                [n hasPrefix:@"NS"] ||
+                                [g isKindOfClass:UITapGestureRecognizer.class]) continue;
+                            gestName = n;
+                            break;
+                        }
+                        gc = gc.superview;
+                    }
                     FLEXingTraceLaunch(@"adskip.skiptext",
-                        [NSString stringWithFormat:@"score=%ld cls=%@ text=%@ target=%@ corner=%@ inject=%@",
+                        [NSString stringWithFormat:@"score=%ld cls=%@ text=%@ target=%@ corner=%@ inject=%@ gest=%@",
                          (long)score, className, text, target ? NSStringFromClass(target.class) : @"none",
-                         corner ? @"YES" : @"NO", mayInject ? @"YES" : @"NO"]);
+                         corner ? @"YES" : @"NO", mayInject ? @"YES" : @"NO", gestName]);
                     // 统一走触发链：按通道族冷却/轮转，命中登记 pending，成功与否下一轮验证。
                     if (FLEXingScoutRunSkipTriggerChain(view, target, window, @"scan.")) {
                         componentTriggered = YES;
