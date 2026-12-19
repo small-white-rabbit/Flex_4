@@ -13,6 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 开关 + 10 秒窗口内可达、进程内有次数上限；函数本身不做常驻轮询。
 BOOL FLEXingScoutTrySkipVisibleLaunchAd(void);
 
+/// 10 秒基准窗口结束时调用：屏幕上是否仍有已确认的开屏广告（独立开屏窗口或
+/// 主窗口整屏开屏容器）。返回 YES 时 watcher 进入 10~20 秒低频延长观察，
+/// 否则按原逻辑收尾。只读窗口/视图状态，不做任何注入。
+BOOL FLEXingScoutLaunchAdStillObservable(void);
+
 /// 启动期事件钩子：仅在备用跳过开关开启后的有界窗口内武装。
 /// 受限的「文字一设置 / 视图一入窗」事件观察链路，补上定时扫描
 /// 抓不到的短命跳过控件；10 秒窗口结束后自动解除，不做常驻 hook。

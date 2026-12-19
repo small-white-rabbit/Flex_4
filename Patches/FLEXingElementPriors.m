@@ -175,7 +175,8 @@ static NSArray<NSString *> *FLEXingSkipTexts(void) {
 }
 static NSArray<NSString *> *FLEXingStrictSkipTexts(void) {
     static NSArray *list; static dispatch_once_t once;
-    dispatch_once(&once, ^{ list = @[@"跳过", @"跳過", @"跳过广告", @"跳過廣告", @"关闭广告", @"關閉廣告",
+    dispatch_once(&once, ^{ list = @[@"跳过", @"跳過", @"略过", @"略過",
+        @"跳过广告", @"跳過廣告", @"略过广告", @"略過廣告", @"关闭广告", @"關閉廣告",
         @"skip", @"skipad", @"skipads", @">>"]; });
     return list;
 }

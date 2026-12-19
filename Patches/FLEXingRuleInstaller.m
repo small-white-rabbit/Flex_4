@@ -98,23 +98,32 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
             if (FLEXingScoutLaunchSkipDidFire()) return;
             FLEXingScoutTryLearnedSkipTap();
         });
-        for (NSInteger pass = 1; pass <= 33; pass++) {
+        // 2.3.81：基准 33 轮；10 秒后若已确认开屏仍在屏上（广告延迟出现 /
+        // 倒计时很长 / 跳过按钮晚出），进入 1 秒一次的低频延长观察，硬上限 20 秒。
+        // 2.3.82：启动耗时通常 <10 秒，首轮提前到 0.15s（比 0.3s 早一拍命中开屏），
+        // 其余维持 0.3s 节奏；延长阶段仍为 1 秒一次低频。
+        for (NSInteger pass = 1; pass <= 43; pass++) {
+            double delay = (pass <= 33)
+                ? (0.15 + (pass - 1) * 0.3)     // 0.15, 0.45, 0.75 ... 9.75s
+                : (9.75 + (pass - 33) * 1.0);   // 10.75 ... 19.75s 低频延长
             dispatch_after(
-                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pass * 0.3 * NSEC_PER_SEC)),
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
                 if (pass == 33) {
-                    // 窗口最后一轮：先复核 pending（广告常在窗口末端才撤掉），
+                    // 窗口基准轮：先复核 pending（广告常在窗口末端才撤掉），
                     // 否则最后一次触发永远等不到确认，坐标也就不会落盘。
                     FLEXingScoutFlushLaunchSkipPending();
-                    FLEXingScoutDisarmLaunchSkipHooks();
-                    FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
-                    // 窗口到此结束：不再扫描、不再合成点击。旧版这一轮 disarm 之后
-                    // 还会继续往下跑完整的扫描 + 注入，正好撞在用户启动后下滑首页
-                    // 信息流的时刻（1.7.40 中国移动闪退的时间点）。
+                    if (!FLEXingScoutLaunchAdStillObservable()) {
+                        FLEXingScoutDisarmLaunchSkipHooks();
+                        FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                        return;
+                    }
+                    FLEXingTraceLaunch(@"adskip.watcher.extend",
+                        [NSString stringWithFormat:@"%@ base=10.0 cap=20.0", bundleID]);
                     return;
                 }
                 if (FLEXingScoutLaunchSkipDidFire()) {
-                    // 提前确认成功会让第 33 轮的 Disarm 永远不执行；这里补一次，
+                    // 提前确认成功会让收尾 Disarm 永远不执行；这里补一次，
                     // 保证 5 个 UIKit 高频 hook 的 IMP 在窗口结束前被还原。
                     FLEXingScoutDisarmLaunchSkipHooks();
                     return;
@@ -122,9 +131,32 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
                 // 用 watcher 启动时的单调时钟基准。此前误用 systemUptime（设备开机
                 // 时长），开机超过 10 秒后恒 >10，导致 33 次扫描全部在扫描前 return、
                 // 功能完全空转——这是连续五轮「没用」的真正根因。
-                if (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipWatcherMark > 10.5) {
+                if (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipWatcherMark > 20.5) {
                     FLEXingScoutFlushLaunchSkipPending();
                     FLEXingScoutDisarmLaunchSkipHooks();
+                    FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                    return;
+                }
+                if (pass > 33) {
+                    // 延长观察期：广告已不在屏上（或只剩首页）就立即收尾，不再空转。
+                    if (!FLEXingScoutLaunchAdStillObservable()) {
+                        FLEXingScoutFlushLaunchSkipPending();
+                        FLEXingScoutDisarmLaunchSkipHooks();
+                        FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                        return;
+                    }
+                    if (FLEXingScoutTrySkipVisibleLaunchAd()) {
+                        FLEXingScoutMarkLaunchSkipFired();
+                        FLEXingScoutDisarmLaunchSkipHooks();
+                        FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                        return;
+                    }
+                    // 硬上限最后一轮：先复核 pending 后必定收尾。
+                    if (pass == 43) {
+                        FLEXingScoutFlushLaunchSkipPending();
+                        FLEXingScoutDisarmLaunchSkipHooks();
+                        FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                    }
                     return;
                 }
                 // 位置记忆抢跑：已学过跳过坐标的 App，在广告刚出现时先按记忆点一次。
