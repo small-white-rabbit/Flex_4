@@ -6,8 +6,11 @@
 //    · 规则列表里「注入成功 1160 条」只看启用总数；实际很多规则是重复记录
 //      （同一 L1 类+selector 被全局探索写了多份相同副本，引擎幂等键只装第一条），
 //      其余副本返回 AlreadyInstalled、状态为空，看上去就是「未装载 / 未装上」。
-//    · 本页按「重复 / 装不上 / 等待中 / 未上报 / 已装载待触发」分类计数，
-//      默认勾选确定无效的几类，一键停用或删除；保留已安装的那条。
+//    · 本页按「重复 / 装不上 / 等待中 / 未装载 / 已装载待触发」分类计数，
+//      默认只勾选「确定没有生效可能」的三类：重复、装不上、未装载；
+//      「等待中」（类未加载 / 等页面 / 需重启 / 未校验）可能之后生效，
+//      「已装载 · 待触发」已装载成功，这两类默认不勾选，避免误清有效规则。
+//      一键停用或删除；重复组保留已安装的那条。
 //  兼容第一：只改用户在本页显式确认过的规则；停用可随时恢复，删除不可撤销。
 //
 
@@ -22,7 +25,7 @@ typedef NS_ENUM(NSInteger, FLEXingRuleCleanupCategory) {
     FLEXingRuleCleanupCategoryDuplicate = 0,  // 同方法重复规则（多余副本）
     FLEXingRuleCleanupCategoryFailed,         // 装不上（明确失败）
     FLEXingRuleCleanupCategoryWaiting,        // 等待中（类未加载 / 待页面 / 需重启 / 未校验）
-    FLEXingRuleCleanupCategoryUnknown,        // 未上报 / 待安装
+    FLEXingRuleCleanupCategoryUnknown,        // 未装载（无上报状态 / 未被引擎装载）
     FLEXingRuleCleanupCategoryPending,        // 已装载 · 待触发
     FLEXingRuleCleanupCategoryCount
 };
@@ -90,11 +93,12 @@ static NSUInteger const kCleanupActionSection = 2;
     }
     _bucketUUIDs = [buckets copy];
 
-    // 默认勾选：重复 / 装不上 / 等待中 / 未上报（明确没生效或不会生效）；
-    // 「已装载 · 待触发」已成功装载等待触发，默认不勾，避免误伤。
+    // 默认勾选：只勾「没有生效可能」的三类——重复 / 装不上 / 未装载。
+    // 「等待中」可能随类加载 / 重启 / 页面出现而生效；「已装载 · 待触发」已装载成功；
+    // 这两类默认不勾选，避免把有效规则一并清掉。
     _selected[FLEXingRuleCleanupCategoryDuplicate] = YES;
     _selected[FLEXingRuleCleanupCategoryFailed] = YES;
-    _selected[FLEXingRuleCleanupCategoryWaiting] = YES;
+    _selected[FLEXingRuleCleanupCategoryWaiting] = NO;
     _selected[FLEXingRuleCleanupCategoryUnknown] = YES;
     _selected[FLEXingRuleCleanupCategoryPending] = NO;
     return self;
@@ -120,7 +124,7 @@ static NSUInteger const kCleanupActionSection = 2;
         case FLEXingRuleCleanupCategoryDuplicate: return @"重复规则";
         case FLEXingRuleCleanupCategoryFailed:    return @"装不上";
         case FLEXingRuleCleanupCategoryWaiting:   return @"等待中";
-        case FLEXingRuleCleanupCategoryUnknown:   return @"未上报 / 待安装";
+        case FLEXingRuleCleanupCategoryUnknown:   return @"未装载";
         case FLEXingRuleCleanupCategoryPending:   return @"已装载 · 待触发";
         default:                                   return @"";
     }
@@ -131,7 +135,7 @@ static NSUInteger const kCleanupActionSection = 2;
         case FLEXingRuleCleanupCategoryDuplicate: return @"重复";
         case FLEXingRuleCleanupCategoryFailed:    return @"装不上";
         case FLEXingRuleCleanupCategoryWaiting:   return @"等待中";
-        case FLEXingRuleCleanupCategoryUnknown:   return @"未上报";
+        case FLEXingRuleCleanupCategoryUnknown:   return @"未装载";
         case FLEXingRuleCleanupCategoryPending:   return @"待触发";
         default:                                   return @"";
     }
@@ -144,11 +148,11 @@ static NSUInteger const kCleanupActionSection = 2;
         case FLEXingRuleCleanupCategoryFailed:
             return @"方法不存在 / Hook 失败 / 签名不一致 / 签名不支持 / 条件不支持等明确失败。";
         case FLEXingRuleCleanupCategoryWaiting:
-            return @"类未加载 / 等页面出现 / 需重启 / 未校验，之后可能生效。";
+            return @"类未加载 / 等页面出现 / 需重启 / 未校验，之后可能生效；默认不勾选。";
         case FLEXingRuleCleanupCategoryUnknown:
-            return @"目标 App 本轮未运行过，或规则未被当前 Hook 引擎装载（无上报状态）。";
+            return @"没有任何安装状态：目标 App 本轮未运行过，或规则未被当前 Hook 引擎装载。";
         case FLEXingRuleCleanupCategoryPending:
-            return @"已随本轮装载，等待视图或调用触发；通常不算失败，默认不勾选。";
+            return @"已随本轮装载成功，等待视图或调用触发；不是失败，默认不勾选。";
         default:
             return @"";
     }
@@ -194,7 +198,7 @@ static NSUInteger const kCleanupActionSection = 2;
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case kCleanupSummarySection:  return @"概览";
-        case kCleanupCategorySection: return @"选择要清理的规则（点击勾选）";
+        case kCleanupCategorySection: return @"选择要清理的规则（点击勾选，仅默认选中无生效可能的类别）";
         case kCleanupActionSection:   return @"操作";
         default:                      return nil;
     }
@@ -203,7 +207,8 @@ static NSUInteger const kCleanupActionSection = 2;
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section != kCleanupActionSection) return nil;
     return @"停用：保留规则但不再注入，可随时再启用；删除：从本地规则文件移除，不可撤销。两者都在重启目标 App 后生效。\n"
-            "默认已勾选「重复规则」「装不上」「等待中」「未上报」；「已装载 · 待触发」不是失败，默认不勾选。";
+            "默认只勾选「重复规则」「装不上」「未装载」——这三类没有生效可能；"
+            "「等待中」可能随类加载 / 重启 / 页面出现而生效，「已装载 · 待触发」已装载成功，默认不勾选，需要时可手动点选。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -231,11 +236,11 @@ static NSUInteger const kCleanupActionSection = 2;
         NSUInteger unknown = [self countForCategory:FLEXingRuleCleanupCategoryUnknown];
         NSUInteger duplicate = [self countForCategory:FLEXingRuleCleanupCategoryDuplicate];
         NSUInteger pending = [self countForCategory:FLEXingRuleCleanupCategoryPending];
-        NSUInteger notWorking = duplicate + failed + waiting + unknown;
+        NSUInteger cleanable = duplicate + failed + unknown;
         cell.detailTextLabel.text = [NSString stringWithFormat:
-            @"未成功 %lu 条（重复 %lu · 装不上 %lu · 等待中 %lu · 未上报 %lu）\n已装载 · 待触发 %lu 条",
-            (unsigned long)notWorking, (unsigned long)duplicate, (unsigned long)failed,
-            (unsigned long)waiting, (unsigned long)unknown, (unsigned long)pending];
+            @"默认勾选 %lu 条（重复 %lu · 装不上 %lu · 未装载 %lu）\n默认不勾：等待中 %lu 条 · 已装载待触发 %lu 条",
+            (unsigned long)cleanable, (unsigned long)duplicate, (unsigned long)failed,
+            (unsigned long)unknown, (unsigned long)waiting, (unsigned long)pending];
         return cell;
     }
 

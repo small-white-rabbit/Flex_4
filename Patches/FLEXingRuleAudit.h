@@ -95,7 +95,7 @@ BOOL FLEXingRuleAuditStatusIsFailure(NSString * _Nullable status);
 ///   Pending    已装载 · 待触发（pending；随本轮装载等待视图/调用触发，不算失败）
 ///   Waiting    等待中（类未加载 / 等页面出现 / 需重启 / 未校验）
 ///   Failed     装不上（方法不存在 / Hook 失败 / 签名不符 / 不支持等明确失败）
-///   Unknown    未上报（无状态：App 未运行过 / 规则未被本轮引擎装载）
+///   Unknown    未装载（无状态：App 未运行过 / 规则未被本轮引擎装载）
 typedef NS_ENUM(NSInteger, FLEXingRuleInstallOutcome) {
     FLEXingRuleInstallOutcomeInstalled = 0,
     FLEXingRuleInstallOutcomePending,

@@ -560,8 +560,8 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
     }
 }
 
-/// 「清理未成功规则」入口的候选数：重复规则 + 装不上 + 等待中 + 未上报。
-/// 与清理页的默认勾选口径一致（已装载·待触发不算失败，不计入）。
+/// 「清理未成功规则」入口的候选数：只算确定没有生效可能的三类——重复规则 / 装不上 / 未装载。
+/// 与清理页默认勾选口径一致；「等待中」「已装载 · 待触发」可能有效，不计入。
 - (NSUInteger)ruleCleanupCandidateCount {
     if (self.rules.count == 0 || self.hitStatsByBundle == nil) return 0;
     NSSet<NSString *> *duplicateExtras = FLEXingRuleDuplicateExtraUUIDs(self.rules);
@@ -571,7 +571,6 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
         if ([duplicateExtras containsObject:rule.ruleUUID]) { count++; continue; }
         FLEXingRuleInstallOutcome outcome = FLEXingRuleAuditInstallOutcomeForStatus(rule.installStatus);
         if (outcome == FLEXingRuleInstallOutcomeFailed ||
-            outcome == FLEXingRuleInstallOutcomeWaiting ||
             outcome == FLEXingRuleInstallOutcomeUnknown) {
             count++;
         }
