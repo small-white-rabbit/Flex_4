@@ -8,6 +8,7 @@
 #import "FLEXingAppWheelView.h"
 #import "FLEXingAppIconLoader.h"
 #import "FLEXingRuleExporter.h"
+#import "FLEXingRuleCleanupViewController.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
 #import "../Shared/FLEXingUIStyle.h"
@@ -19,6 +20,7 @@
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Patches/FLEXingRuleEditorController.h"
 #import "../Patches/FLEXingHitStats.h"
+#import "../Patches/FLEXingRuleAudit.h"
 
 static NSString * const FLEXingBundleIDKey = @"bundleID";
 static NSString * const FLEXingAppNameKey = @"appName";
@@ -1237,7 +1239,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         [self configureMenuForHeader:header
                             bundleID:bundleID
                              appName:group[FLEXingAppNameKey]
-                           ruleCount:rules.count
+                               rules:rules
                            collapsed:collapsed];
     }
 }
@@ -1293,6 +1295,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             strongSelf.hitStatsByBundle = stats;
             [strongSelf applyInstallStatusesFromStats];
             [strongSelf reloadVisibleRuleRows];
+            // 统计到位后重算分组头菜单：检测到重复 / 装不上时补出「清理未成功规则」。
+            [strongSelf _refreshVisibleRuleSectionHeaders];
         });
     });
 }
@@ -1757,8 +1761,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [self configureMenuForHeader:header
                         bundleID:bundleID
                        appName:group[FLEXingAppNameKey]
-                     ruleCount:rules.count
-                       collapsed:collapsed];
+                         rules:rules
+                     collapsed:collapsed];
 
     // 整行可点，右侧箭头只作视觉提示；比单独点小箭头更容易命中
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
@@ -1771,7 +1775,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 - (void)configureMenuForHeader:(FLEXingRuleSectionHeaderView *)header
                       bundleID:(NSString *)bundleID
                        appName:(NSString *)appName
-                     ruleCount:(NSUInteger)ruleCount
+                         rules:(NSArray<FLEXingRule *> *)rules
                      collapsed:(BOOL)collapsed {
     __weak typeof(self) weakSelf = self;
 
@@ -1834,8 +1838,60 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
     deleteAll.attributes = UIMenuElementAttributesDestructive;
 
-    header.flexMenuButton.menu = [UIMenu menuWithTitle:appName
-                                              children:@[toggle, reverseOrder, enableAll, disableAll, bisectRules, exportRules, deleteAll]];
+    // 「清理未成功规则」仅在后台检测到重复 / Hook 失败 / 已注入但未装上时出现。
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:
+        toggle, reverseOrder, enableAll, disableAll, bisectRules, nil];
+    NSUInteger cleanupCount = [self cleanupCandidateCountForRules:rules bundleID:bundleID];
+    if (cleanupCount > 0) {
+        UIAction *cleanup = [UIAction
+            actionWithTitle:[NSString stringWithFormat:@"清理未成功规则（%lu）", (unsigned long)cleanupCount]
+                      image:[UIImage systemImageNamed:@"bandage"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [weakSelf openRuleCleanupForBundleID:bundleID appName:appName];
+        }];
+        [children addObject:cleanup];
+    }
+    [children addObject:exportRules];
+    [children addObject:deleteAll];
+    header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:children];
+}
+
+/// 清理候选数：重复规则 + 装不上（明确失败上报：Hook 失败 / 方法不存在 / 签名不符等）。
+/// 只读已缓存的内存状态（命中统计由后台扫描加载），不碰磁盘；为 0 时不显示入口。
+- (NSUInteger)cleanupCandidateCountForRules:(NSArray<FLEXingRule *> *)rules bundleID:(NSString *)bundleID {
+    if (rules.count == 0 || bundleID.length == 0) return 0;
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats = self.hitStatsByBundle[bundleID];
+    NSSet<NSString *> *duplicateExtras = FLEXingRuleDuplicateExtraUUIDs(rules);
+    NSUInteger count = 0;
+    for (FLEXingRule *rule in rules) {
+        if (!rule.enabled || rule.ruleUUID.length == 0) continue;
+        if ([duplicateExtras containsObject:rule.ruleUUID]) { count++; continue; }
+        NSDictionary *entry = stats[rule.ruleUUID];
+        NSString *status = [entry isKindOfClass:NSDictionary.class] ? entry[@"status"] : nil;
+        if (FLEXingRuleAuditInstallOutcomeForStatus(status) == FLEXingRuleInstallOutcomeFailed) {
+            count++;
+        }
+    }
+    return count;
+}
+
+- (void)openRuleCleanupForBundleID:(NSString *)bundleID appName:(NSString *)appName {
+    if (bundleID.length == 0) return;
+    NSArray<FLEXingRule *> *storeRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID] ?: @[];
+    // 用当前命中快照回填装载状态（运行时不落盘字段），清理页才能按分类计数。
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats = self.hitStatsByBundle[bundleID];
+    for (FLEXingRule *rule in storeRules) {
+        NSDictionary *entry = stats[rule.ruleUUID];
+        NSString *status = [entry isKindOfClass:NSDictionary.class] ? entry[@"status"] : nil;
+        rule.installStatus = ([status isKindOfClass:NSString.class] && status.length > 0) ? status : nil;
+    }
+    FLEXingRuleCleanupViewController *cleanup =
+        [[FLEXingRuleCleanupViewController alloc] initWithBundleID:bundleID
+                                                           appName:appName
+                                                             rules:storeRules];
+    [self.navigationController pushViewController:cleanup animated:YES];
 }
 
 - (void)beginRuleBisectionForBundleID:(NSString *)bundleID {

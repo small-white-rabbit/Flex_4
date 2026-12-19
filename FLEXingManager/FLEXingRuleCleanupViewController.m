@@ -12,7 +12,7 @@
 //      新增的，此时所有规则都落到这一类，里面大量是有效规则，绝不能默认勾选；
 //      「等待中」「已装载 · 待触发」同样可能有效，默认不勾选，需要时手动点选。
 //      一键停用或删除；重复组保留已安装的那条。
-//  兼容第一：只改用户在本页显式确认过的规则；停用可随时恢复，删除不可撤销。
+//    · 入口在「测试台」应用分组头的「…」菜单：后台检测到重复 / 装不上时才出现。
 //
 
 #import "FLEXingRuleCleanupViewController.h"
@@ -31,9 +31,147 @@ typedef NS_ENUM(NSInteger, FLEXingRuleCleanupCategory) {
     FLEXingRuleCleanupCategoryCount
 };
 
+typedef NS_ENUM(NSInteger, FLEXingCleanupCheckState) {
+    FLEXingCleanupCheckNone = 0,   // 不显示勾选圈（已无可清理项 / 摘要 / 操作行）
+    FLEXingCleanupCheckOff,
+    FLEXingCleanupCheckOn,
+};
+
 static NSUInteger const kCleanupSummarySection = 0;
 static NSUInteger const kCleanupCategorySection = 1;
 static NSUInteger const kCleanupActionSection = 2;
+
+#pragma mark - 统一行样式（图标 + 标题 + 说明 + 勾选）
+
+@interface FLEXingRuleCleanupCell : UITableViewCell
+@property (nonatomic, strong) UIView *iconContainer;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) UIImageView *checkView;
+@end
+
+@implementation FLEXingRuleCleanupCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (!self) return nil;
+
+    self.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    self.contentView.backgroundColor = UIColor.clearColor;
+
+    _iconContainer = [[UIView alloc] init];
+    _iconContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _iconContainer.layer.cornerRadius = 7.0;
+    _iconContainer.layer.cornerCurve = kCACornerCurveContinuous;
+
+    _iconView = [[UIImageView alloc] init];
+    _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    _iconView.contentMode = UIViewContentModeScaleAspectFit;
+    [_iconContainer addSubview:_iconView];
+
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.numberOfLines = 1;
+    _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _titleLabel.font = [UIFontMetrics.defaultMetrics
+        scaledFontForFont:[UIFont systemFontOfSize:15 weight:UIFontWeightRegular]];
+
+    _detailLabel = [[UILabel alloc] init];
+    _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _detailLabel.numberOfLines = 0;
+    _detailLabel.font = [UIFontMetrics.defaultMetrics
+        scaledFontForFont:[UIFont systemFontOfSize:12 weight:UIFontWeightRegular]];
+    _detailLabel.textColor = UIColor.secondaryLabelColor;
+
+    _checkView = [[UIImageView alloc] init];
+    _checkView.translatesAutoresizingMaskIntoConstraints = NO;
+    _checkView.contentMode = UIViewContentModeScaleAspectFit;
+    [_checkView setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                forAxis:UILayoutConstraintAxisHorizontal];
+
+    [self.contentView addSubview:_iconContainer];
+    [self.contentView addSubview:_titleLabel];
+    [self.contentView addSubview:_detailLabel];
+    [self.contentView addSubview:_checkView];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_iconContainer.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:14],
+        [_iconContainer.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10],
+        [_iconContainer.widthAnchor constraintEqualToConstant:28],
+        [_iconContainer.heightAnchor constraintEqualToConstant:28],
+
+        [_iconView.centerXAnchor constraintEqualToAnchor:_iconContainer.centerXAnchor],
+        [_iconView.centerYAnchor constraintEqualToAnchor:_iconContainer.centerYAnchor],
+        [_iconView.widthAnchor constraintEqualToConstant:16],
+        [_iconView.heightAnchor constraintEqualToConstant:16],
+
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:_iconContainer.trailingAnchor constant:10],
+        [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10],
+        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_checkView.leadingAnchor constant:-8],
+
+        [_detailLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
+        [_detailLabel.trailingAnchor constraintEqualToAnchor:_titleLabel.trailingAnchor],
+        [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
+        [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+
+        [_checkView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-14],
+        [_checkView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+        [_checkView.widthAnchor constraintEqualToConstant:22],
+        [_checkView.heightAnchor constraintEqualToConstant:22],
+    ]];
+
+    // 标题单行被压缩时优先保标题，截断说明（说明本身可多行，不参与压缩）。
+    [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh + 1
+                                                 forAxis:UILayoutConstraintAxisHorizontal];
+    return self;
+}
+
+- (void)configureWithSymbol:(NSString *)symbol
+                       tint:(UIColor *)tint
+                      title:(NSString *)title
+                 titleColor:(UIColor *)titleColor
+              titleSemibold:(BOOL)semibold
+                 titleLines:(NSInteger)titleLines
+                     detail:(NSString *)detail
+                detailColor:(UIColor *)detailColor
+                 checkState:(FLEXingCleanupCheckState)checkState {
+    self.iconContainer.hidden = (symbol.length == 0);
+    if (symbol.length > 0) {
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightMedium];
+        self.iconView.image = [UIImage systemImageNamed:symbol withConfiguration:config];
+        self.iconView.tintColor = tint;
+        self.iconContainer.backgroundColor = [tint colorWithAlphaComponent:0.12];
+    }
+
+    self.titleLabel.text = title;
+    self.titleLabel.textColor = titleColor;
+    self.titleLabel.numberOfLines = MAX(1, titleLines);
+    self.titleLabel.lineBreakMode = titleLines > 1 ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
+    self.titleLabel.font = [UIFontMetrics.defaultMetrics scaledFontForFont:
+        [UIFont systemFontOfSize:15 weight:semibold ? UIFontWeightSemibold : UIFontWeightRegular]];
+
+    self.detailLabel.text = detail;
+    self.detailLabel.textColor = detailColor;
+    self.detailLabel.hidden = (detail.length == 0);
+
+    if (checkState == FLEXingCleanupCheckNone) {
+        self.checkView.hidden = YES;
+    } else {
+        self.checkView.hidden = NO;
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:21 weight:UIImageSymbolWeightMedium];
+        BOOL on = (checkState == FLEXingCleanupCheckOn);
+        self.checkView.image = [UIImage systemImageNamed:(on ? @"checkmark.circle.fill" : @"circle")
+                                        withConfiguration:config];
+        self.checkView.tintColor = on ? UIColor.systemBlueColor : UIColor.tertiaryLabelColor;
+    }
+}
+
+@end
+
+#pragma mark - 清理页
 
 @implementation FLEXingRuleCleanupViewController {
     NSString *_bundleID;
@@ -111,6 +249,7 @@ static NSUInteger const kCleanupActionSection = 2;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 56.0;
     self.tableView.allowsMultipleSelection = NO;
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 52, 0, 0);
 }
 
 #pragma mark - 分类文案
@@ -139,6 +278,28 @@ static NSUInteger const kCleanupActionSection = 2;
         case FLEXingRuleCleanupCategoryUnknown:   return @"无状态";
         case FLEXingRuleCleanupCategoryPending:   return @"待触发";
         default:                                   return @"";
+    }
+}
+
+- (NSString *)symbolForCategory:(FLEXingRuleCleanupCategory)category {
+    switch (category) {
+        case FLEXingRuleCleanupCategoryDuplicate: return @"doc.on.doc";
+        case FLEXingRuleCleanupCategoryFailed:    return @"xmark.octagon";
+        case FLEXingRuleCleanupCategoryWaiting:   return @"clock";
+        case FLEXingRuleCleanupCategoryUnknown:   return @"questionmark.circle";
+        case FLEXingRuleCleanupCategoryPending:   return @"hourglass";
+        default:                                   return @"circle";
+    }
+}
+
+- (UIColor *)tintForCategory:(FLEXingRuleCleanupCategory)category {
+    switch (category) {
+        case FLEXingRuleCleanupCategoryDuplicate: return UIColor.systemOrangeColor;
+        case FLEXingRuleCleanupCategoryFailed:    return UIColor.systemRedColor;
+        case FLEXingRuleCleanupCategoryWaiting:   return UIColor.systemIndigoColor;
+        case FLEXingRuleCleanupCategoryUnknown:   return UIColor.systemGrayColor;
+        case FLEXingRuleCleanupCategoryPending:   return UIColor.systemGreenColor;
+        default:                                   return UIColor.systemGrayColor;
     }
 }
 
@@ -198,7 +359,7 @@ static NSUInteger const kCleanupActionSection = 2;
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case kCleanupSummarySection:  return @"概览";
+        case kCleanupSummarySection:  return nil;
         case kCleanupCategorySection: return @"选择要清理的规则（点击勾选，默认只选重复 / 装不上）";
         case kCleanupActionSection:   return @"操作";
         default:                      return nil;
@@ -213,89 +374,97 @@ static NSUInteger const kCleanupActionSection = 2;
             "「等待中」「已装载 · 待触发」也可能有效，这些默认都不勾选，需要时可手动点选。";
 }
 
+- (FLEXingRuleCleanupCell *)dequeueCleanupCellForTableView:(UITableView *)tableView {
+    FLEXingRuleCleanupCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CleanupCell"];
+    if (!cell) {
+        cell = [[FLEXingRuleCleanupCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                             reuseIdentifier:@"CleanupCell"];
+    }
+    return cell;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    FLEXingRuleCleanupCell *cell = [self dequeueCleanupCellForTableView:tableView];
+
     if (indexPath.section == kCleanupSummarySection) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CleanupSummaryCell"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                          reuseIdentifier:@"CleanupSummaryCell"];
-        }
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.accessoryView = nil;
-        cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-        cell.textLabel.textColor = UIColor.labelColor;
-        cell.textLabel.numberOfLines = 0;
         NSString *prefix = _appName.length ? [NSString stringWithFormat:@"%@：", _appName] : @"";
-        cell.textLabel.text = [NSString stringWithFormat:@"%@启用 %lu 条 · 已安装 %lu 条 · 已停用 %lu 条",
-                               prefix, (unsigned long)_enabledCount,
-                               (unsigned long)_installedCount, (unsigned long)_disabledCount];
-        cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.numberOfLines = 0;
         NSUInteger failed = [self countForCategory:FLEXingRuleCleanupCategoryFailed];
         NSUInteger waiting = [self countForCategory:FLEXingRuleCleanupCategoryWaiting];
         NSUInteger unknown = [self countForCategory:FLEXingRuleCleanupCategoryUnknown];
         NSUInteger duplicate = [self countForCategory:FLEXingRuleCleanupCategoryDuplicate];
         NSUInteger pending = [self countForCategory:FLEXingRuleCleanupCategoryPending];
         NSUInteger cleanable = duplicate + failed;
-        cell.detailTextLabel.text = [NSString stringWithFormat:
+        NSString *detail = [NSString stringWithFormat:
             @"默认勾选 %lu 条（重复 %lu · 装不上 %lu）\n默认不勾：无状态 %lu · 等待中 %lu · 已装载待触发 %lu",
             (unsigned long)cleanable, (unsigned long)duplicate, (unsigned long)failed,
             (unsigned long)unknown, (unsigned long)waiting, (unsigned long)pending];
+        [cell configureWithSymbol:@"checklist"
+                             tint:UIColor.systemBlueColor
+                            title:[NSString stringWithFormat:@"%@启用 %lu 条 · 已安装 %lu 条 · 已停用 %lu 条",
+                                   prefix, (unsigned long)_enabledCount,
+                                   (unsigned long)_installedCount, (unsigned long)_disabledCount]
+                       titleColor:UIColor.labelColor
+                    titleSemibold:YES
+                       titleLines:0
+                           detail:detail
+                      detailColor:UIColor.secondaryLabelColor
+                       checkState:FLEXingCleanupCheckNone];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
 
     if (indexPath.section == kCleanupCategorySection) {
         FLEXingRuleCleanupCategory category = (FLEXingRuleCleanupCategory)indexPath.row;
         NSUInteger count = [self countForCategory:category];
-        BOOL selected = _selected[category];
-
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CleanupCategoryCell"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                          reuseIdentifier:@"CleanupCategoryCell"];
-        }
-        cell.accessoryView = nil;
-        cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-        cell.textLabel.numberOfLines = 0;
-        cell.textLabel.textColor = count > 0 ? UIColor.labelColor : UIColor.secondaryLabelColor;
-        cell.textLabel.text = [NSString stringWithFormat:@"%@ · %lu 条",
-                               [self titleForCategory:category], (unsigned long)count];
-        cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-        cell.detailTextLabel.numberOfLines = 0;
-        cell.detailTextLabel.text = [self detailForCategory:category];
-        cell.selectionStyle = count > 0 ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
-        cell.accessoryType = (count > 0 && selected)
-            ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        BOOL selectable = count > 0;
+        FLEXingCleanupCheckState checkState = !selectable
+            ? FLEXingCleanupCheckNone
+            : (_selected[category] ? FLEXingCleanupCheckOn : FLEXingCleanupCheckOff);
+        [cell configureWithSymbol:[self symbolForCategory:category]
+                             tint:[self tintForCategory:category]
+                            title:[NSString stringWithFormat:@"%@ · %lu 条",
+                                   [self titleForCategory:category], (unsigned long)count]
+                       titleColor:selectable ? UIColor.labelColor : UIColor.tertiaryLabelColor
+                    titleSemibold:selectable
+                       titleLines:1
+                           detail:[self detailForCategory:category]
+                      detailColor:selectable ? UIColor.secondaryLabelColor : UIColor.tertiaryLabelColor
+                       checkState:checkState];
+        cell.selectionStyle = selectable ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
 
     // 操作区：停用 / 删除
     NSUInteger selectedCount = [self selectedUUIDs].count;
     BOOL actionable = selectedCount > 0;
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CleanupActionCell"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
-                                      reuseIdentifier:@"CleanupActionCell"];
-    }
-    cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    BOOL isDisable = (indexPath.row == 0);
+    UIColor *tint = !actionable ? UIColor.systemGrayColor
+                                : (isDisable ? UIColor.systemBlueColor : UIColor.systemRedColor);
+    [cell configureWithSymbol:isDisable ? @"pause.circle.fill" : @"trash.fill"
+                         tint:tint
+                        title:[NSString stringWithFormat:@"%@（%lu 条）",
+                               isDisable ? @"停用所选规则" : @"删除所选规则", (unsigned long)selectedCount]
+                   titleColor:actionable ? tint : UIColor.tertiaryLabelColor
+                titleSemibold:YES
+                   titleLines:1
+                       detail:!actionable
+                              ? @"先在上方勾选要清理的规则"
+                              : (isDisable ? @"保留规则、随时可再启用；重启目标 App 后不再注入"
+                                           : @"从本地规则文件移除，不可撤销")
+                  detailColor:UIColor.secondaryLabelColor
+                   checkState:FLEXingCleanupCheckNone];
     cell.selectionStyle = actionable ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
-    if (indexPath.row == 0) {
-        cell.textLabel.text = [NSString stringWithFormat:@"停用所选规则（%lu 条）", (unsigned long)selectedCount];
-        cell.textLabel.textColor = actionable ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
-    } else {
-        cell.textLabel.text = [NSString stringWithFormat:@"删除所选规则（%lu 条）", (unsigned long)selectedCount];
-        cell.textLabel.textColor = actionable ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
-    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
     return cell;
 }
 
-- (void)reloadActionRows {
+- (void)reloadCategoryAndActionRows {
     NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
+    for (NSInteger row = 0; row < FLEXingRuleCleanupCategoryCount; row++) {
+        [paths addObject:[NSIndexPath indexPathForRow:row inSection:kCleanupCategorySection]];
+    }
     for (NSInteger row = 0; row < 2; row++) {
         [paths addObject:[NSIndexPath indexPathForRow:row inSection:kCleanupActionSection]];
     }
@@ -310,8 +479,7 @@ static NSUInteger const kCleanupActionSection = 2;
         if (category < 0 || category >= FLEXingRuleCleanupCategoryCount) return;
         if ([self countForCategory:category] == 0) return;
         _selected[category] = !_selected[category];
-        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
-        [self reloadActionRows];
+        [self reloadCategoryAndActionRows];
         return;
     }
 
