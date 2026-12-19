@@ -436,6 +436,95 @@ static BOOL FLEXingLATInstallEntry(NSDictionary *entry, NSString *tier) {
     return YES;
 }
 
+#pragma mark - 第三方 SDK 开屏入口运行时发现
+
+static void FLEXingLATScheduleDiscoveryRetry(NSInteger attempt);
+
+/// 固定方法名表对优量汇新版 SDK 连续两轮全部落空：类名确定（GDTSplashAd /
+/// GDTSplashAdImp / GDTSplashMediator / GDTSplashAdPreloadManager /
+/// GDTSplashViewController），但真实加载 / 展示方法名随 SDK 版本与聚合适配层变化，
+/// 且 GDT 类不进分析包的 detailedClasses，无从静态列出。
+/// 这里按「GDT 前缀 + splash / preload 语义」窄范围枚举类，只用 objc_getClassList +
+/// class_copyMethodList（绝不 class_getInstanceMethod，避免消息转发 / +initialize
+/// 抢跑），找加载 / 展示 / 请求语义的实例方法，交给现有 FLEXingLATInstallEntry
+/// 装 kind=3（返回 0 + 异步通知失败 = 广告不展示或立即结束）。
+/// 规模硬上限：40 个类 / 每类 3 个方法 / 总 24 个 hook；已装条目由 InstalledKeys 去重。
+static NSInteger FLEXingLATInstallDiscoveredEntries(NSString *tier) {
+    unsigned int n = objc_getClassList(NULL, 0);
+    if (n == 0) return 0;
+    Class *list = (Class *)malloc(sizeof(Class) * n);
+    if (!list) return 0;
+    n = objc_getClassList(list, n);
+    NSInteger scannedClasses = 0, installed = 0;
+    for (unsigned int i = 0; i < n && scannedClasses < 40 && installed < 24; i++) {
+        const char *cn = class_getName(list[i]);
+        if (!cn || strncmp(cn, "GDT", 3) != 0) continue;
+        NSString *name = @(cn);
+        NSString *low = name.lowercaseString;
+        if (![low containsString:@"splash"] && ![low containsString:@"preload"]) continue;
+        scannedClasses++;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(list[i], &mc);
+        NSInteger perClass = 0;
+        for (unsigned int j = 0; j < mc && perClass < 3 && installed < 24; j++) {
+            Method m = ms[j];
+            NSString *sel = NSStringFromSelector(method_getName(m)) ?: @"";
+            NSString *sl = sel.lowercaseString;
+            if (sel.length == 0 || [sl hasPrefix:@"set"] || [sl hasPrefix:@"_"] ||
+                [sl hasPrefix:@"init"] || [sl containsString:@"dealloc"]) continue;
+            BOOL entryLike = [sl containsString:@"load"] || [sl containsString:@"show"] ||
+                             [sl containsString:@"display"] || [sl containsString:@"present"] ||
+                             [sl containsString:@"request"] || [sl containsString:@"preload"] ||
+                             [sl containsString:@"start"];
+            if (!entryLike) continue;
+            BOOL bad = NO;
+            for (NSString *t in @[@"delegate", @"layout", @"observer", @"did", @"will",
+                                  @"should", @"animate", @"notif", @"description", @"hash"]) {
+                if ([sl containsString:t]) { bad = YES; break; }
+            }
+            if (bad) continue;
+            unsigned int argc = method_getNumberOfArguments(m);
+            if (argc > 8) continue;   // kind=3 IMP 最多接 6 个 id 参数
+            char rt[16] = {0};
+            method_getReturnType(m, rt, sizeof(rt));
+            if (rt[0] == '{' || rt[0] == '(' || rt[0] == '[' || rt[0] == 'f' || rt[0] == 'd') continue;
+            for (unsigned int a = 2; a < argc; a++) {
+                char at[16] = {0};
+                method_getArgumentType(m, a, at, sizeof(at));
+                if (at[0] == '{' || at[0] == '(' || at[0] == '[' || at[0] == 'f' || at[0] == 'd') {
+                    bad = YES; break;
+                }
+            }
+            if (bad) continue;
+            perClass++;
+            if (FLEXingLATInstallEntry(@{@"class": name, @"selector": sel, @"kind": @(3)}, tier)) {
+                installed++;
+                FLEXingLATNote(@"launchterm.discover",
+                    [NSString stringWithFormat:@"%@ -%@ argc=%u", name, sel, argc]);
+            }
+        }
+        free(ms);
+    }
+    free(list);
+    FLEXingLATNote(@"launchterm.discover.summary",
+        [NSString stringWithFormat:@"%@ classes=%ld installed=%ld", tier,
+         (long)scannedClasses, (long)installed]);
+    return installed;
+}
+
+/// 动态 framework 按需加载时，首装时刻 GDT 类可能还没注册：与固定表重试同节奏，
+/// 每个时点重新枚举一次，覆盖晚加载的开屏入口。
+static void FLEXingLATScheduleDiscoveryRetry(NSInteger attempt) {
+    if (gLATRetryCancelled || gLATS0Disabled || attempt >= 4) return;
+    const NSTimeInterval delays[4] = {0.4, 1.2, 2.5, 4.0};
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[attempt] * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gLATRetryCancelled || gLATS0Disabled) return;
+        FLEXingLATInstallDiscoveredEntries(@"S0.discover.retry");
+        FLEXingLATScheduleDiscoveryRetry(attempt + 1);
+    });
+}
+
 #pragma mark - 自动降级（崩溃即退档）
 
 static NSString *FLEXingLATStatePath(void) {
@@ -543,6 +632,12 @@ void FLEXingLaunchAdTerminatorInstallForBundle(NSString *bundleID) {
         gLATS0Installed += n;
         if (gLATS0Installed > 0) [armed addObject:@"s0"];
         if (pending.count) FLEXingLATScheduleEntryRetry(pending, 0);
+        // 2.3.78：固定表对优量汇新版 SDK 的展示 / 加载入口连续两轮全落空，
+        // 改为运行时按类名前缀发现，并在每个重试时点重新枚举（动态 framework）。
+        NSInteger dn = FLEXingLATInstallDiscoveredEntries(@"S0.discover");
+        gLATS0Installed += dn;
+        if (dn > 0 && ![armed containsObject:@"s0"]) [armed addObject:@"s0"];
+        FLEXingLATScheduleDiscoveryRetry(0);
     }
     if (!gLATStrongDisabled) {
         NSInteger n = 0;
