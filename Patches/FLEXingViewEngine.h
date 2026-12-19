@@ -22,11 +22,13 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
 
 + (instancetype)sharedEngine;
 
-/// 该视图是否属于「隐藏 / 透明 / 禁用交互 / 移除」的禁区：页面（UIViewController）根视图
-/// 与 UIKit 转场 / 容器视图（UITransitionView / UIDropShadowView / UILayoutContainerView /
-/// UINavigationTransitionView / UIViewControllerWrapperView / UIWindow）。
+/// 该视图是否属于「隐藏 / 透明 / 禁用交互 / 移除」的禁区：**主界面窗口里**的页面
+/// （UIViewController）根视图与 UIKit 转场 / 容器视图（UITransitionView / UIDropShadowView /
+/// UILayoutContainerView / UINavigationTransitionView / UIViewControllerWrapperView）。
 /// 对它们做隐藏类动作不会让页面消失——承载它们的转场层仍停留在窗口最上层并吞掉全部触摸，
 /// 表现就是「画面还在但整页点不动」。规则引擎运行时与规则生成端都以此为准。
+/// 明确放行：UIWindow 自身（隐藏整窗不会留下吞触摸层，是独立开屏窗口屏蔽的主力手段）
+/// 与独立开屏 / 广告窗口内部的视图（主界面在另一个窗口）。
 + (BOOL)isProtectedInteractionContainer:(UIView *)view;
 
 /// 对指定视图应用 L2/L3 规则中的动作

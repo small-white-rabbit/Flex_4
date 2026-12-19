@@ -455,17 +455,34 @@ static BOOL FLEXingViewIsViewControllerRoot(UIView *view) {
     return [(UIViewController *)next view] == view;
 }
 
-/// 隐藏 / 透明 / 禁用交互 / 移除的禁区：页面根视图与 UIKit 转场 / 容器视图。
+/// 隐藏 / 透明 / 禁用交互 / 移除的禁区：**主界面窗口里**的页面根视图与 UIKit 转场 / 容器视图。
 /// 真实案例（虎扑 8.2.70）：一条选中开屏容器生成的「隐藏 UIView（仅此处）」规则
 /// （ancestorSignature=UITransitionView>HPNativeWebWindow, sameClassIndex=0）在之后
 /// 命中了「全部频道」弹层 HCClassicNavigationSortViewController 的根视图（也是普通 UIView、
 /// 同样是 UITransitionView 的第 0 个 UIView 子视图）。根视图被 hidden 后弹层内容不可见，
 /// 但承载它的 UITransitionView 仍在窗口最上层、参与 hitTest 并吞掉全部触摸 ——
 /// 屏幕看起来停在首页，实际点哪里都没反应，只有独立窗口的 FLEX 面板还能唤出。
-/// 因此这类结构视图永远不允许被 L2 隐藏类动作命中。
+///
+/// 2.3.75 回归修正：保护范围必须排除两类开屏屏蔽目标，否则「修好虎扑、弄坏七猫」。
+/// ① UIWindow 自身：`window.hidden=YES` 让整个窗口退出 hitTest 链，不会留下吞触摸的
+///    隐形遮罩；七猫 8.11.20 的「隐藏 QMAppAd.QMSplashWindow」(action=4) 与
+///    「持久隐藏 QMAppAd.QMSplashWindow（仅此处）」(action=15) 正是开屏屏蔽主力规则，
+///    该类继承 QMAd.YYSplashWindow → UIWindow，2.3.74 一刀切把它们全拒了，广告重新出现。
+/// ② 独立开屏 / 广告窗口内部的视图：主界面在另一个窗口，隐藏广告窗口里任何一层都不会
+///    让主界面失去触摸（该窗口通常还被规则整体 hidden）。用统一开屏类名判据区分：
+///    QMAd.YYSplashWindow / QMAppAd.QMSplashWindow 命中，YYReader.YYAppWindow /
+///    HPNativeWebWindow 不命中。
 static BOOL FLEXingIsStructuralInteractionView(UIView *view) {
     if (!view) return YES;
-    if ([view isKindOfClass:[UIWindow class]]) return YES;
+    // ① 窗口自身永远允许隐藏：这是关闭独立开屏窗口最干净的手段。
+    if ([view isKindOfClass:[UIWindow class]]) return NO;
+    // ② 独立开屏 / 广告窗口内部不做结构容器保护（主界面在别的窗口）。
+    UIWindow *window = view.window;
+    if (window) {
+        NSString *windowClass = NSStringFromClass(window.class) ?: @"";
+        if (windowClass.length > 0 &&
+            FLEXingLaunchAdTerminatorClassLooksLaunch(windowClass)) return NO;
+    }
     static NSArray<NSString *> *containerNames;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -861,11 +878,13 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 - (FLEXingViewApplyResult)_applyRuleCore:(FLEXingRule *)rule toView:(UIView *)view {
     if (!view) return FLEXingViewApplyResultViewNil;
 
-    // 【结构容器保护】页面根视图 / 系统转场容器绝不能被隐藏 / 透明 / 禁用交互 / 移除：
-    // 隐藏根视图只会让页面内容不可见，承载它的转场层（UITransitionView 等）仍在窗口
-    // 最上层并吞掉全部触摸，整页变成「点不动的隐形遮罩」。只看作用在视图上的动作，
-    // 不改写、不停用旧规则（规则兼容第一）：命中禁区时仅拒绝本次应用并记 trace。
-    // 唯一例外：类级持久隐藏（preciseTargeting=NO，按整个类名安装 layoutSubviews 钩子）
+    // 【结构容器保护】主界面窗口里的页面根视图 / 系统转场容器绝不能被隐藏 / 透明 /
+    // 禁用交互 / 移除：隐藏根视图只会让页面内容不可见，承载它的转场层
+    //（UITransitionView 等）仍在窗口最上层并吞掉全部触摸，整页变成「点不动的隐形遮罩」。
+    // 只看作用在视图上的动作，不改写、不停用旧规则（规则兼容第一）：命中禁区时
+    // 仅拒绝本次应用并记 trace。UIWindow 自身与独立开屏 / 广告窗口内的视图不在禁区
+    //（见 FLEXingIsStructuralInteractionView 注释），否则七猫开屏窗口规则会被误拒。
+    // 另放行类级持久隐藏（preciseTargeting=NO，按整个类名安装 layoutSubviews 钩子）
     // —— 开屏宿主整页隐藏走这条路径，且系统类已在 _installPersistentHiddenForView 拒绝。
     BOOL hidingAction = (rule.action == FLEXingRuleActionHidden ||
                          rule.action == FLEXingRuleActionAlphaZero ||
