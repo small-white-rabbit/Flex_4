@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingHomeViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "FLEXingAppsViewController.h"
 #import "FLEXingAppSettingsViewController.h"
 #import "FLEXingAppIconLoader.h"
@@ -136,8 +137,9 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
 
         UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
         card.translatesAutoresizingMaskIntoConstraints = NO;
-        card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-        card.layer.cornerRadius = 14.0;
+        card.backgroundColor = FLEXingDSColorSurface();
+        card.layer.cornerRadius = FLEXingDSRadiusPanel();
+        if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
         [self addSubview:card];
 
         UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -197,7 +199,7 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
 
 + (UILabel *)valueLabel {
     UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
-    label.font = [UIFont systemFontOfSize:26.0 weight:UIFontWeightSemibold];
+    label.font = FLEXingDSFontMetric();
     label.textColor = UIColor.labelColor;
     label.adjustsFontSizeToFitWidth = YES;
     label.minimumScaleFactor = 0.6;
@@ -264,7 +266,7 @@ static NSArray<NSString *> *FLEXingHomeOrderedBundles(NSArray<NSString *> *candi
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"首页";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     self.iconCache = [NSMutableDictionary dictionary];
     // 不注册 class：注册后 dequeue 出来的永远是 Default 样式，detailTextLabel 为 nil。
 

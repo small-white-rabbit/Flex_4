@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAppsViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "FLEXingAppSettingsViewController.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingAppEnumerator.h"
@@ -73,7 +74,7 @@ static NSString * const FLEXingAutoShowMigrationKey = @"AutoShowMigrationV2";
     [super viewDidLoad];
 
     self.title = @"应用加载";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     // 两行副标题需要自适应行高，固定 44pt 会把小字裁掉，造成"偶尔显示"的错觉。
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 68.0;

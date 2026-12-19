@@ -7,6 +7,7 @@
 //
 
 #import "FLEXingUsageViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import "../Shared/FLEXingShareCenter.h"
 
@@ -41,8 +42,8 @@
 - (NSAttributedString *)documentText {
     NSMutableAttributedString *document = [[NSMutableAttributedString alloc] init];
 
-    UIFont *titleFont = [UIFont systemFontOfSize:24.0 weight:UIFontWeightBold];
-    UIFont *headingFont = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
+    UIFont *titleFont = FLEXingDSFontDocumentTitle();
+    UIFont *headingFont = FLEXingDSFontHeading();
     UIFont *bodyFont = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     UIFont *codeFont = [UIFont monospacedSystemFontOfSize:14.0 weight:UIFontWeightRegular];
 
@@ -59,8 +60,8 @@
         }]];
     };
 
-    UIColor *primary = UIColor.labelColor;
-    UIColor *secondary = UIColor.secondaryLabelColor;
+    UIColor *primary = FLEXingDSColorTextPrimary();
+    UIColor *secondary = FLEXingDSColorTextSecondary();
 
     append(@"FLEXing 使用说明\n", titleFont, primary, 6);
     append(@"本说明按当前构建的代码逐项整理：每项写清「用来做什么」「从哪进」「怎么实现、边界在哪」。版本号在「设置 → 关于 → 版本」查看。\n\n"

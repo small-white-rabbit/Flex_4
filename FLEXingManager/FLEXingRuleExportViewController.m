@@ -11,6 +11,7 @@
 //
 
 #import "FLEXingRuleExportViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
 #import "../Patches/FLEXingRuleModel.h"
@@ -63,7 +64,7 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"导出本地规则";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 56;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;

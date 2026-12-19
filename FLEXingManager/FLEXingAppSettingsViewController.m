@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAppSettingsViewController.h"
+#import "FLEXingDesignSystem.h"
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import "../Shared/FLEXingConfig.h"
@@ -979,7 +980,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         : UITableViewCellSelectionStyleNone;
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    cell.backgroundColor = FLEXingDSColorSurface();
     cell.textLabel.textColor = UIColor.labelColor;
     cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     cell.textLabel.numberOfLines = 1;
@@ -1138,13 +1139,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     // 底色标识：最近批量启用=浅绿；最近批量停用=浅红；置顶=浅橙；其余用默认分组底色。
     // 单条开关拨动会清掉该条批量标记，所以只有批量操作过的行才会出现这两层浅色。
     if ([self.recentBatchEnabledRuleIDs containsObject:rule.ruleUUID]) {
-        ruleCell.backgroundColor = [UIColor.systemGreenColor colorWithAlphaComponent:0.15];
+        ruleCell.backgroundColor = FLEXingDSColorSuccessTint();
     } else if ([self.recentBatchDisabledRuleIDs containsObject:rule.ruleUUID]) {
-        ruleCell.backgroundColor = [UIColor.systemRedColor colorWithAlphaComponent:0.12];
+        ruleCell.backgroundColor = FLEXingDSColorDangerTint();
     } else if (rule.pinned) {
-        ruleCell.backgroundColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.12];
+        ruleCell.backgroundColor = FLEXingDSColorWarningTint();
     } else {
-        ruleCell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        ruleCell.backgroundColor = FLEXingDSColorSurface();
     }
 
     if (editing) {

@@ -2,34 +2,34 @@
 //  FLEXingActionMenu.m
 //  FLEXingManager
 //
+//  视觉规范与 FLEXingNoticePanel / FLEXingShareCenter 对齐：
+//    · 卡片：systemBackground、16pt 连续圆角、0.5pt 分隔色描边、轻微阴影；
+//    · 遮罩：0.45 黑；入场 0.18s 淡入 + 1.03→1 缩放，退场 0.16s；
+//    · 字体：标题 16 semibold / 行标题 16 regular / 副标题 12 / 角标 12 等宽数字；
+//    · 图标：单色 SF Symbol（普通 secondaryLabel，删除红，勾选蓝），不再用彩色方块底。
+//
 
 #import "FLEXingActionMenu.h"
+#import "FLEXingDesignSystem.h"
 
-static const CGFloat kMenuCardWidth     = 304.0;
-static const CGFloat kMenuCornerRadius  = 18.0;
-static const CGFloat kMenuHPadding      = 16.0;
-static const CGFloat kMenuHeaderHeight  = 58.0;
-static const CGFloat kMenuRowSlimHeight = 46.0;
-static const CGFloat kMenuRowDualHeight = 56.0;
-static const CGFloat kMenuIconTileSide  = 30.0;
-static const CGFloat kMenuIconPointSize = 15.5;
-static const CGFloat kMenuGroupGap      = 6.0;
-static const CGFloat kMenuBottomInset   = 6.0;
+static const CGFloat kMenuCardWidth      = 300.0;
+static const CGFloat kMenuInset          = 16.0;
+static const CGFloat kMenuHeaderHeight   = 56.0;
+static const CGFloat kMenuRowSlimHeight  = 44.0;
+static const CGFloat kMenuRowDualHeight  = 54.0;
+static const CGFloat kMenuIconColumn     = 22.0;
+static const CGFloat kMenuIconPointSize  = 16.0;
+static const CGFloat kMenuTextGap        = 10.0;
+static const CGFloat kMenuGroupGap       = 6.0;
+static const CGFloat kMenuBottomInset    = 6.0;
 
 static FLEXingActionMenu *sVisibleMenu = nil;
-
-static CGFloat FLEXingActionMenuHairline(void) {
-    UIScreen *screen = UIScreen.mainScreen;
-    CGFloat scale = screen.scale > 0 ? screen.scale : 2.0;
-    return 1.0 / scale;
-}
 
 @implementation FLEXingActionMenuItem
 
 + (instancetype)itemWithTitle:(NSString *)title
                      subtitle:(NSString *)subtitle
                   systemImage:(NSString *)systemImage
-                         tint:(UIColor *)tint
                   destructive:(BOOL)destructive
                       checked:(BOOL)checked
               separatorBefore:(BOOL)separatorBefore
@@ -39,7 +39,6 @@ static CGFloat FLEXingActionMenuHairline(void) {
     item.title = title;
     item.subtitle = subtitle;
     item.systemImageName = systemImage;
-    item.tintColor = tint;
     item.destructive = destructive;
     item.checked = checked;
     item.separatorBefore = separatorBefore;
@@ -54,7 +53,6 @@ static CGFloat FLEXingActionMenuHairline(void) {
 
 @interface FLEXingActionMenuRow : UIControl
 @property (nonatomic, strong) FLEXingActionMenuItem *item;
-@property (nonatomic, strong) UIView *iconTile;
 @property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
@@ -71,34 +69,22 @@ static CGFloat FLEXingActionMenuHairline(void) {
         self.backgroundColor = UIColor.clearColor;
         self.exclusiveTouch = YES;
 
-        UIColor *tint = item.tintColor;
-        if (!tint) tint = item.destructive ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
-
-        UIImage *symbol = nil;
-        if (item.systemImageName.length > 0) {
-            UIImageSymbolConfiguration *cfg =
-                [UIImageSymbolConfiguration configurationWithPointSize:kMenuIconPointSize
-                                                               weight:UIImageSymbolWeightMedium];
-            symbol = [UIImage systemImageNamed:item.systemImageName withConfiguration:cfg];
+        UIColor *iconColor = item.isDestructive
+            ? FLEXingDSColorDanger() : FLEXingDSColorTextSecondary();
+        UIImage *symbol = FLEXingDSSymbol(item.systemImageName,
+                                          kMenuIconPointSize, UIImageSymbolWeightMedium);
+        if (symbol) {
+            _iconView = [[UIImageView alloc] initWithImage:symbol];
+            _iconView.tintColor = iconColor;
+            _iconView.contentMode = UIViewContentModeCenter;
+            _iconView.userInteractionEnabled = NO;
+            [self addSubview:_iconView];
         }
 
-        _iconTile = [[UIView alloc] initWithFrame:CGRectZero];
-        _iconTile.backgroundColor = [tint colorWithAlphaComponent:0.14];
-        _iconTile.layer.cornerRadius = 9.0;
-        if (@available(iOS 13.0, *)) _iconTile.layer.cornerCurve = kCACornerCurveContinuous;
-        _iconTile.userInteractionEnabled = NO;
-        _iconTile.hidden = (symbol == nil);
-        [self addSubview:_iconTile];
-
-        _iconView = [[UIImageView alloc] initWithImage:symbol];
-        _iconView.tintColor = tint;
-        _iconView.contentMode = UIViewContentModeCenter;
-        _iconView.userInteractionEnabled = NO;
-        [_iconTile addSubview:_iconView];
-
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
-        _titleLabel.textColor = item.destructive ? UIColor.systemRedColor : UIColor.labelColor;
+        _titleLabel.font = FLEXingDSFontRowTitle();
+        _titleLabel.textColor = item.isDestructive
+            ? FLEXingDSColorDanger() : FLEXingDSColorTextPrimary();
         _titleLabel.text = item.title;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.userInteractionEnabled = NO;
@@ -106,10 +92,10 @@ static CGFloat FLEXingActionMenuHairline(void) {
 
         if (item.subtitle.length > 0) {
             _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-            _subtitleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
-            _subtitleLabel.textColor = item.destructive
-                ? [UIColor.systemRedColor colorWithAlphaComponent:0.72]
-                : UIColor.secondaryLabelColor;
+            _subtitleLabel.font = FLEXingDSFontFootnote();
+            _subtitleLabel.textColor = item.isDestructive
+                ? [FLEXingDSColorDanger() colorWithAlphaComponent:0.72]
+                : FLEXingDSColorTextSecondary();
             _subtitleLabel.text = item.subtitle;
             _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
             _subtitleLabel.userInteractionEnabled = NO;
@@ -118,9 +104,9 @@ static CGFloat FLEXingActionMenuHairline(void) {
 
         if (item.badgeText.length > 0) {
             _badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-            _badgeLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
-            _badgeLabel.textColor = tint;
-            _badgeLabel.backgroundColor = [tint colorWithAlphaComponent:0.14];
+            _badgeLabel.font = FLEXingDSFontNumeric(12.0);
+            _badgeLabel.textColor = FLEXingDSColorWarning();
+            _badgeLabel.backgroundColor = FLEXingDSColorWarningTint();
             _badgeLabel.textAlignment = NSTextAlignmentCenter;
             _badgeLabel.layer.cornerRadius = 11.0;
             _badgeLabel.layer.masksToBounds = YES;
@@ -130,15 +116,14 @@ static CGFloat FLEXingActionMenuHairline(void) {
         }
 
         if (item.checked) {
-            UIImageSymbolConfiguration *checkCfg =
-                [UIImageSymbolConfiguration configurationWithPointSize:15
-                                                               weight:UIImageSymbolWeightSemibold];
-            _checkView = [[UIImageView alloc] initWithImage:
-                [UIImage systemImageNamed:@"checkmark" withConfiguration:checkCfg]];
-            _checkView.tintColor = UIColor.systemBlueColor;
-            _checkView.contentMode = UIViewContentModeCenter;
-            _checkView.userInteractionEnabled = NO;
-            [self addSubview:_checkView];
+            UIImage *check = FLEXingDSSymbol(@"checkmark", 15.0, UIImageSymbolWeightSemibold);
+            if (check) {
+                _checkView = [[UIImageView alloc] initWithImage:check];
+                _checkView.tintColor = FLEXingDSColorAccent();
+                _checkView.contentMode = UIViewContentModeCenter;
+                _checkView.userInteractionEnabled = NO;
+                [self addSubview:_checkView];
+            }
         }
     }
     return self;
@@ -146,7 +131,7 @@ static CGFloat FLEXingActionMenuHairline(void) {
 
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
-    self.backgroundColor = highlighted ? UIColor.tertiarySystemFillColor : UIColor.clearColor;
+    self.backgroundColor = highlighted ? FLEXingDSColorFillSubtle() : UIColor.clearColor;
 }
 
 - (void)layoutSubviews {
@@ -154,39 +139,65 @@ static CGFloat FLEXingActionMenuHairline(void) {
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
 
-    CGFloat iconX = kMenuHPadding;
-    CGFloat iconY = (h - kMenuIconTileSide) / 2.0;
-    self.iconTile.frame = CGRectMake(iconX, iconY, kMenuIconTileSide, kMenuIconTileSide);
-    self.iconView.frame = self.iconTile.bounds;
+    CGFloat textX = kMenuInset;
+    if (self.iconView) {
+        self.iconView.frame = CGRectMake(kMenuInset, (h - kMenuIconColumn) / 2.0,
+                                         kMenuIconColumn, kMenuIconColumn);
+        textX = kMenuInset + kMenuIconColumn + kMenuTextGap;
+    }
 
-    CGFloat trailingReserve = kMenuHPadding;
+    CGFloat trailingReserve = kMenuInset;
     if (self.checkView) {
         CGFloat side = 20.0;
-        self.checkView.frame = CGRectMake(w - 14.0 - side, (h - side) / 2.0, side, side);
-        trailingReserve = 14.0 + side + 8.0;
+        self.checkView.frame = CGRectMake(w - kMenuInset - side, (h - side) / 2.0, side, side);
+        trailingReserve = kMenuInset + side + 8.0;
     }
     if (self.badgeLabel) {
         CGSize fit = [self.badgeLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, 24.0)];
         CGFloat bw = MAX(26.0, ceil(fit.width) + 14.0);
         CGFloat bh = 22.0;
-        self.badgeLabel.frame = CGRectMake(w - 14.0 - bw, (h - bh) / 2.0, bw, bh);
-        trailingReserve = 14.0 + bw + 8.0;
+        self.badgeLabel.frame = CGRectMake(w - kMenuInset - bw, (h - bh) / 2.0, bw, bh);
+        trailingReserve = kMenuInset + bw + 8.0;
     }
 
-    CGFloat textX = self.iconTile.hidden ? kMenuHPadding : (CGRectGetMaxX(self.iconTile.frame) + 11.0);
     CGFloat textW = MAX(0.0, w - textX - trailingReserve);
     CGFloat titleH = ceil(self.titleLabel.font.lineHeight);
-
     if (self.subtitleLabel) {
         CGFloat subH = ceil(self.subtitleLabel.font.lineHeight);
-        CGFloat spacing = 1.0;
-        CGFloat total = titleH + spacing + subH;
+        CGFloat total = titleH + 1.0 + subH;
         CGFloat top = floor((h - total) / 2.0);
         self.titleLabel.frame = CGRectMake(textX, top, textW, titleH);
-        self.subtitleLabel.frame = CGRectMake(textX, top + titleH + spacing, textW, subH);
+        self.subtitleLabel.frame = CGRectMake(textX, top + titleH + 1.0, textW, subH);
     } else {
         self.titleLabel.frame = CGRectMake(textX, floor((h - titleH) / 2.0), textW, titleH);
     }
+}
+
+@end
+
+#pragma mark - 卡片（描边随深浅模式刷新）
+
+@interface FLEXingActionMenuCardView : UIView
+@end
+
+@implementation FLEXingActionMenuCardView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = FLEXingDSColorPanelSurface();
+        self.layer.cornerRadius = FLEXingDSRadiusPanel();
+        if (@available(iOS 13.0, *)) self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.layer.borderWidth = FLEXingDSHairline();
+        self.layer.borderColor = FLEXingDSColorSeparator().CGColor;
+        self.clipsToBounds = YES;
+    }
+    return self;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    self.layer.borderColor = FLEXingDSColorSeparator().CGColor;
 }
 
 @end
@@ -200,7 +211,7 @@ static CGFloat FLEXingActionMenuHairline(void) {
 @property (nonatomic, copy) NSArray<FLEXingActionMenuItem *> *items;
 @property (nonatomic, strong) UIControl *overlay;
 @property (nonatomic, strong) UIView *shadowView;
-@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) FLEXingActionMenuCardView *cardView;
 @property (nonatomic, copy) void (^pendingHandler)(void);
 @property (nonatomic, assign) BOOL dismissing;
 @end
@@ -233,10 +244,10 @@ static CGFloat FLEXingActionMenuHairline(void) {
     UIEdgeInsets safeInsets = window.safeAreaInsets;
     CGFloat topSafe = MAX(safeInsets.top, 12.0);
     CGFloat bottomSafe = MAX(safeInsets.bottom, 12.0);
+    CGFloat hairline = FLEXingDSHairline();
 
-    // ── 尺寸：先算内容高度，超出屏幕可容纳高度时改为卡片内滚动 ──
-    CGFloat hairline = FLEXingActionMenuHairline();
-    CGFloat cardWidth = MIN(kMenuCardWidth, screenWidth - 24.0);
+    // ── 尺寸：先算内容高度；超过屏幕可容纳高度时改为卡片内滚动 ──
+    CGFloat cardWidth = MIN(kMenuCardWidth, screenWidth - kMenuInset * 2.0);
     CGFloat headerHeight = (self.menuTitle.length > 0 || self.menuSubtitle.length > 0)
         ? kMenuHeaderHeight : 0.0;
 
@@ -257,47 +268,44 @@ static CGFloat FLEXingActionMenuHairline(void) {
     CGFloat cardHeight = MIN(contentHeight, maxCardHeight);
     BOOL needsScroll = contentHeight > cardHeight + 0.5;
 
-    // ── 位置：优先后分组头右下方，放不下则翻到上方，再不行夹在安全区内 ──
+    // ── 位置：优先挂在分组头「…」正下方，放不下则翻到上方 ──
     CGRect anchorRect = [anchorView convertRect:anchorView.bounds toView:window];
     CGFloat x = CGRectGetMaxX(anchorRect) - cardWidth;
-    x = MAX(12.0, MIN(x, screenWidth - 12.0 - cardWidth));
+    x = MAX(kMenuInset, MIN(x, screenWidth - kMenuInset - cardWidth));
 
-    CGFloat yBelow = CGRectGetMaxY(anchorRect) + 4.0;
-    CGFloat yAbove = CGRectGetMinY(anchorRect) - cardHeight - 4.0;
-    CGFloat maxY = screenHeight - bottomSafe - 10.0 - cardHeight;
+    CGFloat yBelow = CGRectGetMaxY(anchorRect) + 6.0;
+    CGFloat yAbove = CGRectGetMinY(anchorRect) - cardHeight - 6.0;
+    CGFloat topLimit = topSafe + 10.0;
+    CGFloat bottomLimit = screenHeight - bottomSafe - 10.0;
     CGFloat y;
-    if (yBelow <= maxY) {
+    if (yBelow + cardHeight <= bottomLimit) {
         y = yBelow;
-    } else if (yAbove >= topSafe + 10.0) {
+    } else if (yAbove >= topLimit) {
         y = yAbove;
     } else {
-        y = MAX(topSafe + 10.0, MIN(yBelow, maxY));
+        y = MAX(topLimit, MIN(yBelow, bottomLimit - cardHeight));
     }
 
     // ── 遮罩 ──
     self.overlay = [[UIControl alloc] initWithFrame:windowBounds];
     self.overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.30];
+    self.overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:FLEXingDSDimAlpha()];
     self.overlay.alpha = 0.0;
     [self.overlay addTarget:self action:@selector(overlayTapped) forControlEvents:UIControlEventTouchUpInside];
     [window addSubview:self.overlay];
 
-    // ── 卡片：外层负责阴影，内层负责裁圆角 ──
+    // ── 卡片：外层阴影，内层圆角裁切 ──
     self.shadowView = [[UIView alloc] initWithFrame:CGRectMake(x, y, cardWidth, cardHeight)];
     self.shadowView.backgroundColor = UIColor.clearColor;
     self.shadowView.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.shadowView.layer.shadowOpacity = 0.20;
-    self.shadowView.layer.shadowRadius = 24.0;
-    self.shadowView.layer.shadowOffset = CGSizeMake(0.0, 12.0);
+    self.shadowView.layer.shadowOpacity = 0.12;
+    self.shadowView.layer.shadowRadius = 18.0;
+    self.shadowView.layer.shadowOffset = CGSizeMake(0.0, 8.0);
     self.shadowView.layer.shadowPath =
         [UIBezierPath bezierPathWithRoundedRect:self.shadowView.bounds
-                                   cornerRadius:kMenuCornerRadius].CGPath;
+                                   cornerRadius:FLEXingDSRadiusPanel()].CGPath;
 
-    self.cardView = [[UIView alloc] initWithFrame:self.shadowView.bounds];
-    self.cardView.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-    self.cardView.layer.cornerRadius = kMenuCornerRadius;
-    if (@available(iOS 13.0, *)) self.cardView.layer.cornerCurve = kCACornerCurveContinuous;
-    self.cardView.clipsToBounds = YES;
+    self.cardView = [[FLEXingActionMenuCardView alloc] initWithFrame:self.shadowView.bounds];
     [self.shadowView addSubview:self.cardView];
 
     UIScrollView *scrollView = [[UIScrollView alloc] initWithFrame:self.cardView.bounds];
@@ -316,45 +324,50 @@ static CGFloat FLEXingActionMenuHairline(void) {
     [scrollView addSubview:content];
     scrollView.contentSize = CGSizeMake(cardWidth, contentHeight);
 
-    // ── 标题区：App 图标 + 名称 + 副标题 ──
+    // ── 标题区：App 图标 + 应用名 + 规则摘要 ──
     CGFloat cursorY = 0.0;
     if (headerHeight > 0) {
-        CGFloat iconSide = 32.0;
-        CGFloat iconX = kMenuHPadding;
-        CGFloat textX = kMenuHPadding;
+        CGFloat iconSide = 28.0;
+        CGFloat textX = kMenuInset;
         if (self.menuIcon) {
             UIImageView *iconView = [[UIImageView alloc] initWithImage:self.menuIcon];
-            iconView.frame = CGRectMake(iconX, (headerHeight - iconSide) / 2.0, iconSide, iconSide);
-            iconView.layer.cornerRadius = 8.0;
+            iconView.frame = CGRectMake(kMenuInset, (headerHeight - iconSide) / 2.0,
+                                        iconSide, iconSide);
+            iconView.layer.cornerRadius = 7.0;
+            if (@available(iOS 13.0, *)) iconView.layer.cornerCurve = kCACornerCurveContinuous;
             iconView.clipsToBounds = YES;
             iconView.contentMode = UIViewContentModeScaleAspectFill;
             [content addSubview:iconView];
-            textX = iconX + iconSide + 10.0;
+            textX = kMenuInset + iconSide + kMenuTextGap;
         }
-        CGFloat textW = MAX(0.0, cardWidth - textX - kMenuHPadding);
-        if (self.menuTitle.length > 0 && self.menuSubtitle.length > 0) {
+        CGFloat textW = MAX(0.0, cardWidth - textX - kMenuInset);
+
+        if (self.menuSubtitle.length > 0) {
             UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-            titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-            titleLabel.textColor = UIColor.labelColor;
+            titleLabel.font = FLEXingDSFontCardTitle();
+            titleLabel.textColor = FLEXingDSColorTextPrimary();
             titleLabel.text = self.menuTitle;
             titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
             CGFloat titleH = ceil(titleLabel.font.lineHeight);
-            titleLabel.frame = CGRectMake(textX, 9.0, textW, titleH);
-            [content addSubview:titleLabel];
 
             UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-            subLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
-            subLabel.textColor = UIColor.secondaryLabelColor;
+            subLabel.font = FLEXingDSFontFootnote();
+            subLabel.textColor = FLEXingDSColorTextSecondary();
             subLabel.text = self.menuSubtitle;
             subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
             CGFloat subH = ceil(subLabel.font.lineHeight);
-            subLabel.frame = CGRectMake(textX, 9.0 + titleH + 1.0, textW, subH);
+
+            CGFloat total = titleH + 1.0 + subH;
+            CGFloat top = floor((headerHeight - total) / 2.0);
+            titleLabel.frame = CGRectMake(textX, top, textW, titleH);
+            subLabel.frame = CGRectMake(textX, top + titleH + 1.0, textW, subH);
+            [content addSubview:titleLabel];
             [content addSubview:subLabel];
         } else {
             UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-            titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-            titleLabel.textColor = UIColor.labelColor;
-            titleLabel.text = self.menuTitle.length > 0 ? self.menuTitle : self.menuSubtitle;
+            titleLabel.font = FLEXingDSFontCardTitle();
+            titleLabel.textColor = FLEXingDSColorTextPrimary();
+            titleLabel.text = self.menuTitle;
             titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
             CGFloat titleH = ceil(titleLabel.font.lineHeight);
             titleLabel.frame = CGRectMake(textX, floor((headerHeight - titleH) / 2.0), textW, titleH);
@@ -362,21 +375,22 @@ static CGFloat FLEXingActionMenuHairline(void) {
         }
 
         UIView *headerLine = [[UIView alloc] initWithFrame:
-            CGRectMake(kMenuHPadding, headerHeight - hairline, cardWidth - kMenuHPadding * 2.0, hairline)];
-        headerLine.backgroundColor = UIColor.separatorColor;
+            CGRectMake(kMenuInset, headerHeight - hairline, cardWidth - kMenuInset * 2.0, hairline)];
+        headerLine.backgroundColor = FLEXingDSColorSeparator();
         [content addSubview:headerLine];
         cursorY = headerHeight;
     }
 
-    // ── 操作行：着色图标底座 + 16pt 标题 + 12pt 副标题（可选）+ 勾选 / 角标 ──
+    // ── 操作行 ──
     idx = 0;
     for (FLEXingActionMenuItem *item in self.items) {
         if (idx > 0) {
             if (item.separatorBefore) cursorY += kMenuGroupGap;
-            CGFloat lineX = item.separatorBefore ? kMenuHPadding : 57.0;
+            CGFloat lineX = item.separatorBefore
+                ? kMenuInset : (kMenuInset + kMenuIconColumn + kMenuTextGap);
             UIView *line = [[UIView alloc] initWithFrame:
                 CGRectMake(lineX, cursorY, cardWidth - lineX, hairline)];
-            line.backgroundColor = UIColor.separatorColor;
+            line.backgroundColor = FLEXingDSColorSeparator();
             [content addSubview:line];
             cursorY += hairline;
         }
@@ -391,13 +405,12 @@ static CGFloat FLEXingActionMenuHairline(void) {
 
     [window addSubview:self.shadowView];
 
-    // ── 出现动画 ──
+    // ── 出现动画：与提示面板一致（淡入 + 1.03→1） ──
     self.shadowView.alpha = 0.0;
-    self.shadowView.transform = CGAffineTransformMakeScale(0.94, 0.94);
-    [UIView animateWithDuration:0.22
+    CGFloat presentScale = FLEXingDSPanelPresentScale();
+    self.shadowView.transform = CGAffineTransformMakeScale(presentScale, presentScale);
+    [UIView animateWithDuration:FLEXingDSAnimationPanelPresent()
                           delay:0.0
-         usingSpringWithDamping:0.86
-          initialSpringVelocity:0.4
                         options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         self.overlay.alpha = 1.0;
@@ -433,13 +446,14 @@ static CGFloat FLEXingActionMenuHairline(void) {
         cleanup();
         return;
     }
-    [UIView animateWithDuration:0.15
+    CGFloat dismissScale = FLEXingDSPanelDismissScale();
+    [UIView animateWithDuration:FLEXingDSAnimationPanelDismiss()
                           delay:0.0
                         options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         self.overlay.alpha = 0.0;
         self.shadowView.alpha = 0.0;
-        self.shadowView.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        self.shadowView.transform = CGAffineTransformMakeScale(dismissScale, dismissScale);
     } completion:^(BOOL finished) {
         cleanup();
     }];

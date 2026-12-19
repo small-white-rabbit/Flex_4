@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingImportPreviewViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "../Patches/FLEXingRuleStore.h"
 #import "../Shared/FLEXingUIStyle.h"
 #import "../Shared/FLEXingNoticePanel.h"
@@ -42,7 +43,7 @@ static NSString * const FLEXingImportPreviewCellIdentifier = @"FLEXingImportPrev
     [super viewDidLoad];
 
     self.title = @"导入预览";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     self.tableView.estimatedRowHeight = 62.0;
 
     self.existingRules = [[FLEXingRuleStore sharedStore] allLocalRules] ?: @[];

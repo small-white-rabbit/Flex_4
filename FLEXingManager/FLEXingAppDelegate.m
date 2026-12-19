@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAppDelegate.h"
+#import "FLEXingDesignSystem.h"
 #import <UIKit/UIKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import "FLEXingTabBarController.h"
@@ -93,7 +94,7 @@ static void FLEXingManagerUncaughtExceptionHandler(NSException *exception) {
     // 设置项已合并进本 App：根控制器为四页 Tab（首页 / 测试台 / 导入导出 / 设置）。
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     // 与列表页底色一致，避免启动屏结束到首帧之间闪一下白屏。
-    self.window.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.window.backgroundColor = FLEXingDSColorBackground();
     self.window.rootViewController = [[FLEXingTabBarController alloc] init];
     [self.window makeKeyAndVisible];
 

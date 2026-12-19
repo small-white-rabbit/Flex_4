@@ -11,6 +11,7 @@
 //
 
 #import "FLEXingInjectionDiagnosticsViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "../Shared/FLEXingConfig.h"
 #import "../Shared/FLEXingNoticePanel.h"
 #import <UIKit/UIKit.h>
@@ -881,7 +882,7 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"注入诊断";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
 
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithTitle:@"清空" style:UIBarButtonItemStylePlain
@@ -918,7 +919,7 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     _tableView.delegate = self;
     _tableView.rowHeight = UITableViewAutomaticDimension;
     _tableView.estimatedRowHeight = 48;
-    _tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    _tableView.backgroundColor = FLEXingDSColorBackground();
     [self.view addSubview:_tableView];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;

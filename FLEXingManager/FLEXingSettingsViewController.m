@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingSettingsViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "FLEXingUsageViewController.h"
 #import "FLEXingInjectionDiagnosticsViewController.h"
 #import "../Patches/FLEXingRuleModel.h"
@@ -47,7 +48,7 @@ static NSString *FLEXingBuildDateString(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"设置";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     // 「关于 → 版本」副标题是两行（版本 + 编译信息），让行高跟着内容走。
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 44;

@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingPatchListViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "FLEXingAppsViewController.h"
 #import "FLEXingAppWheelView.h"
 #import "FLEXingAppIconLoader.h"
@@ -82,17 +83,17 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 - (instancetype)initWithReuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithReuseIdentifier:reuseIdentifier];
     if (self) {
-        self.contentView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+        self.contentView.backgroundColor = FLEXingDSColorBackground();
 
         _flexTitleLabel = [[UILabel alloc] init];
         _flexTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _flexTitleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        _flexTitleLabel.font = FLEXingDSFontSectionTitle();
         _flexTitleLabel.textColor = UIColor.secondaryLabelColor;
         _flexTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
         _flexDetailLabel = [[UILabel alloc] init];
         _flexDetailLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _flexDetailLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        _flexDetailLabel.font = FLEXingDSFontFootnote();
         _flexDetailLabel.textColor = UIColor.tertiaryLabelColor;
         _flexDetailLabel.textAlignment = NSTextAlignmentRight;
         [_flexDetailLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
@@ -319,7 +320,7 @@ static NSString * const kFLEXingPatchListSortDescendingKey = @"FLEXingPatchListS
     [super viewDidLoad];
 
     self.title = @"测试台";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     self.iconCache = [NSMutableDictionary dictionary];
     self.placeholderIconCache = [NSMutableDictionary dictionary];
     self.loadingIconBundleIDs = [NSMutableSet set];
@@ -1812,7 +1813,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             itemWithTitle:(collapsed ? @"展开该应用" : @"收起该应用")
                  subtitle:@"也可直接点分组标题切换"
               systemImage:(collapsed ? @"chevron.down" : @"chevron.up")
-                     tint:UIColor.systemGrayColor
               destructive:NO
                   checked:NO
           separatorBefore:NO
@@ -1826,7 +1826,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             itemWithTitle:@"倒序"
                  subtitle:@"最新添加的规则排在最前"
               systemImage:@"arrow.up.arrow.down"
-                     tint:UIColor.systemIndigoColor
               destructive:NO
                   checked:descending
           separatorBefore:NO
@@ -1841,7 +1840,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                      ? [NSString stringWithFormat:@"还有 %lu 条未启用", (unsigned long)(total - enabledCount)]
                      : @"全部规则当前均已启用")
               systemImage:@"checkmark.circle"
-                     tint:UIColor.systemGreenColor
               destructive:NO
                   checked:NO
           separatorBefore:YES
@@ -1854,7 +1852,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             itemWithTitle:@"关闭全部规则"
                  subtitle:@"规则保留，只是不再注入"
               systemImage:@"xmark.circle"
-                     tint:UIColor.systemOrangeColor
               destructive:NO
                   checked:NO
           separatorBefore:NO
@@ -1865,9 +1862,8 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
         [items addObject:[FLEXingActionMenuItem
             itemWithTitle:@"半自动定位"
-                 subtitle:@"逐个开关缩小范围，找出有效规则"
+                 subtitle:@"缩小范围，找出有效规则"
               systemImage:@"scope"
-                     tint:UIColor.systemPurpleColor
               destructive:NO
                   checked:NO
           separatorBefore:YES
@@ -1880,10 +1876,9 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         if (invalidUUIDs.count > 0) {
             [items addObject:[FLEXingActionMenuItem
                 itemWithTitle:@"停用无效规则"
-                     subtitle:[NSString stringWithFormat:@"重复 %lu 条 · 装不上 %lu 条，停用后可恢复",
+                     subtitle:[NSString stringWithFormat:@"重复 %lu 条 · 装不上 %lu 条",
                                (unsigned long)invalidDuplicate, (unsigned long)invalidFailed]
                   systemImage:@"xmark.seal"
-                         tint:UIColor.systemOrangeColor
                   destructive:NO
                       checked:NO
               separatorBefore:NO
@@ -1897,7 +1892,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             itemWithTitle:@"导出该应用规则"
                  subtitle:@"生成 JSON 文件，分享给 AI 分析"
               systemImage:@"square.and.arrow.up"
-                     tint:UIColor.systemBlueColor
               destructive:NO
                   checked:NO
           separatorBefore:YES
@@ -1910,7 +1904,6 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             itemWithTitle:@"删除该应用未置顶规则"
                  subtitle:@"不可撤销，置顶规则会保留"
               systemImage:@"trash"
-                     tint:UIColor.systemRedColor
               destructive:YES
                   checked:NO
           separatorBefore:YES
@@ -2554,13 +2547,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     // 底色：最近批量启用=浅绿；最近批量停用=浅红；置顶=浅橙；其余默认分组底色。
     if ([self.recentBatchEnabledRuleIDs containsObject:rule.ruleUUID]) {
-        cell.backgroundColor = [UIColor.systemGreenColor colorWithAlphaComponent:0.15];
+        cell.backgroundColor = FLEXingDSColorSuccessTint();
     } else if ([self.recentBatchDisabledRuleIDs containsObject:rule.ruleUUID]) {
-        cell.backgroundColor = [UIColor.systemRedColor colorWithAlphaComponent:0.12];
+        cell.backgroundColor = FLEXingDSColorDangerTint();
     } else if (rule.pinned) {
-        cell.backgroundColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.12];
+        cell.backgroundColor = FLEXingDSColorWarningTint();
     } else {
-        cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        cell.backgroundColor = FLEXingDSColorSurface();
     }
 
     NSString *failure = rule.installStatus ?: @"";

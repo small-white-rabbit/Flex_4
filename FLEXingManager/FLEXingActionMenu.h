@@ -2,9 +2,11 @@
 //  FLEXingActionMenu.h
 //  FLEXingManager
 //
-//  测试台分组头「…」的自定义操作菜单：
-//  替代系统 UIMenu（字体 / 行高 / 图标大小均不可控），统一排版，
-//  支持 App 图标标题区、每项副标题、右侧角标与勾选态，超长时内部可滚动。
+//  测试台分组头「…」的自定义操作菜单。
+//  系统 UIMenu 的字体 / 行高 / 图标大小不可控，这里用与 FLEXingNoticePanel /
+//  FLEXingShareCenter 同一套面板语言（16pt 圆角、系统表面色、0.45 遮罩、
+//  0.18s 淡入 + 轻微缩放）实现：标题区带 App 图标与规则数摘要，操作行支持
+//  12pt 副标题说明、右侧勾选态与数量角标，图标统一单色 SF Symbol。
 //
 
 #import <UIKit/UIKit.h>
@@ -15,7 +17,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy, nullable) NSString *subtitle;
 @property (nonatomic, copy, nullable) NSString *systemImageName;
-@property (nonatomic, strong, nullable) UIColor *tintColor;
 @property (nonatomic, assign, getter=isDestructive) BOOL destructive;
 @property (nonatomic, assign) BOOL checked;
 @property (nonatomic, assign) BOOL separatorBefore;
@@ -25,7 +26,6 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)itemWithTitle:(NSString *)title
                      subtitle:(nullable NSString *)subtitle
                   systemImage:(nullable NSString *)systemImage
-                         tint:(nullable UIColor *)tint
                   destructive:(BOOL)destructive
                       checked:(BOOL)checked
               separatorBefore:(BOOL)separatorBefore

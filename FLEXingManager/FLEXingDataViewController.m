@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingDataViewController.h"
+#import "FLEXingDesignSystem.h"
 #import "FLEXingImportPreviewViewController.h"
 #import "FLEXingRuleExportViewController.h"
 #import "FLEXingRuleExporter.h"
@@ -39,7 +40,7 @@ static NSString *FLEXingExportFileSlug(NSString *appName, NSString *bundleID) {
     [super viewDidLoad];
 
     self.title = @"导入导出";
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.view.backgroundColor = FLEXingDSColorBackground();
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     // 副标题允许两行：默认 44pt 行高会把第二行裁掉并压到下一行上。
     self.tableView.rowHeight = UITableViewAutomaticDimension;
