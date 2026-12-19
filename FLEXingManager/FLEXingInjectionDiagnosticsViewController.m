@@ -5,7 +5,8 @@
 //  2.3.61：只改读侧——解析各 App 容器里的启动 trace，按「每次冷启动一条结果」展示；
 //    写入侧在旧 launch.summary 之外追加机器可读的 launch.result 行，读取优先 launch.result，
 //    没有时回退解析旧 launch.summary 中文长句。
-//  2.3.64：列表行改为单行排版——时间（精确到秒）· App · 结论（注入成功 · 规则 N 条）同一排，
+//  2.3.64/2.3.65：列表行改为单行排版——时间（精确到秒）· App · 状态 · 成功数/总数 同一排，
+//    如「14:05:32 高德地图 注入成功 3/3」；状态与计数用不同颜色区分；
 //    点开看 L1/L2-L3 分项数字 + 本次启动的步骤时间线。
 //
 
@@ -689,12 +690,16 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
 
 @end
 
-#pragma mark - 启动结果行（时间到秒 · App · 结论 同一排）
+#pragma mark - 启动结果行（时间到秒 · App · 状态 · 成功数/总数 同一排）
 
-/// 2.3.64：列表行从「系统 subtitle 两行（HH:mm App / 结论）」改为自定义单行：
-///   [14:05:32]  [高德地图]  [注入成功 · 规则 3 条]            ›
-/// 时间用等宽数字、次要色，固定不压缩；App 名半粗体；结论按状态着色（成功绿 / 中断橙 / 跳过灰）。
-/// 宽度不够时先截断 App 名、优先保住结论文案（已跳过·原因等关键信息）。
+/// 2.3.65：单行排版再优化——
+///   [14:05:32]  [高德地图]  [注入成功 3/3]        ›
+/// · 时间等宽数字 13pt 次要色，固定不压缩；
+/// · App 名 16pt 半粗体，压缩阻力高于状态：宁可截断状态尾部，也不让 App 名消失；
+/// · 状态 14pt：成功绿 / 中断橙 / 跳过灰；规则进度压成「成功数/总数」——
+///   成功数加粗着色（全部装上为绿、有未装上为橙），"/总数" 用次要色弱化；
+/// · 不用 stack view 拉伸：按 leading 链 + 固定 8pt 间距紧挨排布，尾部留弹性空白，
+///   不会再出现 App 名与状态被拉开、状态跑到右侧或忽左忽右缩进不一致。
 @interface FLEXingDiagSessionCell : UITableViewCell
 - (void)configureWithSession:(NSDictionary *)session;
 @end
@@ -703,6 +708,11 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     UILabel *_timeLabel;
     UILabel *_appLabel;
     UILabel *_statusLabel;
+}
+
++ (UIFont *)diagScaledFontOfSize:(CGFloat)size weight:(UIFontWeight)weight {
+    return [[UIFontMetrics defaultMetrics]
+        scaledFontForFont:[UIFont systemFontOfSize:size weight:weight]];
 }
 
 + (UILabel *)diagLabelWithFont:(UIFont *)font {
@@ -725,39 +735,37 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
     [_timeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
                                                  forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIFont *appFont = [[UIFontMetrics defaultMetrics]
-        scaledFontForFont:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]];
-    _appLabel = [self.class diagLabelWithFont:appFont];
+    _appLabel = [self.class diagLabelWithFont:[self.class diagScaledFontOfSize:16 weight:UIFontWeightSemibold]];
     _appLabel.textColor = UIColor.labelColor;
     _appLabel.adjustsFontForContentSizeCategory = YES;
-    // App 名先让位：超长状态文案（如「已跳过 · 未授权（去广告 / Hook 规则）」）优先完整显示。
+    // 2.3.65：App 名压缩阻力高于状态（751 > 750）——空间再紧也先截断状态尾部，保住 App 名。
     [_appLabel setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
-    [_appLabel setContentCompressionResistancePriority:(UILayoutPriorityDefaultHigh - 1)
+    [_appLabel setContentCompressionResistancePriority:(UILayoutPriorityDefaultHigh + 1)
                                                 forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIFont *statusFont = [[UIFontMetrics defaultMetrics]
-        scaledFontForFont:[UIFont systemFontOfSize:14 weight:UIFontWeightMedium]];
-    _statusLabel = [self.class diagLabelWithFont:statusFont];
+    _statusLabel = [self.class diagLabelWithFont:[self.class diagScaledFontOfSize:14 weight:UIFontWeightMedium]];
     _statusLabel.textColor = UIColor.secondaryLabelColor;
     _statusLabel.adjustsFontForContentSizeCategory = YES;
     [_statusLabel setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     [_statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh
                                                    forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_timeLabel, _appLabel, _statusLabel]];
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    stack.axis = UILayoutConstraintAxisHorizontal;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 8;
-    [self.contentView addSubview:stack];
+    [self.contentView addSubview:_timeLabel];
+    [self.contentView addSubview:_appLabel];
+    [self.contentView addSubview:_statusLabel];
 
     UILayoutGuide *margins = self.contentView.layoutMarginsGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
-        [stack.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
-        [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:13],
-        [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-13],
-        [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48],
+        // 三列按 leading 链紧挨（固定 8pt 间距），尾部只给上限，多余宽度留在行尾。
+        [_timeLabel.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+        [_appLabel.leadingAnchor constraintEqualToAnchor:_timeLabel.trailingAnchor constant:8],
+        [_statusLabel.leadingAnchor constraintEqualToAnchor:_appLabel.trailingAnchor constant:8],
+        [_statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:margins.trailingAnchor],
+        // 基线对齐（13 / 16 / 14pt 混排更齐），App 名上下定行高（13pt + 13pt，最低约 45pt）。
+        [_timeLabel.lastBaselineAnchor constraintEqualToAnchor:_appLabel.lastBaselineAnchor],
+        [_statusLabel.lastBaselineAnchor constraintEqualToAnchor:_appLabel.lastBaselineAnchor],
+        [_appLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:13],
+        [_appLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-13],
     ]];
     return self;
 }
@@ -765,17 +773,89 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
 - (void)configureWithSession:(NSDictionary *)session {
     _timeLabel.text = FLEXingDiagClockLabel(session[@"date"]);
     _appLabel.text = session[@"appName"] ?: @"未知 App";
-    _statusLabel.text = session[@"headline"] ?: @"";
 
-    NSString *category = session[@"category"];
-    if ([category isEqualToString:FLEXingDiagCategorySuccess]) {
-        _statusLabel.textColor = UIColor.systemGreenColor;
-    } else if ([category isEqualToString:FLEXingDiagCategoryInterrupted]) {
-        _statusLabel.textColor = UIColor.systemOrangeColor;
-    } else {
-        _statusLabel.textColor = UIColor.secondaryLabelColor;
+    NSString *status = session[@"status"] ?: @"";
+    NSInteger rules = MAX((NSInteger)0, [session[@"rules"] integerValue]);
+    NSInteger l1Fail = MAX((NSInteger)0, [session[@"l1Fail"] integerValue]);
+    NSInteger success = rules > l1Fail ? rules - l1Fail : 0;
+    BOOL partial = (l1Fail > 0 && rules > 0);
+
+    UIFont *statusFont = [self.class diagScaledFontOfSize:14 weight:UIFontWeightMedium];
+    UIFont *countFont = [self.class diagScaledFontOfSize:14 weight:UIFontWeightSemibold];
+    UIColor *green = UIColor.systemGreenColor;
+    UIColor *orange = UIColor.systemOrangeColor;
+    UIColor *secondary = UIColor.secondaryLabelColor;
+    UIColor *tertiary = UIColor.tertiaryLabelColor;
+
+    NSString *stateText = @"已跳过";
+    UIColor *stateColor = secondary;
+    BOOL coloredState = NO;
+    NSString *tailText = nil;       // 次要说明（无计数时）
+    NSString *countSuccess = nil;   // 成功数（加粗着色）
+    NSString *countTotal = nil;     // "/总数"（次要色）
+    UIColor *countColor = green;
+
+    if ([status isEqualToString:@"ok"]) {
+        stateText = @"注入成功";
+        stateColor = green;
+        coloredState = YES;
+        if (rules > 0) {
+            countSuccess = [NSString stringWithFormat:@"%ld", (long)success];
+            countTotal = [NSString stringWithFormat:@"/%ld", (long)rules];
+            countColor = partial ? orange : green;
+        } else {
+            tailText = @"暂无规则";
+        }
+    } else if ([status isEqualToString:@"adskip"]) {
+        stateText = @"备用跳过";
+        stateColor = green;
+        coloredState = YES;
+        if (rules > 0) {
+            countSuccess = [NSString stringWithFormat:@"%ld", (long)success];
+            countTotal = [NSString stringWithFormat:@"/%ld", (long)rules];
+            countColor = partial ? orange : green;
+        } else {
+            tailText = @"未加载规则";
+        }
+    } else if ([status isEqualToString:@"interrupted"]) {
+        stateText = @"注入中断";
+        stateColor = orange;
+        coloredState = YES;
+        tailText = @"未给出结论";
+    } else if ([status isEqualToString:@"unauthorized"]) {
+        tailText = @"未授权";
+    } else if ([status isEqualToString:@"safemode"]) {
+        stateText = @"已暂停";
+        tailText = @"安全模式";
+    } else if ([status isEqualToString:@"not_enabled"]) {
+        tailText = @"未启用";
+    } else if ([status isEqualToString:@"non_ui"]) {
+        tailText = @"非 UI 进程";
+    } else if ([status isEqualToString:@"manager"]) {
+        tailText = @"管理 App 自身";
     }
 
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+        initWithString:stateText
+            attributes:@{NSFontAttributeName: statusFont, NSForegroundColorAttributeName: stateColor}];
+    if (countSuccess.length) {
+        [text appendAttributedString:[[NSAttributedString alloc]
+            initWithString:[NSString stringWithFormat:@" %@", countSuccess]
+                attributes:@{NSFontAttributeName: countFont, NSForegroundColorAttributeName: countColor}]];
+        [text appendAttributedString:[[NSAttributedString alloc]
+            initWithString:countTotal ?: @""
+                attributes:@{NSFontAttributeName: statusFont, NSForegroundColorAttributeName: secondary}]];
+    } else if (tailText.length) {
+        [text appendAttributedString:[[NSAttributedString alloc]
+            initWithString:[NSString stringWithFormat:@" %@", tailText]
+                attributes:@{NSFontAttributeName: statusFont,
+                             NSForegroundColorAttributeName: coloredState ? secondary : tertiary}]];
+    }
+    _statusLabel.attributedText = text;
+
+    self.accessibilityLabel = [NSString stringWithFormat:@"%@，%@，%@",
+                               _timeLabel.text ?: @"", _appLabel.text ?: @"",
+                               session[@"headline"] ?: @""];
     self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     self.selectionStyle = UITableViewCellSelectionStyleDefault;
 }
