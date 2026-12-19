@@ -98,6 +98,12 @@ static BOOL FLEXingScoutInjectionScopeAllows(UIView *view, UIWindow *window,
                                              NSString *channel, BOOL requireSkipSemantics);
 // 实现在窗口判定段；总闸要用它读窗口顶层 VC，故提前声明。
 static UIViewController *FLEXingScoutTopViewController(UIViewController *root);
+// 2.3.83：自绘触摸跳过控件识别 / 坐标→交互目标解析，前面的跳过目标查找与
+// 记忆抢跑段都先用到，统一前向声明。
+static BOOL FLEXingScoutViewHandlesCustomTouches(UIView *view);
+static BOOL FLEXingScoutViewIsInteractiveTarget(UIView *v);
+static UIView *FLEXingScoutResolveTargetAtPoint(UIView *hit, UIWindow *window,
+                                                CGPoint pointInWindow);
 
 // 备用跳过武装状态与武装时刻（单调时钟，窗口从「武装」而非「dylib 加载」算起）。
 // 注入总闸与所有底层点击通道都要读，统一在文件头部定义，避免隐式声明。
@@ -643,6 +649,9 @@ static UIView *FLEXingScoutSkipTarget(UIView *from, UIView *stopAt) {
     while (cursor && depth < 6) {
         if ([cursor isKindOfClass:UIControl.class]) return cursor;
         if (cursor.gestureRecognizers.count > 0) return cursor;
+        // 2.3.83：自绘跳过控件（优量汇 UBiXSkipTextView）无 UIControl / 手势，
+        // 只在自身/父类 touchesEnded: 里处理点击，同样算可触发目标。
+        if (FLEXingScoutViewHandlesCustomTouches(cursor)) return cursor;
         if (cursor == stopAt) return nil;
         cursor = cursor.superview;
         depth++;
@@ -666,6 +675,7 @@ static UIView *FLEXingScoutInteractiveTargetAtText(UIView *textView, UIView *sto
     while (cursor && depth < 6) {
         if ([cursor isKindOfClass:UIControl.class] && ((UIControl *)cursor).enabled) return cursor;
         if (cursor.gestureRecognizers.count > 0) return cursor;
+        if (FLEXingScoutViewHandlesCustomTouches(cursor)) return cursor;
         if (cursor == stopAt || cursor == root) break;
         cursor = cursor.superview;
         depth++;
@@ -733,6 +743,40 @@ static void FLEXingScoutDeliverTouchesToCustomGestures(UIView *view, NSSet *touc
     }
 }
 
+/// 2.3.83：视图自身或其非系统父类是否直接实现了 touchesBegan:/touchesEnded:。
+/// 优量汇 UBiX 开屏的跳过控件是 UBiXSkipTextView（继承自 UBiXSkipView），触摸
+/// 回调定义在父类 UBiXSkipView 上；旧实现只查对象自身类的 class_copyMethodList，
+/// 看不到继承来的 touchesEnded:，于是把合成触摸投给了不可交互的 UILabel 子视图 /
+/// 整屏画布，SDK 收到 touch.view 不匹配（或压根没收到）直接忽略 —— 表现为优量汇
+/// 这套开屏「OCR / 合成触摸全都不生效，倒计时走完自动结束」。
+/// 沿继承链逐层只查 method list（不触发 resolveInstanceMethod:/+initialize），
+/// 遇到 UIKit / Foundation 基础类即停。
+static BOOL FLEXingScoutViewHandlesCustomTouches(UIView *view) {
+    if (!view || ![view isKindOfClass:UIView.class]) return NO;
+    NSString *c = NSStringFromClass(view.class) ?: @"";
+    if ([c hasPrefix:@"UI"] || [c hasPrefix:@"_UI"] || [c hasPrefix:@"NS"] ||
+        [c hasPrefix:@"FLEX"]) return NO;
+    Class cls = object_getClass(view);
+    NSInteger guard = 0;
+    while (cls && guard++ < 6 &&
+           cls != UIView.class && cls != UIResponder.class && cls != NSObject.class &&
+           cls != UIControl.class && cls != UILabel.class && cls != UIButton.class &&
+           cls != UIWindow.class) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        BOOL handles = NO;
+        for (unsigned int i = 0; i < count; i++) {
+            SEL sel = method_getName(methods[i]);
+            if (sel == @selector(touchesEnded:withEvent:) ||
+                sel == @selector(touchesBegan:withEvent:)) { handles = YES; break; }
+        }
+        free(methods);
+        if (handles) return YES;
+        cls = class_getSuperclass(cls);
+    }
+    return NO;
+}
+
 /// 2.3.80：找坐标处真正负责处理触摸的视图。
 /// 自绘模板广告里「跳过」文案常是不可交互的文字视图（UBiX 的 UBiXSkipTextView
 /// 内含 UILabel「跳过 2」、优量汇 DL 的 GDTDLLabel），而 touchesEnded:withEvent:
@@ -740,8 +784,9 @@ static void FLEXingScoutDeliverTouchesToCustomGestures(UIView *view, NSSet *touc
 /// 旧实现把 UITouch.view 设成文字标签、从它开始沿父链投递，SDK 在
 /// touchesEnded: 里比对 touch.view / locationInView:self 时不认这个外来 touch，
 /// 于是「明明按坐标点下去了却完全没反应」。
-/// 只用 class_copyMethodList 比对单个对象的类（绝不对全类表调
-/// class_getInstanceMethod，避免 resolveInstanceMethod: / +initialize 抢跑）。
+/// 只用 class_copyMethodList 比对（绝不对全类表调 class_getInstanceMethod，避免
+/// resolveInstanceMethod: / +initialize 抢跑）；2.3.83 起沿继承链比对，能识别
+/// UBiXSkipTextView 继承自 UBiXSkipView 的触摸回调，并直接把 touch.view 设成它。
 static UIView *FLEXingScoutTouchResponderAtPoint(UIView *view, UIWindow *window,
                                                  CGPoint pointInWindow) {
     if (!view || !window) return nil;
@@ -750,25 +795,13 @@ static UIView *FLEXingScoutTouchResponderAtPoint(UIView *view, UIWindow *window,
     NSInteger depth = 0;
     while (cursor && cursor != window && depth++ < 6) {
         NSString *c = NSStringFromClass(cursor.class) ?: @"";
-        BOOL system = [c hasPrefix:@"UI"] || [c hasPrefix:@"_UI"] ||
-                      [c hasPrefix:@"NS"] || [c hasPrefix:@"FLEX"];
-        if (!system && !cursor.hidden && cursor.alpha > 0.01) {
-            unsigned int count = 0;
-            Method *methods = class_copyMethodList(object_getClass(cursor), &count);
-            BOOL handles = NO;
-            for (unsigned int i = 0; i < count; i++) {
-                SEL sel = method_getName(methods[i]);
-                if (sel == @selector(touchesEnded:withEvent:) ||
-                    sel == @selector(touchesBegan:withEvent:)) { handles = YES; break; }
-            }
-            free(methods);
-            if (handles &&
-                FLEXingScoutInjectionScopeAllows(cursor, window, @"touch.responder", NO)) {
-                FLEXingTraceLaunch(@"adskip.touch.responder",
-                    [NSString stringWithFormat:@"%@ (from %@)",
-                     c, NSStringFromClass(view.class) ?: @"?"]);
-                return cursor;
-            }
+        if (!cursor.hidden && cursor.alpha > 0.01 &&
+            FLEXingScoutViewHandlesCustomTouches(cursor) &&
+            FLEXingScoutInjectionScopeAllows(cursor, window, @"touch.responder", NO)) {
+            FLEXingTraceLaunch(@"adskip.touch.responder",
+                [NSString stringWithFormat:@"%@ (from %@)",
+                 c, NSStringFromClass(view.class) ?: @"?"]);
+            return cursor;
         }
         cursor = cursor.superview;
     }
@@ -793,7 +826,26 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
     }
     // 2.3.80：把这一击交给坐标处真正实现 touchesEnded:withEvent: 的第三方视图，
     // 而不是文字标签 / 整屏画布。找不到时保持旧行为，不改变既有通道结果。
-    UIView *deliverView = FLEXingScoutTouchResponderAtPoint(view, window, pointInWindow) ?: view;
+    // 2.3.83：先看传入 view 自身 / 父链（text label → UBiXSkipTextView），再看
+    // hitTest 结果；否则 hitTest 落到整屏画布时会命中画布的 touchesEnded:，
+    // 把跳过控件的点击错投给画布（UBiXAdContentView）变成广告点击或无效。
+    UIView *deliverView = nil;
+    if (FLEXingScoutViewHandlesCustomTouches(view)) {
+        deliverView = view;
+    } else {
+        UIView *c = view.superview;
+        NSInteger d = 0;
+        while (c && c != window && d++ < 6) {
+            if (!c.hidden && c.alpha > 0.01 && FLEXingScoutViewHandlesCustomTouches(c) &&
+                FLEXingScoutInjectionScopeAllows(c, window, @"touch.responder", NO)) {
+                deliverView = c;
+                break;
+            }
+            c = c.superview;
+        }
+    }
+    if (!deliverView) deliverView = FLEXingScoutTouchResponderAtPoint(view, window, pointInWindow);
+    if (!deliverView) deliverView = view;
     FLEXingTraceLaunch(@"adskip.touch.deliver",
         [NSString stringWithFormat:@"deliver=%@ from=%@ @%.0f,%.0f",
          NSStringFromClass(deliverView.class) ?: @"?",
@@ -813,8 +865,12 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
         if ([touch respondsToSelector:setView])
             ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, deliverView);
         CGPoint local = [deliverView convertPoint:pointInWindow fromView:window];
-        [touch setValue:[NSValue valueWithCGPoint:pointInWindow] forKey:@"_locationInWindow"];
-        [touch setValue:[NSValue valueWithCGPoint:local] forKey:@"_location"];
+        // 逐键容错：不同系统版本 UITouch 私有 ivar 名不同，单个 KVC 抛异常不能
+        // 中断整条合成触摸，否则会直接变成「点了没反应」。
+        @try { [touch setValue:[NSValue valueWithCGPoint:pointInWindow] forKey:@"_locationInWindow"]; }
+        @catch (__unused NSException *le1) { }
+        @try { [touch setValue:[NSValue valueWithCGPoint:local] forKey:@"_location"]; }
+        @catch (__unused NSException *le2) { }
         if ([touch respondsToSelector:setTapCount])
             ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setTapCount, 1);
         if ([touch respondsToSelector:setTimestamp])
@@ -873,6 +929,16 @@ static BOOL FLEXingScoutSyntheticTapOnView(UIView *view, UIView *stopAt) {
             if (cursor == stopAt || cursor == window) break;
             cursor = cursor.superview;
             depth++;
+        }
+    }
+    if (target == view) {
+        // 2.3.83：文字视图的父链若存在自绘触摸跳过控件（UBiXSkipTextView），
+        // 优先投给它；不把 hitTest 命中的整屏自绘画布当目标。
+        UIView *cursor = view.superview;
+        NSInteger depth = 0;
+        while (cursor && cursor != window && depth++ < 6) {
+            if (FLEXingScoutViewHandlesCustomTouches(cursor)) { target = cursor; break; }
+            cursor = cursor.superview;
         }
     }
     return FLEXingScoutDirectTouchesOnView(target, point);
@@ -2000,8 +2066,9 @@ static BOOL FLEXingScoutInjectionViewHasSkipSemantics(UIView *view, UIWindow *wi
     BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
     if (!corner || !adContext) return NO;
     if (FLEXingScoutTextMatchesAdSkip(text, YES)) return YES;
+    // 2.3.84：可交互判定统一走通用口径（UIControl / 手势 / 自绘 touches 处理）。
     if ((text.length == 0 || FLEXingScoutTextLooksLikeCountdownValue(text)) &&
-        ([view isKindOfClass:UIControl.class] || view.gestureRecognizers.count > 0)) return YES;
+        (FLEXingScoutViewIsInteractiveTarget(view) || [view isKindOfClass:UIControl.class])) return YES;
     return NO;
 }
 
@@ -2540,6 +2607,23 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
             BOOL winsAd = w.windowLevel > UIWindowLevelNormal + 0.5 ||
                           FLEXingScoutIsAdRelatedClassName(cls) ||
                           FLEXingScoutClassLooksLaunchRelated(cls);
+            if (!skipWord && !(corner && (winsAd || hitAdClass))) {
+                // 2.3.83：开屏窗口重写 hitTest:withEvent:（QMAd.YYSplashWindow）时，
+                // hitTest 可能命中整屏画布；按坐标几何找真正的跳过控件再复核一次。
+                UIView *alt = FLEXingScoutResolveTargetAtPoint(hit, w, inWindow);
+                if (alt && alt != hit) {
+                    BOOL altCorner = FLEXingScoutIsSkipCornerView(alt, w);
+                    NSString *altText = FLEXingScoutTextFromView(alt);
+                    BOOL altSkipWord = FLEXingScoutIsDedicatedLaunchAdWindow(w)
+                        ? FLEXingScoutTextContainsAdSkipWord(altText)
+                        : FLEXingScoutTextHasExplicitSkipWord(altText);
+                    if (altSkipWord || (altCorner && winsAd)) {
+                        hit = alt;
+                        corner = altCorner;
+                        skipWord = altSkipWord;
+                    }
+                }
+            }
             if (!skipWord && !(corner && (winsAd || hitAdClass))) continue;
             chosenHit = hit;
             chosenWindow = w;
@@ -2583,12 +2667,14 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
     // 记忆的精确坐标投点——不能走 FLEXingScoutSyntheticTapOnView，它会改成「视图
     // 中心」，hit 到全屏大容器时会把这一击偏到屏幕中央。
     UIView *tapTarget = chosenHit;
-    if (![chosenHit isKindOfClass:UIControl.class] && chosenHit.gestureRecognizers.count == 0) {
+    if (![chosenHit isKindOfClass:UIControl.class] && chosenHit.gestureRecognizers.count == 0 &&
+        !FLEXingScoutViewHandlesCustomTouches(chosenHit)) {
         UIView *cursor = chosenHit.superview;
         NSInteger depth = 0;
-        while (cursor && cursor != chosenWindow && depth < 4) {
+        while (cursor && cursor != chosenWindow && depth < 6) {
             if ([cursor isKindOfClass:UIControl.class] ||
-                cursor.gestureRecognizers.count > 0) { tapTarget = cursor; break; }
+                cursor.gestureRecognizers.count > 0 ||
+                FLEXingScoutViewHandlesCustomTouches(cursor)) { tapTarget = cursor; break; }
             cursor = cursor.superview;
             depth++;
         }
@@ -2598,7 +2684,8 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
     // 本轮扫描。现在可交互目标先走 sendActions / 手势 action，失败才降级原始触摸。
     BOOL fired = NO;
     if ([tapTarget isKindOfClass:UIControl.class] ||
-        tapTarget.gestureRecognizers.count > 0) {
+        tapTarget.gestureRecognizers.count > 0 ||
+        FLEXingScoutViewHandlesCustomTouches(tapTarget)) {
         // 2.3.79：记忆点就是精确坐标，别再被 tapTarget 中心覆盖掉（整屏画布会漂到中央）。
         fired = FLEXingScoutTriggerSkipTargetAtPoint(tapTarget, chosenInWindow);
     }
@@ -2727,6 +2814,36 @@ static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
     return NO;
 }
 
+/// 2.3.84：通用的「可交互目标」判定：启用的 UIControl、挂着手势的视图，或自行实现
+/// touchesBegan/Ended 的自绘控件（不绑具体 SDK / 类名）。跳过目标查找、坐标解析、
+/// 几何扫描统一使用该口径，避免各通道各写一套条件导致某个 SDK 形态全漏。
+static BOOL FLEXingScoutViewIsInteractiveTarget(UIView *v) {
+    if (!v || ![v isKindOfClass:UIView.class] || v.hidden || v.alpha <= 0.01) return NO;
+    if ([v isKindOfClass:UIControl.class] && ((UIControl *)v).enabled) return YES;
+    if (v.gestureRecognizers.count > 0) return YES;
+    return FLEXingScoutViewHandlesCustomTouches(v);
+}
+
+/// 2.3.84：视图子树（浅层 ≤2 / ≤36 节点）是否含显式跳过文案。用于把「类名被混淆、
+/// 无 UIControl / 无手势、只实现 touchesBegan/Ended 的自绘跳过控件」识别成跳过角色，
+/// 不依赖任何 SDK 专属类名。
+static BOOL FLEXingScoutSubtreeHasExplicitSkipText(UIView *root) {
+    if (!root) return NO;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+    NSInteger budget = 36;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        NSInteger d = depths.lastObject.integerValue; [depths removeLastObject];
+        if (v != root && (v.hidden || v.alpha <= 0.01)) continue;
+        NSString *t = FLEXingScoutTextFromView(v) ?: @"";
+        if (t.length > 0 && FLEXingScoutTextHasExplicitSkipWord(t)) return YES;
+        if (d >= 2) continue;
+        for (UIView *s in v.subviews) { [stack addObject:s]; [depths addObject:@(d + 1)]; }
+    }
+    return NO;
+}
+
 /// OCR 文字框坐标 → 真实交互目标解析器（2.3.81）。
 /// 像素文字框中心 hitTest 到的常是整屏自绘画布 / 普通文字层，真正接收点击的
 /// 可能是父链上的手势容器、盖在文案上的透明 UIControl，或旁边紧贴的按钮。
@@ -2761,9 +2878,7 @@ static UIView *FLEXingScoutResolveTargetAtPoint(UIView *hit, UIWindow *window,
             if (CGRectIsEmpty(fr)) continue;
             CGRect expanded = CGRectInset(fr, -10.0, -10.0);
             if (!CGRectContainsPoint(expanded, pointInWindow)) continue;
-            UIView *t = nil;
-            if ([sub isKindOfClass:UIControl.class] && ((UIControl *)sub).enabled) t = sub;
-            else if (sub.gestureRecognizers.count > 0) t = sub;
+            UIView *t = FLEXingScoutViewIsInteractiveTarget(sub) ? sub : nil;
             if (!t) continue;
             CGFloat area = fr.size.width * fr.size.height;
             if (area > 0 && area < bestArea) { bestArea = area; best = t; }
@@ -2772,7 +2887,30 @@ static UIView *FLEXingScoutResolveTargetAtPoint(UIView *hit, UIWindow *window,
         if (ancestor == window) break;
         ancestor = ancestor.superview;
     }
-    return nil;
+    // 2.3.83 第三层：整窗子树几何扫描。部分开屏窗口（QMAd.YYSplashWindow）重写了
+    // hitTest:withEvent:，OCR 文字框中心 hitTest 可能落在整屏画布而不是真正的跳过
+    // 控件上；这里按「frame 包含坐标 + 可交互 / 自绘触摸处理」找面积最小的那个。
+    UIView *best = nil;
+    CGFloat bestArea = CGFLOAT_MAX;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+    NSInteger budget = 1200;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        NSInteger d = depths.lastObject.integerValue; [depths removeLastObject];
+        if (v != window && !v.hidden && v.alpha > 0.01 && v.window == window) {
+            if (FLEXingScoutViewIsInteractiveTarget(v)) {
+                CGRect fr = [v convertRect:v.bounds toView:window];
+                if (!CGRectIsEmpty(fr) && CGRectContainsPoint(fr, pointInWindow)) {
+                    CGFloat area = fr.size.width * fr.size.height;
+                    if (area > 0 && area < bestArea) { bestArea = area; best = v; }
+                }
+            }
+        }
+        if (d >= 24) continue;
+        for (UIView *s in v.subviews) { [stack addObject:s]; [depths addObject:@(d + 1)]; }
+    }
+    return best;
 }
 
 /// OCR 命中点专用触发链：坐标来自像素文字框中心，必须按坐标投触摸 / HID。
@@ -2817,17 +2955,24 @@ static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInW
                     family = @"target";
                 break;
             }
-            case 1:
+            case 1: {
+                // 2.3.84：坐标解析出的真实交互目标优先于 hitTest 命中（后者可能
+                // 被广告窗口重写落到整屏画布上）。
+                UIView *touchTarget = resolvedTarget ?: hit;
                 if (!FLEXingScoutChannelFamilyTried(@"ocr.touch") &&
-                    FLEXingScoutDirectTouchesOnView(hit, pointInWindow)) family = @"touch";
+                    FLEXingScoutDirectTouchesOnView(touchTarget, pointInWindow)) family = @"touch";
                 break;
+            }
             case 2:
                 if (!FLEXingScoutChannelFamilyTried(@"ocr.close") &&
-                    FLEXingScoutTryCloseAdObject(hit)) family = @"close";
+                    (FLEXingScoutTryCloseAdObject(hit) ||
+                     (resolvedTarget && resolvedTarget != hit &&
+                      FLEXingScoutTryCloseAdObject(resolvedTarget)))) family = @"close";
                 break;
             case 3:
                 if (!FLEXingScoutChannelFamilyTried(@"ocr.hid") &&
-                    FLEXingScoutHIDTapAtScreenPoint(onScreen, hit, window)) family = @"hid";
+                    FLEXingScoutHIDTapAtScreenPoint(onScreen, resolvedTarget ?: hit, window))
+                    family = @"hid";
                 break;
             default: break;
         }
@@ -3579,6 +3724,10 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
                               FLEXingLaunchAdTerminatorClassLooksLaunch(c)) &&
                              (FLEXingScoutFindSdkSkipEntryMethod(object_getClass(v)) ||
                               FLEXingScoutFindSdkSenderEntryMethod(object_getClass(v)))) role = YES;
+                    // 2.3.84：通用自绘跳过控件识别——类名被混淆、无 UIControl / 手势，
+                    // 只实现 touchesBegan/Ended，但子树内有显式「跳过」文案，即视为跳过角色。
+                    else if (FLEXingScoutViewHandlesCustomTouches(v) &&
+                             FLEXingScoutSubtreeHasExplicitSkipText(v)) role = YES;
                 }
             }
             if (role && skipViews.count < 16) [skipViews addObject:v];
@@ -3590,6 +3739,22 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
         for (UIView *s in v.subviews) { [stack addObject:s]; [depths addObject:@(depth + 1)]; }
     }
 
+    // 2.3.83：跳过控件本身优先于整屏开屏容器 / 广告根视图。此前按遍历顺序随机，
+    // 优量汇 UBiX 的 UBiXSplashAdView（ad 类名 + stopAd）排在前，先被调 stopAd
+    // 消耗掉本轮并登记错误锚点，真正可点的 UBiXSkipTextView 反而轮不到。
+    NSInteger (^roleRank)(UIView *) = ^NSInteger(UIView *v) {
+        NSString *low = (NSStringFromClass(v.class) ?: @"").lowercaseString;
+        if ([low containsString:@"skip"]) return 0;
+        if ([low containsString:@"close"]) return 1;
+        if (FLEXingScoutViewHandlesCustomTouches(v)) return 2;
+        return 3;
+    };
+    [skipViews sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        NSInteger ra = roleRank(a), rb = roleRank(b);
+        if (ra < rb) return NSOrderedAscending;
+        if (ra > rb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
     FLEXingScoutLogDirectWindow(window, splashWindow, launchVC, splashRoot, (NSInteger)skipViews.count);
 
     // 1) 跳过角色视图：直接调零参 tapSkip / skip / close（等价于用户点中跳过控件本身）。
@@ -3614,6 +3779,26 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
         if (!fired && FLEXingScoutFireSkipGestureActions(sv)) {
             fired = YES;
             how = @"gesture.action";
+        }
+        // 2.3.83：自绘触摸跳过控件（优量汇 UBiXSkipTextView / UBiXSkipView）：没有
+        // UIControl、没有手势、也没有 skip/close 方法，只在 touchesBegan/Ended 里
+        // 处理点击。直接给它投一次合成触摸（touch.view = 该控件本身），无需等待
+        // 文案识别 / OCR / hitTest 命中，开屏出现后第一时间就能跳过。
+        // 只对类名带 skip/close 或文案为显式跳过词的视图生效，避免对整屏画布
+        // （同样实现了 touchesEnded:）误投成广告点击。
+        if (!fired && FLEXingScoutViewHandlesCustomTouches(sv)) {
+            NSString *lowCls = (NSStringFromClass(sv.class) ?: @"").lowercaseString;
+            BOOL skipNamed = [lowCls containsString:@"skip"] || [lowCls containsString:@"close"];
+            BOOL skipText = FLEXingScoutTextHasExplicitSkipWord(FLEXingScoutTextFromView(sv)) ||
+                            FLEXingScoutSubtreeHasExplicitSkipText(sv);
+            if (skipNamed || skipText) {
+                CGRect rect = [sv convertRect:sv.bounds toView:window];
+                CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+                if (FLEXingScoutDirectTouchesOnView(sv, center)) {
+                    fired = YES;
+                    how = @"touches";
+                }
+            }
         }
         if (!fired) continue;
         gFLEXingDirectCallCount++;
