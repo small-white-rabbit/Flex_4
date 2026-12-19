@@ -96,6 +96,12 @@ static UIView *FLEXingScoutVisibleSplashOverlay(UIWindow *window);
 static BOOL FLEXingScoutInjectionScopeAllows(UIView *view, UIWindow *window,
                                              NSString *channel, BOOL requireSkipSemantics);
 
+// 备用跳过武装状态与武装时刻（单调时钟，窗口从「武装」而非「dylib 加载」算起）。
+// 注入总闸与所有底层点击通道都要读，统一在文件头部定义，避免隐式声明。
+static BOOL gFLEXingLaunchSkipArmed = NO;
+static NSTimeInterval gFLEXingLaunchSkipArmedAt = 0;
+static BOOL gFLEXingLaunchSkipFired = NO;
+
 #pragma mark - 常量 / 分档 / 动作
 
 // 硬预算：全树扫描有上限，文本子树采集有单视图与全局双上限，扫描有总超时。
@@ -1179,7 +1185,6 @@ static BOOL FLEXingScoutClassNameIsBusinessPositive(NSString *name);
 static NSString *FLEXingScoutLaunchAdMetadataEvidence(NSString *className);
 static BOOL FLEXingScoutClassNameHasLaunchAdMetadata(NSString *className);
 
-static BOOL gFLEXingLaunchSkipFired = NO;
 BOOL FLEXingScoutLaunchSkipDidFire(void) { return gFLEXingLaunchSkipFired; }
 void FLEXingScoutMarkLaunchSkipFired(void) { gFLEXingLaunchSkipFired = YES; }
 
@@ -1242,10 +1247,7 @@ static void FLEXingScoutMarkPendingAnchorFailed(void) {
     if (anchor) [FLEXingScoutFailedTriggerViews() addObject:anchor];
 }
 
-// 钩子武装状态与武装时刻（单调时钟，窗口从「武装」而非「dylib 加载」算起）。
-// 位置记忆抢跑段也要读，故提到 hook 段之前统一定义，避免隐式声明。
-static BOOL gFLEXingLaunchSkipArmed = NO;
-static NSTimeInterval gFLEXingLaunchSkipArmedAt = 0;
+// 钩子武装状态与武装时刻已在文件头部统一定义（注入总闸也要读）。
 
 /// 窗口坐标 → 屏幕坐标（窗口 frame.origin 必须补上，HID / 学习点共用）。
 static CGPoint FLEXingScoutScreenPointFromWindowPoint(UIWindow *w, CGPoint c) {
@@ -2176,7 +2178,7 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
 
 #pragma mark - 启动期事件钩子（AdSkip 式文字 / 入窗拦截）
 
-// gFLEXingLaunchSkipArmed / gFLEXingLaunchSkipArmedAt 已提前到「位置记忆」段统一定义。
+// gFLEXingLaunchSkipArmed / gFLEXingLaunchSkipArmedAt 已在文件头部统一定义（注入总闸也要读）。
 static IMP gOrigLabelSetText = NULL;
 static IMP gOrigLabelSetAttributedText = NULL;
 static IMP gOrigButtonSetTitle = NULL;
