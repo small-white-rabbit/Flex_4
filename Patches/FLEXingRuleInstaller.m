@@ -134,8 +134,11 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
                 // TrySkip 返回 YES 只代表「pending 已确认成功 / 换满通道可收尾」；
                 // 本轮刚发起的触发返回 NO，由下一轮开头的 FLEXingScoutValidatePendingSkip
                 // 复核广告是否真的消失，不再「打偏一次即永久停」。
-                // 抢跑已登记 pending 时本轮不再叠加识别，避免同一帧重复点击。
-                if (!learnedFired && FLEXingScoutTrySkipVisibleLaunchAd()) {
+                // 抢跑已登记 pending 时本轮不再叠加识别，避免同一帧重复点击；
+                // 2.3.80：但必须单独复核 pending，否则抢跑这一击无人验证、
+                // 坐标不落盘，下一次冷启动就没有记忆可用（表现为抢跑兜底失效）。
+                if (learnedFired) FLEXingScoutValidateLaunchSkipPendingOnly();
+                else if (FLEXingScoutTrySkipVisibleLaunchAd()) {
                     FLEXingScoutMarkLaunchSkipFired();
                     FLEXingScoutDisarmLaunchSkipHooks();
                     FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);

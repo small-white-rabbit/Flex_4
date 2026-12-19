@@ -31,6 +31,10 @@ BOOL FLEXingScoutTryLearnedSkipTap(void);
 /// 广告常在窗口末端才撤掉，不 flush 会让最后一次触发永远等不到验证。
 void FLEXingScoutFlushLaunchSkipPending(void);
 
+/// 只复核 pending，不叠加任何点击 / 识别。记忆抢跑命中那一轮由 watcher 调用，
+/// 保证抢跑发出的点击能及时验证并把坐标落盘，下一轮仍有记忆可用。
+void FLEXingScoutValidateLaunchSkipPendingOnly(void);
+
 /// 真正的全局探索：不再只沿选中元素的本链路分析，而是扫描 App 内所有窗口，
 /// 对全部视图做广告特征分析，并按类聚合一键清扫 + 生成持久规则。
 @interface FLEXingGlobalAdScoutController : UITableViewController

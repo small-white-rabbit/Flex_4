@@ -731,6 +731,48 @@ static void FLEXingScoutDeliverTouchesToCustomGestures(UIView *view, NSSet *touc
     }
 }
 
+/// 2.3.80：找坐标处真正负责处理触摸的视图。
+/// 自绘模板广告里「跳过」文案常是不可交互的文字视图（UBiX 的 UBiXSkipTextView
+/// 内含 UILabel「跳过 2」、优量汇 DL 的 GDTDLLabel），而 touchesEnded:withEvent:
+/// 实现在它们的父视图 / 整屏画布类上（UBiXSkipView / GDTDLRootView）。
+/// 旧实现把 UITouch.view 设成文字标签、从它开始沿父链投递，SDK 在
+/// touchesEnded: 里比对 touch.view / locationInView:self 时不认这个外来 touch，
+/// 于是「明明按坐标点下去了却完全没反应」。
+/// 只用 class_copyMethodList 比对单个对象的类（绝不对全类表调
+/// class_getInstanceMethod，避免 resolveInstanceMethod: / +initialize 抢跑）。
+static UIView *FLEXingScoutTouchResponderAtPoint(UIView *view, UIWindow *window,
+                                                 CGPoint pointInWindow) {
+    if (!view || !window) return nil;
+    UIView *hit = [window hitTest:pointInWindow withEvent:nil] ?: view;
+    UIView *cursor = hit;
+    NSInteger depth = 0;
+    while (cursor && cursor != window && depth++ < 6) {
+        NSString *c = NSStringFromClass(cursor.class) ?: @"";
+        BOOL system = [c hasPrefix:@"UI"] || [c hasPrefix:@"_UI"] ||
+                      [c hasPrefix:@"NS"] || [c hasPrefix:@"FLEX"];
+        if (!system && !cursor.hidden && cursor.alpha > 0.01) {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(object_getClass(cursor), &count);
+            BOOL handles = NO;
+            for (unsigned int i = 0; i < count; i++) {
+                SEL sel = method_getName(methods[i]);
+                if (sel == @selector(touchesEnded:withEvent:) ||
+                    sel == @selector(touchesBegan:withEvent:)) { handles = YES; break; }
+            }
+            free(methods);
+            if (handles &&
+                FLEXingScoutInjectionScopeAllows(cursor, window, @"touch.responder", NO)) {
+                FLEXingTraceLaunch(@"adskip.touch.responder",
+                    [NSString stringWithFormat:@"%@ (from %@)",
+                     c, NSStringFromClass(view.class) ?: @"?"]);
+                return cursor;
+            }
+        }
+        cursor = cursor.superview;
+    }
+    return nil;
+}
+
 /// 造一个「逻辑点击」的 UITouch 并沿 UIResponder 链投递 touchesBegan/touchesEnded。
 /// 自绘控件的受限触摸路径：部分广告 SDK 的「跳过」
 /// 是自绘按钮——既非 UIControl 也无手势，只在 touchesEnded: 里判断点击，
@@ -747,6 +789,9 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
         if (!FLEXingScoutInjectionScopeAllows(view, window, @"touch", NO) ||
             !FLEXingScoutInjectionScopeAllows(hit, window, @"touch.hit", NO)) return NO;
     }
+    // 2.3.80：把这一击交给坐标处真正实现 touchesEnded:withEvent: 的第三方视图，
+    // 而不是文字标签 / 整屏画布。找不到时保持旧行为，不改变既有通道结果。
+    UIView *deliverView = FLEXingScoutTouchResponderAtPoint(view, window, pointInWindow) ?: view;
     BOOL fired = NO;
     @try {
         UITouch *touch = [UITouch new];
@@ -759,8 +804,8 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
         if ([touch respondsToSelector:setWindow])
             ((void (*)(id, SEL, id))objc_msgSend)(touch, setWindow, window);
         if ([touch respondsToSelector:setView])
-            ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, view);
-        CGPoint local = [view convertPoint:pointInWindow fromView:window];
+            ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, deliverView);
+        CGPoint local = [deliverView convertPoint:pointInWindow fromView:window];
         [touch setValue:[NSValue valueWithCGPoint:pointInWindow] forKey:@"_locationInWindow"];
         [touch setValue:[NSValue valueWithCGPoint:local] forKey:@"_location"];
         if ([touch respondsToSelector:setTapCount])
@@ -772,29 +817,31 @@ static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow)
         UIEvent *beganEvent = FLEXingScoutSyntheticEventForTouches(touches);
 
         // phase=Began 先投递一次，再改 Ended 投递：与真实点击序列一致。
+        // 2.3.80：UIView 链也带 UIEvent（此前恒传 nil，自定义 touchesEnded:withEvent:
+        // 读 event 时直接判无效 / 抛异常被 @catch 吞掉，看起来就是「点了没反应」）。
         if ([touch respondsToSelector:setPhase])
             ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setPhase, UITouchPhaseBegan);
-        UIView *cursor = view;
+        UIView *cursor = deliverView;
         NSInteger depth = 0;
         while (cursor && depth < 8) {
             if ([cursor respondsToSelector:@selector(touchesBegan:withEvent:)])
-                [cursor touchesBegan:touches withEvent:nil];
+                [cursor touchesBegan:touches withEvent:beganEvent];
             cursor = cursor.superview;
             depth++;
         }
-        FLEXingScoutDeliverTouchesToCustomGestures(view, touches, beganEvent, YES);
+        FLEXingScoutDeliverTouchesToCustomGestures(deliverView, touches, beganEvent, YES);
         if ([touch respondsToSelector:setPhase])
             ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setPhase, UITouchPhaseEnded);
         UIEvent *endedEvent = FLEXingScoutSyntheticEventForTouches(touches);
-        cursor = view;
+        cursor = deliverView;
         depth = 0;
         while (cursor && depth < 8) {
             if ([cursor respondsToSelector:@selector(touchesEnded:withEvent:)])
-                [cursor touchesEnded:touches withEvent:nil];
+                [cursor touchesEnded:touches withEvent:endedEvent];
             cursor = cursor.superview;
             depth++;
         }
-        FLEXingScoutDeliverTouchesToCustomGestures(view, touches, endedEvent, NO);
+        FLEXingScoutDeliverTouchesToCustomGestures(deliverView, touches, endedEvent, NO);
         fired = YES;
     } @catch (__unused NSException *e) { fired = NO; }
     return fired;
@@ -939,11 +986,13 @@ static BOOL FLEXingScoutLoadVisionClasses(Class *outHandler, Class *outRequest) 
 static BOOL FLEXingScoutOCRSkipPointInWindow(UIWindow *window, CGPoint *outPoint) {
     if (!window || window.hidden || window.alpha <= 0.01) return NO;
     // 截图 + OCR 开销大，但 10 秒窗口内本来就是兜底的最后手段：每轮扫描（0.3s 一次）
-    // 都应允许 OCR，而不是把次数卡得太死导致晚出现的跳过文案没机会。上限提到 30 次
-    // （≈每个 0.3s 轮次一次），间隔 0.12s 只防同轮多窗口 / 事件钩子连续触发时连拍。
+    // 都应允许 OCR，而不是把次数卡得太死导致晚出现的跳过文案没机会。
+    // 2.3.80：现在有「常规 OCR」与「独立兜底 OCR」两条通道共享这份进程内预算，
+    // 30 次会被两条通道各跑 15 次就耗尽，后出现的跳过文案反而没机会；提到 60 次
+    // （≈每轮各一次），间隔 0.12s 仍防同帧连拍。
     static NSInteger ocrRuns = 0;
     static NSTimeInterval lastOcrAt = -10.0;
-    if (ocrRuns >= 30) return NO;
+    if (ocrRuns >= 60) return NO;
     NSTimeInterval ocrNow = FLEXingProcessElapsedSinceLaunch();
     if (ocrNow - lastOcrAt < 0.12) return NO;
     Class handlerCls = Nil, requestCls = Nil;
@@ -1373,7 +1422,11 @@ static const NSInteger kFLEXingMaxTerminatorAttempts = 4;
 // 体现在视图树上。等待期内不扫描、不叠下一个通道族、事件钩子也不重复触发——
 // 旧实现每 0.3 秒就换一族（target→touch→close→HID）在退场动画上连点，正是
 // 「广告频闪后进入」和时快时慢的直接来源。
-static const NSTimeInterval kFLEXingPendingGraceSeconds = 0.32;
+// 2.3.80：略小于 watcher 的 0.3s 轮间隔。此前 0.32 > 0.3，直达通道在某一轮
+// 登记 pending 后，下一轮开头必被 grace 整轮 return，再下一轮又登记 pending，
+// 于是「每两轮才有一轮扫描」，OCR 独立兜底与组件通道被系统性饿死。
+// 只缩短等待节奏，不改动任何注入总闸 / 业务控件负面证据。
+static const NSTimeInterval kFLEXingPendingGraceSeconds = 0.28;
 static BOOL FLEXingScoutPendingGraceActive(void) {
     if (gFLEXingPendingChannel.length == 0) return NO;
     NSTimeInterval now = FLEXingProcessElapsedSinceLaunch();
@@ -1554,7 +1607,15 @@ static void FLEXingScoutPersistLearnedPoint(NSString *channel) {
 // 跑完（每次触发后还有 0.45s 效果等待期 → 共约 3.6~4.2 秒）才重置——5 秒倒计时
 // 的开屏等于只有一次机会，第二拍还没到广告就自然结束了。改成冷却窗口：同族冷却
 // 后可以再试；HID 冷却更长，避免一秒内把进程内 3 次 HID 预算全打在同一个点上。
-static NSTimeInterval gFLEXingFamilyLastTry[4] = {-10.0, -10.0, -10.0, -10.0};
+// 2.3.80：0~3 是组件通道族，4~7 是 OCR 像素坐标通道族。此前两者共用同一套
+// 冷却/游标：组件通道先打空一次（target/touch 记入冷却），随后 OCR 明明读到了
+// 精确的「跳过」像素坐标，却在 RunSkipTriggerChainAtPoint 里被同一族冷却全部拦掉，
+// 表现为「OCR 兜底从来没生效过」。两套通道必须各自独立冷却、各自独立轮转。
+// 用枚举常量而不是 static const NSInteger：后者在 C/ObjC 里不是编译期常量，
+// 用作文件作用域数组长度会触发 VLA / initializer 报错（本工程已踩过同类坑）。
+enum { kFLEXingFamilySlots = 8 };
+static NSTimeInterval gFLEXingFamilyLastTry[kFLEXingFamilySlots] =
+    {-10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0};
 static NSInteger gFLEXingChainCursor = 0;
 
 static NSInteger FLEXingScoutFamilyIndex(NSString *family) {
@@ -1562,15 +1623,18 @@ static NSInteger FLEXingScoutFamilyIndex(NSString *family) {
     if ([family isEqualToString:@"touch"]) return 1;
     if ([family isEqualToString:@"close"]) return 2;
     if ([family isEqualToString:@"hid"]) return 3;
+    if ([family isEqualToString:@"ocr.target"]) return 4;
+    if ([family isEqualToString:@"ocr.touch"]) return 5;
+    if ([family isEqualToString:@"ocr.close"]) return 6;
+    if ([family isEqualToString:@"ocr.hid"]) return 7;
     return -1;
 }
 
 /// 该通道族是否还在冷却中（冷却期内视为「本轮已试过」，等广告状态变化后再试）。
 static BOOL FLEXingScoutChannelFamilyTried(NSString *family) {
-    // OCR / JS 自带进程内硬上限，不参与冷却。
     NSInteger idx = FLEXingScoutFamilyIndex(family);
     if (idx < 0) return NO;
-    NSTimeInterval cooldown = (idx == 3) ? 1.6 : 0.6;
+    NSTimeInterval cooldown = (idx % 4 == 3) ? 1.6 : 0.6;
     return (FLEXingProcessElapsedSinceLaunch() - gFLEXingFamilyLastTry[idx]) < cooldown;
 }
 
@@ -1592,7 +1656,7 @@ static void FLEXingScoutResetPendingCycle(void) {
     gFLEXingPendingBundleID = nil;
     gFLEXingPendingHadAdContext = NO;
     gFLEXingPendingGoneSince = 0;
-    for (int i = 0; i < 4; i++) gFLEXingFamilyLastTry[i] = -10.0;
+    for (int i = 0; i < kFLEXingFamilySlots; i++) gFLEXingFamilyLastTry[i] = -10.0;
     gFLEXingChainCursor = 0;
 }
 
@@ -1990,8 +2054,23 @@ static BOOL FLEXingScoutValidatePendingSkip(void) {
             }
         }
     }
+    // 2.3.80：广告上下文确实消失时，不该被「开屏窗口 / VC 还在」永久拖住。
+    // FLEXingScoutSplashStillActive 只认窗口类名、顶层 VC 与满屏广告容器，
+    // 聚合 SDK 的开屏窗口 / YYSplashRootVC 往往在广告结束后仍常驻一小会儿，
+    // 于是 gone 的 pending 每轮都进下面的 S3 分支反复补 S1/S2，直到
+    // kFLEXingMaxTerminatorAttempts 耗尽才肯确认 —— adskip.confirmed 不出现，
+    // FLEXingScoutPersistLearnedPoint 就不执行，学习坐标永远不落盘，下一次冷启动
+    // FLEXingScoutTryLearnedSkipTap 读不到记录直接返回 NO（记忆抢跑「像失效」）。
+    // 触发前看到过广告文案、现在文案信号消失，是广告已走的确定证据。
+    BOOL contextConfirmedGone = gone && gFLEXingPendingHadAdContext &&
+        NSThread.isMainThread && !FLEXingScoutHasLaunchAdContext();
+    if (contextConfirmedGone) {
+        FLEXingTraceLaunch(@"adskip.validate.contextGone",
+            [NSString stringWithFormat:@"channel=%@", gFLEXingPendingChannel]);
+    }
     // S3：视觉上消失还不够，开屏窗口 / 开屏 VC / 倒计时仍在 → 继续走结束信号层。
-    if (gone && NSThread.isMainThread && FLEXingScoutSplashStillActive()) {
+    if (gone && !contextConfirmedGone && NSThread.isMainThread &&
+        FLEXingScoutSplashStillActive()) {
         FLEXingTraceLaunch(@"adskip.validate.stillActive",
             [NSString stringWithFormat:@"channel=%@", gFLEXingPendingChannel]);
         // 刚触发不久（< 0.45s）：很可能正处在退场动画 / 回调派发中，先等它落定。
@@ -2062,6 +2141,16 @@ void FLEXingScoutFlushLaunchSkipPending(void) {
     gFLEXingPendingFlushing = YES;
     FLEXingScoutValidatePendingSkip();
     gFLEXingPendingFlushing = NO;
+}
+
+/// 2.3.80：只复核 pending、不叠加任何点击 / 识别。
+/// watcher 里记忆抢跑返回 YES 时原本整轮跳过 FLEXingScoutTrySkipVisibleLaunchAd，
+/// 连带把开头的 FLEXingScoutValidatePendingSkip 也跳过了：抢跑发出的那一击要等
+/// 下一轮才有人验证，坐标落盘被反复推迟；抢跑连续命中时更是长期无人确认。
+void FLEXingScoutValidateLaunchSkipPendingOnly(void) {
+    if (gFLEXingLaunchSkipFired || gFLEXingPendingChannel.length == 0) return;
+    FLEXingTraceLaunch(@"adskip.fallback.validate", @"记忆抢跑后仅复核 pending");
+    FLEXingScoutValidatePendingSkip();
 }
 
 #pragma mark - 位置记忆抢跑（识别前的第一击）
@@ -2484,12 +2573,14 @@ static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInW
     }
     CGPoint onScreen = FLEXingScoutScreenPointFromWindowPoint(window, pointInWindow);
     NSString *channel = nil;
-    for (NSInteger step = 0; step < 4 && !channel; step++) {
-        NSInteger idx = (NSInteger)((gFLEXingChainCursor + step) % 4);
+    // 2.3.80：OCR 坐标通道用独立族（ocr.*）与固定顺序，不读 / 不写组件链的
+    // gFLEXingChainCursor。此前两者共用游标与冷却，组件通道在广告画面正中打空一次
+    // 后，OCR 的坐标触摸/HID 也一起被判「本轮已试过」，像素兜底形同虚设。
+    for (NSInteger idx = 0; idx < 4 && !channel; idx++) {
         NSString *family = nil;
         switch (idx) {
             case 0: {
-                if (!FLEXingScoutChannelFamilyTried(@"target")) {
+                if (!FLEXingScoutChannelFamilyTried(@"ocr.target")) {
                     UIView *target = nil;
                     UIView *cursor = hit;
                     NSInteger depth = 0;
@@ -2505,23 +2596,22 @@ static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInW
                 break;
             }
             case 1:
-                if (!FLEXingScoutChannelFamilyTried(@"touch") &&
+                if (!FLEXingScoutChannelFamilyTried(@"ocr.touch") &&
                     FLEXingScoutDirectTouchesOnView(hit, pointInWindow)) family = @"touch";
                 break;
             case 2:
-                if (!FLEXingScoutChannelFamilyTried(@"close") &&
+                if (!FLEXingScoutChannelFamilyTried(@"ocr.close") &&
                     FLEXingScoutTryCloseAdObject(hit)) family = @"close";
                 break;
             case 3:
-                if (!FLEXingScoutChannelFamilyTried(@"hid") &&
+                if (!FLEXingScoutChannelFamilyTried(@"ocr.hid") &&
                     FLEXingScoutHIDTapAtScreenPoint(onScreen, hit, window)) family = @"hid";
                 break;
             default: break;
         }
         if (family) {
             channel = [prefix stringByAppendingString:family];
-            gFLEXingChainCursor = (idx + 1) % 4;
-            FLEXingScoutMarkChannelFamilyTried(family);
+            FLEXingScoutMarkChannelFamilyTried([@"ocr." stringByAppendingString:family]);
         }
     }
     if (!channel) return NO;
@@ -2530,6 +2620,58 @@ static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInW
     // 写进去下次抢跑就会点在广告画面正中间。
     FLEXingScoutSetPendingScreenPoint(onScreen);
     return YES;
+}
+
+/// 2.3.80：像素 OCR 的独立兜底执行权。
+/// 旧结构里 runOCR 定义在窗口循环内、且排在直达通道之后：直达通道一登记 pending
+/// 就 `triggered = YES; break`，整轮 OCR / 组件通道都不再执行；OCR 触发链又与组件
+/// 链共用族冷却，被前面打空的一击连带锁死。所谓「OCR + 坐标记忆抢跑兜底」因此
+/// 几乎没有真正跑过的机会。这里在每轮窗口循环结束后给像素 OCR 一次独立机会，
+/// 不受 triggered / 直达通道 break 影响；仍严格限定在「备用跳过已武装 + 注入总闸
+/// 放行的开屏窗口」内，并带独立节奏与 pending 间隔，不会在首页乱点。
+static BOOL FLEXingScoutRunOCRFallbackPass(NSArray<UIWindow *> *windows) {
+    if (!gFLEXingLaunchSkipArmed || gFLEXingLaunchSkipFired) return NO;
+    static NSTimeInterval lastPassAt = -10.0;
+    static NSTimeInterval lastPassFireAt = -10.0;
+    NSTimeInterval now = FLEXingProcessElapsedSinceLaunch();
+    if (now - lastPassAt < 0.28) return NO;
+    // 只用「自己上次发起触发」留出效果等待期，不看全局 pending：直达通道 / 组件
+    // 通道常常每轮都登记 pending（且未必生效），若按全局 pending 判等待期，
+    // 这个像素兜底又会被其它通道无限期挤掉。0.10s 只防同一帧双发。
+    if (now - lastPassFireAt < 0.60) return NO;
+    if (now - gFLEXingPendingLastRegisterAt < 0.10) {
+        FLEXingTraceLaunch(@"adskip.fallback.skip", @"同帧已有触发，不叠加像素通道");
+        return NO;
+    }
+    lastPassAt = now;
+    for (UIWindow *w in windows ?: @[]) {
+        if (![w isKindOfClass:UIWindow.class] || w.hidden || w.alpha <= 0.01) continue;
+        if (FLEXingScoutIsSystemOverlayWindow(w)) continue;
+        // 与总闸同口径：独立开屏广告窗口，或主窗口里已确认的整屏开屏容器。
+        if (!FLEXingScoutIsLaunchAdWindow(w) && !FLEXingScoutVisibleSplashOverlay(w)) {
+            FLEXingTraceLaunch(@"adskip.fallback.guard",
+                [NSString stringWithFormat:@"noSplash %@", NSStringFromClass(w.class) ?: @"?"]);
+            continue;
+        }
+        if (!FLEXingScoutInjectionScopeAllows(w, w, @"ocrfb.window", NO)) continue;
+        CGPoint p = CGPointZero;
+        if (!FLEXingScoutOCRSkipPointInWindow(w, &p)) continue;
+        UIView *hit = [w hitTest:p withEvent:nil] ?: w;
+        UIView *overlay = FLEXingScoutVisibleSplashOverlay(w);
+        if (overlay && !(hit == overlay || [hit isDescendantOfView:overlay])) {
+            FLEXingTraceLaunch(@"adskip.fallback.guard", @"OCR 坐标落在开屏容器之外");
+            continue;
+        }
+        FLEXingTraceLaunch(@"adskip.fallback.ocr.hit",
+            [NSString stringWithFormat:@"%@ @%.0f,%.0f hit=%@",
+             NSStringFromClass(w.class) ?: @"?", p.x, p.y,
+             NSStringFromClass(hit.class) ?: @"?"]);
+        if (FLEXingScoutRunSkipTriggerChainAtPoint(hit, p, w, @"ocrfb.")) {
+            lastPassFireAt = now;
+            return YES;
+        }
+    }
+    return NO;
 }
 
 /// 事件钩子命中视图是否处在开屏广告上下文里：提升层级 / 广告类窗口、开屏类窗口或
@@ -3317,6 +3459,10 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
     NSInteger failedSkippedTotal = 0;
     __block NSInteger textCandidates = 0;
     __block BOOL triggered = NO;   // 本轮是否发起过触发；不代表成功
+    // 2.3.80 诊断：把「这一轮注入类 / OCR 通道到底有没有准入资格」写进 scan.done，
+    // 下次抓设备 trace 就能直接区分「没识别到文案」与「识别到了但门禁不让点」。
+    __block BOOL anyMayInject = NO;
+    __block BOOL anyOcrReady = NO;
 
     // 提升层级的窗口（开屏常用独立 window）先扫，避免被主界面耗尽预算。
     NSArray<UIWindow *> *windows =
@@ -3364,7 +3510,14 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         // 普通主窗口首页里的关闭词 / 无文字右上角按钮 / 广告卡片关闭方法一律不投
         // —— 点下去等于替用户乱点业务按钮，宿主很可能当场崩，或弹出业务弹窗。
         // 另外所有底层通道都会再过一次注入总闸 FLEXingScoutInjectionScopeAllows。
-        BOOL mayInject = (elevatedWindow || adClassWindow) && !scrollingNow;
+        // 2.3.80：与注入总闸 / 直达通道完全同一口径。此前只有 elevatedWindow /
+        // adClassWindow，而总闸与直达通道还认「窗口类名 splash」「顶层开屏 VC」；
+        // 对这类窗口总闸放行、直达通道也进得来，OCR / 组件 / HID / 结束层却全被
+        // mayInject=NO 卡死 —— 这就是「明明有 OCR 兜底却像从没跑过」的直接原因。
+        // 安全性不变：所有底层点击通道仍逐个过 FLEXingScoutInjectionScopeAllows，
+        // 主窗口首页业务控件照旧被 adskip.guard.noSplash / business 拦住。
+        BOOL mayInject = (FLEXingScoutIsLaunchAdWindow(window) ||
+                          elevatedWindow || adClassWindow) && !scrollingNow;
 
         // 2026-12-07 补：网页跳过脚本不再只投「提升层级窗口」。H5 开屏常直接
         // 盖在 Normal 主 UIWindow 上，旧门禁让这类广告完全读不到跳过文案。
@@ -3597,6 +3750,8 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         BOOL ocrReady = mayInject &&
             (windowAdSignal || elevatedWindow || adClassWindow ||
              fullScreenAdOverlay != nil || sawCorner);
+        anyMayInject = anyMayInject || mayInject;
+        anyOcrReady = anyOcrReady || ocrReady;
 
         // 结束信号层（跳过计时 / 结束回调）：不占点击通道的 6 次预算。
         void (^runTerminator)(void) = ^{
@@ -3668,6 +3823,10 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         }
     }
 
+    // 2.3.80：每轮末尾给像素 OCR 一次独立兜底机会。放在窗口循环之外，直达通道
+    // 的 `triggered = YES; break` 再也饿不死它；本轮是否触发过其它通道都不影响。
+    if (FLEXingScoutRunOCRFallbackPass(windows)) triggered = YES;
+
     // 所有候选都在失败表里且本轮没触发任何通道：清空失败表，下一轮从头再试，
     // 避免把「失败」永久固化（换了广告模板 / 位置后仍能重新尝试点击）。
     if (!triggered && failedSkippedTotal > 0) {
@@ -3681,9 +3840,10 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
     scanPass++;
     if (scanPass == 1 || scanPass % 10 == 0 || textCandidates > 0) {
         FLEXingTraceLaunch(@"adskip.scan.done",
-            [NSString stringWithFormat:@"pass=%ld nodes=%ld candidates=%ld triggered=%@",
+            [NSString stringWithFormat:@"pass=%ld nodes=%ld candidates=%ld triggered=%@ inject=%@ ocrReady=%@",
              (long)scanPass, (long)totalNodes, (long)textCandidates,
-             triggered ? @"YES" : @"NO"]);
+             triggered ? @"YES" : @"NO", anyMayInject ? @"YES" : @"NO",
+             anyOcrReady ? @"YES" : @"NO"]);
     }
     // 返回值语义：YES = 已确认成功 / 可收尾；本轮发起的触发返回 NO，交给下一轮
     // FLEXingScoutValidatePendingSkip 复核，不再「打偏一次即永久停」。
