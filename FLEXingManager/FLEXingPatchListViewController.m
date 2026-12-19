@@ -8,7 +8,6 @@
 #import "FLEXingAppsViewController.h"
 #import "FLEXingAppWheelView.h"
 #import "FLEXingAppIconLoader.h"
-#import "FLEXingActionMenu.h"
 #import "FLEXingRuleExporter.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
@@ -69,8 +68,6 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 @property (nonatomic, strong) UILabel *flexDetailLabel;
 @property (nonatomic, strong) UIImageView *flexChevronView;
 @property (nonatomic, strong) UIButton *flexMenuButton;
-/// 点击「…」时由列表控制器注入：按当前规则 / 命中统计构造自定义操作菜单。
-@property (nonatomic, copy) void (^flexMenuHandler)(UIView *anchorView);
 @property (nonatomic, copy) NSString *bundleID;
 - (void)configureWithTitle:(NSString *)title
                     detail:(NSString *)detail
@@ -107,14 +104,12 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
         _flexMenuButton = [UIButton buttonWithType:UIButtonTypeSystem];
         _flexMenuButton.translatesAutoresizingMaskIntoConstraints = NO;
         _flexMenuButton.tintColor = UIColor.tertiaryLabelColor;
+        _flexMenuButton.showsMenuAsPrimaryAction = YES;
         UIImageSymbolConfiguration *menuIconConfig =
             [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
         [_flexMenuButton setImage:[UIImage systemImageNamed:@"ellipsis" withConfiguration:menuIconConfig]
                          forState:UIControlStateNormal];
         _flexMenuButton.accessibilityLabel = @"应用操作";
-        [_flexMenuButton addTarget:self
-                            action:@selector(flexMenuButtonTapped)
-                  forControlEvents:UIControlEventTouchUpInside];
 
         [self.contentView addSubview:_flexTitleLabel];
         [self.contentView addSubview:_flexDetailLabel];
@@ -143,14 +138,10 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
     return self;
 }
 
-- (void)flexMenuButtonTapped {
-    if (self.flexMenuHandler) self.flexMenuHandler(self.flexMenuButton);
-}
-
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.bundleID = nil;
-    self.flexMenuHandler = nil;
+    self.flexMenuButton.menu = nil;
 }
 
 - (void)configureWithTitle:(NSString *)title
@@ -1790,141 +1781,89 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                          rules:(NSArray<FLEXingRule *> *)rules
                      collapsed:(BOOL)collapsed {
     __weak typeof(self) weakSelf = self;
-    NSArray<FLEXingRule *> *snapshotRules = [rules copy];
-    header.flexMenuHandler = ^(UIView *anchorView) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || anchorView.window == nil) return;
 
-        NSUInteger total = snapshotRules.count;
-        NSUInteger enabledCount = 0;
-        for (FLEXingRule *rule in snapshotRules) {
-            if (rule.enabled) enabledCount += 1;
-        }
-        NSUInteger invalidDuplicate = 0, invalidFailed = 0;
-        NSArray<NSString *> *invalidUUIDs =
-            [strongSelf invalidRuleUUIDsForRules:snapshotRules
-                                        bundleID:bundleID
-                                  duplicateCount:&invalidDuplicate
-                                     failedCount:&invalidFailed];
-        BOOL descending = strongSelf.sortDescending;
-        NSMutableArray<FLEXingActionMenuItem *> *items = [NSMutableArray arrayWithCapacity:8];
+    // 恢复系统原生 UIMenu：字体 / 行高 / 图标大小由系统统一渲染，与其它系统菜单观感一致。
+    UIAction *toggle = [UIAction actionWithTitle:(collapsed ? @"展开该应用" : @"收起该应用")
+                                          image:[UIImage systemImageNamed:(collapsed ? @"chevron.down" : @"chevron.up")]
+                                     identifier:nil
+                                        handler:^(UIAction *action) {
+        [weakSelf toggleCollapseForBundleID:bundleID];
+    }];
 
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:(collapsed ? @"展开该应用" : @"收起该应用")
-                 subtitle:@"也可直接点分组标题切换"
-              systemImage:(collapsed ? @"chevron.down" : @"chevron.up")
-              destructive:NO
-                  checked:NO
-          separatorBefore:NO
-                badgeText:nil
-                  handler:^{
-            [weakSelf toggleCollapseForBundleID:bundleID];
-        }]];
+    // 倒序：非置顶规则按添加倒序显示（最新加的排最前），勾选态即当前开关。
+    UIAction *reverseOrder = [UIAction
+        actionWithTitle:@"倒序"
+                  image:[UIImage systemImageNamed:@"arrow.up.arrow.down"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf toggleSortDescending];
+    }];
+    reverseOrder.state = self.sortDescending
+        ? UIMenuElementStateOn : UIMenuElementStateOff;
 
-        // 倒序：非置顶规则按添加倒序显示（最新加的排最前），勾选态即当前开关。
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:@"倒序"
-                 subtitle:@"最新添加的规则排在最前"
-              systemImage:@"arrow.up.arrow.down"
-              destructive:NO
-                  checked:descending
-          separatorBefore:NO
-                badgeText:nil
-                  handler:^{
-            [weakSelf toggleSortDescending];
-        }]];
+    UIAction *enableAll = [UIAction
+        actionWithTitle:@"启用全部规则"
+                  image:[UIImage systemImageNamed:@"checkmark.circle"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf setAllRulesEnabled:YES forBundleID:bundleID];
+    }];
 
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:@"启用全部规则"
-                 subtitle:(enabledCount < total
-                     ? [NSString stringWithFormat:@"还有 %lu 条未启用", (unsigned long)(total - enabledCount)]
-                     : @"全部规则当前均已启用")
-              systemImage:@"checkmark.circle"
-              destructive:NO
-                  checked:NO
-          separatorBefore:YES
-                badgeText:nil
-                  handler:^{
-            [weakSelf setAllRulesEnabled:YES forBundleID:bundleID];
-        }]];
+    UIAction *disableAll = [UIAction
+        actionWithTitle:@"关闭全部规则"
+                  image:[UIImage systemImageNamed:@"xmark.circle"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf setAllRulesEnabled:NO forBundleID:bundleID];
+    }];
 
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:@"关闭全部规则"
-                 subtitle:@"规则保留，只是不再注入"
-              systemImage:@"xmark.circle"
-              destructive:NO
-                  checked:NO
-          separatorBefore:NO
-                badgeText:nil
-                  handler:^{
-            [weakSelf setAllRulesEnabled:NO forBundleID:bundleID];
-        }]];
+    UIAction *bisectRules = [UIAction
+        actionWithTitle:@"半自动定位"
+                  image:[UIImage systemImageNamed:@"scope"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf beginRuleBisectionForBundleID:bundleID];
+    }];
 
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:@"半自动定位"
-                 subtitle:@"缩小范围，找出有效规则"
-              systemImage:@"scope"
-              destructive:NO
-                  checked:NO
-          separatorBefore:YES
-                badgeText:nil
-                  handler:^{
-            [weakSelf beginRuleBisectionForBundleID:bundleID];
-        }]];
+    UIAction *exportRules = [UIAction
+        actionWithTitle:@"导出该应用规则"
+                  image:[UIImage systemImageNamed:@"square.and.arrow.up"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf exportRulesForBundleID:bundleID appName:appName];
+    }];
 
-        // 「停用无效规则」仅在后台检测到重复 / 装不上时出现，点它直接把这两类规则停用。
-        if (invalidUUIDs.count > 0) {
-            [items addObject:[FLEXingActionMenuItem
-                itemWithTitle:@"停用无效规则"
-                     subtitle:[NSString stringWithFormat:@"重复 %lu 条 · 装不上 %lu 条",
-                               (unsigned long)invalidDuplicate, (unsigned long)invalidFailed]
-                  systemImage:@"xmark.seal"
-                  destructive:NO
-                      checked:NO
-              separatorBefore:NO
-                    badgeText:[NSString stringWithFormat:@"%lu", (unsigned long)invalidUUIDs.count]
-                      handler:^{
-                [weakSelf confirmDisableInvalidRulesForBundleID:bundleID appName:appName];
-            }]];
-        }
+    UIAction *deleteAll = [UIAction
+        actionWithTitle:@"删除该应用未置顶规则"
+                  image:[UIImage systemImageNamed:@"trash"]
+             identifier:nil
+                handler:^(UIAction *action) {
+        [weakSelf confirmDeleteAllRulesForBundleID:bundleID appName:appName];
+    }];
+    deleteAll.attributes = UIMenuElementAttributesDestructive;
 
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:@"导出该应用规则"
-                 subtitle:@"生成 JSON 文件，分享给 AI 分析"
-              systemImage:@"square.and.arrow.up"
-              destructive:NO
-                  checked:NO
-          separatorBefore:YES
-                badgeText:nil
-                  handler:^{
-            [weakSelf exportRulesForBundleID:bundleID appName:appName];
-        }]];
-
-        [items addObject:[FLEXingActionMenuItem
-            itemWithTitle:@"删除该应用未置顶规则"
-                 subtitle:@"不可撤销，置顶规则会保留"
-              systemImage:@"trash"
-              destructive:YES
-                  checked:NO
-          separatorBefore:YES
-                badgeText:nil
-                  handler:^{
-            [weakSelf confirmDeleteAllRulesForBundleID:bundleID appName:appName];
-        }]];
-
-        UIImage *icon = strongSelf.iconCache[bundleID];
-        if (!icon) icon = strongSelf.placeholderIconCache[bundleID];
-        if (!icon && appName.length > 0) {
-            icon = [FLEXingAppIconLoader placeholderIconForDisplayName:appName side:64.0];
-        }
-        NSString *subtitle = [NSString stringWithFormat:@"%lu 条规则 · 生效 %lu 条",
-                              (unsigned long)total, (unsigned long)enabledCount];
-        [FLEXingActionMenu showWithTitle:appName
-                                subtitle:subtitle
-                                    icon:icon
-                                   items:items
-                              anchorView:anchorView];
-    };
+    // 「停用无效规则」仅在后台检测到重复 / 装不上时出现，点它直接把这两类规则停用。
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:
+        toggle, reverseOrder, enableAll, disableAll, bisectRules, nil];
+    NSUInteger invalidDuplicate = 0, invalidFailed = 0;
+    NSArray<NSString *> *invalidUUIDs =
+        [self invalidRuleUUIDsForRules:rules
+                              bundleID:bundleID
+                        duplicateCount:&invalidDuplicate
+                           failedCount:&invalidFailed];
+    if (invalidUUIDs.count > 0) {
+        UIAction *disableInvalid = [UIAction
+            actionWithTitle:[NSString stringWithFormat:@"停用无效规则（%lu）", (unsigned long)invalidUUIDs.count]
+                      image:[UIImage systemImageNamed:@"xmark.seal"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [weakSelf confirmDisableInvalidRulesForBundleID:bundleID appName:appName];
+        }];
+        [children addObject:disableInvalid];
+    }
+    [children addObject:exportRules];
+    [children addObject:deleteAll];
+    header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:children];
 }
 
 /// 无效规则 = 重复规则（同方法多余副本，永不生效）+ 装不上（明确失败上报：Hook 失败 /
