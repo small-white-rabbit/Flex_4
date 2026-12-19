@@ -8,7 +8,6 @@
 #import "FLEXingAppWheelView.h"
 #import "FLEXingAppIconLoader.h"
 #import "FLEXingRuleExporter.h"
-#import "FLEXingRuleCleanupViewController.h"
 #import "../Shared/FLEXingAppEnumerator.h"
 #import "../Shared/FLEXingPathSearch.h"
 #import "../Shared/FLEXingUIStyle.h"
@@ -1838,60 +1837,93 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }];
     deleteAll.attributes = UIMenuElementAttributesDestructive;
 
-    // 「清理未成功规则」仅在后台检测到重复 / Hook 失败 / 已注入但未装上时出现。
+    // 「停用无效规则」仅在后台检测到重复 / Hook 失败 / 已注入但未装上时出现，
+    // 点它直接把这两类规则停用（不发新页面）。
     NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:
         toggle, reverseOrder, enableAll, disableAll, bisectRules, nil];
-    NSUInteger cleanupCount = [self cleanupCandidateCountForRules:rules bundleID:bundleID];
-    if (cleanupCount > 0) {
-        UIAction *cleanup = [UIAction
-            actionWithTitle:[NSString stringWithFormat:@"清理未成功规则（%lu）", (unsigned long)cleanupCount]
-                      image:[UIImage systemImageNamed:@"bandage"]
+    NSUInteger invalidDuplicate = 0, invalidFailed = 0;
+    NSArray<NSString *> *invalidUUIDs = [self invalidRuleUUIDsForRules:rules
+                                                             bundleID:bundleID
+                                                       duplicateCount:&invalidDuplicate
+                                                          failedCount:&invalidFailed];
+    if (invalidUUIDs.count > 0) {
+        UIAction *disableInvalid = [UIAction
+            actionWithTitle:[NSString stringWithFormat:@"停用无效规则（%lu）", (unsigned long)invalidUUIDs.count]
+                      image:[UIImage systemImageNamed:@"xmark.seal"]
                  identifier:nil
                     handler:^(UIAction *action) {
-            [weakSelf openRuleCleanupForBundleID:bundleID appName:appName];
+            [weakSelf confirmDisableInvalidRulesForBundleID:bundleID appName:appName];
         }];
-        [children addObject:cleanup];
+        [children addObject:disableInvalid];
     }
     [children addObject:exportRules];
     [children addObject:deleteAll];
     header.flexMenuButton.menu = [UIMenu menuWithTitle:appName children:children];
 }
 
-/// 清理候选数：重复规则 + 装不上（明确失败上报：Hook 失败 / 方法不存在 / 签名不符等）。
-/// 只读已缓存的内存状态（命中统计由后台扫描加载），不碰磁盘；为 0 时不显示入口。
-- (NSUInteger)cleanupCandidateCountForRules:(NSArray<FLEXingRule *> *)rules bundleID:(NSString *)bundleID {
-    if (rules.count == 0 || bundleID.length == 0) return 0;
+/// 无效规则 = 重复规则（同方法多余副本，永不生效）+ 装不上（明确失败上报：Hook 失败 /
+/// 方法不存在 / 签名不符等）。只读已缓存的内存状态（命中统计由后台扫描加载），不碰磁盘。
+/// duplicateCount / failedCount 可为 NULL；返回待停用的 ruleUUID 列表。
+- (NSArray<NSString *> *)invalidRuleUUIDsForRules:(NSArray<FLEXingRule *> *)rules
+                                         bundleID:(NSString *)bundleID
+                                   duplicateCount:(NSUInteger *)duplicateCount
+                                      failedCount:(NSUInteger *)failedCount {
+    if (duplicateCount) *duplicateCount = 0;
+    if (failedCount) *failedCount = 0;
+    if (rules.count == 0 || bundleID.length == 0) return @[];
+
     NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats = self.hitStatsByBundle[bundleID];
     NSSet<NSString *> *duplicateExtras = FLEXingRuleDuplicateExtraUUIDs(rules);
-    NSUInteger count = 0;
+    NSMutableArray<NSString *> *uuids = [NSMutableArray array];
+    NSUInteger dup = 0, fail = 0;
     for (FLEXingRule *rule in rules) {
         if (!rule.enabled || rule.ruleUUID.length == 0) continue;
-        if ([duplicateExtras containsObject:rule.ruleUUID]) { count++; continue; }
+        if ([duplicateExtras containsObject:rule.ruleUUID]) {
+            [uuids addObject:rule.ruleUUID];
+            dup++;
+            continue;
+        }
         NSDictionary *entry = stats[rule.ruleUUID];
         NSString *status = [entry isKindOfClass:NSDictionary.class] ? entry[@"status"] : nil;
         if (FLEXingRuleAuditInstallOutcomeForStatus(status) == FLEXingRuleInstallOutcomeFailed) {
-            count++;
+            [uuids addObject:rule.ruleUUID];
+            fail++;
         }
     }
-    return count;
+    if (duplicateCount) *duplicateCount = dup;
+    if (failedCount) *failedCount = fail;
+    return [uuids copy];
 }
 
-- (void)openRuleCleanupForBundleID:(NSString *)bundleID appName:(NSString *)appName {
+/// 点「停用无效规则」：二次确认后直接批量停用重复 + 装不上两类规则（可随时再启用）。
+- (void)confirmDisableInvalidRulesForBundleID:(NSString *)bundleID appName:(NSString *)appName {
     if (bundleID.length == 0) return;
     NSArray<FLEXingRule *> *storeRules =
         [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID] ?: @[];
-    // 用当前命中快照回填装载状态（运行时不落盘字段），清理页才能按分类计数。
-    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *stats = self.hitStatsByBundle[bundleID];
-    for (FLEXingRule *rule in storeRules) {
-        NSDictionary *entry = stats[rule.ruleUUID];
-        NSString *status = [entry isKindOfClass:NSDictionary.class] ? entry[@"status"] : nil;
-        rule.installStatus = ([status isKindOfClass:NSString.class] && status.length > 0) ? status : nil;
+    NSUInteger duplicateCount = 0, failedCount = 0;
+    NSArray<NSString *> *uuids = [self invalidRuleUUIDsForRules:storeRules
+                                                       bundleID:bundleID
+                                                 duplicateCount:&duplicateCount
+                                                    failedCount:&failedCount];
+    if (uuids.count == 0) {
+        [self showAlert:@"没有可停用的无效规则"
+                 message:@"规则状态已变化，当前没有重复或装不上的规则。"];
+        return;
     }
-    FLEXingRuleCleanupViewController *cleanup =
-        [[FLEXingRuleCleanupViewController alloc] initWithBundleID:bundleID
-                                                           appName:appName
-                                                             rules:storeRules];
-    [self.navigationController pushViewController:cleanup animated:YES];
+    NSString *displayName = appName.length ? appName : bundleID;
+    NSString *message = [NSString stringWithFormat:
+        @"%@：重复规则 %lu 条 · 装不上 %lu 条。\n\n停用后规则仍保留在列表里，可随时再启用；重启目标 App 后不再注入这些规则。",
+        displayName, (unsigned long)duplicateCount, (unsigned long)failedCount];
+    __weak typeof(self) weakSelf = self;
+    FLEXingShowConfirm([NSString stringWithFormat:@"停用 %lu 条无效规则？", (unsigned long)uuids.count],
+                       message, @"停用", @"取消", NO, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _applyBulkEnabled:NO toRuleUUIDs:uuids];
+        FLEXingShowNotice(@"已停用无效规则",
+            [NSString stringWithFormat:@"已停用 %lu 条（重复 %lu · 装不上 %lu），重启目标 App 后生效。",
+             (unsigned long)uuids.count, (unsigned long)duplicateCount, (unsigned long)failedCount]);
+    });
 }
 
 - (void)beginRuleBisectionForBundleID:(NSString *)bundleID {

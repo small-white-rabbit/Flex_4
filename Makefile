@@ -160,7 +160,6 @@ FLEXingManager_FILES = \
 	FLEXingManager/FLEXingInjectionDiagnosticsViewController.m \
 	FLEXingManager/FLEXingAppsViewController.m \
 	FLEXingManager/FLEXingAppSettingsViewController.m \
-	FLEXingManager/FLEXingRuleCleanupViewController.m \
 	FLEXingManager/FLEXingUsageViewController.m \
 	Shared/FLEXingConfig.m \
 	Shared/FLEXingAppConfig.m \
