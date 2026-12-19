@@ -28,6 +28,9 @@ static NSMutableArray<NSString *> *gLATLog;
 static NSString *gLATDowngradeNote;
 static BOOL gLATS0Disabled = NO;
 static BOOL gLATStrongDisabled = NO;
+// 2.3.78：固定表重试与运行时入口发现重试共用；发现调度的定义在原 503 行之前，
+// 这个状态必须在文件头部定义，否则 CI 报 use of undeclared identifier（2.3.76 同类坑）。
+static BOOL gLATRetryCancelled = NO;
 static NSMapTable<NSTimer *, id> *gLATTimerTargets;   // weak timer → weak target
 static NSMapTable<NSTimer *, NSString *> *gLATTimerActions;   // weak timer → action selector
 static NSLock *gLATTimerLock;
@@ -589,7 +592,7 @@ static void FLEXingLATMarkPending(NSArray<NSString *> *tiers) {
 // 需要在启动早期几个时间点重试未装上的条目。只走 objc_getClass +
 // class_copyMethodList（不触发消息转发 / +initialize 抢跑），且已装条目由
 // FLEXingLATInstalledKeys 去重；teardown 后不再装钩。
-static BOOL gLATRetryCancelled = NO;
+// gLATRetryCancelled 已提前到文件头部统计变量区统一定义。
 static void FLEXingLATScheduleEntryRetry(NSArray<NSDictionary *> *pending, NSInteger attempt) {
     if (gLATRetryCancelled || gLATS0Disabled || attempt >= 4 || pending.count == 0) return;
     const NSTimeInterval delays[4] = {0.4, 1.2, 2.5, 4.0};
