@@ -89,6 +89,12 @@
 static BOOL FLEXingScoutRegisterPendingSkip(UIView *anchor, NSString *channel);
 // 实现在「位置记忆抢跑」段；pending 验证要用它判断开屏广告上下文是否消失。
 static BOOL FLEXingScoutHasLaunchAdContext(void);
+// 注入总闸：所有「代替用户点击 / 调用」的通道在真正发起前统一过这一关。
+// 实现在窗口判定段之后，前向声明让前面定义的底层通道也能调用。
+static BOOL FLEXingScoutIsLaunchAdWindow(UIWindow *window);
+static UIView *FLEXingScoutVisibleSplashOverlay(UIWindow *window);
+static BOOL FLEXingScoutInjectionScopeAllows(UIView *view, UIWindow *window,
+                                             NSString *channel, BOOL requireSkipSemantics);
 
 #pragma mark - 常量 / 分档 / 动作
 
@@ -666,6 +672,13 @@ static UIView *FLEXingScoutInteractiveTargetAtText(UIView *textView, UIView *sto
 static BOOL FLEXingScoutDirectTouchesOnView(UIView *view, CGPoint pointInWindow) {
     UIWindow *window = view.window;
     if (!view || !window || view.hidden || view.alpha <= 0.01) return NO;
+    // 合成触摸最终核验：命中测试可能把这一击交给坐标处的另一个视图（跳过文案上的
+    // 透明按钮、或者偏移后落在首页业务按钮上），两者都必须过注入总闸。
+    if (gFLEXingLaunchSkipArmed) {
+        UIView *hit = [window hitTest:pointInWindow withEvent:nil] ?: view;
+        if (!FLEXingScoutInjectionScopeAllows(view, window, @"touch", NO) ||
+            !FLEXingScoutInjectionScopeAllows(hit, window, @"touch.hit", NO)) return NO;
+    }
     BOOL fired = NO;
     @try {
         UITouch *touch = [UITouch new];
@@ -774,6 +787,10 @@ static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
     // WebKit 启动期 evaluate 会重入崩溃，这条 3 秒门禁是已验证的稳定性硬要求，
     // 保留；3 秒内的 H5 开屏靠 OCR 读像素 + HID 点坐标覆盖（不碰 WebKit）。
     if (FLEXingProcessElapsedSinceLaunch() <= 3.0) return NO;
+    // 主窗口首页里的业务 WebView 不能被注入 JS 探针：只在独立开屏窗口、或主窗口
+    // 已确认的整屏开屏容器子树内允许 evaluate（探针会真的发 DOM click）。
+    if (gFLEXingLaunchSkipArmed &&
+        !FLEXingScoutInjectionScopeAllows(window, window, @"web", NO)) return NO;
     // 33 轮扫描 × N 窗口会刷出大量 evaluate，给进程内一个硬上限。
     static NSInteger webEvalRuns = 0;
     if (webEvalRuns >= 8) return NO;
@@ -790,6 +807,15 @@ static BOOL FLEXingScoutTapSkipInWebViews(UIWindow *window) {
         }
         webViews = found;
     } @catch (__unused NSException *e) { return NO; }
+    UIView *overlay = FLEXingScoutIsLaunchAdWindow(window) ? nil :
+                      FLEXingScoutVisibleSplashOverlay(window);
+    if (overlay) {
+        NSMutableArray<WKWebView *> *scoped = [NSMutableArray array];
+        for (WKWebView *wv in webViews) {
+            if (wv == overlay || [wv isDescendantOfView:overlay]) [scoped addObject:wv];
+        }
+        webViews = scoped;
+    }
     if (webViews.count == 0) return NO;
 
     FLEXingTraceLaunch(@"adskip.web.run",
@@ -967,7 +993,20 @@ static BOOL FLEXingScoutLoadHIDSymbols(FLEXingCreateDigitizerFn *createDigitizer
 /// 的核心，能打中只认真实系统事件（走 hitTest/手势/UIResponder）的跳过按钮。
 /// 安全边界：符号判空 + respondsToSelector 门禁 + 全程 @try；仅作为合成触摸失败后的
 /// 最后兜底，只在备用跳过开关 + 10 秒窗口 + 严格文案命中后由上层调用，全局只投一次。
-static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen) {
+static BOOL FLEXingScoutHIDTapAtScreenPoint(CGPoint pointOnScreen, UIView *contextView,
+                                             UIWindow *window) {
+    // 系统级事件按屏幕坐标投递，和原生手指一样会打到坐标下真实命中的业务控件。
+    // 因此这里按坐标做一次 hitTest，命中视图与上下文视图都必须过注入总闸：
+    // 坐标偏移到首页「内容反馈」等按钮时，这一击直接被拦下，而不是替用户点开弹窗。
+    if (!window) window = contextView.window;
+    if (!window) return NO;
+    if (gFLEXingLaunchSkipArmed) {
+        CGPoint inWindow = CGPointMake(pointOnScreen.x - window.frame.origin.x,
+                                       pointOnScreen.y - window.frame.origin.y);
+        UIView *hit = [window hitTest:inWindow withEvent:nil] ?: contextView;
+        if (!FLEXingScoutInjectionScopeAllows(hit, window, @"hid", YES) ||
+            !FLEXingScoutInjectionScopeAllows(contextView, window, @"hid.ctx", NO)) return NO;
+    }
     // 触发后验证机制下，一次点偏需要换坐标重试，但系统级事件误触风险高，
     // 仍保留进程内硬上限 3 次（旧版 1 次会让首次点偏后彻底无解）。
     static NSInteger hidTries = 0;
@@ -1456,6 +1495,174 @@ static BOOL FLEXingScoutIsSystemOverlayWindow(UIWindow *w) {
            [cls containsString:@"StatusBar"] || [cls containsString:@"Shim"];
 }
 
+#pragma mark - 备用跳过注入总闸（代替用户点击前的最后一道防线）
+
+// 把「能不能在这个视图上代点」从各触发通道自己的启发式里抽出来统一判定：
+// 现有与后续新增的通道只要走到下面几个底层函数，就自动受同一套作用域约束，
+// 不再靠逐个通道补 if。真实案例（虎扑 8.2.70）：开启备用跳过后进入首页仍会
+// 「触击首页」，并刚好点中「内容反馈」按钮弹出业务弹窗 —— 扫描通道、事件钩子、
+// 记忆抢跑、OCR/HID 各自有自己的上下文判据，只要有一条在主窗口漏过，就会替
+// 用户点业务 UI。总闸只认两种地方：独立开屏广告窗口，或主窗口里当前可见、
+// 位于最上层、铺满整屏的开屏容器子树。
+
+/// 业务动作控件词表：这些文案 / 无障碍标签出现在首页按钮上（虎扑「内容反馈」、
+/// 频道、分享、举报…），永远不是开屏跳过入口。只作负面证据，不参与任何加分。
+static NSArray<NSString *> *FLEXingScoutBusinessControlTokens(void) {
+    static NSArray *list;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        list = @[@"反馈", @"舉報", @"举报", @"不喜欢", @"不感興趣", @"不感兴趣",
+                 @"分享", @"收藏", @"评论", @"評論", @"频道", @"頻道", @"更多",
+                 @"设置", @"設置", @"搜索", @"会员", @"會員", @"点赞", @"點贊",
+                 @"关注", @"關注", @"投稿", @"私信", @"客服", @"意见",
+                 @"feedback", @"report", @"channel", @"share", @"favorite",
+                 @"comment", @"setting", @"profile", @"dislike"];
+    });
+    return list;
+}
+
+/// 显式跳过词：复用严格词表但剔除「>>」——首页信息流卡片右上的箭头 / 更多符号
+/// 太常见，主窗口里不能只凭它把业务控件认成跳过按钮。「跳过 >>」清掉符号后仍认。
+static BOOL FLEXingScoutTextHasExplicitSkipWord(NSString *text) {
+    if (text.length == 0) return NO;
+    NSString *stripped = [text stringByReplacingOccurrencesOfString:@">>" withString:@""];
+    return FLEXingScoutTextMatchesAdSkip(stripped, NO);
+}
+
+/// 业务动作控件负面证据：只看目标自身与少量直接子视图的可读文本 / 无障碍属性，
+/// 不沿父链往上找——大容器常同时挂着业务文案，沿父链会误拒真正的开屏跳过按钮。
+static BOOL FLEXingScoutViewIsBusinessControl(UIView *view) {
+    if (!view) return NO;
+    NSMutableArray<UIView *> *check = [NSMutableArray arrayWithObject:view];
+    for (UIView *sub in view.subviews ?: @[]) {
+        if (check.count < 5) [check addObject:sub];
+    }
+    for (UIView *v in check) {
+        NSMutableString *bag = [NSMutableString string];
+        NSString *t = FLEXingScoutTextFromView(v);
+        if (t.length) [bag appendString:t];
+        if (v.accessibilityLabel.length) [bag appendString:v.accessibilityLabel];
+        if (v.accessibilityIdentifier.length) [bag appendString:v.accessibilityIdentifier];
+        if (bag.length == 0) continue;
+        for (NSString *token in FLEXingScoutBusinessControlTokens()) {
+            if (token.length &&
+                [bag rangeOfString:token options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+        }
+    }
+    return NO;
+}
+
+/// 独立开屏广告窗口：提升层级（系统浮层已由调用方排除）、或窗口类名带广告 / 开屏
+/// 语义。这类窗口里没有首页业务 UI，注入通道按原有启发式全放开（七猫开屏即属此类）。
+static BOOL FLEXingScoutIsLaunchAdWindow(UIWindow *window) {
+    if (!window) return NO;
+    if (window.windowLevel > UIWindowLevelNormal + 0.5) return YES;
+    NSString *wcls = NSStringFromClass(window.class) ?: @"";
+    return FLEXingScoutIsAdRelatedClassName(wcls) ||
+           FLEXingLaunchAdTerminatorClassLooksLaunch(wcls);
+}
+
+/// 主窗口里当前「可见 + 位于最上层 + 铺满整屏 + 带广告/开屏语义」的开屏容器。
+/// ≤3 层浅探测 + 150 预算，中心 hitTest 必须落在它子树内（与 2.3.74 的
+/// fullScreenAdOverlay 判据同口径）。找不到即代表现在只是首页 / 弹层，不是开屏。
+static UIView *FLEXingScoutVisibleSplashOverlay(UIWindow *window) {
+    if (!window || window.hidden || window.alpha <= 0.01) return nil;
+    if (FLEXingScoutIsLaunchAdWindow(window)) return nil;
+    CGSize size = window.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
+    NSInteger budget = 150;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        NSInteger d = depths.lastObject.integerValue; [depths removeLastObject];
+        if (v != window && !v.hidden && v.alpha > 0.01 && v.window == window) {
+            NSString *c = NSStringFromClass(v.class) ?: @"";
+            NSString *t = FLEXingScoutTextFromView(v) ?: @"";
+            BOOL adLike = FLEXingScoutIsAdRelatedClassName(c) ||
+                          FLEXingLaunchAdTerminatorClassLooksLaunch(c) ||
+                          FLEXingScoutClassLooksLaunchRelated(c) ||
+                          [c.lowercaseString containsString:@"splash"] ||
+                          FLEXingScoutTextIsAdSignal(t) ||
+                          FLEXingScoutTextHasExplicitSkipWord(t);
+            if (adLike) {
+                CGRect r = [v convertRect:v.bounds toView:window];
+                if (r.size.width >= size.width * 0.85 && r.size.height >= size.height * 0.85) {
+                    CGPoint mid = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+                    UIView *hit = [window hitTest:mid withEvent:nil];
+                    if (hit && (hit == v || [hit isDescendantOfView:v])) return v;
+                }
+            }
+        }
+        if (d >= 3) continue;
+        for (UIView *s in v.subviews) { [stack addObject:s]; [depths addObject:@(d + 1)]; }
+    }
+    return nil;
+}
+
+/// 点击类通道的目标语义：显式跳过词 / 广告类名带 skip-close / 广告上下文里的关闭词、
+/// × 符号、右上角可交互控件。主窗口不认「>>」这类弱符号。
+static BOOL FLEXingScoutInjectionViewHasSkipSemantics(UIView *view, UIWindow *window) {
+    if (!view || !window) return NO;
+    NSString *text = FLEXingScoutTextFromView(view) ?: @"";
+    if (FLEXingScoutTextHasExplicitSkipWord(text)) return YES;
+    NSString *cls = NSStringFromClass(view.class) ?: @"";
+    NSString *lower = cls.lowercaseString;
+    if ((FLEXingScoutIsAdRelatedClassName(cls) || FLEXingLaunchAdTerminatorClassLooksLaunch(cls)) &&
+        ([lower containsString:@"skip"] || [lower containsString:@"close"])) return YES;
+    BOOL adContext = FLEXingScoutIsLaunchAdWindow(window) ||
+                     FLEXingScoutVisibleSplashOverlay(window) != nil;
+    BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
+    if (!corner || !adContext) return NO;
+    if (FLEXingScoutTextMatchesAdSkip(text, YES)) return YES;
+    if ((text.length == 0 || FLEXingScoutTextLooksLikeCountdownValue(text)) &&
+        ([view isKindOfClass:UIControl.class] || view.gestureRecognizers.count > 0)) return YES;
+    return NO;
+}
+
+/// 统一注入作用域门禁。channel 只用于诊断 trace。
+/// 通过条件：窗口有效且非系统浮层、视图可见且非 FLEX 自身 UI；独立开屏广告窗口
+/// 直接放行；主窗口必须存在当前可见最上层的整屏开屏容器，且被点的视图在它子树内，
+/// 同时不能是业务动作控件；点击类通道额外要求目标具备跳过语义。
+/// 调用方只在「备用跳过已武装」期间启用本门禁（探索页清扫的即时动作不受影响）。
+static BOOL FLEXingScoutInjectionScopeAllows(UIView *view, UIWindow *window,
+                                             NSString *channel, BOOL requireSkipSemantics) {
+    if (!view || !window) return NO;
+    if (window.hidden || window.alpha <= 0.01 || FLEXingScoutIsSystemOverlayWindow(window)) return NO;
+    if (view != window && (view.hidden || view.alpha <= 0.01)) return NO;
+    NSString *cls = NSStringFromClass(view.class) ?: @"";
+    if ([cls hasPrefix:@"FLEX"]) return NO;
+    BOOL adWindow = FLEXingScoutIsLaunchAdWindow(window);
+    BOOL windowLevelQuery = (view == window);   // WebView 通道只问「这个窗口能不能注入」
+    if (!adWindow) {
+        UIView *overlay = FLEXingScoutVisibleSplashOverlay(window);
+        if (!overlay) {
+            FLEXingTraceLaunch(@"adskip.guard.noSplash",
+                [NSString stringWithFormat:@"%@ cls=%@", channel ?: @"?", cls]);
+            return NO;
+        }
+        if (!windowLevelQuery) {
+            if (!(view == overlay || [view isDescendantOfView:overlay])) {
+                FLEXingTraceLaunch(@"adskip.guard.outside",
+                    [NSString stringWithFormat:@"%@ cls=%@ overlay=%@", channel ?: @"?", cls,
+                     NSStringFromClass(overlay.class) ?: @"?"]);
+                return NO;
+            }
+            if (FLEXingScoutViewIsBusinessControl(view)) {
+                FLEXingTraceLaunch(@"adskip.guard.business",
+                    [NSString stringWithFormat:@"%@ cls=%@", channel ?: @"?", cls]);
+                return NO;
+            }
+            if (requireSkipSemantics && !FLEXingScoutInjectionViewHasSkipSemantics(view, window)) {
+                FLEXingTraceLaunch(@"adskip.guard.semantics",
+                    [NSString stringWithFormat:@"%@ cls=%@", channel ?: @"?", cls]);
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
 static UIViewController *FLEXingScoutTopViewController(UIViewController *root) {
     UIViewController *vc = root;
     NSInteger guard = 0;
@@ -1875,7 +2082,10 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
             UIView *hit = [w hitTest:inWindow withEvent:nil];
             if (!hit || hit == w) continue;
             BOOL corner = FLEXingScoutIsSkipCornerView(hit, w);
-            BOOL skipWord = FLEXingScoutTextContainsAdSkipWord(FLEXingScoutTextFromView(hit));
+            NSString *hitText = FLEXingScoutTextFromView(hit);
+            BOOL skipWord = FLEXingScoutIsLaunchAdWindow(w)
+                ? FLEXingScoutTextContainsAdSkipWord(hitText)
+                : FLEXingScoutTextHasExplicitSkipWord(hitText);
             // 只凭「右上角小按钮几何」就点太宽：学习点落到首页右上角搜索 / 会员按钮时
             // 也会命中 corner，点进去就是替用户乱点，还可能把 anchor 拖走让 watcher
             // 误判广告消失。要求跳过文案，或所在窗口 / 命中祖先确实是广告 / 开屏类。
@@ -1906,6 +2116,14 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
         FLEXingTraceLaunch(@"adskip.learned.miss",
             [NSString stringWithFormat:@"%lu 个记忆点都未命中跳过按钮形态，放弃抢跑",
              (unsigned long)candidatePoints.count]);
+        return NO;
+    }
+    // 记忆坐标可能落在首页业务控件上（窗口 / 祖先判据被信息流广告卡片抬高）：
+    // 统一按总闸复核命中视图，主窗口首页一律不抢跑。
+    if (!FLEXingScoutInjectionScopeAllows(chosenHit, chosenWindow, @"learned.tap", YES)) {
+        FLEXingTraceLaunch(@"adskip.learned.guard",
+            [NSString stringWithFormat:@"cls=%@ @%.0f,%.0f",
+             NSStringFromClass(chosenHit.class) ?: @"?", chosenScreen.x, chosenScreen.y]);
         return NO;
     }
 
@@ -2013,6 +2231,12 @@ static void FLEXingScoutDeferHookedView(UIView *view) {
 static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
                                             UIWindow *window, NSString *prefix) {
     if (!view || !window) return NO;
+    // 统一触发链总闸：scan. / hook. 两条入口在这里汇合，无论上游用哪个启发式
+    // 选中候选，都必须在允许注入的作用域里才允许发起 target/touch/close/hid。
+    if (gFLEXingLaunchSkipArmed &&
+        (!FLEXingScoutInjectionScopeAllows(view, window, prefix, YES) ||
+         (target && !FLEXingScoutInjectionScopeAllows(target, window,
+                                                     [prefix stringByAppendingString:@"target"], NO)))) return NO;
     NSString *channel = nil;
     // 轮转选族：上一轮奏效的族之后从下一族开始，而不是永远 target→touch→close→hid
     // 固定顺序。配合冷却窗口，开屏刚出现时点空的那一族在 1 秒后还能重试；HID 的
@@ -2040,7 +2264,7 @@ static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
                     CGPoint onScreen = [window convertPoint:center toView:nil];
                     onScreen.x += window.frame.origin.x;
                     onScreen.y += window.frame.origin.y;
-                    if (FLEXingScoutHIDTapAtScreenPoint(onScreen)) family = @"hid";
+                    if (FLEXingScoutHIDTapAtScreenPoint(onScreen, view, window)) family = @"hid";
                 }
                 break;
             default: break;
@@ -2066,6 +2290,14 @@ static BOOL FLEXingScoutRunSkipTriggerChain(UIView *view, UIView *target,
 static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInWindow,
                                                    UIWindow *window, NSString *prefix) {
     if (!hit || !window) return NO;
+    // OCR 坐标通道同样过总闸：像素识别可能把首页业务文字误读成「跳过」，
+    // 命中视图与坐标实际落点都不能是主窗口首页控件。
+    if (gFLEXingLaunchSkipArmed) {
+        UIView *atPoint = [window hitTest:pointInWindow withEvent:nil] ?: hit;
+        if (!FLEXingScoutInjectionScopeAllows(hit, window, prefix, YES) ||
+            !FLEXingScoutInjectionScopeAllows(atPoint, window,
+                                             [prefix stringByAppendingString:@"point"], NO)) return NO;
+    }
     CGPoint onScreen = FLEXingScoutScreenPointFromWindowPoint(window, pointInWindow);
     NSString *channel = nil;
     for (NSInteger step = 0; step < 4 && !channel; step++) {
@@ -2097,7 +2329,7 @@ static BOOL FLEXingScoutRunSkipTriggerChainAtPoint(UIView *hit, CGPoint pointInW
                 break;
             case 3:
                 if (!FLEXingScoutChannelFamilyTried(@"hid") &&
-                    FLEXingScoutHIDTapAtScreenPoint(onScreen)) family = @"hid";
+                    FLEXingScoutHIDTapAtScreenPoint(onScreen, hit, window)) family = @"hid";
                 break;
             default: break;
         }
@@ -2158,8 +2390,11 @@ static BOOL FLEXingScoutTrySkipHookedViewNow(UIView *view, NSString *text) {
     if (!FLEXingScoutHookViewHasSplashContext(view, window)) return NO;
     BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
     // 事件钩子以严格跳过词为主，避免误触普通弹窗；右上角几何可放宽到关闭词/符号。
-    if (!FLEXingScoutTextContainsAdSkipWord(text) &&
-        !(corner && FLEXingScoutTextMatchesAdSkip(text, YES))) return NO;
+    // 主窗口（与首页共存）不认 ">>" 弱符号：首页业务箭头不该触发合成点击。
+    BOOL skipWord = FLEXingScoutIsLaunchAdWindow(window)
+        ? FLEXingScoutTextContainsAdSkipWord(text)
+        : FLEXingScoutTextHasExplicitSkipWord(text);
+    if (!skipWord && !(corner && FLEXingScoutTextMatchesAdSkip(text, YES))) return NO;
 
     // 同一帧内可能连续设置文字（倒计时刷新），限流到 20Hz。
     // 这里只取单调时钟的「差值」，systemUptime 作差值是正确的，无需换基准。
@@ -2615,10 +2850,14 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
         [seeds addObject:obj];
         seedBudget--;
     };
-    addSeed(window);
+    // 主窗口里 splashRoot 存在时 seeds 只保留开屏容器子树：window / rootVC / top
+    // 都是首页对象，从它们的 ivar 里找 timerEnd 包装对象等于在主界面上乱调方法。
     addSeed(traversalRoot);
-    if (window.rootViewController) addSeed(window.rootViewController);
-    if (top) { addSeed(top); if (top.viewIfLoaded) addSeed(top.viewIfLoaded); }
+    if (!splashRoot) {
+        addSeed(window);
+        if (window.rootViewController) addSeed(window.rootViewController);
+        if (top) { addSeed(top); if (top.viewIfLoaded) addSeed(top.viewIfLoaded); }
+    }
 
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:traversalRoot];
     NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
@@ -2651,6 +2890,8 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
     for (UIView *sv in skipViews) {
         if (gFLEXingDirectCallCount >= kFLEXingDirectCallCap) break;
         if (FLEXingScoutDirectCooldownActive(sv, now)) continue;
+        if (gFLEXingLaunchSkipArmed &&
+            !FLEXingScoutInjectionScopeAllows(sv, window, @"direct.skipview", NO)) continue;
         Method m = FLEXingScoutFindZeroArgMethod(object_getClass(sv), FLEXingScoutDirectSkipSelectors());
         if (!m) continue;
         SEL sel = method_getName(m);
@@ -2673,6 +2914,8 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
     NSHashTable *visited = [NSHashTable weakObjectsHashTable];
     for (id seed in seeds) {
         if (gFLEXingDirectCallCount >= kFLEXingDirectCallCap) break;
+        if (gFLEXingLaunchSkipArmed && [seed isKindOfClass:UIView.class] &&
+            !FLEXingScoutInjectionScopeAllows((UIView *)seed, window, @"direct.wrapper", NO)) continue;
         id wrapper = FLEXingScoutSplashWrapperFromObject(seed, visited);
         if (!wrapper || FLEXingScoutDirectCooldownActive(wrapper, now)) continue;
         if (!FLEXingScoutInvokeWrapperEnd(wrapper)) continue;
@@ -2770,11 +3013,12 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             triggered = YES;
             break;
         }
-        // 注入类通道（合成触摸 / HID / 调关闭方法）只允许在「开屏自己的窗口」里做：
-        // 提升层级的独立窗口，或窗口类名本身带广告语义。普通主窗口里的关闭词 /
-        // 无文字右上角按钮 / 广告类名关闭方法 / OCR 坐标点击一律不投 —— 那是首页
-        // 信息流里的横幅与卡片，点下去等于替用户乱点，宿主很可能当场崩。
-        // 主窗口只保留「严格跳过文案」这一条纯文本通道（H5 开屏常盖在主窗口上）。
+        // 注入类通道（合成触摸 / HID / 调关闭方法 / OCR 坐标点击）只允许在
+        // 「开屏自己的窗口」里做：提升层级的独立窗口、窗口类名带广告语义，
+        // 或主窗口里已确认的整屏开屏容器（见下方 fullScreenAdOverlay）。
+        // 普通主窗口首页里的关闭词 / 无文字右上角按钮 / 广告卡片关闭方法一律不投
+        // —— 点下去等于替用户乱点业务按钮，宿主很可能当场崩，或弹出业务弹窗。
+        // 另外所有底层通道都会再过一次注入总闸 FLEXingScoutInjectionScopeAllows。
         BOOL mayInject = (elevatedWindow || adClassWindow) && !scrollingNow;
 
         // 2026-12-07 补：网页跳过脚本不再只投「提升层级窗口」。H5 开屏常直接
@@ -2817,7 +3061,12 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                 if (FLEXingScoutIsCountdownText(text)) countdownSeen = YES;
             }
 
-            BOOL skipWord = FLEXingScoutTextMatchesAdSkip(text, NO);
+            // 主窗口与首页共存：只认「跳过/跳過/skip」这类显式词，不认 ">>" 等
+            // 首页常见的箭头 / 更多符号（虎扑内容反馈按钮被误点的入口之一）。
+            // 独立开屏广告窗口里没有首页业务 UI，仍按原词表（含 >>）识别。
+            BOOL skipWord = (elevatedWindow || adClassWindow)
+                ? FLEXingScoutTextMatchesAdSkip(text, NO)
+                : FLEXingScoutTextHasExplicitSkipWord(text);
             BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
             // 广告类名里带 skip/close 的视图是跳过/关闭入口（如 QMAd.YYSkipTimerView、
             // QMAd.YYAdCloseView、QMAd.CloseIconView）：哪怕没有文案也不是右上角几何，
@@ -2895,7 +3144,10 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             if ([failedViews containsObject:view]) { failedSkipped++; continue; }
             NSString *text = FLEXingScoutTextFromView(view);
             NSString *className = NSStringFromClass(view.class) ?: @"";
-            BOOL skipWord = FLEXingScoutTextMatchesAdSkip(text, NO);
+            // 与阶段 1 同口径：主窗口候选不认 ">>" 弱符号。
+            BOOL skipWord = (elevatedWindow || adClassWindow)
+                ? FLEXingScoutTextMatchesAdSkip(text, NO)
+                : FLEXingScoutTextHasExplicitSkipWord(text);
             BOOL corner = FLEXingScoutIsSkipCornerView(view, window);
             BOOL closeWord = !skipWord && mayInject && adContext && corner &&
                              FLEXingScoutTextMatchesAdSkip(text, YES);
@@ -2943,7 +3195,11 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                 NSString *text = item[@"text"];
                 NSInteger score = [item[@"score"] integerValue];
                 BOOL corner = [item[@"corner"] boolValue];
-                if (score >= 80) {
+                // 主窗口（非独立开屏广告窗口）且没有整屏开屏容器时 mayInject=NO：
+                // 即便命中「跳过」形近文案也绝不发起触发链。旧实现这里不看
+                // mayInject，首页右上角业务按钮被当成跳过按钮投合成触摸 / HID，
+                // 正是「触击首页并点开内容反馈弹窗」的直接入口。
+                if (score >= 80 && mayInject) {
                     textCandidates++;
                     UIView *target = FLEXingScoutSkipTarget(view, window);
                     if (!target) target = FLEXingScoutInteractiveTargetAtText(view, window);
@@ -2961,6 +3217,7 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                 // 文本 / 几何通道没发起（或纯广告类名候选）：走白名单关闭方法通道。
                 if (view && mayInject && !FLEXingScoutChannelFamilyTried(@"close") &&
                     FLEXingScoutIsAdRelatedClassName(className) &&
+                    FLEXingScoutInjectionScopeAllows(view, window, @"scan.close", NO) &&
                     FLEXingScoutTryCloseAdObject(view)) {
                     FLEXingScoutRegisterPendingSkip(view, @"scan.close");
                     componentTriggered = YES;
@@ -7502,11 +7759,21 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
                 // 且触发动作不落盘成常驻规则——本轮清扫结束后不再监听，避免误触与性能开销。
                 if (group.action == FLEXingScoutActionSkipControl &&
                     [self _adSkipFallbackEnabled]) {
-                    if (FLEXingScoutTryCloseAdObject(view)) {
-                        closeMethodTriggered++;
-                    } else if (FLEXingScoutTriggerSkipTarget(group.skipTarget)) {
-                        skipTriggered++;
+                    // 清扫的即时触发同样受注入总闸约束：启动 10 秒窗口内若清扫跑在
+                    // 首页上，绝不能在业务控件上调关闭方法 / 触发跳过 target。
+                    BOOL armed = gFLEXingLaunchSkipArmed;
+                    BOOL closeOK = (!armed ||
+                        FLEXingScoutInjectionScopeAllows(view, view.window, @"sweep.close", NO)) &&
+                        FLEXingScoutTryCloseAdObject(view);
+                    BOOL targetOK = NO;
+                    if (!closeOK && group.skipTarget &&
+                        (!armed ||
+                         FLEXingScoutInjectionScopeAllows(group.skipTarget, group.skipTarget.window,
+                                                         @"sweep.target", YES))) {
+                        targetOK = FLEXingScoutTriggerSkipTarget(group.skipTarget);
                     }
+                    if (closeOK) closeMethodTriggered++;
+                    else if (targetOK) skipTriggered++;
                 }
 
                 if (contentView) {
