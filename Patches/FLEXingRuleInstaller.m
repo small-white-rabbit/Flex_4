@@ -135,9 +135,11 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
                     return;
                 }
                 if (FLEXingScoutLaunchSkipDidFire()) {
-                    // 提前确认成功会让收尾 Disarm 永远不执行；这里补一次，
-                    // 保证 5 个 UIKit 高频 hook 的 IMP 在窗口结束前被还原。
-                    FLEXingScoutDisarmLaunchSkipHooks();
+                    // 2.3.86：不再一成功就还原钩子。有些 App 同一次冷启动有多套开屏
+                    // （先自家启动页 / 占位跳过，随后 SDK 开屏）；钩子保持武装直到
+                    // 基准轮 / 硬上限统一 disarm，第二套开屏的「跳过」入窗时由
+                    // TrySkipHookedViewNow 的 hook.rearm 分支严格校验后继续处理。
+                    // 正常首页没有确认开屏容器，注入总闸会拒绝，不会乱点。
                     return;
                 }
                 // 用 watcher 启动时的单调时钟基准。此前误用 systemUptime（设备开机
@@ -184,8 +186,8 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
                 if (learnedFired) FLEXingScoutValidateLaunchSkipPendingOnly();
                 else if (FLEXingScoutTrySkipVisibleLaunchAd()) {
                     FLEXingScoutMarkLaunchSkipFired();
-                    FLEXingScoutDisarmLaunchSkipHooks();
-                    FLEXingTraceLaunch(@"adskip.watcher.stop", bundleID);
+                    // 2.3.86：钩子保留到基准轮 / 硬上限，供多套开屏的后续一次重新武装。
+                    FLEXingTraceLaunch(@"adskip.watcher.firstDone", bundleID);
                 }
             });
         }

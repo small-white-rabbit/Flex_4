@@ -1420,11 +1420,34 @@ static BOOL FLEXingScoutTriggerSkipTargetAtPoint(UIView *target, CGPoint pointIn
             // 仅对已确认的跳过控件尝试恢复可交互状态，避免普通业务按钮被触发。
             @try { control.enabled = YES; } @catch (__unused NSException *e) { return NO; }
         }
-        // sendActions 与直接投 touchesEnded 都会触发 UIControl 的 TouchUpInside action；
+        // sendActions 与直接投 touchesEnded 都会触发 UIControl 的 action；
         // 两条一起上是把跳过点两次：第一次已开始退场，第二次落在退场动画/底层页面上，
         // 视觉上就是「广告频闪」。有 action 目标时只走 sendActions，没有目标才降级触摸。
         if (control.allTargets.count > 0) {
-            [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+            // 2.3.86：按控件实际注册 target 的事件来发，不再写死 TouchUpInside。
+            // 第三方 SDK 的跳过按钮可能注册在 PrimaryActionTriggered / TouchDown 上，
+            // 只发 TouchUpInside 时 action 根本不会被调用。按常见程度选第一个已注册
+            // 的事件只发一次，避免把一次点击拆成 TouchDown+TouchUp 重复回调。
+            BOOL sent = NO;
+            NSArray<NSNumber *> *events = @[@(UIControlEventTouchUpInside),
+                                            @(UIControlEventPrimaryActionTriggered),
+                                            @(UIControlEventTouchDown),
+                                            @(UIControlEventTouchUpOutside)];
+            for (NSNumber *ev in events) {
+                BOOL registered = NO;
+                for (id t in control.allTargets) {
+                    if ([control actionsForTarget:t
+                                  forControlEvent:ev.unsignedIntegerValue].count > 0) {
+                        registered = YES;
+                        break;
+                    }
+                }
+                if (!registered) continue;
+                [control sendActionsForControlEvents:ev.unsignedIntegerValue];
+                sent = YES;
+                break;
+            }
+            if (!sent) [control sendActionsForControlEvents:UIControlEventTouchUpInside];
         } else {
             FLEXingScoutDirectTouchesOnView(target, pointInWindow);
         }
@@ -1974,9 +1997,22 @@ static BOOL FLEXingScoutViewIsBusinessControl(UIView *view) {
 /// 是否「独立于主界面」的开屏窗口：层级提升，或窗口类名本身带广告 / 开屏语义。
 /// 只用于决定能否放宽跳过词表（认 >>）。主窗口里 present 的开屏 VC 仍属主界面窗口，
 /// 不能放宽词表，否则首页箭头 / 更多符号又会被当成跳过按钮（虎扑误点的入口）。
+/// 2.3.86：窗口是否铺满屏幕（容差 85%）。用于把「提升层级 = 开屏广告窗口」收紧为
+/// 「提升层级且全屏」：不少 App 会用 elevated UIWindow 放悬浮球 / 浮窗 / 调试 HUD，
+/// 旧判据会把它们当成开屏上下文，记忆抢跑与钩子可能在这些常驻浮窗上误点。
+static BOOL FLEXingScoutWindowCoversScreen(UIWindow *window) {
+    if (!window) return NO;
+    CGSize screen = UIScreen.mainScreen.bounds.size;
+    if (screen.width <= 0 || screen.height <= 0) return YES;
+    CGSize b = window.bounds.size;
+    if (b.width <= 0 || b.height <= 0) return NO;
+    return b.width >= screen.width * 0.85 && b.height >= screen.height * 0.85;
+}
+
 static BOOL FLEXingScoutIsDedicatedLaunchAdWindow(UIWindow *window) {
     if (!window) return NO;
-    if (window.windowLevel > UIWindowLevelNormal + 0.5) return YES;
+    if (window.windowLevel > UIWindowLevelNormal + 0.5 &&
+        FLEXingScoutWindowCoversScreen(window)) return YES;
     NSString *wcls = NSStringFromClass(window.class) ?: @"";
     return FLEXingScoutIsAdRelatedClassName(wcls) ||
            FLEXingLaunchAdTerminatorClassLooksLaunch(wcls);
@@ -2382,7 +2418,8 @@ void FLEXingScoutValidateLaunchSkipPendingOnly(void) {
 static BOOL FLEXingScoutWindowLooksLikeLaunchWindowCheap(UIWindow *w) {
     if (!w || ![w isKindOfClass:UIWindow.class] || w.hidden || w.alpha <= 0.01) return NO;
     if (FLEXingScoutIsSystemOverlayWindow(w)) return NO;
-    if (w.windowLevel > UIWindowLevelNormal + 0.5) return YES;
+    if (w.windowLevel > UIWindowLevelNormal + 0.5 &&
+        FLEXingScoutWindowCoversScreen(w)) return YES;
     NSString *wc = NSStringFromClass(w.class) ?: @"";
     if (FLEXingScoutIsAdRelatedClassName(wc) ||
         FLEXingLaunchAdTerminatorClassLooksLaunch(wc)) return YES;
@@ -2625,7 +2662,7 @@ BOOL FLEXingScoutTryLearnedSkipTap(void) {
                     FLEXingScoutClassLooksLaunchRelated(hc)) { hitAdClass = YES; break; }
                 cursorHit = cursorHit.superview;
             }
-            BOOL winsAd = w.windowLevel > UIWindowLevelNormal + 0.5 ||
+            BOOL winsAd = FLEXingScoutIsLaunchAdWindow(w) ||
                           FLEXingScoutIsAdRelatedClassName(cls) ||
                           FLEXingScoutClassLooksLaunchRelated(cls);
             if (!skipWord && !(corner && (winsAd || hitAdClass))) {
@@ -2734,7 +2771,11 @@ static IMP gOrigDidMoveToWindow = NULL;
 // 2.3.81：基准 10 秒 + 广告仍存在时最多延长到 20 秒（watcher 33 轮后进入低频
 // 观察）；事件钩子与注入总闸同窗口，硬上限 20.5 秒后 watcher 必定 disarm。
 static BOOL FLEXingScoutHooksActive(void) {
-    return gFLEXingLaunchSkipArmed && !gFLEXingLaunchSkipFired &&
+    // 2.3.86：已成功跳过一次后钩子仍保持武装（直到 watcher 基准轮 / 硬上限 disarm）：
+    // 有些 App 同一次冷启动有多套开屏（先自家启动页 / 占位跳过，随后 SDK 开屏）。
+    // 旧实现一成功就还原 IMP，第二套开屏的「跳过」入窗时已无人处理，只能等倒计时。
+    // 重新武装由 TrySkipHookedViewNow 里的 hook.rearm 分支严格校验后触发。
+    return gFLEXingLaunchSkipArmed &&
            (FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipArmedAt) <= 20.5;
 }
 
@@ -3077,7 +3118,8 @@ static BOOL FLEXingScoutRunOCRFallbackPass(NSArray<UIWindow *> *windows) {
 /// 「跳过」文字不在开屏上下文，事件钩子绝不能点，否则会提前消耗掉唯一一次确认。
 static BOOL FLEXingScoutHookViewHasSplashContext(UIView *view, UIWindow *window) {
     if (!view || !window) return NO;
-    if (window.windowLevel > UIWindowLevelNormal + 0.5) return YES;
+    // 2.3.86：提升层级窗口也必须是全屏才算开屏窗口（见 WindowCoversScreen）。
+    if (FLEXingScoutIsLaunchAdWindow(window)) return YES;
     NSString *wcls = NSStringFromClass(window.class) ?: @"";
     if (FLEXingScoutIsAdRelatedClassName(wcls) ||
         FLEXingLaunchAdTerminatorClassLooksLaunch(wcls)) return YES;
@@ -3104,10 +3146,6 @@ static BOOL FLEXingScoutTrySkipHookedViewNow(UIView *view, NSString *text) {
     // 规则已经处置开屏：事件钩子不再叠加点击，交给下一次定时轮次收尾。
     if (FLEXingLaunchAdTerminatorRuleHasHandledLaunchAd()) return NO;
     if (view.hidden || view.alpha <= 0.01) return NO;
-    // 已确认广告消失、正在等 0.5 秒稳定复核：不再叠加触发。
-    if (gFLEXingPendingGoneSince > 0) return NO;
-    // 刚触发过（< 0.45s）：等上一击的退场动画 / 回调落定，别在动画上重复点。
-    if (FLEXingScoutPendingGraceActive()) return NO;
     NSString *cls = NSStringFromClass(view.class) ?: @"";
     if ([cls hasPrefix:@"FLEX"]) return NO;
     UIWindow *window = view.window;
@@ -3120,6 +3158,24 @@ static BOOL FLEXingScoutTrySkipHookedViewNow(UIView *view, NSString *text) {
         ? FLEXingScoutTextContainsAdSkipWord(text)
         : FLEXingScoutTextHasExplicitSkipWord(text);
     if (!skipWord && !(corner && FLEXingScoutTextMatchesAdSkip(text, YES))) return NO;
+    if (gFLEXingLaunchSkipFired) {
+        // 2.3.86：已成功跳过一次后，同一次冷启动里又出现新的开屏（多套启动广告 /
+        // 先占位跳过、后 SDK 开屏）。此前 fired 后钩子立即失效，第二套开屏只能等
+        // 倒计时结束。这里只在该控件仍是严格跳过词、仍处于开屏上下文且通过注入
+        // 总闸（独立全屏开屏窗口 / 主窗口里确认的整屏开屏容器）时，才重新武装
+        // pending 周期；正常首页没有确认开屏容器，总闸直接拒绝，不会乱点。
+        if (!skipWord ||
+            !FLEXingScoutInjectionScopeAllows(view, window, @"hook.rearm", YES)) return NO;
+        gFLEXingLaunchSkipFired = NO;
+        FLEXingScoutResetPendingCycle();
+        FLEXingTraceLaunch(@"adskip.rearm",
+            [NSString stringWithFormat:@"cls=%@ text=%@", cls, text]);
+    } else {
+        // 已确认广告消失、正在等 0.5 秒稳定复核：不再叠加触发。
+        if (gFLEXingPendingGoneSince > 0) return NO;
+        // 刚触发过（< 0.28s）：等上一击的退场动画 / 回调落定，别在动画上重复点。
+        if (FLEXingScoutPendingGraceActive()) return NO;
+    }
 
     // 同一帧内可能连续设置文字（倒计时刷新），限流到 20Hz。
     // 这里只取单调时钟的「差值」，systemUptime 作差值是正确的，无需换基准。
@@ -3221,8 +3277,9 @@ static void FLEXingScoutNotifyLaunchAdUIChanged(UIView *view) {
         // 记忆抢跑优先：固定跳过按钮的 App 在开屏窗口/跳过控件入窗的下一回合就点下去。
         if (FLEXingScoutTryLearnedSkipTap()) return;
         if (FLEXingScoutTrySkipVisibleLaunchAd()) {
+            // 2.3.86：不在这里立即 disarm；钩子保持到 watcher 基准轮 / 硬上限，
+            // 以便同一冷启动里后续再出现的开屏能通过 hook.rearm 被处理。
             FLEXingScoutMarkLaunchSkipFired();
-            FLEXingScoutDisarmLaunchSkipHooks();
             FLEXingTraceLaunch(@"adskip.hook.sweep", @"event-driven skip confirmed");
         }
     });
@@ -3461,6 +3518,36 @@ static NSArray<NSString *> *FLEXingScoutDirectSkipSelectors(void) {
     return list;
 }
 
+/// 2.3.86：选择器名是否是属性 / ivar 的 getter（而不是动作方法）。
+/// 沿继承链查同名 property 与 `_name` ivar；命中即视为 getter。
+static BOOL FLEXingScoutSelectorLooksLikeGetter(Class cls, NSString *name) {
+    if (!cls || name.length == 0) return NO;
+    const char *sel = name.UTF8String;
+    if (!sel) return NO;
+    NSString *ivarName = [@"_" stringByAppendingString:name];
+    const char *iv = ivarName.UTF8String;
+    Class c = cls;
+    NSInteger guard = 0;
+    while (c && guard++ < 6 && !FLEXingScoutClassIsRuntimeBase(c)) {
+        unsigned int pc = 0;
+        objc_property_t *props = class_copyPropertyList(c, &pc);
+        for (unsigned int i = 0; i < pc; i++) {
+            const char *pn = property_getName(props[i]);
+            if (pn && strcmp(pn, sel) == 0) { free(props); return YES; }
+        }
+        if (props) free(props);
+        unsigned int ic = 0;
+        Ivar *ivars = class_copyIvarList(c, &ic);
+        for (unsigned int i = 0; i < ic; i++) {
+            const char *in = ivar_getName(ivars[i]);
+            if (in && iv && strcmp(in, iv) == 0) { free(ivars); return YES; }
+        }
+        if (ivars) free(ivars);
+        c = class_getSuperclass(c);
+    }
+    return NO;
+}
+
 /// 第三方 SDK 的跳过 / 结束入口名字不固定：优量汇 GDTSplashSkipView 之类的自绘控件
 /// 既不叫 tapSkip 也不在固定白名单里。在「已确认的开屏窗口 / 整屏开屏容器」作用域内，
 /// 允许按方法名启发式补找零参的 skip / close / dismiss / end 方法。只沿继承链用
@@ -3469,6 +3556,10 @@ static NSArray<NSString *> *FLEXingScoutDirectSkipSelectors(void) {
 /// mode 0 = 仅零参；mode 1 = 仅 1 个对象参数（第三方 SDK 的点击 handler 常是
 /// -onSkipTapped:(id)sender / -handleSkipGesture:(UIGestureRecognizer *)g，
 /// 旧实现一律要求零参，把真实入口全过滤掉了）。
+/// 2.3.86：只接受 void 返回且不是属性 getter 的方法——`skipText` / `skipString` /
+/// `skipButton` 这类名字含 skip 的 getter 曾被当成跳过入口调用，直达通道每次都
+/// “触发成功”却毫无效果，还 break 掉整个窗口扫描，是 CSJSkipButton 这类
+/// “类名/属性带 skip 的 UIButton 跳过按钮”完全点不到的直接原因之一。
 static Method FLEXingScoutFindSdkSkipEntryMethodInMode(Class cls, NSInteger mode) {
     if (!cls) return NULL;
     NSArray<NSString *> *banned = FLEXingScoutBannedMethodTokens();
@@ -3490,6 +3581,12 @@ static Method FLEXingScoutFindSdkSkipEntryMethodInMode(Class cls, NSInteger mode
             NSString *name = NSStringFromSelector(method_getName(m)) ?: @"";
             NSString *low = name.lowercaseString;
             if (low.length == 0 || [low hasPrefix:@"set"] || [low hasPrefix:@"_"]) continue;
+            char ret[16] = {0};
+            method_getReturnType(m, ret, sizeof(ret));
+            if (ret[0] == '{' || ret[0] == '(' || ret[0] == '[') continue;  // 结构体返回 ABI 不兼容
+            // 2.3.86：启发式入口必须是 void 动作方法，且不能是属性 / ivar 的 getter。
+            if (ret[0] != 'v') continue;
+            if (FLEXingScoutSelectorLooksLikeGetter(cls, name)) continue;
             BOOL skipLike = [low containsString:@"skip"] || [low containsString:@"close"] ||
                             [low containsString:@"dismiss"] || [low containsString:@"timerend"] ||
                             [low containsString:@"splashend"] || [low containsString:@"stopad"] ||
@@ -3502,9 +3599,6 @@ static Method FLEXingScoutFindSdkSkipEntryMethodInMode(Class cls, NSInteger mode
                 if ([low containsString:t]) { bad = YES; break; }
             }
             if (bad) continue;
-            char ret[16] = {0};
-            method_getReturnType(m, ret, sizeof(ret));
-            if (ret[0] == '{' || ret[0] == '(' || ret[0] == '[') continue;  // 结构体返回 ABI 不兼容
             if (!best) best = m;
         }
         free(methods);
@@ -3839,6 +3933,19 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
         if (!fired && FLEXingScoutFireSkipGestureActions(sv)) {
             fired = YES;
             how = @"gesture.action";
+        }
+        // 2.3.86：通用 UIControl 跳过按钮（SDK 常见 UIButton / UIControl 子类，如
+        // CSJSkipButton）：按控件实际注册的 control event 直接触发 target-action，
+        // 不再等文案扫描 / OCR，也不受 touches 拦截影响。只对已验证处于开屏作用域
+        // 且被识别为跳过角色的视图生效（上面的注入总闸已放行）。
+        if (!fired && [sv isKindOfClass:UIControl.class] &&
+            ((UIControl *)sv).allTargets.count > 0) {
+            CGRect rect = [sv convertRect:sv.bounds toView:window];
+            CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+            if (FLEXingScoutTriggerSkipTargetAtPoint(sv, center)) {
+                fired = YES;
+                how = @"control.actions";
+            }
         }
         // 2.3.83：自绘触摸跳过控件（优量汇 UBiXSkipTextView / UBiXSkipView）：没有
         // UIControl、没有手势、也没有 skip/close 方法，只在 touchesBegan/Ended 里
