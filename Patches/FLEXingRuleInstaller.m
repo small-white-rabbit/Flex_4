@@ -98,6 +98,18 @@ static void FLEXingStartLaunchSkipWatcher(NSString *bundleID) {
             if (FLEXingScoutLaunchSkipDidFire()) return;
             FLEXingScoutTryLearnedSkipTap();
         });
+        // 2.3.85：开屏常在启动后 0.2~0.8s 才挂出。记忆抢跑此前只挂在 0.12s 与 0.3s
+        // 扫描网格上，窗口晚出现就会错过最近一拍、要等下一拍才点。这里在前 2 秒每
+        // 0.06s 做一次「仅记忆抢跑」轻量脉冲（不扫描、不识别；无记忆或已有 pending
+        // 时函数开头即返回），开屏一出现 60ms 内就能按记忆坐标点掉。
+        for (NSInteger tick = 1; tick <= 31; tick++) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.12 + tick * 0.06) * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (FLEXingScoutLaunchSkipDidFire()) return;
+                FLEXingScoutTryLearnedSkipTap();
+            });
+        }
         // 2.3.81：基准 33 轮；10 秒后若已确认开屏仍在屏上（广告延迟出现 /
         // 倒计时很长 / 跳过按钮晚出），进入 1 秒一次的低频延长观察，硬上限 20 秒。
         // 2.3.82：启动耗时通常 <10 秒，首轮提前到 0.15s（比 0.3s 早一拍命中开屏），

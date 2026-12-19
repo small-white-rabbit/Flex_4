@@ -2376,6 +2376,25 @@ void FLEXingScoutValidateLaunchSkipPendingOnly(void) {
 
 #pragma mark - 位置记忆抢跑（识别前的第一击）
 
+/// 2.3.85：廉价的「独立开屏广告窗口」判定（不遍历视图树）：提升层级 / 广告或开屏
+/// 类名 / 顶层 VC 为开屏类。供记忆抢跑上下文判定与入窗事件驱动的快速抢跳共用，
+/// 让纯图片 / 像素绘制的开屏（无可读文字）也能走记忆抢跑而不是被上下文判定挡掉。
+static BOOL FLEXingScoutWindowLooksLikeLaunchWindowCheap(UIWindow *w) {
+    if (!w || ![w isKindOfClass:UIWindow.class] || w.hidden || w.alpha <= 0.01) return NO;
+    if (FLEXingScoutIsSystemOverlayWindow(w)) return NO;
+    if (w.windowLevel > UIWindowLevelNormal + 0.5) return YES;
+    NSString *wc = NSStringFromClass(w.class) ?: @"";
+    if (FLEXingScoutIsAdRelatedClassName(wc) ||
+        FLEXingLaunchAdTerminatorClassLooksLaunch(wc)) return YES;
+    UIViewController *top = FLEXingScoutTopViewController(w.rootViewController);
+    if (top) {
+        NSString *tc = NSStringFromClass(top.class) ?: @"";
+        if (FLEXingScoutIsAdRelatedClassName(tc) ||
+            FLEXingLaunchAdTerminatorClassLooksLaunch(tc)) return YES;
+    }
+    return NO;
+}
+
 /// 轻量开屏广告上下文：只看窗口顶层少量视图的文本 + 是否有提升层级独立窗口。
 /// 目的不是识别跳过按钮，而是防止启动图 / App 首页阶段就按记忆坐标误点正常控件。
 static BOOL FLEXingScoutHasLaunchAdContext(void) {
@@ -2388,6 +2407,8 @@ static BOOL FLEXingScoutHasLaunchAdContext(void) {
         // 恒为 YES：记忆抢跑在开屏出现前就会拿首页右上角控件当跳过按钮点下去；
         // pending 的「广告上下文消失」补偿判据也永远不成立。
         if (FLEXingScoutIsSystemOverlayWindow(w)) continue;
+        // 2.3.85：独立开屏窗口本身就是上下文，不要求有可读文字（纯图片 / 像素开屏）。
+        if (FLEXingScoutWindowLooksLikeLaunchWindowCheap(w)) return YES;
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithArray:w.subviews];
         NSInteger visited = 0;
         while (stack.count > 0 && visited < 40) {
@@ -3170,6 +3191,43 @@ static void FLEXingScoutHookedButtonSetAttributedTitle(id self, SEL cmd, id titl
     }
 }
 
+/// 2.3.85：开屏窗口 / 视图「入窗」事件驱动的快速抢跳。
+/// 启动广告常在 App 启动后 0.2~0.8s 才创建并挂到窗口上；此前无论记忆抢跑还是
+/// 定时扫描都只挂在固定时间点（0.12s 与 0.3s 网格），恰好错过就要等下一拍，
+/// 表现就是「固定跳过按钮也要 0.3~0.5s 广告可见后才消失」。
+/// 这里在属于独立开屏窗口的视图入窗时（合并到下一主队列回合、限流 0.10s）：
+/// 先试记忆抢跑（零识别成本，固定按钮一出现就点），没有记忆或未命中再补一次
+/// 常规扫描。只在独立开屏窗口里触发；主窗口首页构建热路径一次判定即返回。
+/// 所有实际点击仍走注入总闸，重复/误触风险与原通道一致。
+static void FLEXingScoutNotifyLaunchAdUIChanged(UIView *view) {
+    if (!gFLEXingLaunchSkipArmed || gFLEXingLaunchSkipFired) return;
+    if (![view isKindOfClass:UIView.class] || !view.window) return;
+    NSTimeInterval elapsed = FLEXingProcessElapsedSinceLaunch() - gFLEXingLaunchSkipArmedAt;
+    if (elapsed < 0 || elapsed > 6.0) return;
+    // 只认独立开屏广告窗口（提升层级 / 广告或开屏类名 / 开屏顶层 VC），
+    // 首页普通视图入窗时这里毫秒级返回，不会拖慢启动。
+    if (!FLEXingScoutWindowLooksLikeLaunchWindowCheap(view.window)) return;
+    static BOOL sweepScheduled = NO;
+    static NSTimeInterval lastSweepAt = -10.0;
+    if (sweepScheduled) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now - lastSweepAt < 0.10) return;
+    sweepScheduled = YES;
+    lastSweepAt = now;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sweepScheduled = NO;
+        if (!gFLEXingLaunchSkipArmed || gFLEXingLaunchSkipFired) return;
+        if (gFLEXingPendingChannel.length > 0) return;   // 已有待验证的一击，不重复点
+        // 记忆抢跑优先：固定跳过按钮的 App 在开屏窗口/跳过控件入窗的下一回合就点下去。
+        if (FLEXingScoutTryLearnedSkipTap()) return;
+        if (FLEXingScoutTrySkipVisibleLaunchAd()) {
+            FLEXingScoutMarkLaunchSkipFired();
+            FLEXingScoutDisarmLaunchSkipHooks();
+            FLEXingTraceLaunch(@"adskip.hook.sweep", @"event-driven skip confirmed");
+        }
+    });
+}
+
 static void FLEXingScoutHookedDidMoveToWindow(id self, SEL cmd) {
     if (gOrigDidMoveToWindow) ((void (*)(id, SEL))gOrigDidMoveToWindow)(self, cmd);
     if (!gFLEXingLaunchSkipArmed) return;
@@ -3184,6 +3242,8 @@ static void FLEXingScoutHookedDidMoveToWindow(id self, SEL cmd) {
     if (text.length > 0 && FLEXingScoutTextContainsAdSkipWord(text)) {
         FLEXingScoutDeferHookedView(view);
     }
+    // 2.3.85：开屏窗口 / 跳过控件入窗即触发快速抢跳，不等 0.3s 扫描轮次。
+    FLEXingScoutNotifyLaunchAdUIChanged(view);
 }
 
 /// 用 libobjc 的 method_setImplementation 安装，不依赖 libsubstrate 的
