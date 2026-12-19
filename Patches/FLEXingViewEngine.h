@@ -15,11 +15,19 @@ typedef NS_ENUM(NSInteger, FLEXingViewApplyResult) {
     FLEXingViewApplyResultUnsupportedAction,// 阶段1不支持的动作
     FLEXingViewApplyResultConstraintShared, // 约束被共享，拒绝回收
     FLEXingViewApplyResultUnrecoverable,    // 不可恢复动作，需重启
+    FLEXingViewApplyResultProtectedTarget,  // 目标是页面根视图 / 系统转场容器，禁止隐藏类动作
 };
 
 @interface FLEXingViewEngine : NSObject
 
 + (instancetype)sharedEngine;
+
+/// 该视图是否属于「隐藏 / 透明 / 禁用交互 / 移除」的禁区：页面（UIViewController）根视图
+/// 与 UIKit 转场 / 容器视图（UITransitionView / UIDropShadowView / UILayoutContainerView /
+/// UINavigationTransitionView / UIViewControllerWrapperView / UIWindow）。
+/// 对它们做隐藏类动作不会让页面消失——承载它们的转场层仍停留在窗口最上层并吞掉全部触摸，
+/// 表现就是「画面还在但整页点不动」。规则引擎运行时与规则生成端都以此为准。
++ (BOOL)isProtectedInteractionContainer:(UIView *)view;
 
 /// 对指定视图应用 L2/L3 规则中的动作
 - (FLEXingViewApplyResult)applyRule:(FLEXingRule *)rule toView:(UIView *)view;

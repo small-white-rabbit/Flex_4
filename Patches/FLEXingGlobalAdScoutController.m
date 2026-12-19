@@ -1697,6 +1697,9 @@ static BOOL FLEXingScoutHasLaunchAdContext(void) {
             UIView *v = stack.lastObject;
             [stack removeLastObject];
             visited++;
+            // 被规则藏掉的信息流「广告」角标不能算开屏上下文（虎扑首页即有两处
+            // hidden=YES 的 HPUILabel「广告」）：否则记忆抢跑会在首页上按旧坐标点下去。
+            if (v.hidden || v.alpha <= 0.01) continue;
             NSString *t = FLEXingScoutTextFromView(v);
             if (t.length > 0 && (FLEXingScoutTextIsAdSignal(t) ||
                                  FLEXingScoutTextContainsAdSkipWord(t))) return YES;
@@ -2560,6 +2563,9 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
     BOOL splashWindow = adWindow || launchVC;
 
     CGSize wbSize = window.bounds.size;
+    // 主窗口（非广告窗口）里找到的「铺满整屏 + 广告/开屏语义」容器。找到后直达通道的
+    // 遍历范围只限它的子树：主窗口里同时挂着首页，不能拿整窗当候选池去调方法。
+    UIView *splashRoot = nil;
     if (!splashWindow && wbSize.width > 0 && wbSize.height > 0) {
         // 主窗口：只做 ≤3 层浅探测，找铺满窗口的广告 / 开屏容器。信息流横幅与卡片
         // 达不到 70% 窗口尺寸，不会把首页误判成开屏上下文而在首页上乱调方法。
@@ -2579,7 +2585,17 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
                 if (adLike) {
                     CGRect r = [v convertRect:v.bounds toView:window];
                     if (r.size.width >= wbSize.width * 0.70 &&
-                        r.size.height >= wbSize.height * 0.70) { splashWindow = YES; break; }
+                        r.size.height >= wbSize.height * 0.70) {
+                        // 必须是当前真正在最上层、能接到触摸的容器：被盖住 / 仅存在于
+                        // 层级里的旧广告容器不能把主窗口变成「可注入」。
+                        CGPoint mid = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+                        UIView *hit = [window hitTest:mid withEvent:nil];
+                        if (hit && (hit == v || [hit isDescendantOfView:v])) {
+                            splashWindow = YES;
+                            splashRoot = v;
+                            break;
+                        }
+                    }
                 }
             }
             if (d >= 3) continue;
@@ -2588,6 +2604,7 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
     }
     if (!splashWindow) return NO;
 
+    UIView *traversalRoot = splashRoot ?: window;
     NSMutableArray<UIView *> *skipViews = [NSMutableArray array];
     NSMutableArray *seeds = [NSMutableArray array];
     NSHashTable *seedSet = [NSHashTable weakObjectsHashTable];
@@ -2599,10 +2616,11 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
         seedBudget--;
     };
     addSeed(window);
+    addSeed(traversalRoot);
     if (window.rootViewController) addSeed(window.rootViewController);
     if (top) { addSeed(top); if (top.viewIfLoaded) addSeed(top.viewIfLoaded); }
 
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:traversalRoot];
     NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
     NSInteger budget = 3000;
     while (stack.count > 0 && budget-- > 0) {
@@ -2610,7 +2628,7 @@ static BOOL FLEXingScoutRunDirectSplashFunnel(UIWindow *window) {
         [stack removeLastObject];
         NSInteger depth = depths.lastObject.integerValue;
         [depths removeLastObject];
-        if (v != window && !v.hidden && v.alpha > 0.01) {
+        if (v != traversalRoot && !v.hidden && v.alpha > 0.01) {
             NSString *c = NSStringFromClass(v.class) ?: @"";
             BOOL role = FLEXingScoutLooksLikeSkipEntryClass(c);
             if (!role) {
@@ -2768,7 +2786,7 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         NSInteger budget = kLaunchSkipMaxNodesPerWindow;
         BOOL windowAdSignal = NO;   // 同窗口倒计时 / 广告标识 / 强转化 CTA
         BOOL countdownSeen = NO;    // 同窗口识别到可读倒计时（优先快进计时）
-        BOOL hasFullScreenAdOverlay = NO;   // 主窗口里铺满整屏的开屏容器
+        UIView *fullScreenAdOverlay = nil;  // 主窗口里「可见且在最上层」的整屏开屏容器
         NSMutableArray<UIView *> *candidates = [NSMutableArray array];
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
         NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
@@ -2783,6 +2801,12 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             [depths removeLastObject];
             budget--;
             totalNodes++;
+
+            // 隐藏 / 透明子树既接不到触摸，也不该贡献「当前有开屏广告」的文本证据：
+            // 虎扑首页信息流里有两条被规则藏掉的「广告」角标（HPUILabel hidden=YES），
+            // 旧实现照样读它们的文本，主窗口于是恒有广告文本信号，备用跳过的
+            // 上下文判据（adContext / OCR / 记忆抢跑）全部被抬高一级。
+            if (view != window && (view.hidden || view.alpha <= 0.01)) continue;
 
             NSString *className = NSStringFromClass(view.class) ?: @"";
             BOOL adClass = FLEXingScoutIsAdRelatedClassName(className) ||
@@ -2809,16 +2833,25 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
                     [candidates addObject:view];
             }
 
-            // 主窗口里也允许注入的唯一条件：存在「铺满整屏 + 带广告/跳过语义」的
-            // 开屏容器（国内 App 常把开屏直接盖在主 window 上）。信息流里的横幅
-            // 永远到不了这个尺寸，因此不会被当成开屏。
-            if (!hasFullScreenAdOverlay && view != window && (skipWord || corner || adClass)) {
+            // 主窗口里也允许注入的唯一条件：存在「当前可见 + 位于最上层 + 铺满整屏 +
+            // 带广告/跳过语义」的开屏容器（国内 App 常把开屏直接盖在主 window 上）。
+            // 旧实现只看尺寸与类名/文字，不对隐藏状态和层级做校验：被规则藏掉的旧开屏
+            // 容器、或者只挂在层级里的广告类视图也能把整个主窗口判成「可注入」，于是
+            // 同一窗口里首页右上角的业务按钮（虎扑首页频道菜单）被当成跳过按钮点下去，
+            // 弹出了「全部频道」面板。现在要求：可见 + 触摸命中点在它子树内（真正在最上层）。
+            if (!fullScreenAdOverlay && view != window &&
+                !view.hidden && view.alpha > 0.01 && view.window == window &&
+                (skipWord || corner || adClass)) {
                 CGRect inWindow = [view convertRect:view.bounds toView:window];
                 CGRect bounds = window.bounds;
                 if (bounds.size.width > 0 && bounds.size.height > 0 &&
                     inWindow.size.width >= bounds.size.width * 0.85 &&
                     inWindow.size.height >= bounds.size.height * 0.85) {
-                    hasFullScreenAdOverlay = YES;
+                    CGPoint center = CGPointMake(CGRectGetMidX(inWindow), CGRectGetMidY(inWindow));
+                    UIView *hit = [window hitTest:center withEvent:nil];
+                    if (hit && (hit == view || [hit isDescendantOfView:view])) {
+                        fullScreenAdOverlay = view;
+                    }
                 }
             }
 
@@ -2831,7 +2864,21 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
 
         // 主窗口 + 铺满整屏的开屏容器：补开注入。文件系统里没有更可靠的「这是开屏」
         // 信号，尺寸 + 广告/跳过语义已经是信息流横幅不可能满足的条件。
-        if (!mayInject && !scrollingNow && hasFullScreenAdOverlay) mayInject = YES;
+        if (!mayInject && !scrollingNow && fullScreenAdOverlay) mayInject = YES;
+
+        // 主窗口（非独立广告窗口 / 非提升层级窗口）里的注入只能落在开屏容器自己的子树内：
+        // 主窗口还同时挂着首页，旧实现以整窗为候选池，首页右上的频道菜单等小控件落在
+        // 「右上角」几何里就被当成跳过按钮触发（虎扑「全部频道」面板即由此被点开）。
+        if (!(elevatedWindow || adClassWindow) && fullScreenAdOverlay) {
+            NSMutableArray<UIView *> *scoped = [NSMutableArray array];
+            for (UIView *candidate in candidates) {
+                if (candidate == fullScreenAdOverlay ||
+                    [candidate isDescendantOfView:fullScreenAdOverlay]) {
+                    [scoped addObject:candidate];
+                }
+            }
+            candidates = scoped;
+        }
 
         // 阶段 2：上下文已完整。广告上下文 = 窗口文本信号 || 提升层级 || 广告类名窗口。
         // 先把候选按「最像跳过按钮」排序再试：显式跳过文案 > 关闭文案 > 可交互角落按钮
@@ -2839,7 +2886,8 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         // 旧实现按视图树顺序拿到第一个能触发的就 break：如果排在前面的候选是误判
         // （广告容器 / 装饰视图），每轮换族重试都停在它身上，真正的跳过按钮永远轮不到，
         // 10 秒窗口耗光后由广告自己 5 秒倒计时收尾 —— 就是「5 秒后自动进入」。
-        BOOL adContext = windowAdSignal || elevatedWindow || adClassWindow || hasFullScreenAdOverlay;
+        BOOL adContext = windowAdSignal || elevatedWindow || adClassWindow ||
+                         (fullScreenAdOverlay != nil);
         NSHashTable *failedViews = FLEXingScoutFailedTriggerViews();
         NSMutableArray<NSDictionary *> *ranked = [NSMutableArray array];
         NSInteger failedSkipped = 0;
@@ -2929,7 +2977,8 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
         BOOL terminatorReady = mayInject && adContext &&
             gFLEXingTerminatorAttempts < kFLEXingMaxTerminatorAttempts;
         BOOL ocrReady = mayInject &&
-            (windowAdSignal || elevatedWindow || adClassWindow || hasFullScreenAdOverlay || sawCorner);
+            (windowAdSignal || elevatedWindow || adClassWindow ||
+             fullScreenAdOverlay != nil || sawCorner);
 
         // 结束信号层（跳过计时 / 结束回调）：不占点击通道的 6 次预算。
         void (^runTerminator)(void) = ^{
@@ -2958,6 +3007,15 @@ BOOL FLEXingScoutTrySkipVisibleLaunchAd(void) {
             if (!FLEXingScoutOCRSkipPointInWindow(window, &ocrPoint)) return;
             textCandidates++;
             UIView *hit = [window hitTest:ocrPoint withEvent:nil] ?: window;
+            // 主窗口里的开屏容器：OCR 命中的坐标必须落在容器子树内，否则 OCR 把
+            // 首页上的普通文字误读成「跳过」时会把坐标点打在首页业务控件上。
+            if (!(elevatedWindow || adClassWindow) && fullScreenAdOverlay &&
+                !(hit == fullScreenAdOverlay || [hit isDescendantOfView:fullScreenAdOverlay])) {
+                FLEXingTraceLaunch(@"adskip.ocr.outside",
+                    [NSString stringWithFormat:@"cls=%@ @%.0f,%.0f",
+                     NSStringFromClass(hit.class) ?: @"?", ocrPoint.x, ocrPoint.y]);
+                return;
+            }
             FLEXingTraceLaunch(@"adskip.ocr.hit",
                 [NSString stringWithFormat:@"cls=%@ @%.0f,%.0f",
                  NSStringFromClass(hit.class) ?: @"?", ocrPoint.x, ocrPoint.y]);
@@ -7595,10 +7653,37 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
                      onClose:NO];
 }
 
+/// 通用结构类：这类类名本身没有广告语义，用「祖先签名 + 同类序号」做精准定位时，
+/// 结构签名会被之后同位置出现的任意页面复用（虎扑「隐藏 UIView（仅此处）」命中
+/// 「全部频道」弹层根视图 → 整页触控失效）。全局清扫绝不为它们生成 L2 规则。
+static BOOL FLEXingScoutClassIsGenericStructural(NSString *className) {
+    if (className.length == 0) return NO;
+    static NSSet<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = [NSSet setWithArray:@[@"UIView", @"UIWindow", @"UIControl", @"UIButton",
+                                      @"UILabel", @"UIImageView", @"UIScrollView", @"UITableView",
+                                      @"UICollectionView", @"UIStackView", @"UIApplication"]];
+    });
+    return [names containsObject:className];
+}
+
 /// 按分档动作构造一条 L2 规则，并写入特征指纹（版本 / 置信度 / 命中理由 / 广告类型）。
 - (FLEXingRule *)_draftRuleForGroup:(FLEXingGlobalAdGroup *)group bundleID:(NSString *)bundleID {
     // 混合内容宿主不得生成整类规则；只有确实定位到单一结构锚点才允许精准规则。
     if (group.broadHost && !group.preciseTarget) return nil;
+    // 规则生成端禁区：
+    // ① 通用结构类（UIView 等）不做类级规则——引擎不收系统类，落盘也装不上；
+    // ② 锚点是「页面根视图 / 系统转场容器」时不落盘：通用结构类会跨页面复用结构签名
+    //    （虎扑「隐藏 UIView（仅此处）」命中后来弹出的「全部频道」弹层根视图），
+    //    精准规则隐藏的是承载整页交互的容器本身。运行时 FLEXingViewEngine 还有同口径
+    //    兜底，两条防线互不替代。
+    UIView *structuralAnchor = group.views.firstObject;
+    BOOL structuralTarget = structuralAnchor &&
+        [FLEXingViewEngine isProtectedInteractionContainer:structuralAnchor];
+    if (FLEXingScoutClassIsGenericStructural(group.className) &&
+        (!group.preciseTarget || structuralTarget || !structuralAnchor)) return nil;
+    if (structuralTarget && group.preciseTarget) return nil;
     FLEXingRule *rule = [FLEXingRule newLocalRuleForBundle:bundleID];
     rule.layer = FLEXingRuleLayerL2;
     rule.className = group.className;

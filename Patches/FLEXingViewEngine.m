@@ -14,6 +14,9 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+/// 结构容器判定定义在文件后半段，类级 layoutSubviews 钩子（前半段）也要用。
+static BOOL FLEXingIsStructuralInteractionView(UIView *view);
+
 /// 记录某个视图已经应用过哪些规则，避免重复触发（例如 removeFromSuperview 后重插）
 static const void *kFLEXingAppliedRuleUUIDsKey = &kFLEXingAppliedRuleUUIDsKey;
 
@@ -350,6 +353,9 @@ static void FLEXingPersistentHideLayoutSubviews(id self, SEL _cmd) {
     if (!matched) return;
     if ([self isKindOfClass:[UIView class]]) {
         UIView *view = (UIView *)self;
+        // 类级钩子按类名命中全部实例：万一命中的是某个页面的根视图 / 转场容器，
+        // 隐藏它同样会留下吞触摸的隐形遮罩（同 _applyRuleCore 的结构容器保护）。
+        if (FLEXingIsStructuralInteractionView(view)) return;
         if (!view.hidden) FLEXingApplyRuleHidden(view);
         // 约束变更不放在 layoutSubviews 内部做，避免触发二次布局；下一轮主循环回收占位。
         // 合并同一实例在 block 执行前的所有重复排队：判定语义完全不变（每次布局后
@@ -448,6 +454,34 @@ static BOOL FLEXingViewIsViewControllerRoot(UIView *view) {
     if (![next isKindOfClass:[UIViewController class]]) return NO;
     return [(UIViewController *)next view] == view;
 }
+
+/// 隐藏 / 透明 / 禁用交互 / 移除的禁区：页面根视图与 UIKit 转场 / 容器视图。
+/// 真实案例（虎扑 8.2.70）：一条选中开屏容器生成的「隐藏 UIView（仅此处）」规则
+/// （ancestorSignature=UITransitionView>HPNativeWebWindow, sameClassIndex=0）在之后
+/// 命中了「全部频道」弹层 HCClassicNavigationSortViewController 的根视图（也是普通 UIView、
+/// 同样是 UITransitionView 的第 0 个 UIView 子视图）。根视图被 hidden 后弹层内容不可见，
+/// 但承载它的 UITransitionView 仍在窗口最上层、参与 hitTest 并吞掉全部触摸 ——
+/// 屏幕看起来停在首页，实际点哪里都没反应，只有独立窗口的 FLEX 面板还能唤出。
+/// 因此这类结构视图永远不允许被 L2 隐藏类动作命中。
+static BOOL FLEXingIsStructuralInteractionView(UIView *view) {
+    if (!view) return YES;
+    if ([view isKindOfClass:[UIWindow class]]) return YES;
+    static NSArray<NSString *> *containerNames;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        containerNames = @[@"UITransitionView", @"UIDropShadowView", @"UILayoutContainerView",
+                           @"UINavigationTransitionView", @"UIViewControllerWrapperView"];
+    });
+    NSString *name = NSStringFromClass(view.class) ?: @"";
+    if ([containerNames containsObject:name]) return YES;
+    for (NSString *containerName in containerNames) {
+        Class cls = NSClassFromString(containerName);
+        if (cls && [view isKindOfClass:cls]) return YES;
+    }
+    if (FLEXingViewIsViewControllerRoot(view)) return YES;
+    return NO;
+}
+
 
 /// 父容器是否只是这块广告的"专用槽位"：
 /// 只有一个子视图，且不是框架容器 / VC 根视图 / cell 的内容容器。
@@ -726,6 +760,10 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
     return e;
 }
 
++ (BOOL)isProtectedInteractionContainer:(UIView *)view {
+    return FLEXingIsStructuralInteractionView(view);
+}
+
 + (void)collapseSpaceForView:(UIView *)view {
     if (!view) return;
     void (^work)(void) = ^{
@@ -823,12 +861,37 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 - (FLEXingViewApplyResult)_applyRuleCore:(FLEXingRule *)rule toView:(UIView *)view {
     if (!view) return FLEXingViewApplyResultViewNil;
 
+    // 【结构容器保护】页面根视图 / 系统转场容器绝不能被隐藏 / 透明 / 禁用交互 / 移除：
+    // 隐藏根视图只会让页面内容不可见，承载它的转场层（UITransitionView 等）仍在窗口
+    // 最上层并吞掉全部触摸，整页变成「点不动的隐形遮罩」。只看作用在视图上的动作，
+    // 不改写、不停用旧规则（规则兼容第一）：命中禁区时仅拒绝本次应用并记 trace。
+    // 唯一例外：类级持久隐藏（preciseTargeting=NO，按整个类名安装 layoutSubviews 钩子）
+    // —— 开屏宿主整页隐藏走这条路径，且系统类已在 _installPersistentHiddenForView 拒绝。
+    BOOL hidingAction = (rule.action == FLEXingRuleActionHidden ||
+                         rule.action == FLEXingRuleActionAlphaZero ||
+                         rule.action == FLEXingRuleActionDisableInteraction ||
+                         rule.action == FLEXingRuleActionRemoveFromSuperview ||
+                         rule.action == FLEXingRuleActionPersistentHidden);
+    if (hidingAction && FLEXingIsStructuralInteractionView(view)) {
+        BOOL classLevelPersistentHide =
+            (rule.action == FLEXingRuleActionPersistentHidden && !rule.preciseTargeting);
+        if (!classLevelPersistentHide) {
+            FLEXingTraceLaunch(@"rule.guard.structural",
+                [NSString stringWithFormat:@"class=%@ action=%ld precise=%d rule=%@",
+                 NSStringFromClass(view.class) ?: @"?", (long)rule.action,
+                 rule.preciseTargeting ? 1 : 0, rule.name ?: rule.ruleUUID ?: @""]);
+            return FLEXingViewApplyResultProtectedTarget;
+        }
+    }
+
     switch (rule.action) {
 
         // ── L2 ────────────────────────────────────────────────────────────────
 
         case FLEXingRuleActionHidden: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                // 异步入队后视图可能才挂到 VC 上成为页面根视图：入队后再核一次禁区。
+                if (FLEXingIsStructuralInteractionView(view)) return;
                 FLEXingApplyRuleHidden(view);
                 // 开屏复核用：被规则藏掉 ≠ 广告结束（App 可能仍在等倒计时）。
                 FLEXingLaunchAdTerminatorMarkViewHiddenByRule(view);
@@ -868,6 +931,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionAlphaZero: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (FLEXingIsStructuralInteractionView(view)) return;
                 if (!objc_getAssociatedObject(view, kFLEXingRuleOriginalAlphaKey)) {
                     objc_setAssociatedObject(view, kFLEXingRuleOriginalAlphaKey, @(view.alpha),
                                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -887,6 +951,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionDisableInteraction: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (FLEXingIsStructuralInteractionView(view)) return;
                 if (!objc_getAssociatedObject(view, kFLEXingRuleOriginalInteractionKey)) {
                     objc_setAssociatedObject(view, kFLEXingRuleOriginalInteractionKey,
                                              @(view.userInteractionEnabled),
@@ -900,6 +965,7 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
 
         case FLEXingRuleActionRemoveFromSuperview: {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (FLEXingIsStructuralInteractionView(view)) return;
                 FLEXingLaunchAdTerminatorMarkViewHiddenByRule(view);
                 [view removeFromSuperview];
             });
@@ -1551,8 +1617,11 @@ static void FLEXingRestoreCollapsedSpace(UIView *view) {
                     className, rule.ruleUUID ?: @"", exception.reason ?: @""]);
             continue;
         }
+        // ProtectedTarget 也记为「已处理」：结构容器不会中途变成普通视图，
+        // 每轮 didMoveToSuperview 重复撞闸只会刷 trace，没有任何收益。
         if (result == FLEXingViewApplyResultSuccess ||
-            result == FLEXingViewApplyResultUnrecoverable) {
+            result == FLEXingViewApplyResultUnrecoverable ||
+            result == FLEXingViewApplyResultProtectedTarget) {
             if (!appliedUUIDs) {
                 appliedUUIDs = [NSMutableSet set];
                 objc_setAssociatedObject(view, kFLEXingAppliedRuleUUIDsKey,

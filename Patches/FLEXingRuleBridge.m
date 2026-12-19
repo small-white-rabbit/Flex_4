@@ -1577,6 +1577,22 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
 - (void)_commitQuickRule:(FLEXingRule *)rule sourceView:(UIView *)view host:(UIViewController *)host {
     if (!rule) return;
+
+    // 结构容器保护：页面根视图 / 系统转场容器绝不能被落盘成隐藏 / 透明 / 禁用交互 / 移除规则。
+    // 这类规则当场看不出问题（页面此刻被藏掉了），但结构签名（如 UITransitionView>Window +
+    // 同类序号 0）会被之后任意同位置的普通 UIView 模态页根视图复用 —— 根视图被藏、转场层
+    // 仍在最上层吞触摸，整页从此点不动。引擎侧还有运行时兜底，这里在创建时就直接拦住。
+    BOOL structuralAction = (rule.action == FLEXingRuleActionHidden ||
+                             rule.action == FLEXingRuleActionAlphaZero ||
+                             rule.action == FLEXingRuleActionDisableInteraction ||
+                             rule.action == FLEXingRuleActionRemoveFromSuperview ||
+                             rule.action == FLEXingRuleActionPersistentHidden);
+    if (view && structuralAction && [FLEXingViewEngine isProtectedInteractionContainer:view]) {
+        [self _showAlert:@"当前选中的是页面根视图或系统转场容器：隐藏 / 透明 / 禁用交互 / 移除会让整页内容不可见或完全点不动。\n\n请改用视图选择器选中广告元素本身（不要选页面容器或承载页面的大 UIView）。"
+                    host:host];
+        return;
+    }
+
     rule.enabled = YES;
 
     if (rule.name.length == 0) {
@@ -1643,6 +1659,23 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
                  reclaimView:(UIView *)reclaimView
                         host:(UIViewController *)host {
     if (rules.count == 0) return;
+
+    // 结构容器保护（同 _commitQuickRule）：组合里的 L2 隐藏类动作同样不得落在页面根视图 /
+    // 系统转场容器上，否则会把整页变成不可点击的隐形遮罩。
+    if (view && [FLEXingViewEngine isProtectedInteractionContainer:view]) {
+        for (FLEXingRule *rule in rules) {
+            if (rule.layer != FLEXingRuleLayerL2) continue;
+            if (rule.action == FLEXingRuleActionHidden ||
+                rule.action == FLEXingRuleActionAlphaZero ||
+                rule.action == FLEXingRuleActionDisableInteraction ||
+                rule.action == FLEXingRuleActionRemoveFromSuperview ||
+                rule.action == FLEXingRuleActionPersistentHidden) {
+                [self _showAlert:@"当前选中的是页面根视图或系统转场容器：隐藏 / 透明 / 禁用交互 / 移除会让整页内容不可见或完全点不动。\n\n请改用视图选择器选中广告元素本身（不要选页面容器或承载页面的大 UIView）。"
+                            host:host];
+                return;
+            }
+        }
+    }
 
     NSString *bundleID = rules.firstObject.bundleIdentifier
         ?: (NSBundle.mainBundle.bundleIdentifier ?: @"");
@@ -1760,6 +1793,13 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
 
     for (UIView *view in views) {
         if (!view) { skippedCount++; continue; }
+        // 页面根视图 / 系统转场容器不参与批量隐藏类规则（理由见 _commitQuickRule）。
+        if ((action == FLEXingRuleActionHidden || action == FLEXingRuleActionAlphaZero ||
+             action == FLEXingRuleActionDisableInteraction) &&
+            [FLEXingViewEngine isProtectedInteractionContainer:view]) {
+            skippedCount++;
+            continue;
+        }
 
         // 祖先也被选中时，子元素规则是冗余的（祖先隐藏/移除后子元素自然消失）。
         BOOL ancestorSelected = NO;
