@@ -15,7 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) UILabel *actionLabel;
 
 /// 第二行：值类型 + 目标。单行显示，超出宽度时自动匀速往返滚动。
-- (void)setTargetText:(nullable NSString *)text;
+/// dotColor 为行首左侧的返回值类型色点颜色（与 Explorer 方法列表色点一致），nil 隐藏。
+- (void)setTargetText:(nullable NSString *)text dotColor:(nullable UIColor *)dotColor;
 
 + (CGFloat)rowHeight;
 

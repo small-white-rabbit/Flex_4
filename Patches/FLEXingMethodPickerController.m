@@ -1020,7 +1020,9 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     __weak typeof(self) weak = self;
     methodVC.onSaved = ^(FLEXingRule *rule) {
         if (weak.onSaved) weak.onSaved(rule);
-        [weak dismissViewControllerAnimated:YES completion:nil];
+        // 保存后只退回搜索列表（当前导航栈根页），不关闭整个选取弹窗：
+        // 用户可以继续挑选其它方法，目标 App 的规则列表已在回调里刷新。
+        [weak.navigationController popToRootViewControllerAnimated:YES];
     };
     [self.navigationController pushViewController:methodVC animated:YES];
 }
@@ -1051,7 +1053,8 @@ static UIView *FLEXingPickerLegendFooter(CGFloat width) {
     __weak typeof(self) weak = self;
     confirm.onSaved = ^(FLEXingRule *rule) {
         if (weak.onSaved) weak.onSaved(rule);
-        [weak dismissViewControllerAnimated:YES completion:nil];
+        // 保存后只退回搜索列表，不关闭整个选取弹窗。
+        [weak.navigationController popToRootViewControllerAnimated:YES];
     };
     [self.navigationController pushViewController:confirm animated:YES];
 }
@@ -2106,8 +2109,13 @@ static NSString *FLEXingQCHookType(NSString *token) {
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
 #endif
 
-    if (self.onSaved) self.onSaved(_draft);
-    // onSaved 里会 dismiss 整个 nav，不需要再 pop
+    if (self.onSaved) {
+        // 回调里负责退回搜索列表 / 关闭弹窗
+        self.onSaved(_draft);
+    } else {
+        // 没有外部回调（如从完整方法列表兜底入口进入）时至少退回上一页，避免停在详情页。
+        [self.navigationController popViewControllerAnimated:YES];
+    }
 }
 
 // ─── 工具 ─────────────────────────────────────────────────────────────────────

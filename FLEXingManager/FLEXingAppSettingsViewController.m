@@ -1129,7 +1129,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         if (self.rules.count == 0) {
             ruleCell.nameLabel.text = @"暂无规则";
             ruleCell.nameLabel.textColor = UIColor.secondaryLabelColor;
-            [ruleCell setTargetText:nil];
+            [ruleCell setTargetText:nil dotColor:nil];
             ruleCell.actionLabel.text = @"在目标 App 内选取元素后会自动同步到这里";
             return cell;
         }
@@ -1194,7 +1194,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     }
     [thirdParts addObject:layerTag];
     if (status.length > 0) [thirdParts addObject:status];
-    [ruleCell setTargetText:secondLine];
+    [ruleCell setTargetText:secondLine dotColor:FLEXingRuleValueTypeDotColor(displayType)];
     ruleCell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
     ruleCell.actionLabel.textColor = versionReview
         ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;

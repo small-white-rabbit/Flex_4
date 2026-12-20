@@ -384,7 +384,7 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     if (self.rules.count == 0) {
         cell.nameLabel.text = @"暂无规则";
         cell.nameLabel.textColor = UIColor.secondaryLabelColor;
-        [cell setTargetText:nil];
+        [cell setTargetText:nil dotColor:nil];
         cell.actionLabel.text = @"点击右上角 + 快速新建";
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
@@ -441,7 +441,7 @@ static NSArray<NSString *> *FLEXingEditorLearnedFilterKeys(NSString *bundleID) {
     }
     [thirdParts addObject:layerTag];
     if (status.length > 0) [thirdParts addObject:status];
-    [cell setTargetText:secondLine];
+    [cell setTargetText:secondLine dotColor:FLEXingRuleValueTypeDotColor(displayType)];
     cell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
 
     // 颜色：置顶橙色 + 浅橙底；已安装正常色，禁用灰，错误红

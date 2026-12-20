@@ -109,6 +109,7 @@
 
 @implementation FLEXingRuleDisplayCell {
     FLEXingMarqueeView *_targetView;
+    UIView *_targetDot;
 }
 
 + (CGFloat)rowHeight {
@@ -128,6 +129,11 @@
         _targetView.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
         _targetView.textColor = UIColor.secondaryLabelColor;
 
+        // 返回值类型色点：放在左侧留白里，不挤占现有三行文字排版。
+        _targetDot = [[UIView alloc] init];
+        _targetDot.hidden = YES;
+        _targetDot.layer.cornerRadius = 4.0;
+
         _actionLabel = [[UILabel alloc] init];
         _actionLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
         _actionLabel.textColor = UIColor.secondaryLabelColor;
@@ -137,17 +143,22 @@
         [self.contentView addSubview:_nameLabel];
         [self.contentView addSubview:_targetView];
         [self.contentView addSubview:_actionLabel];
+        [self.contentView addSubview:_targetDot];
     }
     return self;
 }
 
-- (void)setTargetText:(NSString *)text {
+- (void)setTargetText:(NSString *)text dotColor:(UIColor *)dotColor {
     _targetView.text = text ?: @"";
+    _targetDot.backgroundColor = dotColor;
+    _targetDot.hidden = (dotColor == nil);
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
     [_targetView stopMarquee];
+    _targetDot.backgroundColor = nil;
+    _targetDot.hidden = YES;
     _nameLabel.textColor = UIColor.labelColor;
     _actionLabel.textColor = UIColor.secondaryLabelColor;
 }
@@ -163,6 +174,8 @@
     _nameLabel.frame = CGRectMake(leading, 7.0, contentWidth, 20.0);
     _targetView.frame = CGRectMake(leading, 29.0, contentWidth, 16.0);
     _actionLabel.frame = CGRectMake(leading, 47.0, contentWidth, 16.0);
+    // 色点与第二行垂直居中对齐，位于 leading 左侧留白，不影响文字布局。
+    _targetDot.frame = CGRectMake(4.0, 33.0, 8.0, 8.0);
 }
 
 @end

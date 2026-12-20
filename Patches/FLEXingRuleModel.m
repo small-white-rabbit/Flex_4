@@ -1198,6 +1198,23 @@ NSString *FLEXingRuleValueTypeShortName(FLEXingRuleValueType type) {
     }
 }
 
+UIColor *FLEXingRuleValueTypeDotColor(FLEXingRuleValueType type) {
+    FLEXingReturnGroup group = FLEXingReturnGroupUnknown;
+    switch (type) {
+        case FLEXingRuleValueTypeVoid:     group = FLEXingReturnGroupVoid;    break;
+        case FLEXingRuleValueTypeObject:   group = FLEXingReturnGroupObject;  break;
+        case FLEXingRuleValueTypeBoolean:  group = FLEXingReturnGroupBool;    break;
+        case FLEXingRuleValueTypeInteger:  group = FLEXingReturnGroupInteger; break;
+        case FLEXingRuleValueTypeFloating: group = FLEXingReturnGroupFloat;   break;
+        case FLEXingRuleValueTypeString:   group = FLEXingReturnGroupObject;  break;
+        case FLEXingRuleValueTypeNull:     group = FLEXingReturnGroupVoid;    break;
+        case FLEXingRuleValueTypeClass:    group = FLEXingReturnGroupPointer; break;
+        case FLEXingRuleValueTypeCGRect:   group = FLEXingReturnGroupStruct;  break;
+        default:                           group = FLEXingReturnGroupUnknown; break;
+    }
+    return [FLEXingTypeEncoding colorForReturnGroup:group];
+}
+
 NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type) {
     switch (type) {
         case FLEXingRuleValueTypeVoid:     return @"";

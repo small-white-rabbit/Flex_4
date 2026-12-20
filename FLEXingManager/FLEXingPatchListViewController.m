@@ -2622,7 +2622,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     [thirdParts addObject:FLEXingRuleLayerShortName(rule.layer)];
     if (statusText.length > 0) [thirdParts addObject:statusText];
 
-    [cell setTargetText:secondLine];
+    [cell setTargetText:secondLine dotColor:FLEXingRuleValueTypeDotColor(displayType)];
     cell.actionLabel.text = [thirdParts componentsJoinedByString:@" · "];
     cell.actionLabel.textColor = failed ? UIColor.systemRedColor
         : (waiting ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor);
