@@ -18,6 +18,15 @@
 static NSString * const FLEXingAppNameKey = @"name";
 static NSString * const FLEXingAppBundleIDKey = @"bundleIdentifier";
 
+/// 规则是否为 BOOL 值类型：优先用已存的 valueType，旧规则退回按 typeEncoding 推断。
+static BOOL FLEXingRuleIsBooleanValueRule(FLEXingRule *rule) {
+    FLEXingRuleValueType type = rule.valueType;
+    if (type == FLEXingRuleValueTypeVoid && rule.typeEncoding.length > 0) {
+        type = FLEXingRuleValueTypeForTypeEncoding(rule.typeEncoding);
+    }
+    return type == FLEXingRuleValueTypeBoolean;
+}
+
 /// 目标 App 当前版本（LSApplicationProxy 私有接口）。取不到返回 nil：
 /// 这种情况整页不标「版本待复核」，避免把「读不到版本」误判成「App 已升级」。
 static NSString *FLEXingTargetAppShortVersion(NSString *bundleIdentifier) {
@@ -831,7 +840,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<FLEXingRule *> *targets = [self selectedRules];
     if (targets.count == 0) return;
 
-    NSArray<NSArray *> *options = @[
+    NSMutableArray<NSArray *> *options = [NSMutableArray arrayWithArray:@[
         @[@(FLEXingRuleActionHidden),              @"隐藏元素（自动回收空白）",     @(FLEXingRuleLayerL2)],
         @[@(FLEXingRuleActionAlphaZero),           @"透明并禁用交互",              @(FLEXingRuleLayerL2)],
         @[@(FLEXingRuleActionDisableInteraction),  @"禁用元素交互",               @(FLEXingRuleLayerL2)],
@@ -840,11 +849,35 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         @[@(FLEXingRuleActionReturnValue),         @"覆盖返回值（L1）",           @(FLEXingRuleLayerL1)],
         @[@(FLEXingRuleActionSetArgument),         @"修改参数（L1）",             @(FLEXingRuleLayerL1)],
         @[@(FLEXingRuleActionCallOrigThenOverride),@"调用后覆盖（L1）",           @(FLEXingRuleLayerL1)],
-    ];
+    ]];
+
+    // 选中的规则里有 BOOL 值类型时，提供批量改成 NO / YES 的快捷动作。
+    NSUInteger boolEligible = 0;
+    for (FLEXingRule *rule in targets) {
+        if (rule.layer == FLEXingRuleLayerL1 && FLEXingRuleIsBooleanValueRule(rule)) {
+            boolEligible++;
+        }
+    }
+    if (boolEligible > 0) {
+        NSUInteger insertIndex = options.count;
+        for (NSUInteger i = 0; i < options.count; i++) {
+            if ([options[i][0] integerValue] == FLEXingRuleActionReturnValue) {
+                insertIndex = i + 1;
+                break;
+            }
+        }
+        NSArray<NSArray *> *boolOptions = @[
+            @[@(FLEXingRuleActionReturnValue), @"覆盖返回值为 NO（BOOL）",  @(FLEXingRuleLayerL1), @"NO"],
+            @[@(FLEXingRuleActionReturnValue), @"覆盖返回值为 YES（BOOL）", @(FLEXingRuleLayerL1), @"YES"],
+        ];
+        [options insertObjects:boolOptions
+                     atIndexes:[NSIndexSet indexSetWithIndexesInRange:
+                                NSMakeRange(insertIndex, boolOptions.count)]];
+    }
 
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:@"批量设置动作（%lu 条）", (unsigned long)targets.count]
-                         message:@"不兼容当前规则 layer 的动作将自动跳过"
+                         message:@"不兼容当前规则 layer / 值类型的动作将自动跳过"
                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     __weak typeof(self) weakSelf = self;
@@ -852,9 +885,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         FLEXingRuleAction newAction = (FLEXingRuleAction)[option[0] integerValue];
         NSString *title = option[1];
         FLEXingRuleLayer requiredLayer = (FLEXingRuleLayer)[option[2] integerValue];
+        NSString *boolLiteral = option.count > 3 ? option[3] : nil;
 
         NSUInteger eligible = 0;
-        for (FLEXingRule *rule in targets) if (rule.layer == requiredLayer) eligible++;
+        for (FLEXingRule *rule in targets) {
+            if (rule.layer != requiredLayer) continue;
+            if (boolLiteral.length > 0 && !FLEXingRuleIsBooleanValueRule(rule)) continue;
+            eligible++;
+        }
         NSString *fullTitle = eligible == targets.count
             ? title
             : [NSString stringWithFormat:@"%@ · 仅 %lu/%lu 条兼容", title,
@@ -864,7 +902,13 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
                                                  style:UIAlertActionStyleDefault
                                                handler:^(UIAlertAction *a) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            [strongSelf applyBatchAction:newAction requiredLayer:requiredLayer toRules:targets];
+            if (boolLiteral.length > 0) {
+                [strongSelf applyBatchBoolReturnValue:boolLiteral
+                                        requiredLayer:requiredLayer
+                                              toRules:targets];
+            } else {
+                [strongSelf applyBatchAction:newAction requiredLayer:requiredLayer toRules:targets];
+            }
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -899,6 +943,43 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         FLEXingRuleActionDisplayName(newAction)];
     if (skipped > 0) {
         [message appendFormat:@"\n\n跳过 %lu 条：动作与规则层级不兼容。", (unsigned long)skipped];
+    }
+    if (error) [message appendFormat:@"\n\n保存失败：%@", error.localizedDescription];
+    [self showAlertWithTitle:@"批量修改完成" message:message];
+}
+
+/// 批量把 BOOL 规则改成「覆盖返回值 = NO / YES」。
+- (void)applyBatchBoolReturnValue:(NSString *)literal
+                    requiredLayer:(FLEXingRuleLayer)requiredLayer
+                          toRules:(NSArray<FLEXingRule *> *)rules {
+    NSUInteger applied = 0, skipped = 0;
+    NSMutableArray<FLEXingRule *> *changed = [NSMutableArray array];
+    FLEXingRuleStore *store = [FLEXingRuleStore sharedStore];
+    for (FLEXingRule *rule in rules) {
+        FLEXingRule *current = [store localRuleWithUUID:rule.ruleUUID];
+        if (!current) continue;
+        if (current.layer != requiredLayer || !FLEXingRuleIsBooleanValueRule(current)) {
+            skipped++;
+            continue;
+        }
+        current.action = FLEXingRuleActionReturnValue;
+        current.valueType = FLEXingRuleValueTypeBoolean;
+        current.value = literal;
+        [changed addObject:current];
+        applied++;
+    }
+
+    NSError *error = nil;
+    if (changed.count > 0) {
+        [store saveLocalRulesMerged:changed error:&error];
+    }
+    [self exitSelectMode];
+    [self reloadRules];
+
+    NSMutableString *message = [NSMutableString stringWithFormat:
+        @"已将 %lu 条 BOOL 规则设为「覆盖返回值 = %@」。", (unsigned long)applied, literal];
+    if (skipped > 0) {
+        [message appendFormat:@"\n\n跳过 %lu 条：不是 L1 方法规则或不是 BOOL 值类型。", (unsigned long)skipped];
     }
     if (error) [message appendFormat:@"\n\n保存失败：%@", error.localizedDescription];
     [self showAlertWithTitle:@"批量修改完成" message:message];

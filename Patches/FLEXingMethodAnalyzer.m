@@ -145,6 +145,90 @@ static NSSet<NSString *> *FLEXingShowIntentTokens(void) {
     return set;
 }
 
+/// BOOL 返回建议：名字表示「已隐藏 / 已禁用 / 已关闭 / 已跳过」→ 返回 YES，
+/// 才能让上层判断「广告已经不可见/不可用」。
+static NSSet<NSString *> *FLEXingBooleanHideTokens(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+            @"hide", @"hides", @"hiding", @"hidden", @"hid",
+            @"block", @"blocks", @"blocking", @"blocked",
+            @"disable", @"disables", @"disabling", @"disabled",
+            @"close", @"closes", @"closing", @"closed",
+            @"dismiss", @"dismisses", @"dismissing", @"dismissed",
+            @"remove", @"removes", @"removing", @"removed",
+            @"skip", @"skips", @"skipping", @"skipped",
+            @"invisible", @"gone", @"deny", @"denies", @"denied",
+            @"forbid", @"forbids", @"forbidden",
+            @"suppress", @"suppresses", @"suppressed",
+            @"prevent", @"prevents", @"prevented",
+            @"stop", @"stops", @"stopped", @"cancel", @"cancels", @"cancelled", @"canceled",
+            @"exclude", @"excludes", @"excluded", @"ignore", @"ignores", @"ignored",
+            @"off", @"inactive", @"invalid", @"unavailable", @"unsupported", @"notready",
+            @"pause", @"pauses", @"paused", @"pausing", @"suspend", @"suspended",
+            @"end", @"ends", @"ended", @"finish", @"finished", @"complete", @"completed",
+            @"noad", @"noads", @"adfree", @"withoutad",
+        ]];
+    });
+    return set;
+}
+
+/// BOOL 返回建议：名字表示「展示 / 可见 / 启用 / 允许 / 有效 / 已加载」→ 返回 NO，
+/// 让上层走无广告分支。
+static NSSet<NSString *> *FLEXingBooleanShowTokens(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+            @"show", @"shows", @"showing", @"shown",
+            @"display", @"displays", @"displaying", @"displayed",
+            @"present", @"presents", @"presenting", @"presented",
+            @"visible", @"appear", @"appears", @"appearing", @"appeared",
+            @"enable", @"enables", @"enabling", @"enabled",
+            @"allow", @"allows", @"allowing", @"allowed",
+            @"valid", @"ready", @"available", @"support", @"supports", @"supported",
+            @"open", @"opens", @"opening", @"opened",
+            @"load", @"loads", @"loading", @"loaded",
+            @"play", @"plays", @"playing", @"playable",
+            @"can", @"should", @"need", @"needs", @"active", @"exists", @"exist", @"possible",
+            @"has", @"contains", @"contain",
+        ]];
+    });
+    return set;
+}
+
+/// 全小写 selector（如 isadshow / adhidden）没有 camelCase 边界，分词只会得到
+/// 一个整串，这里补一层包含匹配兜底；只用于单词边界不可用的场景。
+static NSArray<NSString *> *FLEXingBooleanHideSubstrings(void) {
+    static NSArray<NSString *> *words;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        words = @[@"hidden", @"hide", @"block", @"disabled", @"disable",
+                  @"closed", @"close", @"dismiss", @"removed", @"remove",
+                  @"skipped", @"skip", @"invisible", @"forbidden", @"forbid",
+                  @"suppressed", @"suppress", @"prevented", @"prevent",
+                  @"cancelled", @"canceled", @"cancel", @"excluded", @"exclude",
+                  @"ignored", @"ignore", @"denied", @"gone", @"noad", @"adfree",
+                  @"withoutad", @"invalid", @"unavailable", @"unsupported"];
+    });
+    return words;
+}
+
+static NSArray<NSString *> *FLEXingBooleanShowSubstrings(void) {
+    static NSArray<NSString *> *words;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        words = @[@"showing", @"shown", @"show", @"displaying", @"displayed", @"display",
+                  @"presenting", @"presented", @"present", @"visible",
+                  @"appearing", @"appeared", @"appear", @"enabled", @"enable",
+                  @"allowed", @"allow", @"valid", @"ready", @"available",
+                  @"supported", @"support", @"opened", @"open", @"loading", @"loaded",
+                  @"load", @"playing", @"playable", @"play", @"active", @"exists"];
+    });
+    return words;
+}
+
 /// 广告标记 getter：-isAd、-isAdvertisement、-isPromoted 这类无参 BOOL 方法。
 /// 信息流广告常和普通条目共用同一套 cell / 数据源，只能靠模型字段区分；
 /// 把 getter 返回值改成 NO，列表就不会把这条识别成广告（等价于 Flex3 覆写 isAd）。
@@ -689,7 +773,7 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
                 candidate.suggestedAction = FLEXingRuleActionSetArgument;
                 candidate.suggestedArgumentIndex = 1;
                 candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-                candidate.suggestedValue = forceValue ? @"1" : @"0";
+                candidate.suggestedValue = forceValue ? @"YES" : @"NO";
                 candidate.reasonText = [NSString stringWithFormat:
                     @"命中开关词「%@」：把参数改为 %@ 可关闭该模块 · 返回 void",
                     removeKeyword, forceValue ? @"YES" : @"NO"];
@@ -698,9 +782,10 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
                        FLEXingSelectorIsAdMarkerGetter(selector)) {
                 candidate.suggestedAction = FLEXingRuleActionReturnValue;
                 candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-                candidate.suggestedValue = @"0";
+                candidate.suggestedValue = [FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector];
                 candidate.reasonText = [NSString stringWithFormat:
-                    @"广告标记 getter「%@」：返回 NO 后该条目不再被识别为广告", selector];
+                    @"广告标记 getter「%@」：返回 %@ 后该条目不再被识别为广告",
+                    selector, candidate.suggestedValue];
             } else if (feedDataGetter) {
                 candidate.suggestedAction = FLEXingRuleActionFilterAdItems;
                 candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
@@ -709,13 +794,18 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
                     removeKeyword];
             } else if (returnsNumber) {
                 candidate.suggestedAction = FLEXingRuleActionReturnValue;
-                candidate.suggestedValue = @"0";
                 if (returnKind == FLEXingMethodReturnKindBoolean) {
                     candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-                } else if (returnKind == FLEXingMethodReturnKindFloating) {
-                    candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
+                    candidate.suggestedValue = [FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector];
+                    candidate.reasonText = [NSString stringWithFormat:
+                        @"%@ · 方法名语义建议返回值 %@", candidate.reasonText, candidate.suggestedValue];
                 } else {
-                    candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
+                    candidate.suggestedValue = @"0";
+                    if (returnKind == FLEXingMethodReturnKindFloating) {
+                        candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
+                    } else {
+                        candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
+                    }
                 }
             } else {
                 candidate.suggestedAction = FLEXingRuleActionSkip;
@@ -820,6 +910,48 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
         ]];
     });
     return [FLEXingTokensInSelector(selector) intersectsSet:hints];
+}
+
++ (NSString *)suggestedBooleanLiteralForSelector:(NSString *)selector {
+    if (selector.length == 0) return @"NO";
+    NSString *lower = selector.lowercaseString;
+    NSSet<NSString *> *tokens = FLEXingTokensInSelector(selector);
+    // 明确的「无广告」命名：isAdFree / hasNoAds / withoutAd → 返回 YES。
+    BOOL hasAdToken = [tokens containsObject:@"ad"] || [tokens containsObject:@"ads"];
+    if (hasAdToken && ([tokens containsObject:@"no"] || [tokens containsObject:@"free"] ||
+                       [tokens containsObject:@"without"])) {
+        return @"YES";
+    }
+    // 否定词翻转语义：isAdNotShowing → YES（让「未展示」成立）；isAdNotHidden → NO。
+    BOOL negated = [tokens containsObject:@"not"] || [tokens containsObject:@"never"] ||
+                   [tokens containsObject:@"dont"] || [tokens containsObject:@"cannot"];
+    // 隐藏/禁用/跳过语义优先：例如 shouldShowAdWhenHidden 返回 YES 更符合
+    // 「让广告处于隐藏/关闭状态」的目标；常见 isAdShow / adHidden 都能命中。
+    for (NSString *token in tokens) {
+        if ([FLEXingBooleanHideTokens() containsObject:token]) {
+            return negated ? @"NO" : @"YES";
+        }
+    }
+    for (NSString *token in tokens) {
+        if ([FLEXingBooleanShowTokens() containsObject:token]) {
+            return negated ? @"YES" : @"NO";
+        }
+    }
+    // 全小写 selector 无法按 camelCase 拆词时，用包含匹配兜底。
+    if (tokens.count <= 1) {
+        if ([lower containsString:@"adfree"] || [lower containsString:@"noad"] ||
+            [lower containsString:@"withoutad"]) {
+            return @"YES";
+        }
+        for (NSString *word in FLEXingBooleanHideSubstrings()) {
+            if ([lower containsString:word]) return @"YES";
+        }
+        for (NSString *word in FLEXingBooleanShowSubstrings()) {
+            if ([lower containsString:word]) return @"NO";
+        }
+    }
+    // 默认 NO：isAd / hasAd 这类广告标记 getter 与未知 getter 一律取消/关闭。
+    return @"NO";
 }
 
 + (NSArray<FLEXingMethodCandidate *> *)rankCandidatesForGlobalClasses:(NSInteger)maxCount {
@@ -1272,16 +1404,16 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
             candidate.suggestedAction = FLEXingRuleActionSetArgument;
             candidate.suggestedArgumentIndex = 1;
             candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-            candidate.suggestedValue = forceValue ? @"1" : @"0";
+            candidate.suggestedValue = forceValue ? @"YES" : @"NO";
         } else if (parameterCount == 0 &&
                    returnKind == FLEXingMethodReturnKindBoolean &&
                    FLEXingSelectorIsAdMarkerGetter(selector)) {
             candidate.suggestedAction = FLEXingRuleActionReturnValue;
             candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-            candidate.suggestedValue = @"0";
+            candidate.suggestedValue = [FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector];
             candidate.reasonText = [NSString stringWithFormat:
-                @"%@ · 广告标记 getter：返回 NO 后该条不再被识别为广告",
-                candidate.reasonText];
+                @"%@ · 广告标记 getter：返回 %@ 后该条不再被识别为广告",
+                candidate.reasonText, candidate.suggestedValue];
         } else if (feedDataGetter) {
             candidate.suggestedAction = FLEXingRuleActionFilterAdItems;
             candidate.suggestedValueType = FLEXingRuleValueTypeVoid;
@@ -1290,13 +1422,19 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
                 candidate.reasonText];
         } else if (returnsNumber) {
             candidate.suggestedAction = FLEXingRuleActionReturnValue;
-            candidate.suggestedValue = @"0";
             if (returnKind == FLEXingMethodReturnKindBoolean) {
                 candidate.suggestedValueType = FLEXingRuleValueTypeBoolean;
-            } else if (returnKind == FLEXingMethodReturnKindFloating) {
-                candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
+                candidate.suggestedValue = [FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector];
+                candidate.reasonText = [NSString stringWithFormat:
+                    @"%@ · 方法名语义建议返回值 %@",
+                    candidate.reasonText, candidate.suggestedValue];
             } else {
-                candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
+                candidate.suggestedValue = @"0";
+                if (returnKind == FLEXingMethodReturnKindFloating) {
+                    candidate.suggestedValueType = FLEXingRuleValueTypeFloating;
+                } else {
+                    candidate.suggestedValueType = FLEXingRuleValueTypeInteger;
+                }
             }
         } else {
             candidate.suggestedAction = FLEXingRuleActionSkip;

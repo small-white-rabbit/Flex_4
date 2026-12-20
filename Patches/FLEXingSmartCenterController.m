@@ -878,11 +878,13 @@ typedef NS_ENUM(NSInteger, FLEXingSmartCenterSection) {
 - (NSString *)_suggestionTextForCandidate:(FLEXingMethodCandidate *)candidate {
     if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
         return [candidate.returnTypeName isEqualToString:@"BOOL"]
-            ? @"建议：返回值 NO" : @"建议：返回值 0";
+            ? [NSString stringWithFormat:@"建议：返回值 %@",
+               [candidate.suggestedValue boolValue] ? @"YES" : @"NO"]
+            : @"建议：返回值 0";
     }
     if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
         return [NSString stringWithFormat:@"建议：强制参数 = %@",
-                [candidate.suggestedValue isEqualToString:@"1"] ? @"YES" : @"NO"];
+                [candidate.suggestedValue boolValue] ? @"YES" : @"NO"];
     }
     if (candidate.suggestedAction == FLEXingRuleActionFilterAdItems) {
         return @"建议：过滤广告条目";

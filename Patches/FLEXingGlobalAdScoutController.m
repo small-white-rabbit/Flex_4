@@ -6104,7 +6104,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         char rt = encoding.length > 0 ? [encoding characterAtIndex:0] : 'v';
         if ((kind == 1 || kind == 2) && rt != '@' && rt != 'v') {
             rule.action = FLEXingRuleActionReturnValue;
-            rule.value = kind == 2 ? @"1" : @"0";
+            if (rule.valueType == FLEXingRuleValueTypeBoolean) {
+                rule.value = kind == 2 ? @"YES" : @"NO";
+            } else {
+                rule.value = kind == 2 ? @"1" : @"0";
+            }
         } else {
             rule.action = FLEXingRuleActionSkip;
         }

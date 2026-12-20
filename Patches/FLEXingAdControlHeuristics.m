@@ -4,6 +4,7 @@
 //
 
 #import "FLEXingAdControlHeuristics.h"
+#import "FLEXingMethodAnalyzer.h"
 #import "FLEXingUnitEngine.h"
 #import "FLEXingElementPriors.h"
 #import <objc/runtime.h>
@@ -552,10 +553,14 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
         s.valueType = boolArg ? FLEXingRuleValueTypeBoolean
                     : floatArg ? FLEXingRuleValueTypeFloating
                                : FLEXingRuleValueTypeInteger;
-        if ([lower containsString:@"hide"] || [lower containsString:@"recommend"]) {
-            s.value = boolArg ? @"YES" : @"1";
+        BOOL hideIntent = [lower containsString:@"hide"] || [lower containsString:@"hidden"] ||
+                          [lower containsString:@"recommend"];
+        if (boolArg) {
+            hideIntent = hideIntent ||
+                [[FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector] isEqualToString:@"YES"];
+            s.value = hideIntent ? @"YES" : @"NO";
         } else {
-            s.value = boolArg ? @"NO" : @"0";
+            s.value = hideIntent ? @"1" : @"0";
         }
         s.explanation = @"改写广告配置参数，让广告开关/尺寸/超时等配置失效（配置层，影响该配置所管理的广告子树）。";
         s.riskText = @"低：只改配置值";
@@ -577,7 +582,7 @@ static NSInteger FLEXingSelectorPriority(NSString *selector) {
         case 'c':
             s.action = FLEXingRuleActionReturnValue;
             s.valueType = FLEXingRuleValueTypeBoolean;
-            s.value = @"NO";
+            s.value = [FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector];
             break;
         case 'f':
         case 'd':

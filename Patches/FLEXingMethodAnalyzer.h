@@ -4,7 +4,8 @@
 //
 //  从选中视图的类继承链（以及少量祖先视图的类）里枚举实例方法，
 //  按"与广告 / 隐藏 / 占位空间的相关度"打分，并给出建议动作：
-//    · 数值/布尔 getter（如 -adHeight / -shouldShowAd）→ 覆盖返回值为 0
+//    · 数值 getter（如 -adHeight）→ 覆盖返回值为 0
+//    · BOOL getter 按方法名语义给出 YES/NO：隐藏/禁用/跳过类 → YES，展示/启用类 → NO
 //    · void 的 hide/dismiss/remove 类方法 → 跳过调用
 //
 //  纯运行时枚举，不修改任何状态，不创建规则。
@@ -25,10 +26,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) CGFloat score;                  // 0~100
 @property (nonatomic, copy) NSString *reasonText;
 @property (nonatomic, copy) NSString *returnTypeName; // 例如 "CGFloat"
-/// 建议动作：ReturnValue（数值/布尔置 0）、Skip（不执行）或 SetArgument（强制参数）
+/// 建议动作：ReturnValue（数值置 0 / BOOL 置 YES 或 NO）、Skip（不执行）或 SetArgument（强制参数）
 @property (nonatomic) FLEXingRuleAction suggestedAction;
 @property (nonatomic) FLEXingRuleValueType suggestedValueType;
-/// 建议字面量：ReturnValue 为 "0"；SetArgument 为 "1"/"0"
+/// 建议字面量：数值 ReturnValue 为 "0"；BOOL 为 "YES"/"NO"；SetArgument 为 "YES"/"NO" 或 "1"/"0"
 @property (nonatomic, copy, nullable) NSString *suggestedValue;
 /// SetArgument 用：1 = 第一个参数（0 保留给返回值）
 @property (nonatomic) NSInteger suggestedArgumentIndex;
@@ -109,6 +110,11 @@ typedef BOOL (^FLEXingGlobalScanShouldCancel)(void);
 
 /// 是否命中结束/跳过词表。按 camelCase 词元匹配，避免 Recommend 末尾的 end 被误判。
 + (BOOL)selectorLooksLikeFinishOrSkip:(NSString *)selector;
+
+/// 按方法名语义推断 BOOL 返回建议：
+/// 隐藏/禁用/关闭/跳过类（hidden/block/disable/close/dismiss/skip…）建议返回 YES，
+/// 展示/启用/有效类（show/display/present/visible/enable/valid…）及广告标记类建议返回 NO。
++ (NSString *)suggestedBooleanLiteralForSelector:(NSString *)selector;
 
 @end
 

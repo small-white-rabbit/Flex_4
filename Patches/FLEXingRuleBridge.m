@@ -506,7 +506,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
         initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
                              target:self action:@selector(_cancel)];
 
-    NSString *base = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：返回值 0 去掉高度/占位；isAd 这类广告标记 getter 会建议返回 NO（条目不再被当成广告）；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter；过滤广告条目用于信息流数据数组（按 isAd/adType 识别）。";
+    NSString *base = @"按与广告 / 隐藏 / 占位空间的相关度排序。建议动作：数值返回值置 0 去掉高度/占位；BOOL 返回值按方法名语义智能判断（isAdShow / shouldShowAd 等展示语义返回 NO，adHidden / isAdDisabled 等隐藏语义返回 YES）；跳过调用关闭 hide/dismiss 类方法；修改参数用于 setHideRecommend: 这类开关 setter；过滤广告条目用于信息流数据数组（按 isAd/adType 识别）。";
     NSString *prefix = self.customTitle.length > 0
         ? [NSString stringWithFormat:
             @"共 %lu 条候选，与智能识别中心「方法候选」同源同序，前 8 条就是首页展示的那几条。\n\n",
@@ -764,12 +764,14 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
 
     NSString *suggestion;
     if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
-        // BOOL 的「返回 0」语义就是 NO：isAd 之类的标记 getter 靠它取消识别。
+        // BOOL 返回值按方法名语义给出 YES/NO（如 isAdShow → NO，adHidden → YES）。
         suggestion = [candidate.returnTypeName isEqualToString:@"BOOL"]
-            ? @"建议：返回值 NO" : @"建议：返回值 0";
+            ? [NSString stringWithFormat:@"建议：返回值 %@",
+               [candidate.suggestedValue boolValue] ? @"YES" : @"NO"]
+            : @"建议：返回值 0";
     } else if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
         suggestion = [NSString stringWithFormat:@"建议：强制参数 = %@",
-                      [candidate.suggestedValue isEqualToString:@"1"] ? @"YES" : @"NO"];
+                      [candidate.suggestedValue boolValue] ? @"YES" : @"NO"];
     } else if (candidate.suggestedAction == FLEXingRuleActionFilterAdItems) {
         suggestion = @"建议：过滤广告条目";
     } else {
@@ -836,7 +838,7 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }];
         }]];
     } else if (candidate.suggestedAction == FLEXingRuleActionSetArgument) {
-        BOOL forceYes = [candidate.suggestedValue isEqualToString:@"1"];
+        BOOL forceYes = [candidate.suggestedValue boolValue];
         NSString *argumentTitle = [NSString stringWithFormat:@"把参数改为 %@（按建议）",
                                    forceYes ? @"YES" : @"NO"];
         [sheet addAction:[UIAlertAction actionWithTitle:argumentTitle
@@ -860,8 +862,11 @@ didBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
             }];
         }]];
     } else if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
-        NSString *valueTitle = boolReturn ? @"覆盖返回值为 NO（取消广告/开关标记）"
-                                          : @"覆盖返回值为 0（去占位）";
+        NSString *boolValue = [candidate.suggestedValue boolValue] ? @"YES" : @"NO";
+        NSString *valueTitle = boolReturn
+            ? [NSString stringWithFormat:@"覆盖返回值为 %@（%@）", boolValue,
+               [boolValue isEqualToString:@"YES"] ? @"标记为已隐藏/已关闭" : @"取消广告/开关标记"]
+            : @"覆盖返回值为 0（去占位）";
         [sheet addAction:[UIAlertAction actionWithTitle:valueTitle
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *action) {
@@ -2067,12 +2072,19 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             rule.argumentIndex = candidate.suggestedArgumentIndex > 0
                 ? candidate.suggestedArgumentIndex : 1;
             rule.valueType = FLEXingRuleValueTypeBoolean;
-            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"1";
+            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"YES";
             argumentCount++;
         } else if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
             rule.action = FLEXingRuleActionReturnValue;
             rule.valueType = candidate.suggestedValueType;
-            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"0";
+            if (rule.valueType == FLEXingRuleValueTypeBoolean) {
+                // BOOL 统一落成 YES/NO，避免旧候选的 "1"/"0" 让详情页预设无法选中。
+                NSString *raw = candidate.suggestedValue;
+                BOOL boolVal = raw.length > 0 ? [raw boolValue] : NO;
+                rule.value = boolVal ? @"YES" : @"NO";
+            } else {
+                rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"0";
+            }
             zeroCount++;
         } else {
             rule.action = FLEXingRuleActionSkip;
@@ -2081,7 +2093,13 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             skipCount++;
         }
         NSString *actionPrefix = @"跳过";
-        if (rule.action == FLEXingRuleActionReturnValue) actionPrefix = @"置0";
+        if (rule.action == FLEXingRuleActionReturnValue) {
+            if (rule.valueType == FLEXingRuleValueTypeBoolean) {
+                actionPrefix = [rule.value boolValue] ? @"置YES" : @"置NO";
+            } else {
+                actionPrefix = @"置0";
+            }
+        }
         else if (rule.action == FLEXingRuleActionSetArgument) actionPrefix = @"改参";
         else if (rule.action == FLEXingRuleActionFilterAdItems) actionPrefix = @"过滤";
         else if (rule.action == FLEXingRuleActionAutoCleanAdSubviews) actionPrefix = @"清扫";
@@ -2137,7 +2155,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
         [message appendFormat:@"\n• 重新启用 %lu 条已停用的旧规则", (unsigned long)updatedCount];
     }
     if (zeroCount > 0) {
-        [message appendFormat:@"\n• 返回值置 0：%lu 条（去高度 / 占位）", (unsigned long)zeroCount];
+        [message appendFormat:@"\n• 覆盖返回值：%lu 条（数值置 0 / BOOL 按方法名置 NO 或 YES）", (unsigned long)zeroCount];
     }
     if (argumentCount > 0) {
         [message appendFormat:@"\n• 修改参数：%lu 条（如 setHideRecommend: 传 YES）", (unsigned long)argumentCount];
@@ -2475,7 +2493,12 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
     // 值类型跟随方法真实签名，而不是一律 void：用户改成「覆盖返回值」时
     // 直接得到 BOOL/整数等正确的输入形式与默认值。
     rule.valueType     = FLEXingRuleValueTypeForTypeEncoding(typeEncoding);
-    rule.value         = FLEXingRuleDefaultValueForValueType(rule.valueType);
+    if (rule.valueType == FLEXingRuleValueTypeBoolean) {
+        // BOOL 默认值也按方法名语义给：isAdShow → NO，adHidden → YES。
+        rule.value     = [FLEXingMethodAnalyzer suggestedBooleanLiteralForSelector:selector];
+    } else {
+        rule.value     = FLEXingRuleDefaultValueForValueType(rule.valueType);
+    }
     rule.name          = [NSString stringWithFormat:@"%@ %@", isClassMethod ? @"+" : @"-", selector];
 
     // 阶段1：自动检查签名是否支持
