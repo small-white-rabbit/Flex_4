@@ -5676,6 +5676,9 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (NSInteger)_existingMethodRuleStateForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
 - (void)_applicationDidBecomeActive:(NSNotification *)notification;
 - (BOOL)_isStaticSection:(NSInteger)section;
+/// 静态候选是否还能被勾选清扫：已加入（视图 / 精准 / 方法）或已停用的类只展示状态，不再重复建规则。
+- (BOOL)_isStaticGroupSelectable:(FLEXingGlobalAdGroup *)group;
+- (BOOL)_isSelectableIndexPath:(NSIndexPath *)indexPath;
 - (void)_rulesDidChange;
 - (void)_applyRulesSnapshot:(NSArray<FLEXingRule *> *)rules;
 - (BOOL)_hasExistingPreciseRuleForGroup:(FLEXingGlobalAdGroup *)group
@@ -6226,13 +6229,24 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     return self.methodGroups.count > 0 ? 2 : 1;
 }
 
+- (BOOL)_isStaticGroupSelectable:(FLEXingGlobalAdGroup *)group {
+    if (!group) return NO;
+    return !(group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule || group.hasDisabledRule);
+}
+
+- (BOOL)_isSelectableIndexPath:(NSIndexPath *)indexPath {
+    if (![self _isStaticSection:indexPath.section]) return YES;
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.staticGroups.count) return NO;
+    return [self _isStaticGroupSelectable:self.staticGroups[(NSUInteger)indexPath.row]];
+}
+
 - (NSArray<NSIndexPath *> *)_staticSelectableIndexPaths {
     NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
     NSInteger section = [self _staticSectionIndex];
     for (NSInteger row = 0; row < (NSInteger)self.staticGroups.count; row++) {
         FLEXingGlobalAdGroup *group = self.staticGroups[(NSUInteger)row];
-        // 已有规则的类不该再被扫一遍，局部全选只覆盖尚未添加的类。
-        if (group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule) continue;
+        // 已有规则的类（含已停用）不该再被扫一遍，局部全选只覆盖尚未添加的类。
+        if (![self _isStaticGroupSelectable:group]) continue;
         [paths addObject:[NSIndexPath indexPathForRow:row inSection:section]];
     }
     return paths;
@@ -7435,19 +7449,22 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 - (NSString *)_scanSummaryText {
     NSInteger total = (NSInteger)self.groups.count;
     NSInteger staticTotal = (NSInteger)self.staticGroups.count;
-    NSInteger staticAdded = 0;
+    NSInteger staticAdded = 0, staticDisabled = 0;
     for (FLEXingGlobalAdGroup *group in self.staticGroups) {
-        if (group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule ||
-            group.hasDisabledRule) staticAdded++;
+        if (group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule) staticAdded++;
+        else if (group.hasDisabledRule) staticDisabled++;
     }
     NSString *status = self.scanCancelled ? @"已取消" : (self.scanElapsed > kScoutTimeout ? @"超时" : @"完成");
+    NSString *staticState = staticDisabled > 0
+        ? [NSString stringWithFormat:@"已加入 %ld · 已停用 %ld", (long)staticAdded, (long)staticDisabled]
+        : [NSString stringWithFormat:@"已加入 %ld", (long)staticAdded];
     return [NSString stringWithFormat:
         @"扫描%@ · 耗时 %.2fs · 已扫描 %ld 视图\n"
-        @"广告类 %ld 个（视图 %ld · 方法 %ld）· 潜在广告类 %ld 个（已加入 %ld）",
+        @"广告类 %ld 个（视图 %ld · 方法 %ld）· 潜在广告类 %ld 个（%@）",
         status, self.scanElapsed, (long)self.scannedViewCount,
         (long)(total + (NSInteger)self.methodGroups.count),
         (long)total, (long)self.methodGroups.count,
-        (long)staticTotal, (long)staticAdded];
+        (long)staticTotal, staticState];
 }
 
 #pragma mark - 规则联动 / 默认勾选
@@ -7484,6 +7501,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             if (path.section < 0 || path.section >= sections) continue;
             if (path.row < 0 ||
                 path.row >= [strongSelf.tableView numberOfRowsInSection:path.section]) continue;
+            // 刚变成「已加入 / 已停用」的静态候选不可再选，避免停在勾选态被再次清扫。
+            if (![strongSelf _isSelectableIndexPath:path]) continue;
             [strongSelf.tableView selectRowAtIndexPath:path
                                               animated:NO
                                         scrollPosition:UITableViewScrollPositionNone];
@@ -7912,7 +7931,13 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
     // 证据分区只读：不出现多选勾选框，也不会被「全选 / 清扫」带上。
-    return ![self _isEvidenceSection:indexPath.section];
+    if ([self _isEvidenceSection:indexPath.section]) return NO;
+    // 潜在广告类里已加入 / 已停用的行只展示状态，不显示可勾选框。
+    if ([self _isStaticSection:indexPath.section]) {
+        if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.staticGroups.count) return NO;
+        return [self _isStaticGroupSelectable:self.staticGroups[(NSUInteger)indexPath.row]];
+    }
+    return YES;
 }
 
 - (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -8125,7 +8150,15 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     } else {
         [lines addObject:isStatic ? @"类别：视图广告（类表推断，未在界面出现）" : @"类别：视图广告"];
     }
-    if (isStatic) [lines addObject:@"当前界面未出现，添加后新实例生效（默认不勾选）"];
+    if (isStatic) {
+        if (applied) {
+            [lines addObject:@"当前界面未出现；已加入的规则对新实例生效"];
+        } else if (disabledOnly) {
+            [lines addObject:@"当前界面未出现；已有规则处于停用状态，可在管理 App 重新启用"];
+        } else {
+            [lines addObject:@"当前界面未出现，添加后新实例生效（默认不勾选）"];
+        }
+    }
 
     cell.detailTextLabel.text = [lines componentsJoinedByString:@"\n"];
     cell.detailTextLabel.numberOfLines = (NSInteger)lines.count;
@@ -8140,7 +8173,15 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 // 单指滑选也是系统自带行为。不挂任何自定义手势，避免抢占 MultipleSelectionInteraction。
 - (BOOL)tableView:(UITableView *)tableView
 shouldBeginMultipleSelectionInteractionAtIndexPath:(NSIndexPath *)indexPath {
-    return !self.scanning && ![self _isEvidenceSection:indexPath.section];
+    return !self.scanning && ![self _isEvidenceSection:indexPath.section] &&
+           [self _isSelectableIndexPath:indexPath];
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView
+willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 已加入 / 已停用的静态候选只作状态展示：不能勾选，免得重复清扫或绕过停用状态。
+    if (![self _isSelectableIndexPath:indexPath]) return nil;
+    return indexPath;
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -8718,8 +8759,10 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
             [methodGroups addObject:group];
             methodCount += group.suggestions.count;
         } else {
-            FLEXingGlobalAdGroup *group = [self _isStaticSection:indexPath.section]
+            BOOL isStatic = [self _isStaticSection:indexPath.section];
+            FLEXingGlobalAdGroup *group = isStatic
                 ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
+            if (isStatic && ![self _isStaticGroupSelectable:group]) continue;
             [viewGroups addObject:group];
             viewCount += group.views.count;
             if (group.preciseFromClass.length > 0) preciseCount++;
@@ -8841,6 +8884,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
     // 正是「信息流广告不能一刀切 hidden」的原因。这里与 F5 的安装逻辑对齐：
     // 只对 contentView 做可恢复坍陷，由 F5 钩子在该实例被普通行复用时自动还原。
     for (FLEXingGlobalAdGroup *group in groups) {
+        // 静态类没有可即时操作的视图：已加入 / 已停用的类直接跳过，不重复生成规则。
+        if (group.isStatic && ![self _isStaticGroupSelectable:group]) continue;
         // 精准度双保险：混合内容宿主绝不整块 hidden / 折叠，
         // 即使清单数据来自旧缓存也不能把正常内容一起抹掉。
         if (group.broadHost && !group.preciseTarget) continue;
@@ -8996,6 +9041,11 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
     [[FLEXingRuleInstaller sharedInstaller] reloadRules];
     [self _refreshAppliedState];
     [self.tableView reloadData];
+    // 清扫后刚变成「已加入」的静态候选若仍处于选中态，取消勾选，避免二次清扫时观感混乱。
+    for (NSIndexPath *path in [self.tableView indexPathsForSelectedRows]) {
+        if ([self _isSelectableIndexPath:path]) continue;
+        [self.tableView deselectRowAtIndexPath:path animated:NO];
+    }
     [self _updateCleanButton];
 
     NSString *skipResult = [self _adSkipFallbackEnabled]
