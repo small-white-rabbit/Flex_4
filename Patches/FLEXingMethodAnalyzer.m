@@ -136,15 +136,6 @@ static NSSet<NSString *> *FLEXingHideIntentTokens(void) {
     return set;
 }
 
-static NSSet<NSString *> *FLEXingShowIntentTokens(void) {
-    static NSSet *set;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        set = [NSSet setWithArray:@[@"show", @"enable", @"display", @"present"]];
-    });
-    return set;
-}
-
 /// BOOL 返回建议：名字表示「已隐藏 / 已禁用 / 已关闭 / 已跳过」→ 返回 YES，
 /// 才能让上层判断「广告已经不可见/不可用」。
 static NSSet<NSString *> *FLEXingBooleanHideTokens(void) {
@@ -764,11 +755,8 @@ static NSSet<NSString *> *FLEXingLifecycleTokens(void) {
                 for (NSString *token in tokens) {
                     if ([FLEXingHideIntentTokens() containsObject:token]) { hideIntent = YES; break; }
                 }
-                BOOL showIntent = NO;
-                for (NSString *token in tokens) {
-                    if ([FLEXingShowIntentTokens() containsObject:token]) { showIntent = YES; break; }
-                }
-                BOOL forceValue = hideIntent ? YES : (showIntent ? NO : YES);
+                // 只有明确的隐藏语义才设 YES；展示语义与不明确的情况都默认 NO。
+                BOOL forceValue = hideIntent;
 
                 candidate.suggestedAction = FLEXingRuleActionSetArgument;
                 candidate.suggestedArgumentIndex = 1;
@@ -1395,11 +1383,8 @@ static NSString *FLEXingCaseLibraryFingerprint(NSString *bundleID) {
             for (NSString *token in tokens) {
                 if ([FLEXingHideIntentTokens() containsObject:token]) { hideIntent = YES; break; }
             }
-            BOOL showIntent = NO;
-            for (NSString *token in tokens) {
-                if ([FLEXingShowIntentTokens() containsObject:token]) { showIntent = YES; break; }
-            }
-            BOOL forceValue = hideIntent ? YES : (showIntent ? NO : YES);
+            // 只有明确的隐藏语义才设 YES；展示语义与不明确的情况都默认 NO。
+            BOOL forceValue = hideIntent;
 
             candidate.suggestedAction = FLEXingRuleActionSetArgument;
             candidate.suggestedArgumentIndex = 1;

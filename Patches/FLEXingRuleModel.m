@@ -1219,7 +1219,8 @@ NSString *FLEXingRuleDefaultValueForValueType(FLEXingRuleValueType type) {
     switch (type) {
         case FLEXingRuleValueTypeVoid:     return @"";
         case FLEXingRuleValueTypeObject:   return @"nil";
-        case FLEXingRuleValueTypeBoolean:  return @"YES";
+        // 语义不明确时默认 NO：关闭 / 取消广告类是更安全的默认，避免误把功能打开。
+        case FLEXingRuleValueTypeBoolean:  return @"NO";
         case FLEXingRuleValueTypeInteger:  return @"0";
         case FLEXingRuleValueTypeFloating: return @"0";
         case FLEXingRuleValueTypeString:   return @"";

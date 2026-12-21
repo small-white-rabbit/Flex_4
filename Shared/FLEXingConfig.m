@@ -13,6 +13,8 @@
 #import <errno.h>
 #import <stdlib.h>
 #import <sys/stat.h>
+#import <time.h>
+#import <stdio.h>
 #import <mach/mach_time.h>
 
 // ─── 进程启动计时（冷启动窗口判定）──────────────────────────────────────────
@@ -188,9 +190,52 @@ static NSDateFormatter *FLEXingLaunchTraceFormatter(void) {
 // 每次追加前只读文件尾部窗口做行数判定（通常 <100KB，一次 read），未超限零改动返回；
 // 超限时按整行边界保留最后 N 行，文件开头写一条 `trace.trimmed` 标记行（含丢弃/保留
 // 的行数与字节数），读侧跳过该标记不当作启动步骤。
+// 2.3.91：再叠加按时间裁剪——只保留最近 7 天的启动记录，避免启动次数少时旧条目长期堆积。
 static const NSUInteger FLEXingLaunchTraceMaxLines = 400;    // 触发阈值：超过即裁剪
 static const NSUInteger FLEXingLaunchTraceKeepLines = 300;   // 触发后保留：留 100 行余量，避免每次追加都重写
 static const off_t FLEXingLaunchTraceMaxBytes = 256 * 1024;
+static const NSTimeInterval FLEXingLaunchTraceRetentionSeconds = 7 * 24 * 60 * 60;  // 保留最近 7 天
+
+/// 解析行首 "MM-dd HH:mm:ss.SSS" 时间（无年份，按读侧同样规则补当前年，跨年回退一年）。
+static time_t FLEXingLaunchTraceParseLineTime(const char *line, size_t length) {
+    if (!line || length < 14) return 0;
+    int month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (sscanf(line, "%2d-%2d %2d:%2d:%2d", &month, &day, &hour, &minute, &second) != 5) return 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+        second < 0 || second > 60) return 0;
+    time_t now = time(NULL);
+    struct tm nowParts;
+    localtime_r(&now, &nowParts);
+    struct tm parts;
+    memset(&parts, 0, sizeof(parts));
+    parts.tm_year = nowParts.tm_year;
+    parts.tm_mon = month - 1;
+    parts.tm_mday = day;
+    parts.tm_hour = hour;
+    parts.tm_min = minute;
+    parts.tm_sec = second;
+    parts.tm_isdst = -1;
+    time_t stamp = mktime(&parts);
+    if (stamp == (time_t)-1) return 0;
+    if (stamp > now + 24 * 60 * 60) {
+        parts.tm_year -= 1;
+        parts.tm_isdst = -1;
+        stamp = mktime(&parts);
+    }
+    return stamp == (time_t)-1 ? 0 : stamp;
+}
+
+/// 裁剪标记行本身带时间戳但不是启动记录，按时间裁剪时跳过它。
+static BOOL FLEXingLaunchTraceLineIsTrimMarker(const char *line, size_t length) {
+    static const char needle[] = "| trace.trimmed |";
+    const size_t needleLength = sizeof(needle) - 1;
+    if (!line || length < needleLength) return NO;
+    for (size_t i = 0; i + needleLength <= length; i++) {
+        if (memcmp(line + i, needle, needleLength) == 0) return YES;
+    }
+    return NO;
+}
 
 static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
     if (!fsPath) return;
@@ -234,7 +279,41 @@ static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
 
     BOOL overBytes = st.st_size > FLEXingLaunchTraceMaxBytes;
     BOOL overLines = (start > 0) || lineCount > FLEXingLaunchTraceMaxLines;
-    if (!overBytes && !overLines) {
+
+    // 按时间裁剪：只保留最近 7 天的记录。只在读到完整文件时判定（start > 0 时
+    // 文件已超过尾部窗口，交给行数裁剪处理）。
+    BOOL overAge = NO;
+    size_t ageKeepStart = 0;
+    if (start == 0) {
+        time_t cutoff = time(NULL) - (time_t)FLEXingLaunchTraceRetentionSeconds;
+        size_t lineStart = 0;
+        BOOL foundRecent = NO;
+        BOOL anyDataLine = NO;
+        for (size_t i = 0; i <= total; i++) {
+            if (i < total && buffer[i] != '\n') continue;
+            size_t lineLength = i - lineStart;
+            if (lineLength > 0 &&
+                !FLEXingLaunchTraceLineIsTrimMarker(buffer + lineStart, lineLength)) {
+                time_t stamp = FLEXingLaunchTraceParseLineTime(buffer + lineStart, lineLength);
+                if (stamp != 0) {
+                    anyDataLine = YES;
+                    if (stamp >= cutoff) {
+                        ageKeepStart = lineStart;
+                        foundRecent = YES;
+                        break;
+                    }
+                    overAge = YES;   // 早于保留窗口
+                }
+            }
+            lineStart = i + 1;
+        }
+        // 有数据行但全部早于保留窗口：丢弃全部旧记录（新记录随后追加）。
+        if (!foundRecent && anyDataLine) {
+            overAge = YES;
+            ageKeepStart = total;
+        }
+    }
+    if (!overBytes && !overLines && !overAge) {
         free(buffer);
         return;
     }
@@ -257,6 +336,7 @@ static void FLEXingTrimLaunchTraceIfNeeded(const char *fsPath) {
         }
     }
     // 末尾无换行时上面的计数会把最后半行多算一行，这里不需要额外修正：宁可多留一行。
+    if (overAge && ageKeepStart > keepStart) keepStart = ageKeepStart;
     if (keepStart >= total) keepStart = total;
 
     size_t droppedLines = 0;
@@ -589,9 +669,10 @@ NSString *FLEXingLaunchTraceWriteTestReport(void) {
 
     [report appendFormat:@"管理 App：%@ (pid=%d) · trace 记录=恒开\n",
      NSBundle.mainBundle.bundleIdentifier ?: @"(none)", getpid()];
-    [report appendFormat:@"单文件上限：%lu 行 / %lldKB；超出后按行裁剪保留最近 %lu 行并写 trace.trimmed 标记\n",
+    [report appendFormat:@"单文件上限：%lu 行 / %lldKB；超出后按行裁剪保留最近 %lu 行，并按时间只保留最近 %lu 天，裁剪时写 trace.trimmed 标记\n",
      (unsigned long)FLEXingLaunchTraceMaxLines, (long long)(FLEXingLaunchTraceMaxBytes / 1024),
-     (unsigned long)FLEXingLaunchTraceKeepLines];
+     (unsigned long)FLEXingLaunchTraceKeepLines,
+     (unsigned long)(FLEXingLaunchTraceRetentionSeconds / (24 * 60 * 60))];
 
     // 写入自检：这里只测管理 App 自己的落盘路径，不读文件内容（不存在的路径不再打印
     // 噪音式的「读错误=no such file」），用 stat 拿大小。

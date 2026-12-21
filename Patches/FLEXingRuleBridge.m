@@ -2072,7 +2072,7 @@ static NSString *FLEXingBatchActionTitle(FLEXingRuleAction action) {
             rule.argumentIndex = candidate.suggestedArgumentIndex > 0
                 ? candidate.suggestedArgumentIndex : 1;
             rule.valueType = FLEXingRuleValueTypeBoolean;
-            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"YES";
+            rule.value = candidate.suggestedValue.length > 0 ? candidate.suggestedValue : @"NO";
             argumentCount++;
         } else if (candidate.suggestedAction == FLEXingRuleActionReturnValue) {
             rule.action = FLEXingRuleActionReturnValue;

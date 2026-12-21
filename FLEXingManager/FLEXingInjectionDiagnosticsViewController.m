@@ -631,7 +631,7 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
         [out appendFormat:@"启动记录（识别出的启动会话）：%ld 条\n", (long)sessionCount];
         [out appendFormat:@"trace 文件：%lu 个 · 合计 %.1f KB（每文件只读末尾 64KB 用于解析）\n",
          (unsigned long)files.count, (double)totalSize / 1024.0];
-        [out appendString:@"启动 trace 恒开，无需开关；单文件超 400 行或 256KB 自动裁剪并保留最近 300 行。\n"];
+        [out appendString:@"启动 trace 恒开，无需开关；单文件超 400 行或 256KB 自动裁剪并保留最近 300 行，且只保留最近 7 天的启动记录。\n"];
 
         [out appendString:@"\n【二、路径自检】\n"];
         [out appendString:report];
@@ -957,11 +957,20 @@ static NSString *FLEXingDiagDetailTextForSession(NSDictionary *session) {
         NSArray<NSString *> *snippets = FLEXingLaunchTraceFileSnippets();
         NSArray<NSDictionary *> *raw = FLEXingDiagBuildSessions(snippets);
         NSArray<NSDictionary *> *sessions = FLEXingDiagFinalizeSessions(raw);
+        // 与写入侧保留策略一致：页面只展示最近 7 天的记录（旧文件未触发裁剪时也不显示）。
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-7 * 24 * 60 * 60];
+        NSMutableArray<NSDictionary *> *recent = [NSMutableArray array];
+        for (NSDictionary *session in sessions) {
+            id date = session[@"date"];
+            if (![date isKindOfClass:NSDate.class] || [(NSDate *)date timeIntervalSinceDate:cutoff] >= 0) {
+                [recent addObject:session];
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf->_loading = NO;
-            strongSelf->_sessions = sessions;
+            strongSelf->_sessions = recent;
             [strongSelf rebuildSections];
             [strongSelf->_tableView reloadData];
         });
