@@ -73,6 +73,7 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
 /// 分组头：右侧箭头是收纳该应用规则的「抽屉」，点击整行即可展开/收起。
 @interface FLEXingRuleSectionHeaderView : UITableViewHeaderFooterView
 @property (nonatomic, strong) UILabel *flexTitleLabel;
+@property (nonatomic, strong) UILabel *flexPrefixLabel;
 @property (nonatomic, strong) UILabel *flexDetailLabel;
 @property (nonatomic, strong) UISegmentedControl *flexStateControl;
 @property (nonatomic, strong) UIImageView *flexChevronView;
@@ -103,6 +104,13 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
         _flexTitleLabel.font = FLEXingDSFontSectionTitle();
         _flexTitleLabel.textColor = UIColor.secondaryLabelColor;
         _flexTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        _flexPrefixLabel = [[UILabel alloc] init];
+        _flexPrefixLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _flexPrefixLabel.hidden = YES;
+        _flexPrefixLabel.text = @"Flex";
+        _flexPrefixLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        _flexPrefixLabel.textColor = UIColor.secondaryLabelColor;
 
         _flexStateControl = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"开启", @"自动打开"]];
         _flexStateControl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -141,6 +149,7 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
         _flexMenuButton.accessibilityLabel = @"应用操作";
 
         [self.contentView addSubview:_flexTitleLabel];
+        [self.contentView addSubview:_flexPrefixLabel];
         [self.contentView addSubview:_flexStateControl];
         [self.contentView addSubview:_flexDetailLabel];
         [self.contentView addSubview:_flexChevronView];
@@ -155,10 +164,13 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
             [_flexTitleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
             [_flexTitleLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
 
-            [_flexStateControl.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [_flexPrefixLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [_flexPrefixLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+
+            [_flexStateControl.leadingAnchor constraintEqualToAnchor:_flexPrefixLabel.trailingAnchor constant:4],
             [_flexStateControl.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_flexStateControl.widthAnchor constraintEqualToConstant:152],
-            [_flexStateControl.heightAnchor constraintEqualToConstant:28],
+            [_flexStateControl.widthAnchor constraintEqualToConstant:138],
+            [_flexStateControl.heightAnchor constraintEqualToConstant:24],
 
             _titleToDetailConstraint,
             [_flexDetailLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
@@ -201,6 +213,7 @@ static NSString *FLEXingRuleChangeFingerprint(NSArray<FLEXingRule *> *rules) {
     // 有应用分组时用三段式 FLEX 状态替换左侧应用名；空态/跨 App 提示仍显示标题文字。
     BOOL showsFlexState = showsChevron && flexStateIndex >= 0;
     self.flexTitleLabel.hidden = showsFlexState;
+    self.flexPrefixLabel.hidden = !showsFlexState;
     self.flexStateControl.hidden = !showsFlexState;
     self.titleToDetailConstraint.active = !showsFlexState;
     self.controlToDetailConstraint.active = showsFlexState;
