@@ -7548,15 +7548,17 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     if (className.length == 0) return 0;
     BOOL foundDisabled = NO;
     for (FLEXingRule *rule in rules) {
-        if (rule.layer != FLEXingRuleLayerL2) continue;
         if (![rule.className isEqualToString:className]) continue;
         if (rule.preciseTargeting) continue;
-        if (rule.action == FLEXingRuleActionPersistentHidden ||
-            rule.action == FLEXingRuleActionHidden ||
-            rule.action == FLEXingRuleActionAlphaZero ||
-            rule.action == FLEXingRuleActionRemoveFromSuperview ||
-            rule.action == FLEXingRuleActionDisableInteraction ||
-            rule.action == FLEXingRuleActionCollapseAdCell) {
+        BOOL viewHideAction = (rule.action == FLEXingRuleActionPersistentHidden ||
+                               rule.action == FLEXingRuleActionHidden ||
+                               rule.action == FLEXingRuleActionAlphaZero ||
+                               rule.action == FLEXingRuleActionRemoveFromSuperview ||
+                               rule.action == FLEXingRuleActionDisableInteraction ||
+                               rule.action == FLEXingRuleActionCollapseAdCell);
+        // 视图层动作即视为类级视图规则（兼容旧版把持久隐藏误标成 L1 的规则）。
+        if (rule.layer != FLEXingRuleLayerL2 && !viewHideAction) continue;
+        if (viewHideAction) {
             if (rule.enabled) return 1;
             foundDisabled = YES;
         }
