@@ -5477,6 +5477,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic, strong) NSMutableArray<UIView *> *views;
 /// 是否已经存在同类生效规则（规则页联动标识）。
 @property (nonatomic) BOOL hasExistingRule;
+/// 是否存在同类规则但全部处于停用状态（用于展示「已停用」）。
+@property (nonatomic) BOOL hasDisabledRule;
 /// 是否已有覆盖本组结构签名的精准规则（只标记本位置，不等于整类已处理）。
 @property (nonatomic) BOOL hasPreciseRule;
 /// 当前界面未出现的静态类（从运行时类表推断），没有可即时操作的视图。
@@ -5526,6 +5528,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) NSInteger authority;
 @property (nonatomic, strong) NSMutableArray<FLEXingAdControlSuggestion *> *suggestions;
 @property (nonatomic) NSInteger addedCount;
+/// 已存在但处于停用状态的方法规则数（用于展示「已停用」）。
+@property (nonatomic) NSInteger disabledAddedCount;
 @end
 
 @implementation FLEXingGlobalAdMethodGroup
@@ -5666,7 +5670,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 - (NSArray<NSIndexPath *> *)_staticSelectableIndexPaths;
 /// 备用跳过在当前 bundle 的最终生效值（App 覆盖 > 总开关 > NO）。
 - (BOOL)_adSkipFallbackEnabled;
-- (BOOL)_hasExistingViewRuleForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
+- (NSInteger)_existingViewRuleStateForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
+- (void)_applicationDidBecomeActive:(NSNotification *)notification;
 - (BOOL)_isStaticSection:(NSInteger)section;
 - (void)_rulesDidChange;
 - (void)_applyRulesSnapshot:(NSArray<FLEXingRule *> *)rules;
@@ -5811,7 +5816,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
     self.reportItem.title = @"停止";
     self.selectAllItem.enabled = NO;
     self.cleanItem.enabled = NO;
-    [self _setHeaderText:@"正在分层扫描…\n阶段 1/5 · 枚举窗口与视图树"];
+    [self _setHeaderText:@"扫描中… 阶段 1/5 · 已扫描 0 视图"];
     [self _advanceScan];
 }
 
@@ -6074,10 +6079,10 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         NSMutableDictionary *m = [e mutableCopy]; m[@"strong"] = @YES; [entries addObject:m];
     }
     NSMutableArray<FLEXingRule *> *drafts = [NSMutableArray array];
-    FLEXingRuleSnapshot *existingSnapshot =
-        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
+    NSArray<FLEXingRule *> *existingRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID] ?: @[];
     NSSet *existing = [NSSet setWithArray:
-        [existingSnapshot.rules valueForKey:@"deduplicationKey"] ?: @[]];
+        [existingRules valueForKey:@"deduplicationKey"] ?: @[]];
     for (NSDictionary *e in entries) {
         NSString *cls = e[@"class"], *selName = e[@"selector"];
         BOOL meta = [cls hasPrefix:@"+"];
@@ -6165,10 +6170,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 }
 
 - (void)_setHeaderText:(NSString *)text {
+    // 页头只保留精简的扫描状态 / 数量汇总（外部情报等长说明不再拼进来）。
     self.baseHeaderText = text ?: @"";
     NSString *next = self.baseHeaderText;
-    NSString *intel = self.externalIntelLine ?: FLEXingScoutExternalIntelLine(NULL);
-    if (intel.length > 0) next = [next stringByAppendingFormat:@"\n%@", intel];
     // 文本没变就不碰布局：扫描状态机每批都会生成进度文案，绝大多数内容相同。
     if ([next isEqualToString:self.headerText ?: @""]) return;
     self.headerText = next;
@@ -6307,25 +6311,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 - (NSString *)_stageProgressText {
     NSTimeInterval elapsed = [NSDate date].timeIntervalSince1970 - self.scanStart;
     NSInteger stage = (NSInteger)self.scanStage + 1;
-    NSString *detail = @"";
-    switch (self.scanStage) {
-        case FLEXingScoutStageTree:
-            detail = [NSString stringWithFormat:@"已采集 %ld 个视图节点", (long)self.scanProfiles.count];
-            break;
-        case FLEXingScoutStageCells:
-            detail = [NSString stringWithFormat:@"已统计 %ld 个可见 Cell 的结构签名", (long)self.scanTotalCells];
-            break;
-        case FLEXingScoutStageMethodPoints:  detail = @"汇总全局方法 / 数据控制点"; break;
-        case FLEXingScoutStageStaticClasses: detail = @"扫描运行时类表里的潜在广告类"; break;
-        case FLEXingScoutStageEvaluate:
-            detail = [NSString stringWithFormat:@"多维打分 %ld/%lu 个候选",
-                      (long)self.scanCursor, (unsigned long)self.scanCandidates.count];
-            break;
-        default: break;
-    }
     return [NSString stringWithFormat:
-            @"正在分层扫描… 阶段 %ld/5 · 耗时 %.2fs\n%@\n点右上角「停止」可随时取消",
-            (long)MIN(stage, 5), elapsed, detail];
+            @"扫描中… 阶段 %ld/5 · 已扫描 %ld 视图 · %.2fs",
+            (long)MIN(stage, 5), (long)self.scannedViewCount, elapsed];
 }
 
 /// 阶段 1：视图树分批遍历。每个视图只做轻量几何 / 类名 / 层级采集，不做子树文本扫描。
@@ -7425,7 +7413,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
     NSString *summary = [self _scanSummaryText];
     [self _setHeaderText:reason.length > 0
-        ? [NSString stringWithFormat:@"%@\n\n%@", reason, summary] : summary];
+        ? [NSString stringWithFormat:@"%@\n%@", reason, summary] : summary];
 
     if (self.groups.count == 0 && self.methodGroups.count == 0 &&
         self.staticGroups.count == 0 && !self.didShowEmptyAlert) {
@@ -7443,92 +7431,34 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 - (NSString *)_scanSummaryText {
     NSInteger total = (NSInteger)self.groups.count;
-    NSMutableString *precision = [NSMutableString string];
-    if (self.countRejectedHost > 0 || self.countPrecise > 0) {
-        [precision appendFormat:
-            @"\n精准度：排除 %ld 类混合/通用内容容器，下钻 %ld 个广告子视图（只屏蔽广告本身，不动宿主容器）。",
-            (long)self.countRejectedHost, (long)self.countPrecise];
+    NSInteger staticTotal = (NSInteger)self.staticGroups.count;
+    NSInteger staticAdded = 0;
+    for (FLEXingGlobalAdGroup *group in self.staticGroups) {
+        if (group.hasExistingRule || group.hasPreciseRule || group.hasDisabledRule) staticAdded++;
     }
-    if (self.staleHostRuleNames.count > 0) {
-        [precision appendFormat:
-            @"\n⚠️ 仍有 %lu 条旧版规则在隐藏混合容器（%@…），请在管理 App 删除后重新清扫。",
-            (unsigned long)self.staleHostRuleNames.count,
-            [self.staleHostRuleNames componentsJoinedByString:@"、"]];
-    }
-    if (self.countMultiEvidence > 0) {
-        [precision appendFormat:
-            @"\n多维证据：%ld 项候选已纳入 14 维组权重（标准广告位 / 内部元素配方 / 祖先签名 / "
-            @"窗口层级 / 子树形态 / 交互目标 / SDK 指纹 / 业务闸门 / 历史采纳率）。",
-            (long)self.countMultiEvidence];
-    }
-    if (self.countMergedLaunchGroups > 0 || self.launchMethodKeys.count > 0) {
-        if (self.launchMethodKeys.count > 0) {
-            [precision appendFormat:
-                @"\n启动广告已收敛：视图项合并 %ld 个同类层，方法控制点只保留 %lu 个链路根点"
-                @"（setup / build / show / load / countdown），其余同类子视图、缓存、下载、"
-                @"Imp / Mediator / Adapter 中转层已折叠。",
-                (long)self.countMergedLaunchGroups, (unsigned long)self.launchMethodKeys.count];
-        } else {
-            [precision appendFormat:
-                @"\n启动广告已收敛：视图项合并 %ld 个同类层，其余同类子视图 / 缓存 / 下载 / "
-                @"Imp / Mediator / Adapter 中转层已折叠。",
-                (long)self.countMergedLaunchGroups];
-        }
-    }
-    if (self.countCollapsedBranchGroups > 0) {
-        [precision appendFormat:
-            @"\n已按「主干-分支」折叠 %ld 个分支视图项：同一条广告树只保留最外层主干，"
-            @"支线降权折叠，不再各自生成规则。信息流 / 横幅 / 插屏 / 浮层通用。",
-            (long)self.countCollapsedBranchGroups];
-    }
-    if (self.launchHostClassNames.count > 0) {
-        NSArray<NSString *> *hosts = [[self.launchHostClassNames allObjects]
-            sortedArrayUsingSelector:@selector(compare:)];
-        NSArray<NSString *> *preview = [hosts subarrayWithRange:
-            NSMakeRange(0, MIN((NSUInteger)3, hosts.count))];
-        [precision appendFormat:
-            @"\n已识别开屏宿主容器：%@。宿主整页隐藏可同时清掉 SDK 广告和非广告启动兜底图；"
-            @"实测只拦 SDK 子视图方法会残留启动图，因此宿主行优先默认勾选。",
-            [preview componentsJoinedByString:@"、"]];
-        [precision appendString:
-            @"\n潜在开屏类只保留 ≤3 个代表，其余同链路类已折叠（不再参与「全选潜在类」）。"];
-    } else if (self.countStaticLaunchCollapsed > 0) {
-        [precision appendFormat:
-            @"\n潜在开屏类只保留 ≤3 个代表，另 %ld 个同链路类已折叠（不再参与「全选潜在类」）。",
-            (long)self.countStaticLaunchCollapsed];
-    }
-    if (self.staticGroups.count > 0) {
-        [precision appendFormat:@"\n另发现 %ld 个当前页面未出现的静态类名候选（最高 65 分，仅人工选择，不参与全选）。",
-         (long)self.staticGroups.count];
-    }
-    if (self.observationSummary.length > 0) {
-        [precision appendFormat:@"\n%@", self.observationSummary];
-        if (self.countBehaviorEvidence > 0) {
-            [precision appendFormat:
-                @"\n行为证据已介入 %ld 项候选评分（D7 页面切换 / D8 生命周期时序 / D9 跨页面复现）。",
-                (long)self.countBehaviorEvidence];
-        }
-    } else {
-        [precision appendString:
-            @"\n行为证据未采集：点右上「深度扫描」并在 App 内切换 2 个以上不同页面即可补齐 D7/D8/D9。"];
-    }
+    NSString *status = self.scanCancelled ? @"已取消" : (self.scanElapsed > kScoutTimeout ? @"超时" : @"完成");
     return [NSString stringWithFormat:
-        @"扫描 %ld 个视图节点 · 识别 %ld 类高置信广告 · 耗时 %.2fs\n"
-        @"启动 %ld · 横幅 %ld · 信息流 %ld · 插屏 %ld · 悬浮 %ld · 内嵌 %ld\n"
-        @"清单仅收录大概率广告 %ld 项（默认全勾选，可直接清扫落盘）；"
-        @"低分 / 可疑 / 证据冲突与混合内容容器已过滤。%@",
-        (long)self.scannedViewCount, (long)total, self.scanElapsed,
-        (long)self.countLaunch, (long)self.countBanner, (long)self.countFeed,
-        (long)self.countInterstitial, (long)self.countFloating, (long)self.countEmbedded,
-        (long)self.countRecommend, precision];
+        @"扫描%@ · 耗时 %.2fs · 已扫描 %ld 视图\n"
+        @"广告类 %ld 个（视图 %ld · 方法 %ld）· 潜在广告类 %ld 个（已加入 %ld）",
+        status, self.scanElapsed, (long)self.scannedViewCount,
+        (long)(total + (NSInteger)self.methodGroups.count),
+        (long)total, (long)self.methodGroups.count,
+        (long)staticTotal, (long)staticAdded];
 }
 
 #pragma mark - 规则联动 / 默认勾选
 
+- (void)_applicationDidBecomeActive:(NSNotification *)notification {
+    [[FLEXingRuleStore sharedStore] reloadFromDisk];
+    [self _rulesDidChange];
+}
+
 - (void)_refreshAppliedState {
-    FLEXingRuleSnapshot *snapshot =
-        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:self.bundleID ?: @""];
-    [self _applyRulesSnapshot:snapshot.rules ?: @[]];
+    // 用包含停用项的完整本地规则列表：停用的规则也要在清单里标成「已停用」，
+    // 不能因为 mergedSnapshot 只保留启用规则就当作「未加入」。
+    NSArray<FLEXingRule *> *rules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:self.bundleID ?: @""] ?: @[];
+    [self _applyRulesSnapshot:rules];
 }
 
 /// 规则变更通知：规则页 / 方法选择器 / 独立管理 App 的增删启停都会走到这里。
@@ -7562,18 +7492,23 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
 
 - (void)_applyRulesSnapshot:(NSArray<FLEXingRule *> *)rules {
     for (FLEXingGlobalAdGroup *group in self.groups) {
-        group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
+        NSInteger state = [self _existingViewRuleStateForClass:group.className rules:rules];
+        group.hasExistingRule = (state == 1);
+        group.hasDisabledRule = (state == 2);
         group.hasPreciseRule = [self _hasExistingPreciseRuleForGroup:group rules:rules];
         group.versionReview = [self _needsVersionReviewForClass:group.className rules:rules];
     }
     for (FLEXingGlobalAdGroup *group in self.staticGroups) {
-        group.hasExistingRule = [self _hasExistingViewRuleForClass:group.className rules:rules];
+        NSInteger state = [self _existingViewRuleStateForClass:group.className rules:rules];
+        group.hasExistingRule = (state == 1);
+        group.hasDisabledRule = (state == 2);
         group.hasPreciseRule = [self _hasExistingPreciseRuleForGroup:group rules:rules];
         group.versionReview = [self _needsVersionReviewForClass:group.className rules:rules];
     }
 
     for (FLEXingGlobalAdMethodGroup *group in self.methodGroups) {
         NSInteger added = 0;
+        NSInteger disabled = 0;
         for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
             FLEXingRule *draft = [FLEXingAdControlHeuristics draftRuleFromSuggestion:suggestion
                                                                            bundleID:self.bundleID ?: @""];
@@ -7585,17 +7520,21 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                 if (existing.isClassMethod != draft.isClassMethod) continue;
                 if (FLEXingRuleMatchesSuggestion(existing, draft)) {
                     added++;
+                    if (!existing.enabled) disabled++;
                     break;
                 }
             }
         }
         group.addedCount = added;
+        group.disabledAddedCount = disabled;
     }
 }
 
-- (BOOL)_hasExistingViewRuleForClass:(NSString *)className
-                              rules:(NSArray<FLEXingRule *> *)rules {
-    if (className.length == 0) return NO;
+/// 返回该类已有的同类隐藏规则状态：0 = 无，1 = 启用中，2 = 存在但全部已停用。
+- (NSInteger)_existingViewRuleStateForClass:(NSString *)className
+                                      rules:(NSArray<FLEXingRule *> *)rules {
+    if (className.length == 0) return 0;
+    BOOL foundDisabled = NO;
     for (FLEXingRule *rule in rules) {
         if (rule.layer != FLEXingRuleLayerL2) continue;
         if (![rule.className isEqualToString:className]) continue;
@@ -7603,10 +7542,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         if (rule.action == FLEXingRuleActionPersistentHidden ||
             rule.action == FLEXingRuleActionHidden ||
             rule.action == FLEXingRuleActionCollapseAdCell) {
-            return YES;
+            if (rule.enabled) return 1;
+            foundDisabled = YES;
         }
     }
-    return NO;
+    return foundDisabled ? 2 : 0;
 }
 
 /// 精准规则只覆盖某一处结构，不代表整类已处理；这里单独标记用于展示「已添加（仅此位置）」，
@@ -7743,6 +7683,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
                                              selector:@selector(_rulesDidChange)
                                                  name:FLEXingRuleStoreDidReloadNotification
                                                object:nil];
+    // 从管理 App / 其它进程改完规则切回本 App 时补一次同步（后台期间 Darwin 通知可能未送达）。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_applicationDidBecomeActive:)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
 
     UIView *headerContainer = [[UIView alloc] initWithFrame:
         CGRectMake(0, 0, CGRectGetWidth(self.tableView.bounds), 88)];
@@ -7831,6 +7776,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     [self _refreshAdSkipFallbackItem];
     // 从规则编辑器 / 独立管理 App 返回时兜底同步一次，避免通知因页面重建或跨进程丢失。
     if (self.groups.count > 0 || self.methodGroups.count > 0 || self.staticGroups.count > 0) {
+        [[FLEXingRuleStore sharedStore] reloadFromDisk];
         [self _rulesDidChange];
     }
     FLEXingApplyUniformAppearance(self);
@@ -7959,9 +7905,16 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             (unsigned long)self.methodGroups.count, (long)self.scannedClassCount];
     }
     if ([self _isStaticSection:section]) {
-        return [NSString stringWithFormat:
-            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类 · 不参与顶部全选清单，可用底部「全选潜在类」一键全选",
-            (unsigned long)self.staticGroups.count];
+        NSInteger added = 0, disabled = 0;
+        for (FLEXingGlobalAdGroup *group in self.staticGroups) {
+            if (group.hasExistingRule || group.hasPreciseRule) added++;
+            else if (group.hasDisabledRule) disabled++;
+        }
+        NSMutableString *header = [NSMutableString stringWithFormat:
+            @"潜在广告类（当前界面未出现，添加后新实例生效）· %lu 类 · 已加入 %ld",
+            (unsigned long)self.staticGroups.count, (long)added];
+        if (disabled > 0) [header appendFormat:@" · 已停用 %ld", (long)disabled];
+        return header;
     }
     NSInteger total = 0;
     for (FLEXingGlobalAdGroup *group in self.groups) total += group.views.count;
@@ -8008,6 +7961,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         cell.accessoryType = group.addedCount >= (NSInteger)group.suggestions.count
             && group.suggestions.count > 0
             ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        // 本页常驻编辑态（多选），accessoryType 在编辑态会被忽略，必须同步 editingAccessoryType。
+        cell.editingAccessoryType = cell.accessoryType;
         NSMutableArray<NSString *> *selectors = [NSMutableArray array];
         NSMutableArray<NSString *> *explanations = [NSMutableArray array];
         for (FLEXingAdControlSuggestion *suggestion in group.suggestions) {
@@ -8031,8 +7986,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         if (risk.length > 0) [explanations addObject:[@"⚠️ " stringByAppendingString:risk]];
         NSString *scope = [FLEXingAdControlHeuristics scopeTextForRole:group.role];
         NSString *added = group.addedCount > 0
-            ? [NSString stringWithFormat:@"已添加 %ld/%lu · ",
-               (long)group.addedCount, (unsigned long)group.suggestions.count]
+            ? [NSString stringWithFormat:@"已添加 %ld/%lu%@ · ",
+               (long)group.addedCount, (unsigned long)group.suggestions.count,
+               group.disabledAddedCount > 0
+                   ? [NSString stringWithFormat:@"（停用 %ld）", (long)group.disabledAddedCount]
+                   : @""]
             : @"";
         NSString *header = [NSString stringWithFormat:@"%@%@ · 权威 %ld · %@ · %@",
                             added,
@@ -8051,20 +8009,30 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         ? self.staticGroups[indexPath.row] : self.groups[indexPath.row];
     NSString *roleTag = group.isLaunchHost ? @"宿主"
                       : (group.isTrunk ? @"主干" : nil);
-    cell.textLabel.text = roleTag
+    NSString *baseTitle = roleTag
         ? [NSString stringWithFormat:@"【%@】%@ · %@", roleTag,
            FLEXingScoutTypeName(group.adType), group.className]
         : [NSString stringWithFormat:@"%@ · %@",
            FLEXingScoutTypeName(group.adType), group.className];
     BOOL applied = group.hasExistingRule || group.hasPreciseRule;
-    cell.textLabel.textColor = applied
+    BOOL disabledOnly = group.hasDisabledRule && !applied;
+    NSString *ruleTag = group.hasExistingRule ? @"已加入"
+        : (group.hasPreciseRule ? @"已加入·仅此位置"
+        : (group.hasDisabledRule ? @"已停用" : nil));
+    cell.textLabel.text = ruleTag.length > 0
+        ? [NSString stringWithFormat:@"【%@】%@", ruleTag, baseTitle]
+        : baseTitle;
+    cell.textLabel.textColor = (applied || disabledOnly)
         ? [UIColor secondaryLabelColor] : [UIColor labelColor];
     cell.accessoryType = applied
         ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    // 本页常驻编辑态（多选），accessoryType 在编辑态会被忽略，必须同步 editingAccessoryType。
+    cell.editingAccessoryType = cell.accessoryType;
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    NSString *added = group.hasExistingRule ? @"已添加 · "
-        : (group.hasPreciseRule ? @"已添加（仅此位置）· " : @"");
+    NSString *added = group.hasExistingRule ? @"已加入规则（启用中） · "
+        : (group.hasPreciseRule ? @"已加入规则（仅此位置） · "
+        : (group.hasDisabledRule ? @"已加入规则（已停用） · " : @""));
     [lines addObject:[NSString stringWithFormat:@"%@%@ · %ld 分 · %@ · %lu 个视图",
                       added, FLEXingScoutTierName(group.tier), (long)group.score,
                       FLEXingScoutActionName(group.action, [self _adSkipFallbackEnabled]),
@@ -8361,7 +8329,7 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
             @"title": configKeys > 0 ? [NSString stringWithFormat:@"配置改写：已导入 %lu 个配置键，尚未命中", (unsigned long)configKeys]
                                      : @"配置改写：当前情报没有配置键",
             @"detail": configKeys > 0 ? (([config[@"enabled"] boolValue]) ? @"改写已开启，但 App 还没解析到含这些键的 JSON（可能需要重新拉取配置或重启 App）。"
-                                                                        : @"广告配置改写当前关闭（页头「外部情报」里可开启）。")
+                                                                        : @"广告配置改写当前关闭（点页头打开「外部情报」可开启）。")
                                       : @"服务端配置驱动的广告需要先导入含 adConfigKeys 的外部情报。"}];
     } else {
         NSUInteger shown = 0;
@@ -8560,11 +8528,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
             __strong typeof(weakSelf) self = weakSelf;
             if (!self || self.pageDismissed) { [running stop]; return; }
             [self _setHeaderText:[NSString stringWithFormat:
-                @"深度观察中：第 %ld 轮 / 覆盖 %ld 个宿主页面 / %ld 种视图指纹\n"
-                @"请在 App 内切换 2 个以上不同页面，让跨页面复现证据被采集到。\n"
-                @"观察窗 45 秒后自动结束，也可随时点「停止观察」。",
-                (long)running.sampleCount, (long)[running observedHostPageCount],
-                (long)running.observedFingerprintCount]];
+                @"深度观察中 · 第 %ld 轮 · 覆盖 %ld 页 · 45 秒后自动结束",
+                (long)running.sampleCount, (long)[running observedHostPageCount]]];
         }
         completion:^(FLEXingNavigationObservationSession *finished) {
             __strong typeof(weakSelf) self = weakSelf;
@@ -8572,9 +8537,7 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
             self.deepScanItem.title = @"深度扫描";
             self.observationSummary = [finished summaryText];
             if (self.pageDismissed) return;
-            [self _setHeaderText:[NSString stringWithFormat:
-                @"%@\n\n观察完成，正在按行为证据与历史采纳率重新扫描…",
-                self.observationSummary]];
+            [self _setHeaderText:@"观察完成 · 正在重新扫描…"];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.pageDismissed) return;
                 [self _startScan];
@@ -8789,9 +8752,8 @@ static BOOL FLEXingScoutFieldsTruthyAd(NSArray *fields) {
     NSString *bundleID = self.bundleID ?: @"";
     // 每轮清扫重新允许对所有广告对象尝试一次关闭方法。
     FLEXingScoutResetCloseFired();
-    FLEXingRuleSnapshot *existingSnapshot =
-        [[FLEXingRuleStore sharedStore] mergedSnapshotForBundle:bundleID];
-    NSArray<FLEXingRule *> *existingRules = existingSnapshot.rules ?: @[];
+    NSArray<FLEXingRule *> *existingRules =
+        [[FLEXingRuleStore sharedStore] localRulesForBundle:bundleID] ?: @[];
 
     NSMutableArray<FLEXingRule *> *rulesToSave = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
