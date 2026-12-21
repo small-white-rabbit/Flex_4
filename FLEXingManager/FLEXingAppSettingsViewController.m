@@ -195,7 +195,7 @@ typedef NS_ENUM(NSInteger, FLEXingAppSettingsSection) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // 测试台的 FLEX 快速开关与这里共用同一份配置；每次出现都重读，
+    // 测试台分组头的 FLEX 三段开关与这里共用同一份配置；每次出现都重读，
     // 避免已经入栈的详情页仍显示旧状态。
     NSString *bundleIdentifier = self.applicationInfo[FLEXingAppBundleIDKey] ?: @"";
     self.stateControl.selectedSegmentIndex = [self stateIndexForBundle:bundleIdentifier];
