@@ -5481,6 +5481,8 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 @property (nonatomic) BOOL hasDisabledRule;
 /// 是否已有覆盖本组结构签名的精准规则（只标记本位置，不等于整类已处理）。
 @property (nonatomic) BOOL hasPreciseRule;
+/// 是否已有作用于该类的 L1 方法规则（启用中）：全局类 / 规则编辑器 / 方法规则都算「已在规则」。
+@property (nonatomic) BOOL hasMethodRule;
 /// 当前界面未出现的静态类（从运行时类表推断），没有可即时操作的视图。
 @property (nonatomic) BOOL isStatic;
 /// 运行时协议 / 成员指纹确认的开屏广告宿主容器（如 BS_AppGuideView）。
@@ -5671,6 +5673,7 @@ static BOOL FLEXingRuleMatchesSuggestion(FLEXingRule *existing, FLEXingRule *rul
 /// 备用跳过在当前 bundle 的最终生效值（App 覆盖 > 总开关 > NO）。
 - (BOOL)_adSkipFallbackEnabled;
 - (NSInteger)_existingViewRuleStateForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
+- (NSInteger)_existingMethodRuleStateForClass:(NSString *)className rules:(NSArray<FLEXingRule *> *)rules;
 - (void)_applicationDidBecomeActive:(NSNotification *)notification;
 - (BOOL)_isStaticSection:(NSInteger)section;
 - (void)_rulesDidChange;
@@ -6229,7 +6232,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     for (NSInteger row = 0; row < (NSInteger)self.staticGroups.count; row++) {
         FLEXingGlobalAdGroup *group = self.staticGroups[(NSUInteger)row];
         // 已有规则的类不该再被扫一遍，局部全选只覆盖尚未添加的类。
-        if (group.hasExistingRule || group.hasPreciseRule) continue;
+        if (group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule) continue;
         [paths addObject:[NSIndexPath indexPathForRow:row inSection:section]];
     }
     return paths;
@@ -7434,7 +7437,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     NSInteger staticTotal = (NSInteger)self.staticGroups.count;
     NSInteger staticAdded = 0;
     for (FLEXingGlobalAdGroup *group in self.staticGroups) {
-        if (group.hasExistingRule || group.hasPreciseRule || group.hasDisabledRule) staticAdded++;
+        if (group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule ||
+            group.hasDisabledRule) staticAdded++;
     }
     NSString *status = self.scanCancelled ? @"已取消" : (self.scanElapsed > kScoutTimeout ? @"超时" : @"完成");
     return [NSString stringWithFormat:
@@ -7496,6 +7500,9 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         group.hasExistingRule = (state == 1);
         group.hasDisabledRule = (state == 2);
         group.hasPreciseRule = [self _hasExistingPreciseRuleForGroup:group rules:rules];
+        NSInteger methodState = [self _existingMethodRuleStateForClass:group.className rules:rules];
+        group.hasMethodRule = (methodState == 1);
+        if (methodState == 2 && state == 0 && !group.hasPreciseRule) group.hasDisabledRule = YES;
         group.versionReview = [self _needsVersionReviewForClass:group.className rules:rules];
     }
     for (FLEXingGlobalAdGroup *group in self.staticGroups) {
@@ -7503,6 +7510,11 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         group.hasExistingRule = (state == 1);
         group.hasDisabledRule = (state == 2);
         group.hasPreciseRule = [self _hasExistingPreciseRuleForGroup:group rules:rules];
+        // 静态类没有当前实例：用户常通过「全局类 / 规则编辑器」给这些类加 L1 方法规则，
+        // 只查 L2 视图规则会把「已在规则」的类误标成未加入。
+        NSInteger methodState = [self _existingMethodRuleStateForClass:group.className rules:rules];
+        group.hasMethodRule = (methodState == 1);
+        if (methodState == 2 && state == 0 && !group.hasPreciseRule) group.hasDisabledRule = YES;
         group.versionReview = [self _needsVersionReviewForClass:group.className rules:rules];
     }
 
@@ -7541,10 +7553,27 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
         if (rule.preciseTargeting) continue;
         if (rule.action == FLEXingRuleActionPersistentHidden ||
             rule.action == FLEXingRuleActionHidden ||
+            rule.action == FLEXingRuleActionAlphaZero ||
+            rule.action == FLEXingRuleActionRemoveFromSuperview ||
+            rule.action == FLEXingRuleActionDisableInteraction ||
             rule.action == FLEXingRuleActionCollapseAdCell) {
             if (rule.enabled) return 1;
             foundDisabled = YES;
         }
+    }
+    return foundDisabled ? 2 : 0;
+}
+
+/// 返回该类已有的 L1 方法规则状态：0 = 无，1 = 启用中，2 = 存在但全部已停用。
+- (NSInteger)_existingMethodRuleStateForClass:(NSString *)className
+                                        rules:(NSArray<FLEXingRule *> *)rules {
+    if (className.length == 0) return 0;
+    BOOL foundDisabled = NO;
+    for (FLEXingRule *rule in rules) {
+        if (rule.layer != FLEXingRuleLayerL1) continue;
+        if (![rule.className isEqualToString:className]) continue;
+        if (rule.enabled) return 1;
+        foundDisabled = YES;
     }
     return foundDisabled ? 2 : 0;
 }
@@ -7647,7 +7676,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
             select = (group.tier == FLEXingScoutTierRecommend &&
                       !group.conflicted && !group.versionReview &&
                       group.action != FLEXingScoutActionDataLayerOnly &&
-                      !group.hasExistingRule && !coveredByLaunchMethod);
+                      !group.hasExistingRule && !group.hasMethodRule && !coveredByLaunchMethod);
         }
         if (select) {
             [self.tableView selectRowAtIndexPath:indexPath
@@ -7907,7 +7936,7 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     if ([self _isStaticSection:section]) {
         NSInteger added = 0, disabled = 0;
         for (FLEXingGlobalAdGroup *group in self.staticGroups) {
-            if (group.hasExistingRule || group.hasPreciseRule) added++;
+            if (group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule) added++;
             else if (group.hasDisabledRule) disabled++;
         }
         NSMutableString *header = [NSMutableString stringWithFormat:
@@ -8014,11 +8043,12 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
            FLEXingScoutTypeName(group.adType), group.className]
         : [NSString stringWithFormat:@"%@ · %@",
            FLEXingScoutTypeName(group.adType), group.className];
-    BOOL applied = group.hasExistingRule || group.hasPreciseRule;
+    BOOL applied = group.hasExistingRule || group.hasPreciseRule || group.hasMethodRule;
     BOOL disabledOnly = group.hasDisabledRule && !applied;
     NSString *ruleTag = group.hasExistingRule ? @"已加入"
         : (group.hasPreciseRule ? @"已加入·仅此位置"
-        : (group.hasDisabledRule ? @"已停用" : nil));
+        : (group.hasMethodRule ? @"已加入·方法"
+        : (group.hasDisabledRule ? @"已停用" : nil)));
     cell.textLabel.text = ruleTag.length > 0
         ? [NSString stringWithFormat:@"【%@】%@", ruleTag, baseTitle]
         : baseTitle;
@@ -8032,7 +8062,8 @@ static NSString *FLEXingScoutExternalIntelLine(NSInteger *outPresent) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     NSString *added = group.hasExistingRule ? @"已加入规则（启用中） · "
         : (group.hasPreciseRule ? @"已加入规则（仅此位置） · "
-        : (group.hasDisabledRule ? @"已加入规则（已停用） · " : @""));
+        : (group.hasMethodRule ? @"已加入规则（方法级 · 启用中） · "
+        : (group.hasDisabledRule ? @"已加入规则（已停用） · " : @"")));
     [lines addObject:[NSString stringWithFormat:@"%@%@ · %ld 分 · %@ · %lu 个视图",
                       added, FLEXingScoutTierName(group.tier), (long)group.score,
                       FLEXingScoutActionName(group.action, [self _adSkipFallbackEnabled]),
